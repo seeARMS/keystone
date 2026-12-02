@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
+import type { DemoConfig } from "@/lib/demo"
+import { advanceDemo, applyDemoEvent, shiftTimestamps } from "@/lib/demo"
 import { num } from "@/lib/format"
 import type { FeedEvent, InitialPayload, KeystoneStatus } from "@/lib/types"
 
 export const POLL_INTERVAL_MS = 3000
 const HISTORY_LIMIT = 40
 const REQUEST_TIMEOUT_MS = 8000
+/** Demo: samples of history drawn before load, and how often (in ticks) a queued event arrives. */
+const DEMO_BACKFILL = 14
+const DEMO_EVENT_EVERY = 4
 
-export type Connection = "snapshot" | "connecting" | "live" | "paused" | "reconnecting"
+export type Connection = "snapshot" | "demo" | "connecting" | "live" | "paused" | "reconnecting"
 
 export interface Sample {
   t: number
@@ -24,6 +29,8 @@ export interface KeystoneData {
   lastUpdated: number | null
   /** Server render time of the embedded seed (ms epoch), if provided. */
   generatedAt: number | null
+  /** Set when the page is a sample-data demo rather than a real Keystone. */
+  demo: DemoConfig | null
   /** Rolling client-side samples used for live throughput sparklines. */
   history: Sample[]
   live: boolean
@@ -64,22 +71,73 @@ async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
   return (await res.json()) as T
 }
 
+interface InitialState {
+  status: KeystoneStatus
+  events: FeedEvent[]
+  activity: FeedEvent[]
+  history: Sample[]
+  lastUpdated: number | null
+}
+
+function initialState(seed: InitialPayload, pollable: boolean, demo: DemoConfig | null): InitialState {
+  const status = seed.status ?? {}
+  const events = Array.isArray(seed.events) ? seed.events : []
+  const activity = Array.isArray(seed.activity) ? seed.activity : []
+  const hasSeed = Object.keys(status).length > 0
+  const now = Date.now()
+  if (demo) {
+    // Re-date the sample so it happened just now, and pre-draw a little history.
+    const anchor = num(seed.generatedAt) || Math.max(0, ...[...events, ...activity].map((e) => num(e.timestamp)))
+    const delta = anchor > 0 ? now - anchor : 0
+    let st = status
+    const history: Sample[] = []
+    for (let k = DEMO_BACKFILL; k >= 0; k--) {
+      const t = now - k * POLL_INTERVAL_MS
+      if (k < DEMO_BACKFILL) st = advanceDemo(st, POLL_INTERVAL_MS / 1000, t / 1000)
+      history.push({ t, ...sampleOf(st) })
+    }
+    return {
+      status: st,
+      events: shiftTimestamps(events, delta),
+      activity: shiftTimestamps(activity, delta),
+      history,
+      lastUpdated: now,
+    }
+  }
+  const served = hasSeed && pollable
+  return {
+    status,
+    events,
+    activity,
+    history: served ? [{ t: now, ...sampleOf(status) }] : [],
+    lastUpdated: served ? now : null,
+  }
+}
+
+function readDemo(seed: InitialPayload): DemoConfig | null {
+  const d = seed.demo
+  return d && typeof d === "object" ? d : null
+}
+
 export function useKeystoneData(): KeystoneData {
   const [seed] = useState(readSeed)
-  const pollable = canPoll()
+  const [demo] = useState(() => readDemo(seed))
+  const pollable = canPoll() && !demo
   const hasSeed = Boolean(seed.status && Object.keys(seed.status).length)
+  const [init] = useState(() => initialState(seed, pollable, demo))
 
-  const [status, setStatus] = useState<KeystoneStatus>(seed.status ?? {})
-  const [events, setEvents] = useState<FeedEvent[]>(seed.events ?? [])
-  const [activity, setActivity] = useState<FeedEvent[]>(seed.activity ?? [])
-  const [live, setLiveState] = useState(pollable)
+  const [status, setStatus] = useState<KeystoneStatus>(init.status)
+  const [events, setEvents] = useState<FeedEvent[]>(init.events)
+  const [activity, setActivity] = useState<FeedEvent[]>(init.activity)
+  const [live, setLiveState] = useState(pollable || Boolean(demo))
   const [failed, setFailed] = useState(false)
   const [everLoaded, setEverLoaded] = useState(hasSeed)
-  const [lastUpdated, setLastUpdated] = useState<number | null>(() => (hasSeed && pollable ? Date.now() : null))
-  const [history, setHistory] = useState<Sample[]>(() =>
-    hasSeed && pollable ? [{ t: Date.now(), ...sampleOf(seed.status ?? {}) }] : [],
-  )
+  const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
+  const [history, setHistory] = useState<Sample[]>(init.history)
   const inflight = useRef<AbortController | null>(null)
+  const statusRef = useRef(init.status)
+  const demoTick = useRef(0)
+  const demoQueue = useRef<FeedEvent[]>(Array.isArray(demo?.queue) ? [...demo.queue] : [])
   // Without a server-rendered seed (e.g. `npm run dev`), fetch immediately instead of waiting a tick.
   const needsFirstFetch = useRef(!hasSeed)
 
@@ -146,6 +204,31 @@ export function useKeystoneData(): KeystoneData {
     }
   }, [pollable, live, poll])
 
+  useEffect(() => {
+    statusRef.current = status
+  }, [status])
+
+  // Demo mode: no API, so advance the sample data locally on the same cadence.
+  useEffect(() => {
+    if (!demo || !live) return
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return
+      const now = Date.now()
+      demoTick.current += 1
+      let next = advanceDemo(statusRef.current, POLL_INTERVAL_MS / 1000, now / 1000)
+      if (demoTick.current % DEMO_EVENT_EVERY === 2 && demoQueue.current.length) {
+        const arrived = { ...demoQueue.current.shift()!, timestamp: now }
+        next = applyDemoEvent(next, arrived)
+        setActivity((a) => [arrived, ...a].slice(0, 60))
+      }
+      statusRef.current = next
+      setStatus(next)
+      setLastUpdated(now)
+      setHistory((h) => [...h, { t: now, ...sampleOf(next) }].slice(-HISTORY_LIMIT))
+    }, POLL_INTERVAL_MS)
+    return () => window.clearInterval(id)
+  }, [demo, live])
+
   const setLive = useCallback(
     (next: boolean) => {
       setLiveState(next)
@@ -155,7 +238,8 @@ export function useKeystoneData(): KeystoneData {
   )
 
   let connection: Connection
-  if (!pollable) connection = "snapshot"
+  if (demo) connection = live ? "demo" : "paused"
+  else if (!pollable) connection = "snapshot"
   else if (!live) connection = "paused"
   else if (failed) connection = "reconnecting"
   else if (!everLoaded) connection = "connecting"
@@ -168,6 +252,7 @@ export function useKeystoneData(): KeystoneData {
     connection,
     lastUpdated,
     generatedAt: num(seed.generatedAt) > 0 ? num(seed.generatedAt) : null,
+    demo,
     history,
     live,
     setLive,

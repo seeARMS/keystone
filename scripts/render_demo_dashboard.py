@@ -97,6 +97,19 @@ def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
             "provider": "OpenVINOExecutionProvider",
             "device": "GPU",
             "label": "OpenVINO · GPU",
+            "precision": "FP16",
+            "activeProviders": {
+                "embeddingsVision": "OpenVINOExecutionProvider(GPU)",
+                "embeddingsText": "OpenVINOExecutionProvider(GPU)",
+                "aiportDetector": "OpenVINOExecutionProvider(GPU)",
+                "faceDetector": "OpenVINOExecutionProvider(GPU)",
+                "faceRecognizer": "OpenVINOExecutionProvider(GPU)",
+                "lprDetector": "OpenVINOExecutionProvider(GPU)",
+                "lprOcr": "OpenVINOExecutionProvider(GPU)",
+                "faceEnhancer": "unloaded",
+                "sttEncoder": "CPUExecutionProvider",
+                "sttDecoder": "CPUExecutionProvider",
+            },
         },
         "control": {
             "adopted": True,
@@ -564,6 +577,81 @@ def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
     return demo_status, demo_events, demo_activity
 
 
+def build_demo_queue() -> list[dict[str, Any]]:
+    """Synthetic events that "arrive" one by one while a ``--demo`` page is open."""
+    return [
+        {
+            "kind": "caption",
+            "cameraId": "021122334407",
+            "cameraName": "Courtyard",
+            "eventId": "evt-demo-q1",
+            "description": "A tabby cat crosses the courtyard and hops up onto the garden bench.",
+            "tags": ["cat", "animal", "bench", "courtyard"],
+            "indexedObjects": 1,
+            "elapsedMs": 3720,
+        },
+        {
+            "kind": "stt",
+            "cameraId": "021122334401",
+            "cameraName": "Front Porch",
+            "eventId": "stt-demo-q2",
+            "description": "Speech: Hi, I have a delivery for number twelve. I'll leave it by the door.",
+            "transcript": "Hi, I have a delivery for number twelve. I'll leave it by the door.",
+            "sttSegments": 2,
+            "audioSeconds": 3.6,
+            "elapsedMs": 610,
+        },
+        {
+            "kind": "package",
+            "source": "aiport",
+            "cameraId": "021122334401",
+            "cameraName": "Front Porch",
+            "eventId": "pkg-demo-q3",
+            "tags": ["package", "envelope", "porch"],
+            "packageCount": 1,
+            "description": "D-FINE detected 1 padded envelope left beside the Front Porch door.",
+            "elapsedMs": 31,
+        },
+        {
+            "kind": "caption",
+            "cameraId": "021122334405",
+            "cameraName": "Garage Entry",
+            "eventId": "evt-demo-q4",
+            "description": "Sam's blue hatchback backs out of the garage and turns toward the street.",
+            "tags": ["blue", "hatchback", "car", "vehicle", "garage"],
+            "identities": [
+                {"name": "Sam's hatchback", "source": "lpr", "kind": "vehicle", "plate": "5DEF789", "similarity": 0.961},
+            ],
+            "plates": {"plates": [{"plate": "5DEF789", "confidence": 0.961, "detScore": 0.88}]},
+            "indexedObjects": 1,
+            "elapsedMs": 4060,
+        },
+        {
+            "kind": "audio",
+            "source": "aiport",
+            "cameraId": "021122334406",
+            "cameraName": "Street View",
+            "eventId": "aud-demo-q5",
+            "audioType": "alrmSiren",
+            "audioConfidence": 0.88,
+            "description": "YAMNet classified a passing siren on the Street View microphone.",
+            "elapsedMs": 27,
+        },
+        {
+            "kind": "caption",
+            "cameraId": "021122334401",
+            "cameraName": "Front Porch",
+            "eventId": "evt-demo-q6",
+            "description": "Alex picks up the envelope from the porch and carries it inside.",
+            "tags": ["person", "envelope", "porch", "door"],
+            "identities": [{"name": "Alex", "source": "face", "similarity": 0.768, "margin": 0.31}],
+            "faces": {"framesScanned": 4, "detections": 2, "qualityFaces": 2, "matches": [{"name": "Alex", "similarity": 0.768}]},
+            "indexedObjects": 2,
+            "elapsedMs": 3950,
+        },
+    ]
+
+
 def demo_fixture() -> dict[str, Any]:
     """Demo payload in the dashboard's seed shape, minus thumbnails (used by the web tests)."""
     demo_status, demo_events, demo_activity = build_demo_data()
@@ -589,6 +677,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Write rendered HTML to this path instead of stdout.",
     )
     parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Render as a live-looking demo: no API polling, animated counters, queued events arrive over time.",
+    )
+    parser.add_argument(
+        "--demo-link",
+        default=None,
+        help="With --demo, where the footer's 'Get Keystone' link points (e.g. https://keystone.armstr.ng).",
+    )
+    parser.add_argument(
         "--json",
         type=Path,
         default=None,
@@ -602,8 +700,9 @@ def main(argv: list[str] | None = None) -> int:
         args.json.write_text(
             json.dumps(demo_fixture(), indent=1, ensure_ascii=False), encoding="utf-8"
         )
+    demo = {"link": args.demo_link, "queue": build_demo_queue()} if args.demo else None
     html_text = _render_dashboard(
-        demo_status, demo_events, demo_activity, generated_at_ms=DEMO_BASE_TS
+        demo_status, demo_events, demo_activity, generated_at_ms=DEMO_BASE_TS, demo=demo
     )
 
     if args.output is not None:

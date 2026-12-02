@@ -135,6 +135,31 @@ def test_web_fixture_matches_demo_data() -> None:
     )
 
 
+def test_demo_seed_is_sanitized_and_marks_sample_data() -> None:
+    demo_mod = _load_demo_script()
+    status, events, activity = demo_mod.build_demo_data()
+    queue = demo_mod.build_demo_queue()
+    assert queue and all(item.get("eventId") for item in queue)
+
+    _, seed = _seed(
+        _render_dashboard(
+            status,
+            events,
+            activity,
+            demo={"link": "https://keystone.armstr.ng", "queue": [*queue, {"thumbnail": "javascript:x"}]},
+        )
+    )
+    assert seed["demo"]["link"] == "https://keystone.armstr.ng"
+    assert seed["demo"]["queue"][: len(queue)] == queue
+    assert seed["demo"]["queue"][-1] == {}  # unsafe thumbnail stripped
+
+    _, seed = _seed(_render_dashboard({}, [], demo={"link": "javascript:alert(1)"}))
+    assert seed["demo"] == {"link": None, "queue": []}
+
+    _, seed = _seed(_render_dashboard({}, []))
+    assert "demo" not in seed
+
+
 def test_missing_bundle_falls_back_to_api_links(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(web_ui, "_load_template", lambda: None)
     doc = _render_dashboard({"app": "<b>Keystone</b>"}, [{"description": "hi"}])
@@ -453,6 +478,14 @@ def test_demo_dashboard_renderer_sanitized_and_cli_output(tmp_path: Path) -> Non
     assert rendered == _render_dashboard(
         status, events, activity, generated_at_ms=demo_mod.DEMO_BASE_TS
     )
+
+    demo_file = tmp_path / "demo-live.html"
+    assert demo_mod.main(["--output", str(demo_file), "--demo", "--demo-link", "https://keystone.armstr.ng"]) == 0
+    _, demo_seed = _seed(demo_file.read_text(encoding="utf-8"))
+    assert demo_seed["demo"]["link"] == "https://keystone.armstr.ng"
+    assert [e["eventId"] for e in demo_seed["demo"]["queue"]] == [
+        e["eventId"] for e in demo_mod.build_demo_queue()
+    ]
 
     # Verify RFC 5737 / synthetic sanitization (no real LAN RFC 1918 IPs) in the data.
     raw_seed, _ = _seed(rendered)

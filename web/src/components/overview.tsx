@@ -54,6 +54,7 @@ export function Overview({
   history,
   lastUpdated,
   generatedAt,
+  demo,
   accel,
   now,
   onOpenService,
@@ -64,6 +65,7 @@ export function Overview({
   history: Sample[]
   lastUpdated: number | null
   generatedAt: number | null
+  demo: boolean
   accel: AccelView
   now: number
   onOpenService: (s: ServiceView) => void
@@ -78,7 +80,8 @@ export function Overview({
   else summary.push("Waiting for adoption in UniFi Protect")
   if (protect) summary.push(`Protect ${protect}`)
   summary.push(health.detail)
-  if (generatedAt) summary.push(`snapshot from ${fmtShortDateTime(generatedAt)}`)
+  if (demo) summary.push("sample data")
+  else if (generatedAt) summary.push(`snapshot from ${fmtShortDateTime(generatedAt)}`)
   else if (lastUpdated) summary.push(`updated ${fmtRelative(lastUpdated, now)}`)
 
   const ids: { label: string; value: string }[] = []

@@ -126,11 +126,15 @@ def _render_dashboard(
     activity: list[dict[str, Any]] | None = None,
     *,
     generated_at_ms: int | None = None,
+    demo: dict[str, Any] | None = None,
 ) -> str:
     """Return the dashboard HTML with the current state embedded as a JSON seed.
 
     The same document works when served (it then polls ``/api/*`` every few
     seconds) and when saved to disk, where it renders as a static snapshot.
+    ``demo`` (``{"link": url | None, "queue": [events]}``) marks sample data:
+    the page then never polls, animates its counters, and releases the queued
+    events one at a time.
     """
     status = status if isinstance(status, dict) else {}
     payload = {
@@ -139,6 +143,12 @@ def _render_dashboard(
         "events": _clean_items(events),
         "activity": _clean_items(activity if activity is not None else []),
     }
+    if demo is not None:
+        link = demo.get("link")
+        payload["demo"] = {
+            "link": link if isinstance(link, str) and link.startswith(("https://", "http://", "/")) else None,
+            "queue": _clean_items(demo.get("queue") or []),
+        }
     seed = (
         '<script id="keystone-initial-data" type="application/json">'
         f"{_safe_json_for_script(payload)}</script>"

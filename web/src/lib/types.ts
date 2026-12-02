@@ -268,6 +268,7 @@ export interface FeedEvent {
 
 export interface InitialPayload {
   generatedAt?: number
+  demo?: { link?: string | null; queue?: FeedEvent[] } | null
   status?: KeystoneStatus
   events?: FeedEvent[]
   activity?: FeedEvent[]

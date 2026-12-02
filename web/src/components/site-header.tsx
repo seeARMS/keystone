@@ -41,6 +41,7 @@ export function KeystoneMark({ className }: { className?: string }) {
 
 const CONNECTION_COPY: Record<Connection, { label: string; tone: "ok" | "warn" | "off" | "info" }> = {
   live: { label: "Live", tone: "ok" },
+  demo: { label: "Demo", tone: "info" },
   connecting: { label: "Connecting", tone: "info" },
   reconnecting: { label: "Reconnecting", tone: "warn" },
   paused: { label: "Paused", tone: "off" },
@@ -83,7 +84,7 @@ function LiveToggle({
           aria-pressed={live}
           className="gap-2 font-medium tabular"
         >
-          <StatusDot tone={copy.tone} pulse={connection === "live"} />
+          <StatusDot tone={copy.tone} pulse={connection === "live" || connection === "demo"} />
           {copy.label}
           {live ? (
             <Pause className="size-3 text-muted-foreground" />
@@ -93,8 +94,12 @@ function LiveToggle({
         </Button>
       </TooltipTrigger>
       <TooltipContent>
-        {live ? `Refreshing every ${secs}s · click to pause` : "Paused · click to resume"}
-        {lastUpdated ? ` · updated ${fmtClock(lastUpdated)}` : ""}
+        {connection === "demo"
+          ? "Sample data, animated in your browser · click to pause"
+          : live
+            ? `Refreshing every ${secs}s · click to pause`
+            : "Paused · click to resume"}
+        {lastUpdated && connection !== "demo" ? ` · updated ${fmtClock(lastUpdated)}` : ""}
       </TooltipContent>
     </Tooltip>
   )

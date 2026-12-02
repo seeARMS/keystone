@@ -67,6 +67,7 @@ export default function App() {
             history={data.history}
             lastUpdated={data.lastUpdated}
             generatedAt={data.connection === "snapshot" ? data.generatedAt : null}
+            demo={Boolean(data.demo)}
             accel={accel}
             now={now}
             onOpenService={(s) => setOpenServiceId(s.id)}
@@ -80,7 +81,12 @@ export default function App() {
             live={data.connection !== "snapshot"}
           />
         </main>
-        <SiteFooter appName={appName} version={String(status.version || "")} snapshot={data.connection === "snapshot"} />
+        <SiteFooter
+          appName={appName}
+          version={String(status.version || "")}
+          snapshot={data.connection === "snapshot"}
+          demoLink={data.demo ? (data.demo.link ?? null) : undefined}
+        />
       </div>
       <ServiceSheet service={openService} onOpenChange={(open) => !open && setOpenServiceId(null)} />
       <EventSheet item={openEvent} onOpenChange={(open) => !open && setOpenEvent(null)} />

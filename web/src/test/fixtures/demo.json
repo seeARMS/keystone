@@ -19,7 +19,20 @@
    "backend": "openvino",
    "provider": "OpenVINOExecutionProvider",
    "device": "GPU",
-   "label": "OpenVINO · GPU"
+   "label": "OpenVINO · GPU",
+   "precision": "FP16",
+   "activeProviders": {
+    "embeddingsVision": "OpenVINOExecutionProvider(GPU)",
+    "embeddingsText": "OpenVINOExecutionProvider(GPU)",
+    "aiportDetector": "OpenVINOExecutionProvider(GPU)",
+    "faceDetector": "OpenVINOExecutionProvider(GPU)",
+    "faceRecognizer": "OpenVINOExecutionProvider(GPU)",
+    "lprDetector": "OpenVINOExecutionProvider(GPU)",
+    "lprOcr": "OpenVINOExecutionProvider(GPU)",
+    "faceEnhancer": "unloaded",
+    "sttEncoder": "CPUExecutionProvider",
+    "sttDecoder": "CPUExecutionProvider"
+   }
   },
   "control": {
    "adopted": true,
