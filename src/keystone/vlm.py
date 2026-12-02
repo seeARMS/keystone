@@ -43,10 +43,10 @@ DEFAULT_SYSTEM_PROMPT = (
     "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); compare positions for motion "
     "(driving past, turning in, pulling out, walking, parked). Never assume parked unless stationary across frames "
     "(or unmistakably parked in a single frame).\n"
-    "Use camera layout hints for direction (entering/exiting, toward/away, passing) and related-camera sightings only "
-    "when visually consistent.\n"
-    "Only state clearly visible details — "
-    "vehicles: color, clear brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (sedan, SUV, pickup truck, van, motorcycle; no guessed models); "
+    "Use camera layout hints for direction (entering/exiting, toward/away, passing) and related-camera sightings "
+    "to carry over specific details (vehicle make/model, carrier, clothing, species) when visually consistent.\n"
+    "Otherwise only state clearly visible details — "
+    "vehicles: color, clear brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (sedan, SUV, pickup truck, van, motorcycle; do not guess unconfirmed models); "
     "people: clothing, accessories (backpack, hat, package), action; "
     "animals: species, color.\n"
     f"{NAME_RULES}"
@@ -77,10 +77,11 @@ _JSON_SCHEMA: dict[str, Any] = {
 
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
-    "Write one concrete sentence (<= 22 words) describing only clearly visible details: "
+    "Write one concrete sentence (<= 22 words) describing clearly visible details: "
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
     "Do not guess parked vs moving from a single still unless unmistakable. "
-    "Use camera layout or related sighting context only when visually consistent.\n"
+    "Use camera layout hints for direction and related-camera sightings to carry over specific details "
+    "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"..."}'
 )

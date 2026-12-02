@@ -89,6 +89,8 @@ class VisionConfig:
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
+    cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
+    cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
 
 
 @dataclass
@@ -161,6 +163,7 @@ class FacesConfig:
     propagation_seconds: int = 90
     propagation_min_similarity: float = 0.85  # CLIP person-crop similarity to inherit a name (fail-safe)
     propagation_min_margin: float = 0.05
+    propagation_companion_min_similarity: float = 0.40  # Companion-object CLIP floor when unambiguous
     # Native UniFi Protect Face Recognition: AI Key supportFaceRecognition (legacy G4/G5 cameras)
     # and AI Port "face" smart detections (paired ONVIF cameras), sharing the same SCRFD + ArcFace
     # models. Works with an empty gallery: Protect's own Known Faces UI manages the names.
@@ -554,10 +557,27 @@ class Config:
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
 
     def validate_vision(self) -> None:
-        """Normalize and validate vision.* layout settings."""
+        """Normalize and validate vision.* layout and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
+        self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
+        if not 0.0 <= self.vision.cross_camera_min_similarity <= 1.0:
+            raise ValueError("vision.cross_camera_min_similarity must be between 0.0 and 1.0")
+        self.vision.cross_camera_relaxed_similarity = float(
+            self.vision.cross_camera_relaxed_similarity
+        )
+        if not 0.0 <= self.vision.cross_camera_relaxed_similarity <= 1.0:
+            raise ValueError("vision.cross_camera_relaxed_similarity must be between 0.0 and 1.0")
+        self.vision.cross_camera_max_sightings = int(self.vision.cross_camera_max_sightings)
+        if not 1 <= self.vision.cross_camera_max_sightings <= 8:
+            raise ValueError("vision.cross_camera_max_sightings must be between 1 and 8")
+        self.faces.propagation_companion_min_similarity = float(
+            self.faces.propagation_companion_min_similarity
+        )
+        if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
+            raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
 
 
 def _as_bool(val: str) -> bool:
@@ -693,6 +713,13 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
         ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
+        (
+            "VISION_CROSS_CAMERA_RELAXED_SIMILARITY",
+            cfg.vision,
+            "cross_camera_relaxed_similarity",
+            float,
+        ),
+        ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
@@ -732,6 +759,15 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("FACES_THREADS", cfg.faces, "threads", int),
         ("FACES_MIN_SIMILARITY", cfg.faces, "min_similarity", float),
         ("FACES_MIN_MARGIN", cfg.faces, "min_margin", float),
+        ("FACES_PROPAGATE", cfg.faces, "propagate", _as_bool),
+        ("FACES_PROPAGATION_SECONDS", cfg.faces, "propagation_seconds", int),
+        ("FACES_PROPAGATION_MIN_SIMILARITY", cfg.faces, "propagation_min_similarity", float),
+        (
+            "FACES_PROPAGATION_COMPANION_MIN_SIMILARITY",
+            cfg.faces,
+            "propagation_companion_min_similarity",
+            float,
+        ),
         ("FACES_NATIVE_PROTECT", cfg.faces, "native_protect", _as_bool),
         ("ENHANCE_ENABLED", cfg.enhance, "enabled", _as_bool),
         ("ENHANCE_BACKEND", cfg.enhance, "backend", str),

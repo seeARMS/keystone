@@ -201,7 +201,7 @@ class PersonScore:
 
 @dataclass
 class Identity:
-    """An identity attached to an event (face, Protect-native, or propagated)."""
+    """An identity attached to an event (face, Protect-native, LPR, or propagated)."""
 
     name: str
     source: str  # "face" | "protect" | "lpr" | "propagated"
@@ -212,6 +212,8 @@ class Identity:
     seconds_ago: int | None = None
     kind: str = "person"  # "person" | "vehicle" (Protect LPR names)
     plate: str = ""  # License plate read by local LPR (source "lpr")
+    via_class: str = ""  # Companion object class linking a propagated identity (e.g. "vehicle", "animal")
+    tentative: bool = False  # Requires VLM visual corroboration when propagated below strong CLIP threshold
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"name": self.name, "source": self.source}
@@ -228,6 +230,8 @@ class Identity:
             out["fromCamera"] = self.from_camera
         if self.seconds_ago is not None:
             out["secondsAgo"] = self.seconds_ago
+        if self.via_class:
+            out["viaClass"] = self.via_class
         return out
 
     def prompt_label(self) -> str:
@@ -237,6 +241,20 @@ class Identity:
                 if self.seconds_ago and self.seconds_ago > 2
                 else ""
             )
+            if self.kind == "vehicle":
+                plate_note = (
+                    f" (plate {self.plate})" if self.plate and self.plate != self.name else ""
+                )
+                return (
+                    f"{self.name}{plate_note} (vehicle identified on {self.from_camera}{when}; "
+                    "use ONLY if the vehicle here is visually consistent)"
+                )
+            if self.via_class and self.via_class != "person":
+                return (
+                    f"{self.name} (identified on {self.from_camera}{when} with a matching "
+                    f"{self.via_class}; use this name ONLY if the {self.via_class} and person "
+                    "here are visually consistent)"
+                )
             return (
                 f"{self.name} (identified by face on {self.from_camera}{when}; "
                 "same person by appearance)"

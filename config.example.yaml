@@ -81,8 +81,10 @@ vision:
   max_frames: 3
   frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
   max_concurrency: 1
-  cross_camera_context_seconds: 90  # Share CLIP-verified captions across cameras within this window (0 disables)
-  cross_camera_min_similarity: 0.62 # Minimum CLIP cosine similarity required to share context across cameras
+  cross_camera_context_seconds: 90  # Share cross-camera sightings within this window (0 disables)
+  cross_camera_min_similarity: 0.62 # Strong CLIP cosine similarity match across cameras
+  cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)
+  cross_camera_max_sightings: 3     # Max chronological other-camera sightings included in the prompt
 
 # Optional hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API).
 # Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).
@@ -141,9 +143,10 @@ faces:
   min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
   min_similarity: 0.45              # Conservative: strangers should score well below this
   min_margin: 0.10                  # Required gap over the second-best person
-  propagate: true                   # Carry recognized names to other cameras (strict CLIP guard)
+  propagate: true                   # Carry recognized names across cameras (person CLIP + companion-object continuity)
   propagation_seconds: 90
   propagation_min_similarity: 0.85
+  propagation_companion_min_similarity: 0.40 # Companion-object (vehicle/animal/package) CLIP floor when unambiguous
   # Native Protect Face Recognition (Protect Faces / Known Faces), reusing the same models (no
   # extra RAM). AI Key: advertises supportFaceRecognition for legacy G4/G5 cameras (enable
   # Legacy Camera Enhancement -> Face Recognition in Protect). AI Port: adds "face" smart
