@@ -70,9 +70,14 @@ describe("demo mode", () => {
       identities: [{ name: "Alex", source: "face", similarity: 0.77 }],
       faces: { framesScanned: 4, detections: 2, qualityFaces: 2 },
     })
+    // Two quality faces, one of them named: AI Port totals count both, matches count one.
     expect(face.faces).toMatchObject({ eventsScanned: 129, facesMatched: 48 })
-    expect(face.aiport?.totalFaces).toBe(20)
-    expect(face.aiport?.pairedCameras?.find((c) => c.deviceId === "021122334401")?.facesDetected).toBe(10)
+    expect(face.aiport?.totalFaces).toBe(21)
+    expect(face.aiport?.pairedCameras?.find((c) => c.deviceId === "021122334401")?.facesDetected).toBe(11)
+
+    // A named identity without a scan summary still counts as at least one detected face.
+    const named = applyDemoEvent(status, { kind: "caption", cameraId: "021122334401", identities: [{ name: "Alex", source: "face" }] })
+    expect(named.aiport?.totalFaces).toBe(20)
   })
 
   it("keeps every counter consistent after the whole demo queue arrives", () => {

@@ -54,6 +54,9 @@ export function applyDemoEvent(status: KeystoneStatus, event: FeedEvent): Keysto
   const smart = !speech && !audio
   const plates = uniquePlates(event).length
   const faceMatches = (event.identities ?? []).filter((i) => String(i?.source ?? "").toLowerCase() === "face").length
+  // The AI Port counts every quality face it detects (aiport.py), matched or not;
+  // only faces.facesMatched follows the named identities.
+  const facesDetected = Math.max(num(event.faces?.qualityFaces), faceMatches)
   const faceScan = Boolean(event.faces && num(event.faces.framesScanned) > 0)
 
   const ap = { ...status.aiport }
@@ -64,7 +67,7 @@ export function applyDemoEvent(status: KeystoneStatus, event: FeedEvent): Keysto
       eventsEmitted: num(c.eventsEmitted) + (smart ? 1 : 0),
       audioEventsEmitted: num(c.audioEventsEmitted) + (audio ? 1 : 0),
       platesRecognized: num(c.platesRecognized) + plates,
-      facesDetected: num(c.facesDetected) + faceMatches,
+      facesDetected: num(c.facesDetected) + facesDetected,
       packagesDetected: num(c.packagesDetected) + (kind === "package" ? 1 : 0),
     }
   })
@@ -72,7 +75,7 @@ export function applyDemoEvent(status: KeystoneStatus, event: FeedEvent): Keysto
   if (audio) ap.totalAudioEvents = num(ap.totalAudioEvents) + 1
   if (kind === "package") ap.totalPackages = num(ap.totalPackages) + 1
   if (plates) ap.totalPlates = num(ap.totalPlates) + plates
-  if (faceMatches) ap.totalFaces = num(ap.totalFaces) + faceMatches
+  if (facesDetected) ap.totalFaces = num(ap.totalFaces) + facesDetected
 
   const next: KeystoneStatus = { ...status, aiport: ap }
   if (kind === "" || kind === "caption") {
