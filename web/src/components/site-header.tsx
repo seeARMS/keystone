@@ -22,19 +22,20 @@ import type { ThemePreference } from "@/hooks/use-theme"
 import type { AccelView } from "@/lib/derive"
 import { fmtClock } from "@/lib/format"
 
+/**
+ * Keystone's mark: an archway of three stones, the blue one at the crown the
+ * keystone that holds it. Same artwork as the project site (keystone.armstr.ng,
+ * Mark.astro and favicon.svg); tile and stones swap in dark mode.
+ */
 export function KeystoneMark({ className }: { className?: string }) {
   return (
-    <svg viewBox="0 0 32 32" className={cn("size-6", className)} aria-hidden="true">
-      <rect x="1" y="1" width="30" height="30" rx="8" className="fill-foreground" />
-      <path
-        d="M9 8h14l-3 16.5h-8L9 8Z"
-        fill="none"
-        className="stroke-background"
-        strokeWidth="1.9"
-        strokeLinejoin="round"
-      />
-      <circle cx="16" cy="14.5" r="2.6" className="fill-info" />
-      <path d="M16 19.2v2.2" className="stroke-info" strokeWidth="1.9" strokeLinecap="round" />
+    <svg viewBox="0 0 24 24" className={cn("size-6 shrink-0", className)} aria-hidden="true">
+      <rect width="24" height="24" rx="6" className="fill-foreground" />
+      <g transform="translate(0 0.2)">
+        <path d="M4 18.6L4 15.2A8 8 0 0 1 8.37 8.07L10.18 11.64A4 4 0 0 0 8 15.2L8 18.6Z" className="fill-background" />
+        <path d="M9.53 7.59A8 8 0 0 1 14.47 7.59L13.24 11.4A4 4 0 0 0 10.76 11.4Z" className="fill-mark-key" />
+        <path d="M15.63 8.07A8 8 0 0 1 20 15.2L20 18.6L16 18.6L16 15.2A4 4 0 0 0 13.82 11.64Z" className="fill-background" />
+      </g>
     </svg>
   )
 }

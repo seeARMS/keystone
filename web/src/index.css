@@ -39,6 +39,7 @@
   --color-danger: var(--danger);
   --color-danger-soft: var(--danger-soft);
   --color-surface: var(--surface);
+  --color-mark-key: var(--mark-key);
   --color-border-strong: var(--border-strong);
 
   --color-ring: var(--ring);
@@ -90,6 +91,8 @@
 /* Light: near-white canvas, white cards, hairline borders (heade.rs / appea.rs). */
 :root {
   --radius: 0.5rem;
+  /* The keystone in the mark (matches keystone.armstr.ng). */
+  --mark-key: #3d8fff;
 
   --background: oklch(0.985 0 0);
   --surface: oklch(0.97 0 0);
@@ -124,6 +127,7 @@
 
 /* Dark: true-black canvas, raised #111 cards. */
 .dark {
+  --mark-key: #006bff;
   --background: oklch(0.145 0 0);
   --surface: oklch(0.2 0 0);
   --foreground: oklch(0.94 0 0);
