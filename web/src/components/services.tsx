@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from "react"
 import type { LucideIcon } from "lucide-react"
 import {
   AudioLines,
@@ -66,17 +67,31 @@ function initials(name: string): string {
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? "") : "")).toUpperCase()
 }
 
-/** Errors longer than this, or spanning lines, are clamped on the card. */
-const ERROR_PREVIEW_CHARS = 140
+/** True while the element's text overflows its clamp (re-checked whenever it resizes). */
+function useIsClamped<T extends HTMLElement>(enabled: boolean) {
+  const ref = useRef<T>(null)
+  const [clamped, setClamped] = useState(false)
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!enabled || !el) return
+    const measure = () => setClamped(el.scrollHeight > el.clientHeight + 1)
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [enabled])
+  return [ref, enabled && clamped] as const
+}
 
 /**
  * The subsystem's most recent error. Keystone keeps the last one until the
  * subsystem is reloaded, so it may predate a recovery; hence "Last error".
- * Cards show three lines (the whole card opens the details sheet); the sheet
- * shows all of it, line breaks intact, with a copy button.
+ * Cards show three lines (the whole card opens the details sheet) and say so
+ * when the text is actually cut off; the sheet shows all of it, line breaks
+ * intact, with a copy button.
  */
 function ErrorNote({ error, expanded }: { error: string; expanded: boolean }) {
-  const clipped = !expanded && (error.length > ERROR_PREVIEW_CHARS || error.includes("\n"))
+  const [previewRef, clipped] = useIsClamped<HTMLParagraphElement>(!expanded)
   return (
     <div className="rounded-md bg-danger-soft px-2.5 py-2 text-danger">
       <div className="mb-1 flex items-center justify-between gap-2">
@@ -88,7 +103,9 @@ function ErrorNote({ error, expanded }: { error: string; expanded: boolean }) {
           {error}
         </pre>
       ) : (
-        <p className="line-clamp-3 font-mono text-[11.5px] leading-relaxed [overflow-wrap:anywhere]">{error}</p>
+        <p ref={previewRef} className="line-clamp-3 font-mono text-[11.5px] leading-relaxed [overflow-wrap:anywhere]">
+          {error}
+        </p>
       )}
       {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full error</p>}
     </div>
