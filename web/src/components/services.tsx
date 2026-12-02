@@ -12,7 +12,7 @@ import {
 } from "lucide-react"
 import { cn } from "cn"
 
-import { CopyJsonButton, focusSheet, KvTree } from "@/components/kv-tree"
+import { CopyButton, CopyJsonButton, focusSheet, KvTree } from "@/components/kv-tree"
 import { ChipList, SoftBadge, StatusBadge, toneText } from "@/components/status"
 import { Progress } from "@/components/ui/progress"
 import {
@@ -66,7 +66,36 @@ function initials(name: string): string {
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts[parts.length - 1]?.[0] ?? "") : "")).toUpperCase()
 }
 
-function ServiceBody({ s }: { s: ServiceView }) {
+/** Errors longer than this, or spanning lines, are clamped on the card. */
+const ERROR_PREVIEW_CHARS = 140
+
+/**
+ * The subsystem's most recent error. Keystone keeps the last one until the
+ * subsystem is reloaded, so it may predate a recovery; hence "Last error".
+ * Cards show three lines (the whole card opens the details sheet); the sheet
+ * shows all of it, line breaks intact, with a copy button.
+ */
+function ErrorNote({ error, expanded }: { error: string; expanded: boolean }) {
+  const clipped = !expanded && (error.length > ERROR_PREVIEW_CHARS || error.includes("\n"))
+  return (
+    <div className="rounded-md bg-danger-soft px-2.5 py-2 text-danger">
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <p className="text-[11.5px] font-medium">Last error</p>
+        {expanded && <CopyButton text={error} label="Copy error" size="xs" className="h-6 bg-card text-foreground" />}
+      </div>
+      {expanded ? (
+        <pre className="max-h-80 overflow-auto font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {error}
+        </pre>
+      ) : (
+        <p className="line-clamp-3 font-mono text-[11.5px] leading-relaxed [overflow-wrap:anywhere]">{error}</p>
+      )}
+      {clipped && <p className="mt-1 text-[11.5px] font-medium underline-offset-2 group-hover:underline">View full error</p>}
+    </div>
+  )
+}
+
+function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boolean }) {
   return (
     <>
       {s.headline && (
@@ -155,11 +184,7 @@ function ServiceBody({ s }: { s: ServiceView }) {
           Disabled. Enable with <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
         </p>
       )}
-      {s.error && (
-        <p className="line-clamp-3 rounded-md bg-danger-soft px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-danger">
-          {s.error}
-        </p>
-      )}
+      {s.error && <ErrorNote error={s.error} expanded={expanded} />}
     </>
   )
 }
@@ -258,7 +283,7 @@ export function ServiceSheet({
             </SheetHeader>
             <div className="flex-1 space-y-6 overflow-y-auto p-4">
               <div className="space-y-3">
-                <ServiceBody s={s} />
+                <ServiceBody s={s} expanded />
               </div>
               <div>
                 <p className="mb-2 text-[13px] font-medium text-muted-foreground">Raw status</p>

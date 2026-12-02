@@ -68,15 +68,26 @@ export function KvTree({ data, depth = 0 }: { data: Record<string, unknown>; dep
   )
 }
 
-export function CopyJsonButton({ data }: { data: unknown }) {
+export function CopyButton({
+  text,
+  label = "Copy",
+  size = "sm",
+  className,
+}: {
+  text: string
+  label?: string
+  size?: "sm" | "xs"
+  className?: string
+}) {
   const [copied, setCopied] = useState(false)
   return (
     <Button
       variant="outline"
-      size="sm"
+      size={size}
+      className={className}
       onClick={async () => {
         try {
-          await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
+          await navigator.clipboard.writeText(text)
           setCopied(true)
           window.setTimeout(() => setCopied(false), 1400)
         } catch {
@@ -85,9 +96,13 @@ export function CopyJsonButton({ data }: { data: unknown }) {
       }}
     >
       {copied ? <Check className="text-success" /> : <Copy />}
-      {copied ? "Copied" : "Copy JSON"}
+      {copied ? "Copied" : label}
     </Button>
   )
+}
+
+export function CopyJsonButton({ data }: { data: unknown }) {
+  return <CopyButton text={JSON.stringify(data, null, 2)} label="Copy JSON" />
 }
 
 /** Focus the sheet panel itself on open (keeps focus trapped, avoids a ring on the first button). */
