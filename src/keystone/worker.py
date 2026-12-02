@@ -71,12 +71,10 @@ _PASSING_VEHICLE_RE = re.compile(
     r"strolls?|strolling|cycles?|cycling|bikes?|biking)\s+(?:past|by|near|alongside)\b",
     re.IGNORECASE,
 )
-_VEHICLE_INTERACT_RE = re.compile(
+_VEHICLE_OCCUPANCY_RE = re.compile(
     r"\b(?:sits?|sitting|sat|drives?|driving|drove|driver|enters?|entering|entered|"
-    r"exits?|exiting|exited|gets?\s+(?:in|into|out)|getting\s+(?:in|into|out)|"
-    r"steps?\s+(?:in|into|out)|stepping\s+(?:in|into|out)|opens?|opening|opened|"
-    r"closes?|closing|loads?|loading|unloads?|unloading|door|inside|"
-    r"behind\s+the\s+wheel|beside)\b",
+    r"gets?\s+(?:in|into)|getting\s+(?:in|into)|steps?\s+(?:in|into)|stepping\s+(?:in|into)|"
+    r"inside|behind\s+the\s+wheel)\b",
     re.IGNORECASE,
 )
 _EMPTY_SCENE_RE = re.compile(
@@ -467,12 +465,12 @@ def _sighting_is_delivery(
 
 
 def _is_plausible_vehicle_person_link(description: str, *, face_inside_vehicle: bool) -> bool:
-    """True when evidence indicates the person is occupying/interacting with the vehicle, not passing by."""
+    """True when evidence indicates the person occupies/enters/drives the vehicle, not passing or standing beside it."""
     if face_inside_vehicle:
         return True
     if not description or _PASSING_VEHICLE_RE.search(description):
         return False
-    return bool(_VEHICLE_INTERACT_RE.search(description))
+    return bool(_VEHICLE_OCCUPANCY_RE.search(description))
 
 
 def _face_inside_vehicle_boxes(

@@ -1148,44 +1148,48 @@ def test_identity_prompt_labels_and_vlm_corroboration_guidance():
 
 
 async def test_pedestrian_walking_past_parked_car_is_not_linked_as_driver(tmp_path: Path):
-    """Finding 1: A pedestrian walking past a parked car must never be linked as its driver."""
-    worker, recognizer, _lpr, vision, embedder, notifier, _ = _make_worker(tmp_path)
-    assert recognizer is not None
+    """Finding 1: A pedestrian walking past or standing beside a car must never be linked as its driver."""
+    for source_desc in (
+        "Colin walks past parked white sedan on driveway.",
+        "Colin stands beside white sedan on driveway.",
+    ):
+        worker, recognizer, _lpr, vision, embedder, notifier, _ = _make_worker(tmp_path)
+        assert recognizer is not None
 
-    car_vec = _vec({0: 1.0})
-    person_vec = _vec({3: 1.0})
-    recognizer.script = [_face_result("Colin"), _face_result()]
-    embedder.by_camera["cam_front"] = [car_vec, person_vec]
-    vision.script.append(
-        VisionResult(
-            description="Colin walks past parked white sedan on driveway.",
-            tags=["person", "white", "sedan"],
+        car_vec = _vec({0: 1.0})
+        person_vec = _vec({3: 1.0})
+        recognizer.script = [_face_result("Colin"), _face_result()]
+        embedder.by_camera["cam_front"] = [car_vec, person_vec]
+        vision.script.append(
+            VisionResult(
+                description=source_desc,
+                tags=["person", "white", "sedan"],
+            )
         )
-    )
-    embedder.current_camera = "cam_front"
-    await worker._run_recognize_keyframes(
-        _job(
-            "cam_front",
-            "ev_walk",
-            9_000_000,
-            thumb_meta=[
-                _roi(1, 9_003_000, [500, 300, 350, 260], "vehicle"),
-                _roi(2, 9_003_000, [100, 200, 120, 340], "person"),
-            ],
+        embedder.current_camera = "cam_front"
+        await worker._run_recognize_keyframes(
+            _job(
+                "cam_front",
+                "ev_walk",
+                9_000_000,
+                thumb_meta=[
+                    _roi(1, 9_003_000, [500, 300, 350, 260], "vehicle"),
+                    _roi(2, 9_003_000, [100, 200, 120, 340], "person"),
+                ],
+            )
         )
-    )
 
-    # Later, that white sedan drives through the gate (vehicle-only) -> must NOT name Colin!
-    embedder.by_camera["cam_gate"] = [car_vec]
-    vision.script.append(
-        VisionResult(description="White sedan drives out through gate.", tags=["white", "sedan"])
-    )
-    embedder.current_camera = "cam_gate"
-    await worker._run_recognize_keyframes(
-        _job("cam_gate", "ev_drive", 9_030_000, thumb_meta=[_roi(3, 9_033_000, [300, 200, 300, 250], "vehicle")])
-    )
-    assert vision.calls[-1]["people"] == []
-    assert notifier.calls[-1]["identities"] == []
+        # Later, that white sedan drives through the gate (vehicle-only) -> must NOT name Colin!
+        embedder.by_camera["cam_gate"] = [car_vec]
+        vision.script.append(
+            VisionResult(description="White sedan drives out through gate.", tags=["white", "sedan"])
+        )
+        embedder.current_camera = "cam_gate"
+        await worker._run_recognize_keyframes(
+            _job("cam_gate", "ev_drive", 9_030_000, thumb_meta=[_roi(3, 9_033_000, [300, 200, 300, 250], "vehicle")])
+        )
+        assert vision.calls[-1]["people"] == []
+        assert notifier.calls[-1]["identities"] == []
 
 
 async def test_same_episode_conflicting_plate_reads_still_enforce_margin(tmp_path: Path):
