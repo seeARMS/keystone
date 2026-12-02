@@ -1,0 +1,843 @@
+{
+ "generatedAt": 1781533320000,
+ "status": {
+  "app": "Keystone",
+  "version": "0.1.0",
+  "mac": "02AA11BB22CC",
+  "advertiseIp": "192.0.2.10",
+  "controllerHost": "192.0.2.1",
+  "cameras": {
+   "021122334401": "Front Porch",
+   "021122334402": "Driveway East",
+   "021122334403": "Side Gate",
+   "021122334404": "Backyard Patio",
+   "021122334405": "Garage Entry",
+   "021122334406": "Street View",
+   "021122334407": "Courtyard"
+  },
+  "acceleration": {
+   "backend": "openvino",
+   "provider": "OpenVINOExecutionProvider",
+   "device": "GPU",
+   "label": "OpenVINO · GPU"
+  },
+  "control": {
+   "adopted": true,
+   "connected": true,
+   "connections": 1,
+   "lastError": null,
+   "consoleName": "Home NVR",
+   "protectVersion": "7.4.112",
+   "commands": {
+    "recognizeKeyFrames": 412,
+    "getTaskQueueInfo": 964,
+    "speechToText": 22,
+    "enhanceImage": 19,
+    "RequestAI": 65
+   }
+  },
+  "search": {
+   "connected": true,
+   "lastError": null,
+   "queriesServed": 84,
+   "imageQueriesServed": 19
+  },
+  "worker": {
+   "queued": 0,
+   "active": 0,
+   "liveQueued": 0,
+   "liveActive": 0,
+   "completed": 186,
+   "failed": 1,
+   "avgLatencyMs": 4210,
+   "lastLatencyMs": 3840,
+   "retroactiveQueued": 18,
+   "retroactiveActive": 1,
+   "retroactiveCapacity": 32,
+   "retroactiveCompleted": 142,
+   "retroactiveFailed": 0,
+   "retroactiveImagesIndexed": 412,
+   "retroactiveImagesSkipped": 6,
+   "enhance": 0,
+   "enhanceCompleted": 19,
+   "enhanceFailed": 0,
+   "stt": 0,
+   "sttQueued": 0,
+   "sttActive": 0,
+   "sttCompleted": 22,
+   "sttFailed": 0,
+   "sttSegments": 48,
+   "sttEmpty": 4,
+   "lprEvents": 49,
+   "lprPlates": 34,
+   "lprUploads": 29
+  },
+  "vision": {
+   "provider": "ollama",
+   "model": "qwen3.5:9b",
+   "baseUrl": "http://192.0.2.20:11434",
+   "maxFrames": 3,
+   "frameLayout": "3-frame strip"
+  },
+  "embeddings": {
+   "enabled": true,
+   "backend": "clip",
+   "provider": "OpenVINOExecutionProvider",
+   "device": "GPU",
+   "quantization": "int8",
+   "textModelLoaded": true,
+   "lazyTextModel": true,
+   "retroactiveProcessing": true,
+   "retroactiveMaxQueued": 32
+  },
+  "faces": {
+   "enabled": true,
+   "ready": true,
+   "detector": "scrfd_2.5g",
+   "recognizer": "w600k_r50",
+   "minSimilarity": 0.45,
+   "minMargin": 0.1,
+   "nativeProtect": true,
+   "eventsScanned": 128,
+   "facesMatched": 47,
+   "rejectedReasons": {
+    "blurry": 14,
+    "small": 9,
+    "low_score": 4,
+    "yaw": 3
+   },
+   "lastError": null,
+   "gallery": {
+    "people": 2,
+    "templates": 16,
+    "perPerson": {
+     "Alex": 9,
+     "Sam": 7
+    }
+   }
+  },
+  "lpr": {
+   "enabled": true,
+   "ready": true,
+   "nativeProtect": true,
+   "detector": "yolox_tiny (faisalthaheem/open-lpr-models@aed0df35ec28, Apache-2.0)",
+   "ocr": "cct_s_v2 (ankandrew/fast-plate-ocr@arg-plates, MIT)",
+   "framesScanned": 214,
+   "platesDetected": 39,
+   "platesRecognized": 34,
+   "eventsAnalyzed": 49,
+   "aiKeyEvents": 49,
+   "aiKeyPlates": 34,
+   "aiKeyUploads": 29,
+   "lastInferMs": 44,
+   "lastError": null
+  },
+  "stt": {
+   "enabled": true,
+   "backend": "onnx",
+   "model": "whisper-base",
+   "quantization": "int8",
+   "ready": true,
+   "transcriptions": 22,
+   "completed": 22,
+   "segments": 48,
+   "empty": 4,
+   "lastElapsedMs": 540,
+   "avgElapsedMs": 580,
+   "lastError": null
+  },
+  "enhance": {
+   "enabled": true,
+   "backend": "gfpgan",
+   "model": "GFPGANv1.4",
+   "modelLoaded": true,
+   "enhanced": 19,
+   "failed": 0,
+   "lastBackend": "gfpgan",
+   "lastElapsedMs": 840,
+   "lastError": null
+  },
+  "aiport": {
+   "enabled": true,
+   "model": "UP AI PORT X",
+   "sysid": "0xa5f5",
+   "mac": "02DD33EE44FF",
+   "adopted": true,
+   "connected": true,
+   "authenticated": true,
+   "connections": 1,
+   "lastError": null,
+   "totalSmartEvents": 312,
+   "totalAudioEvents": 24,
+   "totalFaces": 19,
+   "totalPlates": 14,
+   "totalPackages": 8,
+   "analyzeMaxWidth": 960,
+   "audioVadEnabled": true,
+   "audioVad": {
+    "model": "snakers4/silero-vad@63d4a2a",
+    "ready": true,
+    "framesInferred": 148200
+   },
+   "audioClassifier": {
+    "enabled": true,
+    "ready": true,
+    "model": "yamnet",
+    "eventsEmitted": 9
+   },
+   "packageDetector": {
+    "enabled": true,
+    "ready": true,
+    "model": "D-FINE-s",
+    "detections": 8
+   },
+   "nativeFaces": true,
+   "licensePlateRecognition": true,
+   "pairedCameras": [
+    {
+     "deviceId": "021122334401",
+     "name": "Front Porch",
+     "width": 1920,
+     "height": 1080,
+     "fps": 25,
+     "relayRunning": true,
+     "bytesSent": 1782000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam01_high",
+       "connected": true,
+       "bytesSent": 1240000000
+      },
+      "video2": {
+       "streamName": "cam01_med",
+       "connected": true,
+       "bytesSent": 424000000
+      },
+      "video3": {
+       "streamName": "cam01_low",
+       "connected": true,
+       "bytesSent": 118000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "vehicle",
+      "animal",
+      "face",
+      "package"
+     ],
+     "audioSpeakEnabled": true,
+     "audioVadRunning": true,
+     "audioTypes": [
+      "alrmSpeak",
+      "alrmGlassBreak"
+     ],
+     "framesAnalyzed": 48120,
+     "eventsEmitted": 64,
+     "audioEventsEmitted": 11,
+     "facesDetected": 9,
+     "platesRecognized": 0,
+     "packagesDetected": 6
+    },
+    {
+     "deviceId": "021122334402",
+     "name": "Driveway East",
+     "width": 2560,
+     "height": 1440,
+     "fps": 20,
+     "relayRunning": true,
+     "bytesSent": 2310000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam02_high",
+       "connected": true,
+       "bytesSent": 1790000000
+      },
+      "video2": {
+       "streamName": "cam02_med",
+       "connected": true,
+       "bytesSent": 520000000
+      },
+      "video3": {
+       "streamName": "cam02_low",
+       "connected": false,
+       "bytesSent": 0
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "vehicle",
+      "animal",
+      "face",
+      "licensePlate"
+     ],
+     "licensePlateEnabled": true,
+     "audioSpeakEnabled": false,
+     "framesAnalyzed": 44890,
+     "eventsEmitted": 82,
+     "audioEventsEmitted": 0,
+     "facesDetected": 4,
+     "platesRecognized": 10,
+     "packagesDetected": 0
+    },
+    {
+     "deviceId": "021122334403",
+     "name": "Side Gate",
+     "width": 1920,
+     "height": 1080,
+     "fps": 20,
+     "relayRunning": true,
+     "bytesSent": 918000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam03_high",
+       "connected": true,
+       "bytesSent": 698000000
+      },
+      "video2": {
+       "streamName": "cam03_med",
+       "connected": true,
+       "bytesSent": 220000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "animal",
+      "face",
+      "package"
+     ],
+     "audioSpeakEnabled": true,
+     "audioVadRunning": true,
+     "framesAnalyzed": 39410,
+     "eventsEmitted": 37,
+     "audioEventsEmitted": 4,
+     "facesDetected": 3,
+     "platesRecognized": 0,
+     "packagesDetected": 2
+    },
+    {
+     "deviceId": "021122334404",
+     "name": "Backyard Patio",
+     "width": 1920,
+     "height": 1080,
+     "fps": 20,
+     "relayRunning": true,
+     "bytesSent": 864000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam04_high",
+       "connected": true,
+       "bytesSent": 674000000
+      },
+      "video2": {
+       "streamName": "cam04_med",
+       "connected": true,
+       "bytesSent": 190000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "animal"
+     ],
+     "audioSpeakEnabled": true,
+     "audioVadRunning": true,
+     "audioTypes": [
+      "alrmSpeak",
+      "alrmBark"
+     ],
+     "framesAnalyzed": 41205,
+     "eventsEmitted": 29,
+     "audioEventsEmitted": 7,
+     "facesDetected": 0,
+     "platesRecognized": 0,
+     "packagesDetected": 0
+    },
+    {
+     "deviceId": "021122334405",
+     "name": "Garage Entry",
+     "width": 1920,
+     "height": 1080,
+     "fps": 25,
+     "relayRunning": true,
+     "bytesSent": 742000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam05_high",
+       "connected": true,
+       "bytesSent": 584000000
+      },
+      "video2": {
+       "streamName": "cam05_med",
+       "connected": true,
+       "bytesSent": 158000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "vehicle",
+      "face",
+      "licensePlate"
+     ],
+     "licensePlateEnabled": true,
+     "framesAnalyzed": 36880,
+     "eventsEmitted": 41,
+     "audioEventsEmitted": 0,
+     "facesDetected": 3,
+     "platesRecognized": 4,
+     "packagesDetected": 0
+    },
+    {
+     "deviceId": "021122334406",
+     "name": "Street View",
+     "width": 1920,
+     "height": 1080,
+     "fps": 15,
+     "relayRunning": true,
+     "bytesSent": 612000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam06_high",
+       "connected": true,
+       "bytesSent": 472000000
+      },
+      "video2": {
+       "streamName": "cam06_med",
+       "connected": true,
+       "bytesSent": 140000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "vehicle",
+      "animal"
+     ],
+     "audioTypes": [
+      "alrmSiren"
+     ],
+     "framesAnalyzed": 31440,
+     "eventsEmitted": 46,
+     "audioEventsEmitted": 2,
+     "facesDetected": 0,
+     "platesRecognized": 0,
+     "packagesDetected": 0
+    },
+    {
+     "deviceId": "021122334407",
+     "name": "Courtyard",
+     "width": 1920,
+     "height": 1080,
+     "fps": 15,
+     "relayRunning": true,
+     "bytesSent": 488000000,
+     "channels": {
+      "video1": {
+       "streamName": "cam07_high",
+       "connected": true,
+       "bytesSent": 382000000
+      },
+      "video2": {
+       "streamName": "cam07_med",
+       "connected": true,
+       "bytesSent": 106000000
+      }
+     },
+     "enabledTypes": [
+      "person",
+      "animal"
+     ],
+     "framesAnalyzed": 28910,
+     "eventsEmitted": 13,
+     "audioEventsEmitted": 0,
+     "facesDetected": 0,
+     "platesRecognized": 0,
+     "packagesDetected": 0
+    }
+   ]
+  }
+ },
+ "events": [
+  {
+   "timestamp": 1781533302000,
+   "cameraId": "021122334402",
+   "cameraName": "Driveway East",
+   "eventId": "evt-demo-01",
+   "description": "Alex's silver SUV turns into the driveway and pulls up toward the garage.",
+   "tags": [
+    "silver",
+    "suv",
+    "vehicle",
+    "driveway",
+    "turning"
+   ],
+   "identities": [
+    {
+     "name": "Alex's SUV",
+     "source": "lpr",
+     "kind": "vehicle",
+     "plate": "7ABC123",
+     "similarity": 0.982
+    }
+   ],
+   "plates": {
+    "framesScanned": 2,
+    "detections": 1,
+    "plates": [
+     {
+      "plate": "7ABC123",
+      "confidence": 0.982,
+      "detScore": 0.91
+     }
+    ],
+    "elapsedMs": 44
+   },
+   "faces": {
+    "framesScanned": 3,
+    "detections": 2,
+    "qualityFaces": 0,
+    "rejectedReasons": {
+     "small": 1,
+     "yaw": 1
+    }
+   },
+   "indexedObjects": 2,
+   "elapsedMs": 3840
+  },
+  {
+   "timestamp": 1781533258000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-02",
+   "description": "Alex walks up the porch steps carrying a canvas tote bag and unlocks the door.",
+   "tags": [
+    "person",
+    "bag",
+    "porch",
+    "walking",
+    "jacket"
+   ],
+   "identities": [
+    {
+     "name": "Alex",
+     "source": "face",
+     "similarity": 0.742,
+     "margin": 0.28,
+     "faces": 2
+    }
+   ],
+   "faces": {
+    "framesScanned": 4,
+    "detections": 3,
+    "qualityFaces": 2,
+    "rejectedReasons": {
+     "blurry": 1
+    },
+    "matches": [
+     {
+      "name": "Alex",
+      "similarity": 0.742,
+      "margin": 0.28
+     }
+    ]
+   },
+   "indexedObjects": 1,
+   "elapsedMs": 4120
+  },
+  {
+   "timestamp": 1781533195000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-03",
+   "type": "speechToText",
+   "description": "Speech: Could you leave the box behind the planter? Thanks!",
+   "transcript": "Could you leave the box behind the planter? Thanks!",
+   "sttSegments": 2,
+   "elapsedMs": 540
+  },
+  {
+   "timestamp": 1781533172000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-04",
+   "description": "UPS courier in brown uniform sets a medium cardboard package on the porch mat and walks away.",
+   "tags": [
+    "person",
+    "ups",
+    "delivery",
+    "package",
+    "box",
+    "porch"
+   ],
+   "identities": [],
+   "indexedObjects": 2,
+   "elapsedMs": 4380
+  },
+  {
+   "timestamp": 1781533080000,
+   "cameraId": "021122334403",
+   "cameraName": "Side Gate",
+   "eventId": "evt-demo-05",
+   "description": "Sam walks along the side pathway toward the backyard carrying a watering can.",
+   "tags": [
+    "person",
+    "pathway",
+    "walking",
+    "gate"
+   ],
+   "identities": [
+    {
+     "name": "Sam",
+     "source": "propagated",
+     "similarity": 0.884,
+     "fromCamera": "Front Porch",
+     "secondsAgo": 28
+    }
+   ],
+   "indexedObjects": 1,
+   "elapsedMs": 3960
+  },
+  {
+   "timestamp": 1781532960000,
+   "cameraId": "021122334406",
+   "cameraName": "Street View",
+   "eventId": "evt-demo-06",
+   "description": "White compact sedan drives past on the street from left to right.",
+   "tags": [
+    "white",
+    "sedan",
+    "car",
+    "vehicle",
+    "driving"
+   ],
+   "plates": {
+    "framesScanned": 3,
+    "detections": 1,
+    "plates": [
+     {
+      "plate": "8XYZ456",
+      "confidence": 0.914,
+      "detScore": 0.84
+     }
+    ],
+    "elapsedMs": 51
+   },
+   "identities": [],
+   "indexedObjects": 1,
+   "elapsedMs": 4450
+  }
+ ],
+ "activity": [
+  {
+   "timestamp": 1781533302000,
+   "cameraId": "021122334402",
+   "cameraName": "Driveway East",
+   "eventId": "evt-demo-01",
+   "description": "Alex's silver SUV turns into the driveway and pulls up toward the garage.",
+   "tags": [
+    "silver",
+    "suv",
+    "vehicle",
+    "driveway",
+    "turning"
+   ],
+   "identities": [
+    {
+     "name": "Alex's SUV",
+     "source": "lpr",
+     "kind": "vehicle",
+     "plate": "7ABC123",
+     "similarity": 0.982
+    }
+   ],
+   "plates": {
+    "framesScanned": 2,
+    "detections": 1,
+    "plates": [
+     {
+      "plate": "7ABC123",
+      "confidence": 0.982,
+      "detScore": 0.91
+     }
+    ],
+    "elapsedMs": 44
+   },
+   "faces": {
+    "framesScanned": 3,
+    "detections": 2,
+    "qualityFaces": 0,
+    "rejectedReasons": {
+     "small": 1,
+     "yaw": 1
+    }
+   },
+   "indexedObjects": 2,
+   "elapsedMs": 3840,
+   "kind": "caption"
+  },
+  {
+   "timestamp": 1781533258000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-02",
+   "description": "Alex walks up the porch steps carrying a canvas tote bag and unlocks the door.",
+   "tags": [
+    "person",
+    "bag",
+    "porch",
+    "walking",
+    "jacket"
+   ],
+   "identities": [
+    {
+     "name": "Alex",
+     "source": "face",
+     "similarity": 0.742,
+     "margin": 0.28,
+     "faces": 2
+    }
+   ],
+   "faces": {
+    "framesScanned": 4,
+    "detections": 3,
+    "qualityFaces": 2,
+    "rejectedReasons": {
+     "blurry": 1
+    },
+    "matches": [
+     {
+      "name": "Alex",
+      "similarity": 0.742,
+      "margin": 0.28
+     }
+    ]
+   },
+   "indexedObjects": 1,
+   "elapsedMs": 4120,
+   "kind": "caption"
+  },
+  {
+   "timestamp": 1781533238000,
+   "kind": "enhance",
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "enh-demo-01",
+   "backend": "gfpgan",
+   "description": "Enhanced face crop via gfpgan (GFPGAN v1.4)",
+   "elapsedMs": 840
+  },
+  {
+   "timestamp": 1781533195000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-03",
+   "type": "speechToText",
+   "description": "Speech: Could you leave the box behind the planter? Thanks!",
+   "transcript": "Could you leave the box behind the planter? Thanks!",
+   "sttSegments": 2,
+   "elapsedMs": 540,
+   "kind": "stt",
+   "audioSeconds": 4.2
+  },
+  {
+   "timestamp": 1781533178000,
+   "kind": "package",
+   "source": "aiport",
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "pkg-demo-01",
+   "tags": [
+    "package",
+    "porch"
+   ],
+   "packageCount": 1,
+   "description": "D-FINE detected 1 cardboard package delivered inside Front Porch zone.",
+   "elapsedMs": 32
+  },
+  {
+   "timestamp": 1781533172000,
+   "cameraId": "021122334401",
+   "cameraName": "Front Porch",
+   "eventId": "evt-demo-04",
+   "description": "UPS courier in brown uniform sets a medium cardboard package on the porch mat and walks away.",
+   "tags": [
+    "person",
+    "ups",
+    "delivery",
+    "package",
+    "box",
+    "porch"
+   ],
+   "identities": [],
+   "indexedObjects": 2,
+   "elapsedMs": 4380,
+   "kind": "caption"
+  },
+  {
+   "timestamp": 1781533125000,
+   "kind": "audio",
+   "source": "aiport",
+   "cameraId": "021122334404",
+   "cameraName": "Backyard Patio",
+   "eventId": "aud-demo-01",
+   "audioType": "alrmBark",
+   "audioConfidence": 0.92,
+   "leveldB": -19.4,
+   "description": "YAMNet classified dog bark on Backyard Patio microphone.",
+   "elapsedMs": 28
+  },
+  {
+   "timestamp": 1781533080000,
+   "cameraId": "021122334403",
+   "cameraName": "Side Gate",
+   "eventId": "evt-demo-05",
+   "description": "Sam walks along the side pathway toward the backyard carrying a watering can.",
+   "tags": [
+    "person",
+    "pathway",
+    "walking",
+    "gate"
+   ],
+   "identities": [
+    {
+     "name": "Sam",
+     "source": "propagated",
+     "similarity": 0.884,
+     "fromCamera": "Front Porch",
+     "secondsAgo": 28
+    }
+   ],
+   "indexedObjects": 1,
+   "elapsedMs": 3960,
+   "kind": "caption"
+  },
+  {
+   "timestamp": 1781532960000,
+   "cameraId": "021122334406",
+   "cameraName": "Street View",
+   "eventId": "evt-demo-06",
+   "description": "White compact sedan drives past on the street from left to right.",
+   "tags": [
+    "white",
+    "sedan",
+    "car",
+    "vehicle",
+    "driving"
+   ],
+   "plates": {
+    "framesScanned": 3,
+    "detections": 1,
+    "plates": [
+     {
+      "plate": "8XYZ456",
+      "confidence": 0.914,
+      "detScore": 0.84
+     }
+    ],
+    "elapsedMs": 51
+   },
+   "identities": [],
+   "indexedObjects": 1,
+   "elapsedMs": 4450,
+   "kind": "caption"
+  }
+ ]
+}

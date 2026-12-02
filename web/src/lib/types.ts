@@ -1,0 +1,274 @@
+// Shapes returned by /api/status, /api/events and /api/activity.
+// Every field is optional: the dashboard must render against older runtimes,
+// partially-initialised subsystems and sanitized demo payloads alike.
+
+export type Dict = Record<string, unknown>
+
+export interface ControlStatus {
+  adopted?: boolean
+  connected?: boolean
+  connections?: number
+  lastError?: string | null
+  consoleName?: string
+  protectVersion?: string
+  commands?: Record<string, number>
+}
+
+export interface SearchStatus {
+  connected?: boolean
+  lastError?: string | null
+  queriesServed?: number
+  imageQueriesServed?: number
+}
+
+export interface WorkerStatus {
+  queued?: number
+  active?: number
+  liveQueued?: number
+  liveActive?: number
+  completed?: number
+  failed?: number
+  avgLatencyMs?: number
+  lastLatencyMs?: number
+  retroactiveQueued?: number
+  retroactiveActive?: number
+  retroactiveCompleted?: number
+  retroactiveFailed?: number
+  retroactiveImagesIndexed?: number
+  enhanceCompleted?: number
+  [key: string]: unknown
+}
+
+export interface VisionStatus {
+  provider?: string
+  model?: string
+  baseUrl?: string
+  maxFrames?: number
+  frameLayout?: string
+  layout?: string
+}
+
+export interface EmbeddingsStatus {
+  enabled?: boolean
+  backend?: string
+  provider?: string
+  device?: string
+  openvinoDevice?: string
+  quantization?: string
+  textModelLoaded?: boolean
+  retroactiveProcessing?: boolean
+  [key: string]: unknown
+}
+
+export interface AccelerationStatus {
+  label?: string
+  active?: string
+  backend?: string
+  provider?: string
+  executionProvider?: string
+  device?: string
+  openvinoDevice?: string
+  openvino?: boolean
+  precision?: string
+  activeProviders?: Record<string, string>
+  [key: string]: unknown
+}
+
+export interface FacesStatus {
+  enabled?: boolean
+  ready?: boolean
+  detector?: string
+  recognizer?: string
+  nativeProtect?: boolean
+  eventsScanned?: number
+  facesMatched?: number
+  rejectedReasons?: Record<string, number>
+  lastError?: string | null
+  gallery?: { people?: number; templates?: number; perPerson?: Record<string, number> }
+}
+
+export interface LprStatus {
+  enabled?: boolean
+  ready?: boolean
+  nativeProtect?: boolean
+  detector?: string
+  ocr?: string
+  platesRecognized?: number
+  aiKeyPlates?: number
+  aiKeyUploads?: number
+  lastInferMs?: number
+  lastError?: string | null
+}
+
+export interface SttStatus {
+  enabled?: boolean
+  ready?: boolean
+  model?: string
+  quantization?: string
+  completed?: number
+  transcriptions?: number
+  segments?: number
+  avgElapsedMs?: number
+  lastElapsedMs?: number
+  lastError?: string | null
+}
+
+export interface EnhanceStatus {
+  enabled?: boolean
+  backend?: string
+  model?: string
+  modelLoaded?: boolean
+  enhanced?: number
+  lastElapsedMs?: number
+  lastError?: string | null
+}
+
+export interface DetectorInfo {
+  enabled?: boolean
+  ready?: boolean
+  model?: string
+  detections?: number
+  eventsEmitted?: number
+  totalPackages?: number
+  quantization?: string
+  lastError?: string | null
+  [key: string]: unknown
+}
+
+export interface ChannelInfo {
+  streamName?: string
+  connected?: boolean
+  bytesSent?: number
+}
+
+export interface PairedCamera {
+  deviceId?: string
+  name?: string
+  width?: number
+  height?: number
+  fps?: number
+  relayRunning?: boolean
+  bytesSent?: number
+  channels?: Record<string, ChannelInfo>
+  enabledTypes?: string[]
+  licensePlateEnabled?: boolean
+  packageEnabled?: boolean
+  audioSpeakEnabled?: boolean
+  audioVadRunning?: boolean
+  audioTypes?: string[]
+  enabledAudioTypes?: string[]
+  smartDetectAudioTypes?: string[]
+  framesAnalyzed?: number
+  eventsEmitted?: number
+  audioEventsEmitted?: number
+  facesDetected?: number
+  platesRecognized?: number
+  packagesDetected?: number
+  vaapiActive?: boolean
+}
+
+export interface AiPortStatus {
+  enabled?: boolean
+  connected?: boolean
+  adopted?: boolean
+  model?: string
+  mac?: string
+  lastError?: string | null
+  totalSmartEvents?: number
+  totalAudioEvents?: number
+  totalFaces?: number
+  totalPlates?: number
+  totalPackages?: number
+  detectorProvider?: string
+  audioVadEnabled?: boolean
+  audioVad?: DetectorInfo
+  audioClassifier?: DetectorInfo
+  yamnet?: DetectorInfo
+  packageDetector?: DetectorInfo
+  packageDetection?: DetectorInfo
+  packages?: DetectorInfo
+  pairedCameras?: PairedCamera[]
+}
+
+export interface KeystoneStatus {
+  app?: string
+  version?: string
+  mac?: string
+  advertiseIp?: string
+  controllerHost?: string
+  cameras?: Record<string, string | { name?: string }>
+  acceleration?: AccelerationStatus
+  control?: ControlStatus
+  search?: SearchStatus
+  worker?: WorkerStatus
+  vision?: VisionStatus
+  embeddings?: EmbeddingsStatus
+  faces?: FacesStatus
+  lpr?: LprStatus
+  stt?: SttStatus
+  enhance?: EnhanceStatus
+  aiport?: AiPortStatus
+}
+
+export interface Identity {
+  name?: string
+  source?: string
+  kind?: string
+  plate?: string
+  similarity?: number
+  margin?: number
+  fromCamera?: string
+  secondsAgo?: number
+}
+
+export interface PlateRead {
+  plate?: string
+  text?: string
+  confidence?: number
+  detScore?: number
+}
+
+export interface FaceScan {
+  framesScanned?: number
+  detections?: number
+  qualityFaces?: number
+  rejectedReasons?: Record<string, number>
+  matches?: { name?: string; similarity?: number; margin?: number }[]
+  elapsedMs?: number
+}
+
+export interface FeedEvent {
+  timestamp?: number
+  kind?: string
+  type?: string
+  subtype?: string
+  source?: string
+  cameraId?: string
+  cameraName?: string
+  eventId?: string
+  description?: string
+  transcript?: string
+  sttSegments?: number
+  audioSeconds?: number
+  audioType?: string
+  audioAlarm?: string
+  audioConfidence?: number
+  leveldB?: number
+  tags?: string[]
+  identities?: Identity[]
+  plates?: { plates?: PlateRead[]; elapsedMs?: number } | PlateRead[]
+  faces?: FaceScan
+  packageCount?: number
+  indexedObjects?: number
+  elapsedMs?: number
+  thumbnail?: string
+  backend?: string
+  [key: string]: unknown
+}
+
+export interface InitialPayload {
+  generatedAt?: number
+  status?: KeystoneStatus
+  events?: FeedEvent[]
+  activity?: FeedEvent[]
+}

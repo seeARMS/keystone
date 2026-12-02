@@ -1,8 +1,15 @@
-"""Tests for Keystone's status Web UI, /api/activity ring buffer, and demo renderer."""
+"""Tests for Keystone's status Web UI, /api/activity ring buffer, and demo renderer.
+
+The dashboard is a React app compiled into ``keystone/ui/index.html``; how it derives and
+renders status lives in ``web/src/lib/derive.test.ts``. These tests cover what Python owns:
+serving that bundle, the embedded JSON seed (escaping + thumbnail sanitization), headers,
+and the JSON API.
+"""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import importlib.util
 import json
 import re
@@ -17,15 +24,11 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
+from keystone import web_ui
 from keystone.app import KeystoneRuntime
 from keystone.config import CameraContextConfig, Config
 from keystone.face import FaceDetection, FaceRecognizer
-from keystone.web_ui import (
-    _clip_detail,
-    _detect_acceleration,
-    _render_dashboard,
-    create_status_app,
-)
+from keystone.web_ui import _render_dashboard, create_status_app
 from keystone.worker import (
     ACTIVITY_MAX_ITEMS,
     ACTIVITY_MAX_THUMB_BYTES,
@@ -48,8 +51,14 @@ def _make_jpeg_bytes(width: int = 320, height: int = 240, *, noisy: bool = False
     return buf.getvalue()
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_SEED_RE = re.compile(
+    r'<script id="keystone-initial-data" type="application/json">(.*?)</script>', re.DOTALL
+)
+
+
 def _load_demo_script() -> Any:
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "render_demo_dashboard.py"
+    script_path = _REPO_ROOT / "scripts" / "render_demo_dashboard.py"
     spec = importlib.util.spec_from_file_location("render_demo_dashboard", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -57,122 +66,100 @@ def _load_demo_script() -> Any:
     return mod
 
 
+def _seed(doc: str) -> tuple[str, dict[str, Any]]:
+    match = _SEED_RE.search(doc)
+    assert match is not None, "dashboard is missing its JSON seed"
+    return match.group(1), json.loads(match.group(1))
+
+
 # ---------------------------------------------------------------------------
-# Rendering: minimal, full, future optional fields, and backwards compatibility
+# Bundle + seed rendering
 # ---------------------------------------------------------------------------
+
+
+def test_dashboard_bundle_is_packaged() -> None:
+    template = web_ui._load_template()
+    assert template is not None, "run `cd web && npm ci && npm run build`"
+    assert template.startswith("<!doctype html>")
+    assert "<!--keystone:initial-data-->" in template
+    assert '<div id="root">' in template
+    # Fully self-contained: no external scripts, styles or fonts.
+    assert not re.search(r"<script[^>]*\ssrc=", template)
+    assert not re.search(r"<link[^>]*rel=\"stylesheet\"", template)
+    assert "fonts.googleapis" not in template and "cdn." not in template
+    # The bundled app polls the JSON API and honours reduced motion.
+    for path in ("api/status", "api/events", "api/activity"):
+        assert path in template
+    assert "prefers-reduced-motion" in template
 
 
 def test_render_minimal_dashboard_2_arg_and_3_arg() -> None:
-    html_2 = _render_dashboard({}, [])
-    html_3 = _render_dashboard({}, [], None)
-
-    for doc in (html_2, html_3):
-        assert "<!doctype html>" in doc
+    for doc in (_render_dashboard({}, []), _render_dashboard({}, [], None)):
+        assert doc.startswith("<!doctype html>")
         assert 'http-equiv="refresh"' not in doc
-        assert "READY TO ADOPT" in doc
-        assert "No events recorded yet." in doc
-        assert "fetch(\"/api/status\"" in doc
-        assert "fetch(\"/api/events\"" in doc
-        assert "fetch(\"/api/activity\"" in doc
-        assert "id=\"live-toggle\"" in doc
-        assert "id=\"feed-search\"" in doc
-        assert "prefers-reduced-motion" in doc
+        assert "<!--keystone:initial-data-->" not in doc
+        _, seed = _seed(doc)
+        assert seed["status"] == {}
+        assert seed["events"] == [] and seed["activity"] == []
+        assert isinstance(seed["generatedAt"], int) and seed["generatedAt"] > 0
 
 
-def test_render_full_dashboard_with_optional_future_fields() -> None:
+def test_render_full_dashboard_seed_round_trips_demo_payload() -> None:
     demo_mod = _load_demo_script()
     status, events, activity = demo_mod.build_demo_data()
 
-    doc = _render_dashboard(status, events, activity)
+    doc = _render_dashboard(status, events, activity, generated_at_ms=demo_mod.DEMO_BASE_TS)
+    _, seed = _seed(doc)
 
-    # Header + acceleration + Protect info
-    assert "Home NVR" in doc
-    assert "7.4.112" in doc
-    assert "OpenVINO · GPU" in doc
-    assert "ADOPTED" in doc
-    assert "02AA11BB22CC" in doc
-    assert "192.0.2.10" in doc
-
-    # Subsystems & future optional fields
-    assert "Protect Control" in doc
-    assert "1,482" in doc  # UCP4 commands sum
-    assert "Find Anything" in doc
-    assert "text: loaded" in doc
-    assert "Retroactive backfill" in doc
-    assert "qwen3.5:9b" in doc
-    assert "3-frame strip" in doc
-    assert "4.2s avg" in doc
-    assert "3.8s last" in doc
-    assert "Native Protect" in doc
-    assert "blurry 14" in doc
-    assert "small 9" in doc
-    assert "low_score 4" in doc
-    assert "yaw 3" in doc
-    assert "yolox_tiny + cct_s_v2" in doc
-    assert "whisper-base int8" in doc
-    assert "GFPGAN · loaded" in doc
-    assert "Silero VAD" in doc
-    assert "YAMNet" in doc
-    assert "D-FINE Pkg" in doc
-
-    # Paired ONVIF Cameras Matrix
-    assert "Paired ONVIF Cameras" in doc
-    assert "Front Porch" in doc
-    assert "Driveway East" in doc
-    assert "video1" in doc and "video2" in doc and "video3" in doc
-    assert "2560×1440@20" in doc
-
-    # Unified Feed content & deduplication (6 events + 3 unique activity-only = 9)
-    assert 'id="feed-count">9<' in doc
-    assert "7ABC123" in doc
-    assert "Alex&#x27;s SUV" in doc
-    assert "Sam ↪" in doc
-    assert "Could you leave the box behind the planter? Thanks!" in doc
-    assert "Dog bark · 92%" in doc
-    assert "data:image/jpeg;base64," in doc
-    assert "small ×1, yaw ×1" in doc
+    assert seed["generatedAt"] == demo_mod.DEMO_BASE_TS
+    assert seed["status"] == status
+    assert seed["events"] == events
+    assert seed["activity"] == activity  # synthetic JPEG thumbnails survive sanitization
+    assert any(item.get("thumbnail", "").startswith("data:image/jpeg;base64,") for item in seed["activity"])
 
 
-def test_acceleration_badge_detection_variants() -> None:
-    label, _, hw = _detect_acceleration({"acceleration": {"backend": "openvino", "device": "NPU"}})
-    assert label == "OpenVINO · NPU" and hw is True
+def test_seed_is_bounded() -> None:
+    many = [{"eventId": f"e{i}", "timestamp": i} for i in range(200)]
+    _, seed = _seed(_render_dashboard({}, many, many))
+    assert len(seed["events"]) == 60
+    assert len(seed["activity"]) == 60
 
-    label, _, hw = _detect_acceleration(
-        {"embeddings": {"provider": "OpenVINOExecutionProvider", "device": "GPU"}}
+
+def test_web_fixture_matches_demo_data() -> None:
+    """web/src/test/fixtures/demo.json must stay in sync with the demo renderer."""
+    demo_mod = _load_demo_script()
+    fixture = json.loads((_REPO_ROOT / "web" / "src" / "test" / "fixtures" / "demo.json").read_text())
+    assert fixture == demo_mod.demo_fixture(), (
+        "regenerate with: python scripts/render_demo_dashboard.py -o /dev/null "
+        "--json web/src/test/fixtures/demo.json"
     )
-    assert label == "OpenVINO · GPU" and hw is True
-
-    label, _, hw = _detect_acceleration({"embeddings": {"provider": "CPUExecutionProvider"}})
-    assert label == "CPU" and hw is False
-
-    assert _clip_detail({"quantization": "int8", "textModelLoaded": False}) == ", int8, text: lazy"
-    assert _clip_detail({}) == ""
 
 
-def test_camera_mac_resolution_via_status_cameras_map() -> None:
-    status = {
-        "cameras": {"02:11:22:33:44:99": "North Driveway"},
-        "aiport": {
-            "enabled": True,
-            "connected": True,
-            "mac": "02DD33EE44FF",
-            "pairedCameras": [
-                {
-                    "deviceId": "021122334499",
-                    "width": 1920,
-                    "height": 1080,
-                    "fps": 20,
-                    "relayRunning": True,
-                    "bytesSent": 5_242_880,
-                    "framesAnalyzed": 1200,
-                    "eventsEmitted": 5,
-                }
-            ],
-        },
-    }
-    doc = _render_dashboard(status, [])
-    assert "North Driveway" in doc
-    assert "021122334499" in doc
+def test_missing_bundle_falls_back_to_api_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(web_ui, "_load_template", lambda: None)
+    doc = _render_dashboard({"app": "<b>Keystone</b>"}, [{"description": "hi"}])
+    assert "npm run build" in doc
+    assert 'href="api/status"' in doc
+    assert "<b>Keystone</b>" not in doc and "&lt;b&gt;Keystone&lt;/b&gt;" in doc
+    _, seed = _seed(doc)
+    assert seed["events"] == [{"description": "hi"}]
+
+
+def test_content_security_policy_hashes_every_inline_script() -> None:
+    template = web_ui._load_template()
+    assert template is not None
+    csp = web_ui._content_security_policy()
+    assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
+    assert "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    inline = [
+        m.group("body")
+        for m in web_ui._INLINE_SCRIPT_RE.finditer(template)
+        if "src=" not in m.group("attrs")
+    ]
+    assert len(inline) >= 2  # theme bootstrap + app bundle
+    for body in inline:
+        digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode()
+        assert f"'sha256-{digest}'" in csp
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +167,7 @@ def test_camera_mac_resolution_via_status_cameras_map() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_xss_escaping_in_html_and_embedded_json() -> None:
+def test_xss_escaping_in_embedded_json() -> None:
     payload = '</script><script>alert("xss")</script>'
     img_onerror = '<img src=x onerror="alert(1)">'
 
@@ -214,7 +201,7 @@ def test_xss_escaping_in_html_and_embedded_json() -> None:
             "cameraName": f"Porch {img_onerror}",
             "eventId": "evt-xss-1",
             "description": f"Person spotted {payload}",
-            "transcript": f"Hello {img_onerror}",
+            "transcript": f"Hello {img_onerror} \u2028 <!-- comment",
             "tags": [payload, "<b>bold</b>"],
             "identities": [{"name": img_onerror, "source": "face"}],
             "plates": {"plates": [{"plate": payload, "confidence": 0.99}]},
@@ -232,23 +219,18 @@ def test_xss_escaping_in_html_and_embedded_json() -> None:
 
     doc = _render_dashboard(status, events)
 
-    # No raw unescaped script/img tags anywhere in the HTML document
+    # Nothing user-controlled can break out of the JSON <script> element.
     assert '<script>alert("xss")</script>' not in doc
     assert '<img src=x onerror="alert(1)">' not in doc
     assert "javascript:alert(1)" not in doc
-    assert "data:image/svg+xml" not in doc
 
-    # Embedded initial JSON script tag must safely parse and must not break out of <script>
-    match = re.search(
-        r'<script id="keystone-initial-data" type="application/json">(.*?)</script>',
-        doc,
-        re.DOTALL,
-    )
-    assert match is not None
-    raw_json_block = match.group(1)
-    assert "</script>" not in raw_json_block
-    parsed = json.loads(raw_json_block)
+    raw_json_block, parsed = _seed(doc)
+    assert "data:image/svg+xml" not in raw_json_block
+    assert "</script>" not in raw_json_block and "<" not in raw_json_block
     assert parsed["events"][0]["description"] == f"Person spotted {payload}"
+    assert parsed["status"]["control"]["consoleName"] == f"NVR {payload}"
+    assert "thumbnail" not in parsed["events"][0]
+    assert "thumbnail" not in parsed["events"][1]
 
 
 # ---------------------------------------------------------------------------
@@ -286,9 +268,16 @@ async def test_status_app_endpoints_backwards_compatible_and_activity() -> None:
     # 1. Backwards-compatible 2-arg create_status_app
     app_2arg = create_status_app(lambda: status_data, lambda: events_data)
     async with TestClient(TestServer(app_2arg)) as client:
-        r_idx = await client.get("/")
+        r_idx = await client.get("/", headers={"Accept-Encoding": "gzip"})
         assert r_idx.status == 200
-        assert "Delivery person at door" in await r_idx.text()
+        assert r_idx.headers["Content-Type"].startswith("text/html")
+        assert r_idx.headers["Cache-Control"] == "no-store"
+        assert r_idx.headers["X-Content-Type-Options"] == "nosniff"
+        assert r_idx.headers["Content-Security-Policy"] == web_ui._content_security_policy()
+        assert r_idx.headers.get("Content-Encoding") == "gzip"
+        _, seed = _seed(await r_idx.text())
+        assert seed["status"] == status_data
+        assert seed["events"][0]["description"] == "Delivery person at door"
 
         r_st = await client.get("/api/status")
         assert r_st.status == 200
@@ -314,11 +303,12 @@ async def test_status_app_endpoints_backwards_compatible_and_activity() -> None:
         assert await r_act.json() == {"activity": activity_data}
 
         r_idx = await client.get("/")
-        body = await r_idx.text()
-        assert "Enhanced face crop via gfpgan" in body
-        assert "Delivery person at door" in body
-        # e1 exists in both events_data and activity_data; dedup keeps count at 2
-        assert 'id="feed-count">2<' in body
+        _, seed = _seed(await r_idx.text())
+        assert [a["description"] for a in seed["activity"]] == [
+            "Enhanced face crop via gfpgan",
+            "Delivery person at door",
+        ]
+        assert seed["events"] == events_data
 
 
 # ---------------------------------------------------------------------------
@@ -453,20 +443,25 @@ def test_demo_dashboard_renderer_sanitized_and_cli_output(tmp_path: Path) -> Non
     status, events, activity = demo_mod.build_demo_data()
 
     out_file = tmp_path / "demo.html"
-    rc = demo_mod.main(["--output", str(out_file)])
+    json_file = tmp_path / "demo.json"
+    rc = demo_mod.main(["--output", str(out_file), "--json", str(json_file)])
     assert rc == 0
-    assert out_file.is_file()
+    assert out_file.is_file() and json_file.is_file()
+    assert json.loads(json_file.read_text()) == demo_mod.demo_fixture()
 
     rendered = out_file.read_text(encoding="utf-8")
-    assert rendered == _render_dashboard(status, events, activity)
+    assert rendered == _render_dashboard(
+        status, events, activity, generated_at_ms=demo_mod.DEMO_BASE_TS
+    )
 
-    # Verify RFC 5737 / synthetic sanitization (no real LAN RFC 1918 IPs)
-    assert "192.0.2.10" in rendered
-    assert "192.0.2.1" in rendered
-    assert "02AA11BB22CC" in rendered
-    assert "02DD33EE44FF" in rendered
-    assert "192.168." not in rendered
-    assert "10.0." not in rendered
+    # Verify RFC 5737 / synthetic sanitization (no real LAN RFC 1918 IPs) in the data.
+    raw_seed, _ = _seed(rendered)
+    assert "192.0.2.10" in raw_seed
+    assert "192.0.2.1" in raw_seed
+    assert "02AA11BB22CC" in raw_seed
+    assert "02DD33EE44FF" in raw_seed
+    assert "192.168." not in raw_seed
+    assert "10.0." not in raw_seed
     assert len(status["aiport"]["pairedCameras"]) == 7
     assert status["control"]["protectVersion"] == "7.4.112"
     assert status["acceleration"]["device"] == "GPU"

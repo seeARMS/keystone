@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Render a 100% sanitized Keystone demo dashboard HTML for documentation screenshots."""
+"""Render a 100% sanitized Keystone demo dashboard HTML for documentation screenshots.
+
+The output is a static snapshot of the real dashboard bundle (open it straight from disk).
+``--json`` also refreshes the fixture the dashboard's TypeScript tests run against.
+"""
 
 from __future__ import annotations
 
 import argparse
 import base64
+import json
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -61,10 +66,14 @@ def _synthetic_face_thumb(accent: tuple[int, int, int] = (56, 189, 248)) -> str:
     return _encode_thumb(img)
 
 
+# Fixed UTC reference timestamp: 2026-06-15T14:22:00Z. The snapshot is rendered "as of"
+# this instant so relative times ("18s ago") read naturally in screenshots.
+DEMO_BASE_TS = 1_781_533_320_000
+
+
 def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Return realistic, strictly sanitized (demo_status, demo_events, demo_activity)."""
-    # Fixed UTC reference timestamp: 2026-06-15T14:22:00Z
-    base_ts = 1_781_533_320_000
+    base_ts = DEMO_BASE_TS
 
     cameras = {
         "021122334401": "Front Porch",
@@ -555,6 +564,21 @@ def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
     return demo_status, demo_events, demo_activity
 
 
+def demo_fixture() -> dict[str, Any]:
+    """Demo payload in the dashboard's seed shape, minus thumbnails (used by the web tests)."""
+    demo_status, demo_events, demo_activity = build_demo_data()
+
+    def strip(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{k: v for k, v in item.items() if k != "thumbnail"} for item in items]
+
+    return {
+        "generatedAt": DEMO_BASE_TS,
+        "status": demo_status,
+        "events": strip(demo_events),
+        "activity": strip(demo_activity),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -564,10 +588,23 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Write rendered HTML to this path instead of stdout.",
     )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Also write the demo payload (without thumbnails) as JSON, e.g. web/src/test/fixtures/demo.json.",
+    )
     args = parser.parse_args(argv)
 
     demo_status, demo_events, demo_activity = build_demo_data()
-    html_text = _render_dashboard(demo_status, demo_events, demo_activity)
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(
+            json.dumps(demo_fixture(), indent=1, ensure_ascii=False), encoding="utf-8"
+        )
+    html_text = _render_dashboard(
+        demo_status, demo_events, demo_activity, generated_at_ms=DEMO_BASE_TS
+    )
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

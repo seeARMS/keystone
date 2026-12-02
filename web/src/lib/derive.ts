@@ -1,0 +1,908 @@
+import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
+import type {
+  AiPortStatus,
+  DetectorInfo,
+  FeedEvent,
+  KeystoneStatus,
+  PairedCamera,
+  PlateRead,
+  WorkerStatus,
+} from "@/lib/types"
+
+/** Semantic status tone shared by badges, dots and card accents. */
+export type Tone = "ok" | "info" | "warn" | "error" | "off"
+
+export interface Chip {
+  label: string
+  tone?: Tone | "neutral"
+  title?: string
+}
+
+export interface Row {
+  label: string
+  value: string
+  title?: string
+}
+
+export interface Stat {
+  label: string
+  value: string
+  tone?: Tone
+}
+
+export interface ServiceView {
+  id: ServiceId
+  title: string
+  port?: string
+  tone: Tone
+  state: string
+  headline?: string
+  headlineSub?: string
+  headlineMono?: boolean
+  chips: Chip[]
+  rows: Row[]
+  stats?: Stat[]
+  progress?: { label: string; detail: string; pct: number }
+  people?: { name: string; refs: number }[]
+  rejections?: Chip[]
+  disabledHint?: string
+  error?: string
+  raw: unknown
+}
+
+export type ServiceId =
+  | "control"
+  | "aiport"
+  | "vision"
+  | "search"
+  | "faces"
+  | "lpr"
+  | "stt"
+  | "enhance"
+
+export const FACE_REJECT_HINTS: Record<string, string> = {
+  blurry: "Sharpness below faces.min_sharpness (Laplacian variance of the aligned 112px crop)",
+  small: "Face box smaller than faces.min_face_px (source pixels)",
+  low_score: "SCRFD confidence below faces.min_det_score",
+  profile: "Head turn exceeded faces.max_yaw (near-profile angle)",
+  yaw: "Head turn exceeded faces.max_yaw (near-profile angle)",
+}
+
+const AUDIO_LABELS: Record<string, string> = {
+  alrmspeak: "Speech",
+  speak: "Speech",
+  speech: "Speech",
+  alrmbark: "Dog bark",
+  bark: "Dog bark",
+  alrmsiren: "Siren",
+  siren: "Siren",
+  alrmsmoke: "Smoke alarm",
+  smoke: "Smoke alarm",
+  alrmcmonx: "CO alarm",
+  cmonx: "CO alarm",
+  alrmbabycry: "Baby cry",
+  babycry: "Baby cry",
+  alrmglassbreak: "Glass break",
+  glassbreak: "Glass break",
+  alrmcaralarm: "Car alarm",
+  caralarm: "Car alarm",
+  alrmcarhorn: "Car horn",
+  carhorn: "Car horn",
+  alrmburglar: "Burglar alarm",
+  burglar: "Burglar alarm",
+}
+
+const SAFE_THUMB_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/
+const MAX_THUMB_CHARS = 20_000
+
+export function safeThumb(raw: unknown): string | null {
+  return typeof raw === "string" && raw.length <= MAX_THUMB_CHARS && SAFE_THUMB_RE.test(raw)
+    ? raw
+    : null
+}
+
+export function audioLabel(raw: unknown): string {
+  const key = String(raw ?? "").trim()
+  if (!key) return "Audio"
+  return AUDIO_LABELS[key.toLowerCase()] ?? key
+}
+
+function obj<T extends object>(value: unknown): T {
+  return (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as T
+}
+
+function str(value: unknown): string {
+  return value == null ? "" : String(value).trim()
+}
+
+/** "yolox_s (autolane/yolox-s-alpr@7233…, Apache-2.0)" → ["yolox_s", full]. */
+export function shortModel(raw: unknown): [string, string] {
+  const s = str(raw)
+  const idx = s.indexOf(" (")
+  return idx > 0 ? [s.slice(0, idx).trim(), s] : [s, s]
+}
+
+/** "OpenVINOExecutionProvider(GPU)" → "OpenVINO · GPU". */
+export function providerLabel(raw: unknown): string {
+  const s = str(raw)
+  if (!s) return "—"
+  if (s.toLowerCase() === "unloaded") return "Unloaded"
+  const m = /^([A-Za-z]+?)(?:ExecutionProvider)?(?:\((.+)\))?$/.exec(s)
+  if (!m) return s
+  const base = m[1] === "CPU" ? "CPU" : m[1].replace(/^Openvino$/i, "OpenVINO")
+  return m[2] ? `${base} · ${m[2].toUpperCase()}` : base
+}
+
+export function providerIsHardware(raw: unknown): boolean {
+  const s = str(raw).toLowerCase()
+  if (!s || s === "unloaded" || s.startsWith("cpu")) return false
+  return !s.includes("(cpu)")
+}
+
+// ---------------------------------------------------------------------------
+// Acceleration
+// ---------------------------------------------------------------------------
+
+export interface AccelView {
+  label: string
+  detail: string
+  hardware: boolean
+  precision?: string
+  models: { key: string; label: string; provider: string; hardware: boolean; loaded: boolean }[]
+}
+
+const MODEL_LABELS: Record<string, string> = {
+  embeddingsVision: "CLIP vision",
+  embeddingsText: "CLIP text",
+  aiportDetector: "AI Port detector",
+  faceDetector: "Face detector",
+  faceRecognizer: "Face recognizer",
+  lprDetector: "Plate detector",
+  lprOcr: "Plate OCR",
+  faceEnhancer: "Face enhancer",
+  sttEncoder: "Whisper encoder",
+  sttDecoder: "Whisper decoder",
+}
+
+export function detectAcceleration(status: KeystoneStatus): AccelView {
+  const accel = obj<NonNullable<KeystoneStatus["acceleration"]>>(status.acceleration)
+  const emb = obj<NonNullable<KeystoneStatus["embeddings"]>>(status.embeddings)
+  const models = Object.entries(obj<Record<string, string>>(accel.activeProviders)).map(
+    ([key, provider]) => ({
+      key,
+      label: MODEL_LABELS[key] ?? key,
+      provider: providerLabel(provider),
+      hardware: providerIsHardware(provider),
+      loaded: str(provider).toLowerCase() !== "unloaded",
+    }),
+  )
+  const precision = str(accel.precision) || undefined
+  const base = { models, precision }
+
+  if (Object.keys(accel).length) {
+    const active = str(accel.label || accel.active)
+    const backend = str(accel.backend || accel.provider || accel.executionProvider)
+    const device = str(accel.device || accel.openvinoDevice)
+    if (active) {
+      return { ...base, label: active, detail: backend || active, hardware: !active.toUpperCase().startsWith("CPU") }
+    }
+    const lb = backend.toLowerCase()
+    if (lb.includes("openvino") || accel.openvino) {
+      const d = (device || "AUTO").toUpperCase()
+      return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: d !== "CPU" }
+    }
+    if (lb.includes("cuda")) return { ...base, label: "CUDA · GPU", detail: backend, hardware: true }
+    if (lb.includes("coreml")) return { ...base, label: "CoreML", detail: backend, hardware: true }
+    if (lb.includes("tensorrt")) return { ...base, label: "TensorRT · GPU", detail: backend, hardware: true }
+    if (device && device.toUpperCase() !== "CPU") {
+      return { ...base, label: `${backend || "Accelerated"} · ${device.toUpperCase()}`, detail: `${backend} (${device})`, hardware: true }
+    }
+    return { ...base, label: "CPU", detail: backend || "CPUExecutionProvider", hardware: false }
+  }
+
+  const prov = str(emb.provider)
+  const dev = str(emb.device || emb.openvinoDevice)
+  const lp = prov.toLowerCase()
+  if (lp.includes("openvino")) {
+    const d = (dev || "GPU").toUpperCase()
+    return { ...base, label: `OpenVINO · ${d}`, detail: `${prov} (${d})`, hardware: d !== "CPU" }
+  }
+  if (lp.includes("cuda")) return { ...base, label: "CUDA · GPU", detail: prov, hardware: true }
+  if (lp.includes("coreml")) return { ...base, label: "CoreML", detail: prov, hardware: true }
+  if (lp.includes("tensorrt")) return { ...base, label: "TensorRT · GPU", detail: prov, hardware: true }
+  return { ...base, label: "CPU", detail: prov || "CPUExecutionProvider", hardware: false }
+}
+
+// ---------------------------------------------------------------------------
+// Activity feed
+// ---------------------------------------------------------------------------
+
+export type Category = "caption" | "face" | "lpr" | "audio" | "package"
+export const CATEGORIES: { key: "all" | Category; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "caption", label: "Captions" },
+  { key: "face", label: "Faces" },
+  { key: "lpr", label: "Plates" },
+  { key: "audio", label: "Audio" },
+  { key: "package", label: "Packages" },
+]
+
+export interface FeedItem extends FeedEvent {
+  cameraName: string
+  categories: Category[]
+  key: string
+}
+
+export type KindTone = "caption" | "face" | "lpr" | "audio" | "package"
+
+export function itemKind(item: FeedEvent): { label: string; tone: KindTone } {
+  const k = str(item.kind || item.type).toLowerCase()
+  if (k === "stt" || k === "speechtotext") return { label: "Speech", tone: "audio" }
+  if (k === "audio") return { label: "Audio", tone: "audio" }
+  if (k === "enhance") return { label: "Enhance", tone: "face" }
+  if (k === "face") return { label: "Face", tone: "face" }
+  if (k === "lpr") return { label: "Plate", tone: "lpr" }
+  if (k === "package") return { label: "Package", tone: "package" }
+  if (str(item.subtype).toLowerCase() === "on_demand") return { label: "Summary", tone: "caption" }
+  return { label: "Caption", tone: "caption" }
+}
+
+export function platesOf(item: FeedEvent): PlateRead[] {
+  const pl = item.plates
+  if (Array.isArray(pl)) return pl
+  if (pl && Array.isArray(pl.plates)) return pl.plates
+  return []
+}
+
+export function itemCategories(item: FeedEvent): Category[] {
+  const cats: Category[] = []
+  const add = (c: Category) => {
+    if (!cats.includes(c)) cats.push(c)
+  }
+  const k = str(item.kind || item.type).toLowerCase()
+  if (!k || ["caption", "recognizekeyframes", "describeimage", "on_demand"].includes(k)) add("caption")
+  if (k === "face" || k === "enhance") add("face")
+  if (k === "lpr") add("lpr")
+  if (k === "stt" || k === "speechtotext" || k === "audio") add("audio")
+  if (k === "package") add("package")
+
+  const f = item.faces
+  if (
+    f &&
+    (num(f.detections) > 0 ||
+      num(f.qualityFaces) > 0 ||
+      (Array.isArray(f.matches) && f.matches.length > 0) ||
+      (f.rejectedReasons && Object.keys(f.rejectedReasons).length > 0))
+  ) {
+    add("face")
+  }
+  for (const id of Array.isArray(item.identities) ? item.identities : []) {
+    const src = str(id?.source).toLowerCase()
+    if (src === "face" || src === "propagated") add("face")
+    if (src === "lpr") add("lpr")
+  }
+  if (platesOf(item).length) add("lpr")
+  if (item.transcript || item.audioType || item.audioAlarm) add("audio")
+  const tags = Array.isArray(item.tags) ? item.tags.map((t) => String(t).toLowerCase()) : []
+  if (tags.some((t) => ["package", "parcel", "delivery", "box", "cardboard"].includes(t)) || item.packageCount) {
+    add("package")
+  }
+  if (!cats.length) cats.push("caption")
+  return cats
+}
+
+export function resolveCameraName(
+  camId: string,
+  explicitName: unknown,
+  cameras: KeystoneStatus["cameras"],
+): string {
+  const exp = str(explicitName)
+  if (exp && exp !== camId) return exp
+  if (camId && cameras && typeof cameras === "object") {
+    const pick = (v: unknown) =>
+      typeof v === "string" ? v.trim() : v && typeof v === "object" ? str((v as { name?: string }).name) : ""
+    const direct = pick(cameras[camId])
+    if (direct) return direct
+    const norm = (s: string) => s.replace(/[:-]/g, "").trim().toUpperCase()
+    const target = norm(camId)
+    for (const [k, v] of Object.entries(cameras)) {
+      if (norm(k) === target) {
+        const name = pick(v)
+        if (name) return name
+      }
+    }
+  }
+  return camId || "Unknown camera"
+}
+
+export const FEED_LIMIT = 80
+
+/** Merge the activity ring buffer with recent caption events, newest first, de-duplicated. */
+export function mergeFeed(
+  events: FeedEvent[] | undefined,
+  activity: FeedEvent[] | undefined,
+  cameras: KeystoneStatus["cameras"],
+): FeedItem[] {
+  const out: FeedItem[] = []
+  const seen = new Set<string>()
+  const add = (raw: FeedEvent, index: number) => {
+    if (!raw || typeof raw !== "object") return
+    const item = { ...raw } as FeedItem
+    const camId = str(item.cameraId)
+    item.cameraName = resolveCameraName(camId, item.cameraName, cameras)
+    const thumb = safeThumb(item.thumbnail)
+    if (thumb) item.thumbnail = thumb
+    else delete item.thumbnail
+    const kind = itemKind(item).label
+    const evId = str(item.eventId)
+    if (evId) {
+      const dedupe = `${evId}|${kind}`
+      if (seen.has(dedupe)) return
+      seen.add(dedupe)
+      item.key = dedupe
+    } else {
+      item.key = `${num(item.timestamp)}|${kind}|${camId}|${index}`
+    }
+    item.categories = itemCategories(item)
+    out.push(item)
+  }
+  ;(activity ?? []).forEach(add)
+  ;(events ?? []).forEach((e, i) => add(e, i + 10_000))
+  out.sort((a, b) => num(b.timestamp) - num(a.timestamp))
+  return out.slice(0, FEED_LIMIT)
+}
+
+export function countCategories(feed: FeedItem[]): Record<"all" | Category, number> {
+  const counts = { all: feed.length, caption: 0, face: 0, lpr: 0, audio: 0, package: 0 }
+  for (const item of feed) for (const c of item.categories) counts[c] += 1
+  return counts
+}
+
+export function matchesSearch(item: FeedItem, query: string): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  const parts: unknown[] = [
+    item.cameraName,
+    item.cameraId,
+    item.description,
+    item.transcript,
+    item.audioType && audioLabel(item.audioType),
+    item.audioAlarm && audioLabel(item.audioAlarm),
+    itemKind(item).label,
+    ...(Array.isArray(item.tags) ? item.tags : []),
+    ...(Array.isArray(item.identities)
+      ? item.identities.map((i) => `${i?.name ?? ""} ${i?.plate ?? ""} ${i?.source ?? ""}`)
+      : []),
+    ...platesOf(item).map((p) => p?.plate || p?.text || ""),
+  ]
+  return parts.filter(Boolean).join(" ").toLowerCase().includes(q)
+}
+
+export function uniquePlates(item: FeedEvent): { plate: string; confidence: number }[] {
+  const seen = new Set<string>()
+  const out: { plate: string; confidence: number }[] = []
+  for (const p of platesOf(item)) {
+    const plate = str(p?.plate || p?.text)
+    if (!plate || seen.has(plate)) continue
+    seen.add(plate)
+    out.push({ plate, confidence: num(p?.confidence) })
+  }
+  return out
+}
+
+export function audioChip(item: FeedEvent): string | null {
+  const aType = str(item.audioType || item.audioAlarm)
+  if (!aType) return null
+  const conf = num(item.audioConfidence)
+  const extra =
+    conf > 0 ? ` · ${Math.round(conf * 100)}%` : item.leveldB != null ? ` · ${num(item.leveldB)} dB` : ""
+  return `${audioLabel(aType)}${extra}`
+}
+
+// ---------------------------------------------------------------------------
+// Services
+// ---------------------------------------------------------------------------
+
+export function collectFaceRejections(status: KeystoneStatus, feed: FeedItem[]): Record<string, number> {
+  const direct = obj<Record<string, number>>(status.faces?.rejectedReasons)
+  if (Object.values(direct).some((v) => num(v) > 0)) {
+    return Object.fromEntries(
+      Object.entries(direct)
+        .filter(([, v]) => num(v) > 0)
+        .map(([k, v]) => [k, Math.trunc(num(v))]),
+    )
+  }
+  const agg: Record<string, number> = {}
+  for (const item of feed) {
+    for (const [k, v] of Object.entries(obj<Record<string, number>>(item.faces?.rejectedReasons))) {
+      if (num(v) > 0) agg[k] = (agg[k] ?? 0) + Math.trunc(num(v))
+    }
+  }
+  return agg
+}
+
+export function captionLatencies(worker: WorkerStatus, events: FeedEvent[]): { avg: number; last: number } {
+  const avg = Math.trunc(num(worker.avgLatencyMs))
+  const last = Math.trunc(num(worker.lastLatencyMs))
+  if (avg > 0 || last > 0) return { avg, last }
+  const capMs = events
+    .filter(
+      (e) =>
+        !["speechtotext", "stt", "audio"].includes(str(e?.type || e?.kind).toLowerCase()) &&
+        num(e?.elapsedMs) > 0,
+    )
+    .map((e) => num(e.elapsedMs))
+  if (!capMs.length) return { avg: 0, last: 0 }
+  return { avg: Math.round(capMs.reduce((a, b) => a + b, 0) / capMs.length), last: Math.trunc(capMs[0]) }
+}
+
+function errorText(value: unknown): string | undefined {
+  const s = str(value)
+  return s || undefined
+}
+
+function packageDetector(ap: AiPortStatus): DetectorInfo {
+  return obj<DetectorInfo>(ap.packageDetector ?? ap.packageDetection ?? ap.packages)
+}
+
+export function totalPackages(ap: AiPortStatus): number {
+  const pkg = packageDetector(ap)
+  const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const fallback = paired.reduce((a, c) => a + num(c?.packagesDetected), 0)
+  return num(ap.totalPackages, num(pkg.totalPackages, num(pkg.detections ?? pkg.eventsEmitted, fallback)))
+}
+
+export function totalPlates(ap: AiPortStatus): number {
+  const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  return num(ap.totalPlates, paired.reduce((a, c) => a + num(c?.platesRecognized), 0))
+}
+
+function execLabel(provider: string, device: string): string {
+  const lp = provider.toLowerCase()
+  if (lp.includes("openvino")) return `OpenVINO ${device || /\((\w+)\)/.exec(provider)?.[1] || "GPU"}`.trim()
+  if (lp.includes("cuda")) return "CUDA"
+  if (lp.includes("coreml")) return "CoreML"
+  if (lp.includes("tensorrt")) return "TensorRT"
+  if (lp.startsWith("cpu")) return "CPU"
+  return provider || "Ready"
+}
+
+export function deriveServices(
+  status: KeystoneStatus,
+  events: FeedEvent[],
+  feed: FeedItem[],
+): ServiceView[] {
+  const ctrl = obj<NonNullable<KeystoneStatus["control"]>>(status.control)
+  const srch = obj<NonNullable<KeystoneStatus["search"]>>(status.search)
+  const wrk = obj<WorkerStatus>(status.worker)
+  const vis = obj<NonNullable<KeystoneStatus["vision"]>>(status.vision)
+  const emb = obj<NonNullable<KeystoneStatus["embeddings"]>>(status.embeddings)
+  const ap = obj<AiPortStatus>(status.aiport)
+  const fc = obj<NonNullable<KeystoneStatus["faces"]>>(status.faces)
+  const lpr = obj<NonNullable<KeystoneStatus["lpr"]>>(status.lpr)
+  const stt = obj<NonNullable<KeystoneStatus["stt"]>>(status.stt)
+  const enh = obj<NonNullable<KeystoneStatus["enhance"]>>(status.enhance)
+
+  // Protect control channel (:7442)
+  const commands = obj<Record<string, number>>(ctrl.commands)
+  const cmdTotal = Object.values(commands).reduce((a, b) => a + num(b), 0)
+  const cmdTip = Object.entries(commands)
+    .sort((a, b) => num(b[1]) - num(a[1]))
+    .slice(0, 6)
+    .map(([k, v]) => `${k}: ${fmtInt(v)}`)
+    .join(", ")
+  const control: ServiceView = {
+    id: "control",
+    title: "Protect control",
+    port: ":7442",
+    ...(ctrl.connected
+      ? { tone: "ok" as const, state: "Online" }
+      : ctrl.lastError
+        ? { tone: "error" as const, state: "Error" }
+        : { tone: "warn" as const, state: "Waiting" }),
+    headline: str(ctrl.consoleName) || str(status.controllerHost) || "Pending adoption",
+    headlineSub: ctrl.adopted ? "Adopted" : undefined,
+    chips: [],
+    rows: [
+      { label: "Port", value: "7442", title: "UCP4 control channel (WSS)" },
+      { label: "Protect", value: str(ctrl.protectVersion) || "pending" },
+      { label: "UCP4 commands", value: fmtInt(cmdTotal), title: cmdTip },
+      { label: "Controller", value: str(status.controllerHost) || "—" },
+    ],
+    error: errorText(ctrl.lastError),
+    raw: status.control ?? {},
+  }
+
+  // Virtual AI Port X
+  const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const pkg = packageDetector(ap)
+  const pkgTotal = totalPackages(ap)
+  const apChips: Chip[] = []
+  if (ap.audioVadEnabled) {
+    const ready = Boolean(ap.audioVad?.ready)
+    apChips.push({ label: "Silero VAD", tone: ready ? "ok" : "neutral", title: `Voice activity detection (${ready ? "ready" : "standby"})` })
+  }
+  const yam = ap.audioClassifier ?? ap.yamnet
+  if (yam && yam.enabled !== false) {
+    const ready = yam.ready !== false
+    apChips.push({ label: "YAMNet", tone: ready ? "info" : "neutral", title: `Smart audio classifier (${ready ? "ready" : "loads on first audio"})` })
+  }
+  if (Object.keys(pkg).length && pkg.enabled !== false) {
+    const model = str(pkg.model) || "D-FINE"
+    const label = /d-?fine/i.test(model) ? "D-FINE packages" : `${shortModel(model)[0]} packages`
+    const ready = pkg.ready !== false
+    apChips.push({ label, tone: ready ? "info" : "neutral", title: `${model} (${ready ? "ready" : "loads on demand"})` })
+  }
+  const apStats: Stat[] = [
+    { label: "Smart", value: fmtInt(ap.totalSmartEvents) },
+    { label: "Audio", value: fmtInt(ap.totalAudioEvents) },
+    { label: "Faces", value: fmtInt(ap.totalFaces) },
+    { label: "Plates", value: fmtInt(totalPlates(ap)) },
+  ]
+  if (pkgTotal > 0 || pkg.enabled) apStats.push({ label: "Packages", value: fmtInt(pkgTotal) })
+  const aiport: ServiceView = {
+    id: "aiport",
+    title: "Virtual AI Port",
+    ...(!ap.enabled
+      ? { tone: "off" as const, state: "Off" }
+      : ap.connected
+        ? { tone: "ok" as const, state: "Online" }
+        : ap.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Ready to adopt" }),
+    headline: ap.enabled ? `${paired.length} camera${paired.length === 1 ? "" : "s"} paired` : undefined,
+    headlineSub: ap.enabled ? str(ap.model) || undefined : undefined,
+    chips: ap.enabled ? apChips : [],
+    rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
+    stats: ap.enabled ? apStats : undefined,
+    disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
+    error: errorText(ap.lastError),
+    raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
+  }
+
+  // Vision captions (VLM)
+  const vProvider = str(vis.provider) || "disabled"
+  const vModel = str(vis.model) || "disabled"
+  const vOn = vProvider.toLowerCase() !== "disabled" && vModel.toLowerCase() !== "disabled"
+  const wActive = Math.trunc(num(wrk.liveActive ?? wrk.active))
+  const wQueued = Math.trunc(num(wrk.liveQueued ?? wrk.queued))
+  const wDone = Math.trunc(num(wrk.completed))
+  const wFailed = Math.trunc(num(wrk.failed))
+  const lat = captionLatencies(wrk, events)
+  const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
+  const vision: ServiceView = {
+    id: "vision",
+    title: "Vision captions",
+    ...(!vOn
+      ? { tone: "off" as const, state: "Disabled" }
+      : wActive > 0
+        ? { tone: "info" as const, state: "Running" }
+        : wFailed > 0 && wDone === 0
+          ? { tone: "error" as const, state: "Failing" }
+          : wFailed > wDone
+            ? { tone: "warn" as const, state: "Degraded" }
+            : { tone: "ok" as const, state: "Ready" }),
+    headline: vOn ? vModel : undefined,
+    headlineMono: true,
+    chips: vOn ? [{ label: vProvider, tone: "neutral" }, ...(layout ? [{ label: layout, tone: "info" as const }] : [])] : [],
+    rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
+    stats: vOn
+      ? [
+          { label: "Active", value: fmtInt(wActive), tone: wActive > 0 ? "info" : undefined },
+          { label: "Queued", value: fmtInt(wQueued) },
+          { label: "Done", value: fmtInt(wDone) },
+          { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
+        ]
+      : undefined,
+    disabledHint: vOn ? undefined : "vision.provider",
+    raw: { ...vis, worker: wrk },
+  }
+
+  // Find Anything (:7443)
+  const embOn = emb.enabled !== false
+  const provider = str(emb.provider) || "ready"
+  const device = str(emb.device || emb.openvinoDevice)
+  const exec = execLabel(provider, device)
+  const sChips: Chip[] = []
+  if (emb.quantization) sChips.push({ label: str(emb.quantization), tone: "info" })
+  if ("textModelLoaded" in emb) {
+    sChips.push({
+      label: `text ${emb.textModelLoaded ? "loaded" : "lazy"}`,
+      tone: emb.textModelLoaded ? "ok" : "neutral",
+      title: emb.textModelLoaded ? "Text encoder resident in memory" : "Text encoder loads on the first search",
+    })
+  }
+  if (device && !exec.toUpperCase().includes(device.toUpperCase())) sChips.push({ label: device.toUpperCase(), tone: "info" })
+  const rDone = Math.trunc(num(wrk.retroactiveCompleted))
+  const rQueued = Math.trunc(num(wrk.retroactiveQueued))
+  const rFailed = Math.trunc(num(wrk.retroactiveFailed))
+  const rImages = Math.trunc(num(wrk.retroactiveImagesIndexed))
+  const rTotal = rDone + rQueued
+  const sRows: Row[] = [
+    { label: "Port", value: "7443", title: "Find Anything search channel (WSS)" },
+    { label: "Queries", value: `${fmtInt(srch.queriesServed)} text · ${fmtInt(srch.imageQueriesServed)} image` },
+  ]
+  let progress: ServiceView["progress"]
+  if (rTotal > 0 || rImages > 0) {
+    const pct = rDone > 0 && rQueued === 0 ? 100 : rTotal > 0 ? Math.round((rDone / rTotal) * 100) : 0
+    const bits = [`${fmtInt(rDone)} events`, `${fmtInt(rImages)} images`]
+    if (rQueued) bits.push(`${fmtInt(rQueued)} queued`)
+    if (rFailed) bits.push(`${fmtInt(rFailed)} failed`)
+    progress = { label: "Retroactive backfill", detail: bits.join(" · "), pct }
+  } else if (emb.retroactiveProcessing) {
+    sRows.push({ label: "Retroactive backfill", value: "Idle" })
+  }
+  const search: ServiceView = {
+    id: "search",
+    title: "Find Anything",
+    port: ":7443",
+    ...(!embOn
+      ? { tone: "off" as const, state: "Disabled" }
+      : srch.connected
+        ? { tone: "ok" as const, state: "Online" }
+        : srch.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Waiting" }),
+    headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
+    headlineSub: embOn ? exec : undefined,
+    chips: embOn ? sChips : [],
+    rows: embOn ? sRows : [],
+    progress: embOn ? progress : undefined,
+    disabledHint: embOn ? undefined : "embeddings.enabled: true",
+    error: errorText(srch.lastError),
+    raw: { ...emb, search: srch },
+  }
+
+  // Face recognition
+  const gallery = obj<NonNullable<NonNullable<KeystoneStatus["faces"]>["gallery"]>>(fc.gallery)
+  const rejections = collectFaceRejections(status, feed)
+  const faces: ServiceView = {
+    id: "faces",
+    title: "Face recognition",
+    ...(!fc.enabled
+      ? { tone: "off" as const, state: "Off" }
+      : fc.ready
+        ? { tone: "ok" as const, state: "Ready" }
+        : fc.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Loading" }),
+    headline: fc.enabled ? `${fmtInt(gallery.people)} ${num(gallery.people) === 1 ? "person" : "people"} enrolled` : undefined,
+    headlineSub: fc.enabled ? `${fmtInt(gallery.templates)} refs` : undefined,
+    chips: fc.enabled
+      ? [
+          ...(fc.nativeProtect ? [{ label: "Native Protect", tone: "info" as const, title: "Names flow into Protect's face library" }] : []),
+          ...(fc.detector ? [{ label: [fc.detector, fc.recognizer].filter(Boolean).join(" + "), tone: "neutral" as const }] : []),
+        ]
+      : [],
+    rows: fc.enabled ? [{ label: "Matched", value: `${fmtInt(fc.facesMatched)} of ${fmtInt(fc.eventsScanned)} scans` }] : [],
+    people: fc.enabled
+      ? Object.entries(obj<Record<string, number>>(gallery.perPerson)).map(([name, refs]) => ({ name, refs: num(refs) }))
+      : undefined,
+    rejections: Object.entries(rejections)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 6)
+      .map(([k, v]) => ({ label: `${k} ${v}`, tone: "warn" as const, title: FACE_REJECT_HINTS[k] ?? `Face rejected: ${k}` })),
+    disabledHint: fc.enabled ? undefined : "faces.enabled: true",
+    error: errorText(fc.lastError),
+    raw: status.faces ?? {},
+  }
+
+  // License plates
+  const [detShort, detFull] = shortModel(lpr.detector)
+  const [ocrShort, ocrFull] = shortModel(lpr.ocr)
+  const platesRead = num(lpr.platesRecognized, num(lpr.aiKeyPlates))
+  const plates: ServiceView = {
+    id: "lpr",
+    title: "License plates",
+    ...(!lpr.enabled
+      ? { tone: "off" as const, state: "Off" }
+      : lpr.ready
+        ? { tone: "ok" as const, state: "Ready" }
+        : lpr.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Loading" }),
+    headline: lpr.enabled ? `${fmtInt(platesRead)} plate${platesRead === 1 ? "" : "s"} read` : undefined,
+    chips: lpr.enabled
+      ? [
+          ...(lpr.nativeProtect ? [{ label: "Native Protect", tone: "info" as const }] : []),
+          ...(detShort || ocrShort
+            ? [{ label: [detShort, ocrShort].filter(Boolean).join(" + "), tone: "neutral" as const, title: [detFull, ocrFull].filter(Boolean).join(" / ") }]
+            : []),
+        ]
+      : [],
+    rows: lpr.enabled
+      ? [
+          { label: "AI Key uploads", value: fmtInt(lpr.aiKeyUploads) },
+          { label: "Last inference", value: fmtLatency(lpr.lastInferMs) },
+        ]
+      : [],
+    disabledHint: lpr.enabled ? undefined : "lpr.enabled: true",
+    error: errorText(lpr.lastError),
+    raw: status.lpr ?? {},
+  }
+
+  // Speech to text
+  const sttDone = num(stt.completed || stt.transcriptions)
+  const speech: ServiceView = {
+    id: "stt",
+    title: "Speech to text",
+    ...(!stt.enabled
+      ? { tone: "off" as const, state: "Off" }
+      : stt.ready
+        ? { tone: "ok" as const, state: "Ready" }
+        : stt.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Loading" }),
+    headline: stt.enabled ? str(stt.model) || "whisper" : undefined,
+    headlineMono: true,
+    chips: stt.enabled && stt.quantization ? [{ label: str(stt.quantization), tone: "info" }] : [],
+    rows: stt.enabled
+      ? [
+          { label: "Transcripts", value: `${fmtInt(sttDone)} · ${fmtInt(stt.segments)} segments` },
+          { label: "Latency", value: `${fmtLatency(stt.avgElapsedMs || stt.lastElapsedMs)} avg` },
+        ]
+      : [],
+    disabledHint: stt.enabled ? undefined : "stt.enabled: true",
+    error: errorText(stt.lastError),
+    raw: status.stt ?? {},
+  }
+
+  // Face enhance
+  const enhanced = num(enh.enhanced || wrk.enhanceCompleted)
+  const enhance: ServiceView = {
+    id: "enhance",
+    title: "Face enhance",
+    ...(!enh.enabled
+      ? { tone: "off" as const, state: "Off" }
+      : enh.lastError
+        ? { tone: "error" as const, state: "Error" }
+        : { tone: "ok" as const, state: "Ready" }),
+    headline: enh.enabled ? str(enh.backend || "gfpgan").toUpperCase() : undefined,
+    headlineSub: enh.enabled ? (enh.modelLoaded ? "Loaded" : "Loads on demand") : undefined,
+    chips: enh.enabled && enh.model ? [{ label: shortModel(enh.model)[0], tone: "neutral", title: str(enh.model) }] : [],
+    rows: enh.enabled
+      ? [
+          { label: "Faces restored", value: fmtInt(enhanced) },
+          { label: "Last run", value: fmtLatency(enh.lastElapsedMs) },
+        ]
+      : [],
+    disabledHint: enh.enabled ? undefined : "enhance.enabled: true",
+    error: errorText(enh.lastError),
+    raw: status.enhance ?? {},
+  }
+
+  return [control, aiport, vision, search, faces, plates, speech, enhance]
+}
+
+export interface HealthView {
+  tone: Tone
+  title: string
+  detail: string
+  attention: ServiceView[]
+}
+
+export function overallHealth(services: ServiceView[]): HealthView {
+  const active = services.filter((s) => s.tone !== "off")
+  const failing = active.filter((s) => s.tone === "error")
+  const warning = active.filter((s) => s.tone === "warn")
+  const attention = [...failing, ...warning]
+  const detail = `${active.length - attention.length} of ${active.length} services healthy`
+  if (failing.length) {
+    return {
+      tone: "error",
+      title: failing.length === 1 ? `${failing[0].title} is failing` : `${failing.length} services are failing`,
+      detail,
+      attention,
+    }
+  }
+  if (warning.length) {
+    return {
+      tone: "warn",
+      title: warning.length === 1 ? `${warning[0].title} needs attention` : `${warning.length} services need attention`,
+      detail,
+      attention,
+    }
+  }
+  return { tone: "ok", title: "All systems operational", detail, attention }
+}
+
+// ---------------------------------------------------------------------------
+// Cameras
+// ---------------------------------------------------------------------------
+
+export type DetectionKey = "person" | "vehicle" | "animal" | "face" | "licensePlate" | "package"
+
+export interface CameraView {
+  id: string
+  name: string
+  showId: boolean
+  resolution: string
+  fps: number
+  state: "live" | "partial" | "idle"
+  channels: { name: string; connected: boolean; bytes: number; stream: string }[]
+  bytes: number
+  vaapi: boolean
+  detections: { key: DetectionKey; count: number }[]
+  audio: string[]
+  frames: number
+  events: number
+  audioEvents: number
+}
+
+const DETECTION_ORDER: DetectionKey[] = ["person", "vehicle", "animal", "face", "licensePlate", "package"]
+
+export function deriveCameras(status: KeystoneStatus): CameraView[] {
+  const ap = obj<AiPortStatus>(status.aiport)
+  if (!ap.enabled) return []
+  const paired: PairedCamera[] = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  return paired
+    .filter((c) => c && typeof c === "object")
+    .map((cam) => {
+      const id = str(cam.deviceId)
+      const name = resolveCameraName(id, cam.name, status.cameras)
+      const channelMap = obj<Record<string, { streamName?: string; connected?: boolean; bytesSent?: number }>>(cam.channels)
+      const channels = Object.keys(channelMap)
+        .sort((a, b) => Number(!a.startsWith("video")) - Number(!b.startsWith("video")) || a.localeCompare(b))
+        .map((k) => ({
+          name: k,
+          connected: Boolean(channelMap[k]?.connected),
+          bytes: num(channelMap[k]?.bytesSent),
+          stream: str(channelMap[k]?.streamName) || k,
+        }))
+      if (!channels.length) {
+        channels.push({ name: "relay", connected: Boolean(cam.relayRunning), bytes: num(cam.bytesSent), stream: "relay" })
+      }
+      const live = channels.filter((c) => c.connected).length
+      const types = new Set((Array.isArray(cam.enabledTypes) ? cam.enabledTypes : []).map((t) => String(t)))
+      const lowered = new Set([...types].map((t) => t.toLowerCase()))
+      const has = (key: DetectionKey) => types.has(key) || lowered.has(key.toLowerCase())
+      const counts: Partial<Record<DetectionKey, number>> = {
+        face: num(cam.facesDetected),
+        licensePlate: num(cam.platesRecognized),
+        package: num(cam.packagesDetected),
+      }
+      const enabled: Partial<Record<DetectionKey, boolean>> = {
+        licensePlate: Boolean(cam.licensePlateEnabled),
+        package: Boolean(cam.packageEnabled),
+      }
+      const detections = DETECTION_ORDER.filter((k) => has(k) || enabled[k] || (counts[k] ?? 0) > 0).map((key) => ({
+        key,
+        count: counts[key] ?? 0,
+      }))
+      const audio: string[] = []
+      if (cam.audioSpeakEnabled || cam.audioVadRunning) audio.push("Speech")
+      for (const t of cam.audioTypes ?? cam.enabledAudioTypes ?? cam.smartDetectAudioTypes ?? []) {
+        const label = audioLabel(t)
+        if (!audio.includes(label)) audio.push(label)
+      }
+      const width = num(cam.width)
+      const height = num(cam.height)
+      return {
+        id,
+        name,
+        showId: Boolean(id) && name !== id,
+        resolution: width && height ? `${width}×${height}` : "—",
+        fps: num(cam.fps),
+        state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
+        channels,
+        bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
+        vaapi: Boolean(cam.vaapiActive),
+        detections,
+        audio,
+        frames: num(cam.framesAnalyzed),
+        events: num(cam.eventsEmitted),
+        audioEvents: num(cam.audioEventsEmitted),
+      } satisfies CameraView
+    })
+}
+
+export function cameraTotals(cameras: CameraView[]) {
+  return {
+    count: cameras.length,
+    streaming: cameras.filter((c) => c.state !== "idle").length,
+    bytes: cameras.reduce((a, c) => a + c.bytes, 0),
+    frames: cameras.reduce((a, c) => a + c.frames, 0),
+    events: cameras.reduce((a, c) => a + c.events + c.audioEvents, 0),
+    bytesLabel: fmtBytes(cameras.reduce((a, c) => a + c.bytes, 0)),
+  }
+}

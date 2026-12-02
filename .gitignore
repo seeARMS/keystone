@@ -17,3 +17,6 @@ config.local.yaml
 *.key
 *.pem
 .DS_Store
+
+# Dashboard (web/) — the built bundle in src/keystone/ui/ IS committed
+web/node_modules/

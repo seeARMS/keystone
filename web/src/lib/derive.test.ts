@@ -1,0 +1,239 @@
+import { describe, expect, it } from "vitest"
+
+import demo from "@/test/fixtures/demo.json"
+import {
+  cameraTotals,
+  countCategories,
+  deriveCameras,
+  deriveServices,
+  detectAcceleration,
+  itemCategories,
+  itemKind,
+  matchesSearch,
+  mergeFeed,
+  overallHealth,
+  providerLabel,
+  resolveCameraName,
+  safeThumb,
+  uniquePlates,
+  audioChip,
+} from "@/lib/derive"
+import { fmtBytes, fmtLatency, fmtRelative } from "@/lib/format"
+import type { FeedEvent, KeystoneStatus } from "@/lib/types"
+
+const status = demo.status as KeystoneStatus
+const events = demo.events as FeedEvent[]
+const activity = demo.activity as FeedEvent[]
+
+function service(id: string, s: KeystoneStatus = status, ev: FeedEvent[] = events) {
+  const feed = mergeFeed(ev, activity, s.cameras)
+  const svc = deriveServices(s, ev, feed).find((x) => x.id === id)
+  if (!svc) throw new Error(`missing service ${id}`)
+  return svc
+}
+
+describe("formatters", () => {
+  it("formats bytes, latency and relative time", () => {
+    expect(fmtBytes(0)).toBe("0 B")
+    expect(fmtBytes(1_782_000_000)).toBe("1.66 GB")
+    expect(fmtBytes(5_242_880)).toBe("5.0 MB")
+    expect(fmtLatency(0)).toBe("—")
+    expect(fmtLatency(840)).toBe("840 ms")
+    expect(fmtLatency(4210)).toBe("4.2s")
+    expect(fmtRelative(1000, 19_000)).toBe("18s ago")
+    expect(fmtRelative(0, 1)).toBe("—")
+  })
+})
+
+describe("acceleration", () => {
+  it("prefers the explicit label and lists per-model providers", () => {
+    expect(detectAcceleration(status).label).toBe("OpenVINO · GPU")
+    const live = detectAcceleration({
+      acceleration: {
+        provider: "openvino",
+        openvinoDevice: "GPU",
+        precision: "FP16",
+        activeProviders: {
+          embeddingsVision: "OpenVINOExecutionProvider(GPU)",
+          embeddingsText: "unloaded",
+          sttEncoder: "CPUExecutionProvider",
+        },
+      },
+    })
+    expect(live.label).toBe("OpenVINO · GPU")
+    expect(live.detail).toBe("OpenVINO on GPU")
+    expect(live.hardware).toBe(true)
+    expect(live.precision).toBe("FP16")
+    expect(live.models).toEqual([
+      { key: "embeddingsVision", label: "CLIP vision", provider: "OpenVINO · GPU", hardware: true, loaded: true },
+      { key: "embeddingsText", label: "CLIP text", provider: "Unloaded", hardware: false, loaded: false },
+      { key: "sttEncoder", label: "Whisper encoder", provider: "CPU", hardware: false, loaded: true },
+    ])
+  })
+
+  it("covers backend/device variants", () => {
+    expect(detectAcceleration({ acceleration: { backend: "openvino", device: "NPU" } })).toMatchObject({
+      label: "OpenVINO · NPU",
+      hardware: true,
+    })
+    expect(
+      detectAcceleration({ embeddings: { provider: "OpenVINOExecutionProvider", device: "GPU" } }),
+    ).toMatchObject({ label: "OpenVINO · GPU", hardware: true })
+    expect(detectAcceleration({ embeddings: { provider: "CPUExecutionProvider" } })).toMatchObject({
+      label: "CPU",
+      hardware: false,
+    })
+    expect(detectAcceleration({})).toMatchObject({ label: "CPU", hardware: false })
+    expect(providerLabel("CUDAExecutionProvider")).toBe("CUDA")
+  })
+})
+
+describe("activity feed", () => {
+  const feed = mergeFeed(events, activity, status.cameras)
+
+  it("merges events with activity, de-duplicated and newest first", () => {
+    // 6 events + 9 activity entries, 6 of which repeat an event id with the same kind.
+    expect(feed).toHaveLength(9)
+    const ts = feed.map((f) => f.timestamp ?? 0)
+    expect([...ts].sort((a, b) => b - a)).toEqual(ts)
+    expect(new Set(feed.map((f) => f.key)).size).toBe(feed.length)
+  })
+
+  it("categorises items for the filter bar", () => {
+    expect(countCategories(feed)).toEqual({ all: 9, caption: 5, face: 4, lpr: 2, audio: 2, package: 2 })
+    expect(itemCategories({ kind: "lpr" })).toEqual(["lpr"])
+    expect(itemCategories({ tags: ["Parcel"] })).toEqual(["caption", "package"])
+    expect(itemCategories({ kind: "stt", transcript: "hi" })).toEqual(["audio"])
+  })
+
+  it("labels kinds", () => {
+    expect(itemKind({ type: "speechToText" })).toEqual({ label: "Speech", tone: "audio" })
+    expect(itemKind({ kind: "caption", subtype: "on_demand" })).toEqual({ label: "Summary", tone: "caption" })
+    expect(itemKind({})).toEqual({ label: "Caption", tone: "caption" })
+  })
+
+  it("extracts plates, audio chips and searches every visible field", () => {
+    const suv = feed.find((f) => f.eventId === "evt-demo-01")!
+    expect(uniquePlates(suv)).toEqual([{ plate: "7ABC123", confidence: 0.982 }])
+    const bark = feed.find((f) => f.eventId === "aud-demo-01")!
+    expect(audioChip(bark)).toBe("Dog bark · 92%")
+    expect(matchesSearch(suv, "7abc")).toBe(true)
+    expect(matchesSearch(suv, "alex's suv")).toBe(true)
+    expect(matchesSearch(bark, "dog bark")).toBe(true)
+    expect(matchesSearch(bark, "planter")).toBe(false)
+    expect(feed.filter((f) => matchesSearch(f, "front porch"))).toHaveLength(5)
+  })
+
+  it("drops unsafe thumbnails", () => {
+    expect(safeThumb("javascript:alert(1)")).toBeNull()
+    expect(safeThumb("data:image/svg+xml;base64,PHN2Zy8+")).toBeNull()
+    expect(safeThumb("data:image/jpeg;base64,AAAA")).toBe("data:image/jpeg;base64,AAAA")
+    const merged = mergeFeed([{ eventId: "x", thumbnail: "javascript:alert(1)" }], [], {})
+    expect(merged[0].thumbnail).toBeUndefined()
+  })
+
+  it("resolves camera names by MAC regardless of separators", () => {
+    expect(resolveCameraName("021122334499", undefined, { "02:11:22:33:44:99": "North Driveway" })).toBe(
+      "North Driveway",
+    )
+    expect(resolveCameraName("", "", {})).toBe("Unknown camera")
+  })
+})
+
+describe("services", () => {
+  it("summarises every subsystem from the demo payload", () => {
+    const control = service("control")
+    expect(control).toMatchObject({ tone: "ok", state: "Online", headline: "Home NVR" })
+    expect(control.rows.find((r) => r.label === "UCP4 commands")?.value).toBe("1,482")
+
+    const search = service("search")
+    expect(search.chips.map((c) => c.label)).toEqual(["int8", "text loaded"])
+    expect(search.progress).toMatchObject({ label: "Retroactive backfill", pct: 89 })
+
+    const vision = service("vision")
+    expect(vision).toMatchObject({ tone: "ok", state: "Ready", headline: "qwen3.5:9b" })
+    expect(vision.chips.map((c) => c.label)).toContain("3-frame strip")
+    expect(vision.rows[0].value).toBe("4.2s avg · 3.8s last")
+
+    const faces = service("faces")
+    expect(faces.rejections?.map((c) => c.label)).toEqual(["blurry 14", "small 9", "low_score 4", "yaw 3"])
+    expect(faces.chips.map((c) => c.label)).toEqual(["Native Protect", "scrfd_2.5g + w600k_r50"])
+
+    expect(service("lpr").chips.map((c) => c.label)).toContain("yolox_tiny + cct_s_v2")
+    expect(service("stt").headline).toBe("whisper-base")
+    expect(service("enhance")).toMatchObject({ headline: "GFPGAN", headlineSub: "Loaded" })
+
+    const aiport = service("aiport")
+    expect(aiport.chips.map((c) => c.label)).toEqual(["Silero VAD", "YAMNet", "D-FINE packages"])
+    expect(aiport.stats?.map((s) => `${s.label}=${s.value}`)).toEqual([
+      "Smart=312",
+      "Audio=24",
+      "Faces=19",
+      "Plates=14",
+      "Packages=8",
+    ])
+  })
+
+  it("reads the live runtime's packageDetection key", () => {
+    const ap = service("aiport", {
+      aiport: {
+        enabled: true,
+        connected: true,
+        packageDetection: { enabled: true, ready: false, model: "onnx-community/dfine_s_obj365-ONNX", totalPackages: 3 },
+      },
+    })
+    expect(ap.chips.find((c) => c.label === "D-FINE packages")?.tone).toBe("neutral")
+    expect(ap.stats?.find((s) => s.label === "Packages")?.value).toBe("3")
+  })
+
+  it("flags vision failures as failing or degraded", () => {
+    const failing = service("vision", { vision: { provider: "ollama", model: "m" }, worker: { completed: 0, failed: 9 } }, [])
+    expect(failing).toMatchObject({ tone: "error", state: "Failing" })
+    const degraded = service("vision", { vision: { provider: "ollama", model: "m" }, worker: { completed: 2, failed: 9 } }, [])
+    expect(degraded).toMatchObject({ tone: "warn", state: "Degraded" })
+    const off = service("vision", {}, [])
+    expect(off).toMatchObject({ tone: "off", state: "Disabled" })
+  })
+
+  it("rolls subsystem tones up into one headline", () => {
+    const feed = mergeFeed(events, activity, status.cameras)
+    expect(overallHealth(deriveServices(status, events, feed))).toMatchObject({
+      tone: "ok",
+      title: "All systems operational",
+      detail: "8 of 8 services healthy",
+    })
+    const broken = { ...status, control: { ...status.control, connected: false, lastError: "TLS handshake failed" } }
+    const health = overallHealth(deriveServices(broken, events, feed))
+    expect(health).toMatchObject({ tone: "error", title: "Protect control is failing" })
+    expect(health.attention.map((s) => s.id)).toEqual(["control"])
+  })
+
+  it("renders an empty status without throwing", () => {
+    const services = deriveServices({}, [], [])
+    expect(services).toHaveLength(8)
+    expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
+    expect(overallHealth(services).tone).not.toBe("ok")
+  })
+})
+
+describe("cameras", () => {
+  const cams = deriveCameras(status)
+
+  it("derives streaming state, channels and detections", () => {
+    expect(cams).toHaveLength(7)
+    const porch = cams.find((c) => c.name === "Front Porch")!
+    expect(porch).toMatchObject({ resolution: "1920×1080", fps: 25, state: "live" })
+    expect(porch.channels.map((c) => c.name)).toEqual(["video1", "video2", "video3"])
+    expect(porch.detections.map((d) => d.key)).toEqual(["person", "vehicle", "animal", "face", "package"])
+    expect(porch.audio).toEqual(["Speech", "Glass break"])
+
+    const driveway = cams.find((c) => c.name === "Driveway East")!
+    expect(driveway.state).toBe("partial")
+    expect(driveway.detections.find((d) => d.key === "licensePlate")?.count).toBe(10)
+  })
+
+  it("totals the relay", () => {
+    expect(cameraTotals(cams)).toMatchObject({ count: 7, streaming: 7, bytesLabel: "7.19 GB" })
+    expect(deriveCameras({ aiport: { enabled: false, pairedCameras: [{ deviceId: "x" }] } })).toEqual([])
+  })
+})

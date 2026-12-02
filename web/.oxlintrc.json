@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["react", "typescript", "oxc"],
+  "rules": {
+    "react/only-export-components": "off"
+  },
+  "ignorePatterns": ["src/components/ui/**"]
+}

@@ -57,7 +57,7 @@ Issues = "https://github.com/seeARMS/keystone/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-keystone = ["data/*.txt"]
+keystone = ["data/*.txt", "ui/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

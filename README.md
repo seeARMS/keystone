@@ -36,7 +36,10 @@ Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and opti
 - **Private by default, flexible when you want it**
   Everything can stay 100% on your LAN using **Ollama**, **CLIP**, and **YOLOX** — or you can point the vision step at any OpenAI-compatible or Anthropic endpoint. Includes a local status dashboard and optional webhooks/MQTT if you also want rich captions sent to Home Assistant or ntfy.
 
-![Keystone local status dashboard](docs/images/dashboard.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard.png">
+  <img alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed" src="docs/images/dashboard-light.png">
+</picture>
 
 ## Quick start (Docker Compose)
 
@@ -126,7 +129,7 @@ How it works:
 - For each person event Keystone scans up to 6 full-resolution frames (Protect's best person thumbnails first, then the caption frames), on the full frame **and** on upscaled head-and-shoulders crops around each tracked person, so small faces on doorbells and wide cameras are not lost. Faces below `min_face_px`, blurry, low-confidence or near-profile are never matched.
 - A face is named only if its score clears `min_similarity` **and** beats the next person by `min_margin`; otherwise it is "unknown". Confirmed names are passed to the vision model as a *Known people* line; with no names the model is instructed to describe people generically, and any gallery name it produces anyway is redacted.
 - **Cross-camera propagation**: a name recognized on one camera is attached to a later single-person event on another camera (e.g. a back-facing kitchen camera) only when the CLIP person-crop similarity is ≥ `propagation_min_similarity`, it beats every differently-labelled sighting by `propagation_min_margin`, it is within `propagation_seconds`, and no clear unknown face is visible. Names are never copied through the free-text cross-camera context. Note that whole-body CLIP crops are a weak identity signal (in testing, the same person on two different cameras scored 0.62–0.69 while different people on the same camera scored up to 0.77), so the default `0.85` threshold is deliberately fail-safe and propagation fires rarely; a dedicated person re-ID embedding is the planned upgrade.
-- Webhook/MQTT payloads gain `identities` (`name`, `source`: `face` | `propagated` | `protect` | `lpr`, `similarity`, …) and `people`; the dashboard shows a *People* column.
+- Webhook/MQTT payloads gain `identities` (`name`, `source`: `face` | `propagated` | `protect` | `lpr`, `similarity`, …) and `people`; the dashboard shows matched names as badges on each event.
 - Protect's own G6 face/LPR names are not included in `recognizeKeyFrames` payloads today (Protect 7.3 strips unknown metadata fields); Keystone forwards them automatically if a future release does.
 
 ### Native Protect Face Recognition
@@ -237,7 +240,7 @@ Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveComplet
 
 ### Security defaults
 
-- **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy.
+- **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
 - **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Once adopted, Protect rotates credentials automatically, factory credentials are rejected permanently, adoption/management endpoints accept requests only from `controller.host`, and password verification runs off the event loop with per-IP backoff.
 
@@ -259,6 +262,24 @@ Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveComplet
 ```bash
 ruff check src tests
 pytest -v
+```
+
+#### Dashboard
+
+The status dashboard (`:8088`) is a React + [shadcn/ui](https://ui.shadcn.com) app in `web/` (Vite, Tailwind CSS v4, TypeScript). It compiles to a single self-contained HTML file, `src/keystone/ui/index.html`, which is committed so `pip install` and Docker builds don't need Node. Keystone serves that file with the current status embedded as JSON, then the page refreshes itself from `/api/status`, `/api/events` and `/api/activity` every 3 seconds.
+
+```bash
+cd web
+npm ci
+KEYSTONE_URL=http://<keystone-host>:8088 npm run dev   # hot reload, proxies /api to a running Keystone
+npm test                                               # derivation/formatting tests (vitest)
+npm run build                                          # rewrites src/keystone/ui/index.html; commit it
+```
+
+CI fails if the committed bundle doesn't match a fresh build. To refresh the README screenshots (`docs/images/dashboard.png` dark, `dashboard-light.png` light; full page at 1280px, resized to 1600px wide), render the sanitized demo snapshot and open it in a browser:
+
+```bash
+python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/src/test/fixtures/demo.json
 ```
 
 ## License & Acknowledgments
