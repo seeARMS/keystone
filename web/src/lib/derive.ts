@@ -278,8 +278,9 @@ export function itemCategories(item: FeedEvent): Category[] {
   }
   for (const id of Array.isArray(item.identities) ? item.identities : []) {
     const src = str(id?.source).toLowerCase()
-    if (src === "face" || src === "propagated") add("face")
-    if (src === "lpr") add("lpr")
+    const idKind = str(id?.kind).toLowerCase()
+    if (src === "lpr" || idKind === "vehicle") add("lpr")
+    else if (src === "face" || src === "propagated") add("face")
   }
   if (platesOf(item).length) add("lpr")
   if (item.transcript || item.audioType || item.audioAlarm) add("audio")

@@ -66,6 +66,19 @@ _DELIVERY_RE = re.compile(
     r"postman|mailman)\b",
     re.IGNORECASE,
 )
+_PASSING_VEHICLE_RE = re.compile(
+    r"\b(?:walks?|walked|walking|runs?|running|jogs?|jogging|passes?|passed|passing|"
+    r"strolls?|strolling|cycles?|cycling|bikes?|biking)\s+(?:past|by|near|alongside)\b",
+    re.IGNORECASE,
+)
+_VEHICLE_INTERACT_RE = re.compile(
+    r"\b(?:sits?|sitting|sat|drives?|driving|drove|driver|enters?|entering|entered|"
+    r"exits?|exiting|exited|gets?\s+(?:in|into|out)|getting\s+(?:in|into|out)|"
+    r"steps?\s+(?:in|into|out)|stepping\s+(?:in|into|out)|opens?|opening|opened|"
+    r"closes?|closing|loads?|loading|unloads?|unloading|door|inside|"
+    r"behind\s+the\s+wheel|beside)\b",
+    re.IGNORECASE,
+)
 _EMPTY_SCENE_RE = re.compile(
     r"\b(?:no people or vehicles|no person or vehicle|nothing visible|empty scene|"
     r"no motion detected|no subjects? visible|no activity visible)\b",
@@ -328,6 +341,22 @@ class _QueuedJob:
 
 
 @dataclass(slots=True)
+class _LinkedIdentity:
+    identity: Identity
+    origin_ms: int = 0
+    origin_recorded_at: float = 0.0
+    direct: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.identity.name
+
+    @property
+    def kind(self) -> str:
+        return self.identity.kind
+
+
+@dataclass(slots=True)
 class _RecentSighting:
     recorded_at: float
     start_ms: int
@@ -344,10 +373,7 @@ class _RecentSighting:
     event_classes: frozenset[str] = frozenset()
     tags: tuple[str, ...] = ()
     attributes: dict[str, str] = field(default_factory=dict)
-    linked_identities: tuple[Identity, ...] = ()
-    identity_origin_ms: int = 0
-    identity_origin_recorded_at: float = 0.0
-    direct_identity: bool = False
+    linked_identities: tuple[_LinkedIdentity, ...] = ()
     person_count: int = 0
     class_tracker_count: int = 0
 
@@ -437,6 +463,42 @@ def _sighting_is_delivery(
         return True
     if tags and any(_DELIVERY_RE.search(t) for t in tags):
         return True
+    return False
+
+
+def _is_plausible_vehicle_person_link(description: str, *, face_inside_vehicle: bool) -> bool:
+    """True when evidence indicates the person is occupying/interacting with the vehicle, not passing by."""
+    if face_inside_vehicle:
+        return True
+    if not description or _PASSING_VEHICLE_RE.search(description):
+        return False
+    return bool(_VEHICLE_INTERACT_RE.search(description))
+
+
+def _face_inside_vehicle_boxes(
+    face_result: FaceEventResult | None,
+    body: dict[str, Any],
+    clip_start: int,
+    clip_end: int,
+) -> bool:
+    if face_result is None or not face_result.matches:
+        return False
+    veh_by_ts = collect_vehicle_regions(body, clip_start, clip_end)
+    if not veh_by_ts:
+        return False
+    for match in face_result.matches:
+        fx1, fy1, fx2, fy2 = match.detection.bbox_norm()
+        cx = (fx1 + fx2) / 2.0
+        cy = (fy1 + fy2) / 2.0
+        candidate_ts = (
+            [vt for vt in veh_by_ts if abs(vt - match.frame_ts) <= _FACE_REGION_MAX_DT_MS]
+            if match.frame_ts is not None
+            else list(veh_by_ts)
+        )
+        for vt in candidate_ts:
+            for _tr, (vx1, vy1, vx2, vy2), _conf in veh_by_ts[vt]:
+                if (vx1 - 0.02) <= cx <= (vx2 + 0.02) and (vy1 - 0.02) <= cy <= (vy2 + 0.02):
+                    return True
     return False
 
 
@@ -1231,7 +1293,7 @@ class WorkerService:
         # delivery-bridge, or non-CLIP temporal matches so weak cross-view overlaps never merge
         # unrelated subjects; read-only episode expansion still surfaces prior hops in the prompt).
         tier_rank = {"strong": 4, "episode": 3, "cross_view": 2, "bridge": 2, "temporal": 1}
-        episode_choice: dict[str | None, tuple[int, float, int]] = {}
+        episode_choice: dict[str | None, tuple[int, float, int, int]] = {}
         matched_episodes: set[int] = set()
         for m in direct_matches:
             ep = m.sighting.episode_id
@@ -1242,10 +1304,10 @@ class WorkerService:
                 continue
             rank_key = (tier_rank[m.tier], m.similarity, -abs(m.delta_s))
             prev = episode_choice.get(m.matched_class)
-            if prev is None or rank_key > (prev[0], prev[1], prev[2]):
-                episode_choice[m.matched_class] = (tier_rank[m.tier], m.similarity, ep)
+            if prev is None or rank_key > prev[:3]:
+                episode_choice[m.matched_class] = (*rank_key, ep)
         matched_episodes_by_class: dict[str | None, int] = {
-            cls: item[2] for cls, item in episode_choice.items()
+            cls: item[3] for cls, item in episode_choice.items()
         }
 
         # Expand matched episodes so multi-camera chains (e.g. Gate -> Front Yard -> Garage)
@@ -1421,22 +1483,31 @@ class WorkerService:
         identities: tuple[str, ...] = (),
         event_id: str = "",
         episode_ids: dict[str | None, int] | None = None,
-        linked_identities: Sequence[Identity] = (),
-        identity_origin_ms: int = 0,
-        identity_origin_recorded_at: float = 0.0,
-        direct_identity: bool = False,
+        linked_identities: Sequence[_LinkedIdentity] = (),
+        redact_vehicle_names: Sequence[str] = (),
+        face_inside_vehicle: bool = False,
         person_count: int = 0,
         class_trackers: dict[str, int] | None = None,
         trigger_objects: Sequence[str] | None = None,
     ) -> None:
-        # Names never leak into shared cross-camera context text; identity travels only via
-        # structured identity fields under strict propagation guards.
+        # Verified identities (people AND known vehicle nicknames/plates) never leak into shared
+        # free-text cross-camera context; identity travels only via structured fields under strict guards.
         raw_desc = description.strip()
+        vehicle_names = [
+            *redact_vehicle_names,
+            *(li.identity.name for li in linked_identities if li.identity.kind == "vehicle"),
+            *(li.identity.plate for li in linked_identities if li.identity.kind == "vehicle" and li.identity.plate),
+            *self.config.vehicles.values(),
+            *self.config.vehicles.keys(),
+        ]
         person_names = [
             *identities,
-            *(i.name for i in linked_identities if i.kind == "person"),
+            *(li.identity.name for li in linked_identities if li.identity.kind == "person"),
         ]
-        desc = _redact_extra_names(self._redact_names(raw_desc), person_names)
+        # Redact full vehicle nicknames first (e.g. "Alice's white sedan" -> "a vehicle") before
+        # person-name redaction so possessive vehicle nicknames don't become "a person white sedan".
+        desc = _redact_extra_names(raw_desc, vehicle_names, replacement="a vehicle")
+        desc = _redact_extra_names(self._redact_names(desc), person_names, replacement="a person")
         if (
             not desc
             or _is_empty_description(desc)
@@ -1511,22 +1582,32 @@ class WorkerService:
             # Attach verified linked identities cleanly per class:
             # - person sightings keep person identities
             # - companion sightings (vehicle/animal/package) keep vehicle identities (on vehicle)
-            #   and single-person co-present/chained person identities when unambiguous
-            sighting_links: list[Identity] = []
-            for ident in linked_identities:
+            #   and single-person co-present/chained person identities when unambiguous;
+            #   for vehicles, require occupant/interaction evidence so pedestrians walking past
+            #   a parked car are never attached as its driver.
+            sighting_links: list[_LinkedIdentity] = []
+            for linked in linked_identities:
+                ident = linked.identity
                 if ident.kind == "vehicle":
                     if norm_class == "vehicle" and cls_tracker_count <= 1:
-                        sighting_links.append(ident)
+                        sighting_links.append(linked)
                 elif ident.kind == "person":
                     if norm_class == "person":
-                        sighting_links.append(ident)
+                        sighting_links.append(linked)
                     elif (
                         norm_class in _SNAPSHOT_TYPES
                         and cls_tracker_count <= 1
                         and person_count <= 1
-                        and (person_mentioned or ident.via_class == norm_class)
                     ):
-                        sighting_links.append(ident)
+                        if ident.via_class == norm_class:
+                            sighting_links.append(linked)
+                        elif person_mentioned and (
+                            norm_class != "vehicle"
+                            or _is_plausible_vehicle_person_link(
+                                desc, face_inside_vehicle=face_inside_vehicle
+                            )
+                        ):
+                            sighting_links.append(linked)
 
             self._recent_sightings.append(
                 _RecentSighting(
@@ -1546,9 +1627,6 @@ class WorkerService:
                     tags=norm_tags,
                     attributes=norm_attrs,
                     linked_identities=tuple(sighting_links),
-                    identity_origin_ms=identity_origin_ms if sighting_links else 0,
-                    identity_origin_recorded_at=identity_origin_recorded_at if sighting_links else 0.0,
-                    direct_identity=direct_identity and bool(sighting_links),
                     person_count=person_count,
                     class_tracker_count=cls_tracker_count,
                 )
@@ -1742,6 +1820,38 @@ class WorkerService:
             LOG.warning("Face recognition failed: %s", exc)
             return None
 
+    async def _scan_faces_for_vehicle_propagation(
+        self,
+        body: dict[str, Any],
+        frame_cache: dict[int, bytes],
+        *,
+        clip_start: int,
+        clip_end: int,
+        priority_ts: list[int],
+    ) -> FaceEventResult | None:
+        """Scan decoded vehicle frames for a driver face before inheriting a person identity."""
+        if not self.faces_active or not frame_cache:
+            return None
+        assert self.faces is not None
+        veh_by_ts = collect_vehicle_regions(body, clip_start, clip_end)
+        ordered: list[int] = []
+        for ts in [*priority_ts, *sorted(frame_cache)]:
+            if ts in frame_cache and ts not in ordered:
+                ordered.append(ts)
+        frames: list[tuple[int | None, bytes, list[tuple[float, float, float, float]]]] = []
+        for ts in ordered[: max(1, min(3, self.config.faces.max_frames))]:
+            regions: list[tuple[float, float, float, float]] = []
+            nearest_ts = min(veh_by_ts, key=lambda vt: abs(vt - ts), default=None)
+            if nearest_ts is not None and abs(nearest_ts - ts) <= _FACE_REGION_MAX_DT_MS:
+                regions = [box for _tr, box, _conf in veh_by_ts[nearest_ts][:4]]
+            frames.append((ts, frame_cache[ts], regions))
+        try:
+            return await self.faces.analyze_frames(frames)
+        except Exception as exc:
+            self.faces.last_error = str(exc)
+            LOG.warning("Vehicle face check failed (event=%s): %s", body.get("event"), exc)
+            return None
+
     def _origin_within_window(
         self,
         sighting: _RecentSighting,
@@ -1750,15 +1860,21 @@ class WorkerService:
         end_ms: int,
         now: float,
         window_s: int,
+        linked: _LinkedIdentity | None = None,
     ) -> tuple[bool, int, float, int]:
         """Verify the originating direct recognition is still within ``window_s``.
 
         Returns ``(ok, origin_ms, origin_recorded_at, seconds_ago)``.
         """
         window_ms = window_s * 1000
-        origin_ms = sighting.identity_origin_ms or sighting.end_ms or sighting.start_ms
-        origin_rec = sighting.identity_origin_recorded_at or sighting.recorded_at
-        is_direct = sighting.direct_identity or sighting.identity_origin_ms == 0
+        if linked is not None:
+            origin_ms = linked.origin_ms or sighting.end_ms or sighting.start_ms
+            origin_rec = linked.origin_recorded_at or sighting.recorded_at
+            is_direct = linked.direct or linked.origin_ms == 0
+        else:
+            origin_ms = sighting.end_ms or sighting.start_ms
+            origin_rec = sighting.recorded_at
+            is_direct = True
         if start_ms > 0 and origin_ms > 0:
             eff_end = end_ms if end_ms >= start_ms else start_ms
             if is_direct and sighting.start_ms > 0 and sighting.end_ms >= sighting.start_ms:
@@ -1777,6 +1893,20 @@ class WorkerService:
         if age_s > window_s:
             return False, origin_ms, origin_rec, 0
         return True, origin_ms, origin_rec, round(age_s)
+
+    def _episode_has_conflicting_direct_identity(
+        self, episode_id: int, direct_identities: Sequence[Identity]
+    ) -> bool:
+        if episode_id <= 0 or not direct_identities:
+            return False
+        for sighting in self._recent_sightings:
+            if sighting.episode_id != episode_id:
+                continue
+            for ident in direct_identities:
+                for li in sighting.linked_identities:
+                    if li.direct and li.kind == ident.kind and li.name.lower() != ident.name.lower():
+                        return True
+        return False
 
     def _find_identity_propagation_with_origin(
         self,
@@ -1887,8 +2017,8 @@ class WorkerService:
         if not companion_vecs:
             return None
 
-        strong_thr = self.config.vision.cross_camera_min_similarity
-        companion_thr = min(strong_thr, cfg.propagation_companion_min_similarity)
+        companion_thr = cfg.propagation_companion_min_similarity
+        strong_thr = max(self.config.vision.cross_camera_min_similarity, companion_thr)
         best_candidate: tuple[float, Identity, int, float] | None = None
 
         for comp_cls, comp_q_vecs in companion_vecs.items():
@@ -1917,7 +2047,7 @@ class WorkerService:
                 sim = _max_embedding_similarity(comp_q_vecs, sighting.all_embeddings())
                 if sim < 0.0:
                     continue
-                person_links = [i for i in sighting.linked_identities if i.kind == "person"]
+                person_links = [li for li in sighting.linked_identities if li.kind == "person"]
                 anchor: Identity | None = None
                 origin_ms = 0
                 origin_rec = 0.0
@@ -1929,9 +2059,10 @@ class WorkerService:
                         end_ms=end_ms,
                         now=now,
                         window_s=cfg.propagation_seconds,
+                        linked=person_links[0],
                     )
                     if ok:
-                        anchor = person_links[0]
+                        anchor = person_links[0].identity
                 comp_scored.append((sim, sighting, anchor, origin_ms, origin_rec, seconds_ago))
 
             if not comp_scored:
@@ -1944,8 +2075,8 @@ class WorkerService:
             competing = [
                 sim
                 for sim, s, a, _om, _or, _sa in comp_scored[1:]
-                if (a is None or a.name.lower() != anchor.name.lower())
-                and (best.episode_id == 0 or s.episode_id != best.episode_id)
+                if (a is not None and a.name.lower() != anchor.name.lower())
+                or (a is None and (best.episode_id == 0 or s.episode_id != best.episode_id))
             ]
             runner_sim = max(competing, default=-1.0)
             has_competing_companion = bool(competing)
@@ -1965,18 +2096,19 @@ class WorkerService:
                     is None
                 ):
                     continue
-                if best.episode_id > 0 and s.episode_id == best.episode_id:
-                    continue
-                same_person = (
-                    (len(s.identities) == 1 and s.identities[0].lower() == anchor.name.lower())
-                    or any(
-                        i.kind == "person" and i.name.lower() == anchor.name.lower()
-                        for i in s.linked_identities
+                s_names = {
+                    n.lower()
+                    for n in (
+                        *s.identities,
+                        *(li.name for li in s.linked_identities if li.kind == "person"),
                     )
-                )
-                if not same_person:
-                    has_competing_person = True
-                    break
+                }
+                if s_names == {anchor.name.lower()}:
+                    continue
+                if not s_names and best.episode_id > 0 and s.episode_id == best.episode_id:
+                    continue
+                has_competing_person = True
+                break
 
             if has_competing_companion or has_competing_person:
                 req_sim = strong_thr
@@ -2098,7 +2230,7 @@ class WorkerService:
             sim = _max_embedding_similarity(vehicle_vecs, sighting.all_embeddings())
             if sim < 0.0:
                 continue
-            veh_links = [i for i in sighting.linked_identities if i.kind == "vehicle"]
+            veh_links = [li for li in sighting.linked_identities if li.kind == "vehicle"]
             anchor: Identity | None = None
             origin_ms = 0
             origin_rec = 0.0
@@ -2110,9 +2242,10 @@ class WorkerService:
                     end_ms=end_ms,
                     now=now,
                     window_s=cfg.propagation_seconds,
+                    linked=veh_links[0],
                 )
                 if ok:
-                    anchor = veh_links[0]
+                    anchor = veh_links[0].identity
             scored.append((sim, sighting, anchor, origin_ms, origin_rec, seconds_ago))
 
         if not scored:
@@ -2125,12 +2258,13 @@ class WorkerService:
         competing = [
             sim
             for sim, s, a, _om, _or, _sa in scored[1:]
-            if (a is None or a.name.lower() != anchor.name.lower())
-            and (best.episode_id == 0 or s.episode_id != best.episode_id)
+            if (a is not None and a.name.lower() != anchor.name.lower())
+            or (a is None and (best.episode_id == 0 or s.episode_id != best.episode_id))
         ]
         runner_sim = max(competing, default=-1.0)
-        strong_thr = self.config.vision.cross_camera_min_similarity
-        req_sim = strong_thr if competing else min(strong_thr, cfg.propagation_companion_min_similarity)
+        companion_thr = cfg.propagation_companion_min_similarity
+        strong_thr = max(self.config.vision.cross_camera_min_similarity, companion_thr)
+        req_sim = strong_thr if competing else companion_thr
         if best_sim < req_sim:
             return None
         if competing and (best_sim - runner_sim) < cfg.propagation_min_margin:
@@ -3182,7 +3316,45 @@ class WorkerService:
                     if found_p is not None:
                         propagated_person, p_origin_ms, p_origin_rec = found_p
                         prop_person_origin = (p_origin_ms, p_origin_rec)
-                        identities = [*identities, propagated_person]
+                        if face_result is None and self.faces_active:
+                            # Vehicle-only events skip the initial face scan; run a targeted
+                            # face check on the decoded vehicle frames before inheriting a name
+                            # so a different driver visible behind the windshield can block or
+                            # supersede the inherited identity.
+                            face_result = await self._scan_faces_for_vehicle_propagation(
+                                body,
+                                frame_cache,
+                                clip_start=clip_start,
+                                clip_end=clip_end,
+                                priority_ts=chosen,
+                            )
+                            self._log_face_result(event_id, camera_id, face_result)
+                            if face_result is not None and face_result.identities:
+                                direct_identities = self._merge_identities(
+                                    direct_identities, face_result.identities
+                                )
+                                person_identities = [
+                                    i for i in direct_identities if i.kind == "person"
+                                ]
+                                has_unknown_face = bool(face_result.unknown_quality_faces)
+                                seed_identities = (
+                                    (person_identities[0].name,)
+                                    if len(person_identities) == 1
+                                    and person_trackers <= 1
+                                    and not has_unknown_face
+                                    else ()
+                                )
+                                identities = self._merge_identities(
+                                    identities, face_result.identities
+                                )
+                                propagated_person = None
+                                prop_person_origin = None
+                            elif face_result is not None and face_result.unknown_quality_faces:
+                                has_unknown_face = True
+                                propagated_person = None
+                                prop_person_origin = None
+                        if propagated_person is not None:
+                            identities = [*identities, propagated_person]
                 if not any(i.kind == "vehicle" for i in identities):
                     found_v = self._find_vehicle_identity_propagation_with_origin(
                         camera_id=camera_id,
@@ -3213,62 +3385,85 @@ class WorkerService:
 
                 cam_label = self._camera_label(camera_id)
                 now_mono = time.monotonic()
-                linked_for_sightings: list[Identity] = []
-                origin_ms_candidates: list[int] = []
-                origin_rec_candidates: list[float] = []
-                any_direct = False
+                event_origin_ms = end_ms or start_ms
+                linked_for_sightings: list[_LinkedIdentity] = []
                 if len(person_identities) == 1 and person_trackers <= 1 and not has_unknown_face:
                     p0 = person_identities[0]
                     linked_for_sightings.append(
-                        Identity(
-                            name=p0.name,
-                            source=p0.source,
-                            similarity=p0.similarity,
-                            from_camera=cam_label,
-                            kind="person",
+                        _LinkedIdentity(
+                            identity=Identity(
+                                name=p0.name,
+                                source=p0.source,
+                                similarity=p0.similarity,
+                                from_camera=cam_label,
+                                kind="person",
+                            ),
+                            origin_ms=event_origin_ms,
+                            origin_recorded_at=now_mono,
+                            direct=True,
                         )
                     )
-                    if end_ms or start_ms:
-                        origin_ms_candidates.append(end_ms or start_ms)
-                    origin_rec_candidates.append(now_mono)
-                    any_direct = True
                 elif (
                     propagated_person is not None
                     and propagated_person in identities
                     and not propagated_person.tentative
                     and prop_person_origin is not None
                 ):
-                    linked_for_sightings.append(propagated_person)
-                    if prop_person_origin[0] > 0:
-                        origin_ms_candidates.append(prop_person_origin[0])
-                    origin_rec_candidates.append(prop_person_origin[1])
+                    linked_for_sightings.append(
+                        _LinkedIdentity(
+                            identity=propagated_person,
+                            origin_ms=prop_person_origin[0],
+                            origin_recorded_at=prop_person_origin[1],
+                            direct=False,
+                        )
+                    )
 
                 if len(vehicle_identities) == 1 and class_trackers.get("vehicle", 0) <= 1:
                     v0 = vehicle_identities[0]
                     linked_for_sightings.append(
-                        Identity(
-                            name=v0.name,
-                            source=v0.source,
-                            similarity=v0.similarity,
-                            from_camera=cam_label,
-                            kind="vehicle",
-                            plate=v0.plate,
+                        _LinkedIdentity(
+                            identity=Identity(
+                                name=v0.name,
+                                source=v0.source,
+                                similarity=v0.similarity,
+                                from_camera=cam_label,
+                                kind="vehicle",
+                                plate=v0.plate,
+                            ),
+                            origin_ms=event_origin_ms,
+                            origin_recorded_at=now_mono,
+                            direct=True,
                         )
                     )
-                    if end_ms or start_ms:
-                        origin_ms_candidates.append(end_ms or start_ms)
-                    origin_rec_candidates.append(now_mono)
-                    any_direct = True
                 elif (
                     propagated_vehicle is not None
                     and propagated_vehicle in identities
                     and not propagated_vehicle.tentative
                     and prop_vehicle_origin is not None
                 ):
-                    linked_for_sightings.append(propagated_vehicle)
-                    if prop_vehicle_origin[0] > 0:
-                        origin_ms_candidates.append(prop_vehicle_origin[0])
-                    origin_rec_candidates.append(prop_vehicle_origin[1])
+                    linked_for_sightings.append(
+                        _LinkedIdentity(
+                            identity=propagated_vehicle,
+                            origin_ms=prop_vehicle_origin[0],
+                            origin_recorded_at=prop_vehicle_origin[1],
+                            direct=False,
+                        )
+                    )
+
+                # Never merge into an episode that already holds a conflicting direct identity.
+                safe_episodes = {
+                    cls: ep
+                    for cls, ep in matched_episodes.items()
+                    if not self._episode_has_conflicting_direct_identity(ep, direct_identities)
+                }
+                redact_vehicle_names = [
+                    val
+                    for v in identities
+                    if v.kind == "vehicle"
+                    for val in (v.name, v.plate)
+                    if val
+                ]
+                face_in_veh = _face_inside_vehicle_boxes(face_result, body, clip_start, clip_end)
 
                 self._record_sightings(
                     camera_id=camera_id,
@@ -3280,13 +3475,10 @@ class WorkerService:
                     attributes=vlm_result.attributes,
                     identities=seed_identities,
                     event_id=event_id,
-                    episode_ids=matched_episodes,
+                    episode_ids=safe_episodes,
                     linked_identities=linked_for_sightings,
-                    identity_origin_ms=min(origin_ms_candidates) if origin_ms_candidates else 0,
-                    identity_origin_recorded_at=(
-                        min(origin_rec_candidates) if origin_rec_candidates else 0.0
-                    ),
-                    direct_identity=any_direct,
+                    redact_vehicle_names=redact_vehicle_names,
+                    face_inside_vehicle=face_in_veh,
                     person_count=person_trackers,
                     class_trackers=class_trackers,
                     trigger_objects=trigger_objects,
@@ -3565,30 +3757,48 @@ class WorkerService:
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 cam_label = self._camera_label(camera_id)
                 now_mono = time.monotonic()
-                linked_for_sightings: list[Identity] = []
+                event_origin_ms = end_ms or start_ms
+                linked_for_sightings: list[_LinkedIdentity] = []
                 if len(person_identities) == 1 and not has_unknown_face:
                     p0 = person_identities[0]
                     linked_for_sightings.append(
-                        Identity(
-                            name=p0.name,
-                            source=p0.source,
-                            similarity=p0.similarity,
-                            from_camera=cam_label,
-                            kind="person",
+                        _LinkedIdentity(
+                            identity=Identity(
+                                name=p0.name,
+                                source=p0.source,
+                                similarity=p0.similarity,
+                                from_camera=cam_label,
+                                kind="person",
+                            ),
+                            origin_ms=event_origin_ms,
+                            origin_recorded_at=now_mono,
+                            direct=True,
                         )
                     )
                 if len(vehicle_identities) == 1:
                     v0 = vehicle_identities[0]
                     linked_for_sightings.append(
-                        Identity(
-                            name=v0.name,
-                            source=v0.source,
-                            similarity=v0.similarity,
-                            from_camera=cam_label,
-                            kind="vehicle",
-                            plate=v0.plate,
+                        _LinkedIdentity(
+                            identity=Identity(
+                                name=v0.name,
+                                source=v0.source,
+                                similarity=v0.similarity,
+                                from_camera=cam_label,
+                                kind="vehicle",
+                                plate=v0.plate,
+                            ),
+                            origin_ms=event_origin_ms,
+                            origin_recorded_at=now_mono,
+                            direct=True,
                         )
                     )
+                redact_vehicle_names = [
+                    val
+                    for v in identities
+                    if v.kind == "vehicle"
+                    for val in (v.name, v.plate)
+                    if val
+                ]
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -3601,9 +3811,7 @@ class WorkerService:
                     event_id=event_id,
                     episode_ids=matched_episodes,
                     linked_identities=linked_for_sightings,
-                    identity_origin_ms=(end_ms or start_ms) if linked_for_sightings else 0,
-                    identity_origin_recorded_at=now_mono if linked_for_sightings else 0.0,
-                    direct_identity=bool(linked_for_sightings),
+                    redact_vehicle_names=redact_vehicle_names,
                     trigger_objects=trigger_objects,
                 )
         ram_tags = self.vocab.map_event_tags(

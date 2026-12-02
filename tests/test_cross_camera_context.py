@@ -1141,3 +1141,383 @@ def test_identity_prompt_labels_and_vlm_corroboration_guidance():
     assert "vehicle make/model, carrier, clothing, species" in DEFAULT_SYSTEM_PROMPT
     assert "vehicle make/model, carrier, clothing, species" in _SUMMARY_SYSTEM_PROMPT
 
+
+# ---------------------------------------------------------------------------
+# Regression tests for independent review findings
+# ---------------------------------------------------------------------------
+
+
+async def test_pedestrian_walking_past_parked_car_is_not_linked_as_driver(tmp_path: Path):
+    """Finding 1: A pedestrian walking past a parked car must never be linked as its driver."""
+    worker, recognizer, _lpr, vision, embedder, notifier, _ = _make_worker(tmp_path)
+    assert recognizer is not None
+
+    car_vec = _vec({0: 1.0})
+    person_vec = _vec({3: 1.0})
+    recognizer.script = [_face_result("Colin"), _face_result()]
+    embedder.by_camera["cam_front"] = [car_vec, person_vec]
+    vision.script.append(
+        VisionResult(
+            description="Colin walks past parked white sedan on driveway.",
+            tags=["person", "white", "sedan"],
+        )
+    )
+    embedder.current_camera = "cam_front"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_front",
+            "ev_walk",
+            9_000_000,
+            thumb_meta=[
+                _roi(1, 9_003_000, [500, 300, 350, 260], "vehicle"),
+                _roi(2, 9_003_000, [100, 200, 120, 340], "person"),
+            ],
+        )
+    )
+
+    # Later, that white sedan drives through the gate (vehicle-only) -> must NOT name Colin!
+    embedder.by_camera["cam_gate"] = [car_vec]
+    vision.script.append(
+        VisionResult(description="White sedan drives out through gate.", tags=["white", "sedan"])
+    )
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job("cam_gate", "ev_drive", 9_030_000, thumb_meta=[_roi(3, 9_033_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert vision.calls[-1]["people"] == []
+    assert notifier.calls[-1]["identities"] == []
+
+
+async def test_same_episode_conflicting_plate_reads_still_enforce_margin(tmp_path: Path):
+    """Finding 2: Two vehicles with different directly read plates must compete even if visually similar."""
+    worker, _rec, lpr, vision, embedder, notifier, _ = _make_worker(
+        tmp_path,
+        faces_enabled=False,
+        lpr_enabled=True,
+        vehicles={"PLATEA1": "Car A", "PLATEB2": "Car B"},
+    )
+    assert lpr is not None
+
+    v_a = _cos_vec(0.990, base_axis=0, ortho_axis=1)
+    v_b = _cos_vec(0.985, base_axis=0, ortho_axis=2)
+    v_query = _vec({0: 1.0})
+
+    def _plate_res(text: str) -> PlateEventResult:
+        return PlateEventResult(
+            plates=[
+                PlateDetection(
+                    text=text,
+                    confidence=0.95,
+                    det_score=0.92,
+                    box_norm=(0.4, 0.5, 0.5, 0.55),
+                    box_1000=(400, 500, 100, 50),
+                    vehicle_tracker_id=1,
+                )
+            ],
+            frames_scanned=1,
+            detections=1,
+        )
+
+    lpr.script = [_plate_res("PLATEA1"), _plate_res("PLATEB2"), PlateEventResult(frames_scanned=1)]
+
+    embedder.by_camera["cam_gate"] = [v_a]
+    vision.script.append(VisionResult(description="Car A enters gate.", tags=["car"]))
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job("cam_gate", "ev_a", 10_000_000, thumb_meta=[_roi(1, 10_003_000, [300, 200, 300, 250], "vehicle")])
+    )
+
+    embedder.by_camera["cam_front"] = [v_b]
+    vision.script.append(VisionResult(description="Car B enters driveway.", tags=["car"]))
+    embedder.current_camera = "cam_front"
+    await worker._run_recognize_keyframes(
+        _job("cam_front", "ev_b", 10_010_000, thumb_meta=[_roi(2, 10_013_000, [300, 200, 300, 250], "vehicle")])
+    )
+    # Even if forced into the same episode, different plates must still compete against margin 0.05
+    worker._recent_sightings[-1].episode_id = worker._recent_sightings[-2].episode_id
+
+    embedder.by_camera["cam_garage"] = [v_query]
+    vision.script.append(VisionResult(description="White sedan enters garage.", tags=["car"]))
+    embedder.current_camera = "cam_garage"
+    await worker._run_recognize_keyframes(
+        _job("cam_garage", "ev_c", 10_020_000, thumb_meta=[_roi(3, 10_023_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert vision.calls[-1]["people"] == []
+    assert notifier.calls[-1]["identities"] == []
+
+
+async def test_vehicle_only_event_scans_driver_face_before_inheriting_person_name(tmp_path: Path):
+    """Finding 3: A vehicle-only event must scan decoded frames for a conflicting driver face
+    before inheriting a person's name from an earlier camera."""
+    worker, recognizer, _lpr, vision, embedder, notifier, _ = _make_worker(tmp_path)
+    assert recognizer is not None
+
+    car_vec = _vec({0: 1.0})
+
+    # Gate: Colin sits in white Tesla
+    recognizer.script = [_face_result("Colin"), _face_result(unknown=1), _face_result("Alice")]
+    embedder.by_camera["cam_gate"] = [car_vec]
+    vision.script.append(VisionResult(description="Colin sits in white Tesla at gate.", tags=["tesla"]))
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_gate",
+            "ev_g",
+            11_000_000,
+            thumb_meta=[_roi(1, 11_003_000, [300, 200, 300, 250], "vehicle")],
+            face_meta=[_roi(2, 11_003_000, [420, 230, 50, 50], "face")],
+        )
+    )
+
+    # Front Yard (vehicle-only metadata!): stranger's clear face visible behind windshield -> BLOCKS Colin!
+    embedder.by_camera["cam_front"] = [car_vec]
+    vision.script.append(VisionResult(description="White Tesla drives down driveway.", tags=["tesla"]))
+    embedder.current_camera = "cam_front"
+    await worker._run_recognize_keyframes(
+        _job("cam_front", "ev_f_unknown", 11_020_000, thumb_meta=[_roi(3, 11_023_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert vision.calls[-1]["people"] == []
+    assert notifier.calls[-1]["identities"] == []
+
+    # Garage (vehicle-only metadata!): Alice's face detected inside car -> supersedes Colin with Alice!
+    embedder.by_camera["cam_garage"] = [car_vec]
+    vision.script.append(VisionResult(description="Alice drives white Tesla into garage.", tags=["tesla"]))
+    embedder.current_camera = "cam_garage"
+    await worker._run_recognize_keyframes(
+        _job("cam_garage", "ev_g_alice", 11_035_000, thumb_meta=[_roi(4, 11_038_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert vision.calls[-1]["people"] == ["Alice (identified by face recognition)"]
+    assert notifier.calls[-1]["identities"][0]["name"] == "Alice"
+    assert notifier.calls[-1]["identities"][0]["source"] == "face"
+
+
+async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path: Path):
+    """Finding 4: Direct plate recognition on hop 2 must NOT reset the inherited person's expiry."""
+    worker, recognizer, lpr, vision, embedder, notifier, _ = _make_worker(
+        tmp_path,
+        faces_enabled=True,
+        lpr_enabled=True,
+        vehicles={"8ABC123": "White Tesla"},
+    )
+    assert recognizer is not None and lpr is not None
+
+    car_vec = _vec({0: 1.0})
+    recognizer.script = [_face_result("Colin"), _face_result(), _face_result()]
+    lpr.script = [
+        PlateEventResult(frames_scanned=1),
+        PlateEventResult(
+            plates=[
+                PlateDetection(
+                    text="8ABC123",
+                    confidence=0.95,
+                    det_score=0.92,
+                    box_norm=(0.4, 0.5, 0.5, 0.55),
+                    box_1000=(400, 500, 100, 50),
+                    vehicle_tracker_id=3,
+                )
+            ],
+            frames_scanned=1,
+            detections=1,
+        ),
+        PlateEventResult(frames_scanned=1),
+    ]
+
+    # t=0..6s Gate: direct Colin face match (no plate)
+    embedder.by_camera["cam_gate"] = [car_vec]
+    vision.script.append(VisionResult(description="Colin sits in white Tesla at gate.", tags=["tesla"]))
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_gate",
+            "ev_1",
+            12_000_000,
+            thumb_meta=[_roi(1, 12_003_000, [300, 200, 300, 250], "vehicle")],
+            face_meta=[_roi(2, 12_003_000, [420, 230, 50, 50], "face")],
+        )
+    )
+
+    # t=50..56s Front Yard: inherits Colin + directly reads plate 8ABC123
+    embedder.by_camera["cam_front"] = [car_vec]
+    vision.script.append(VisionResult(description="Colin drives White Tesla down driveway.", tags=["tesla"]))
+    embedder.current_camera = "cam_front"
+    await worker._run_recognize_keyframes(
+        _job("cam_front", "ev_2", 12_050_000, thumb_meta=[_roi(3, 12_053_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert {i["name"] for i in notifier.calls[-1]["identities"]} == {"Colin", "White Tesla"}
+
+    # t=110..116s Garage: 54s after Front Yard's plate read (still valid for vehicle),
+    # but 104s (> 90s) after Gate's direct face match (EXPIRED for Colin!).
+    embedder.by_camera["cam_garage"] = [car_vec, _vec({5: 1.0})]
+    vision.script.append(VisionResult(description="White Tesla enters garage, person exits.", tags=["tesla"]))
+    embedder.current_camera = "cam_garage"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_garage",
+            "ev_3",
+            12_110_000,
+            thumb_meta=[
+                _roi(4, 12_113_000, [300, 200, 300, 250], "vehicle"),
+                _roi(5, 12_113_000, [400, 220, 90, 140], "person"),
+            ],
+        )
+    )
+    assert all("Colin" not in p for p in vision.calls[-1]["people"])
+    assert any("White Tesla" in p for p in vision.calls[-1]["people"])
+    assert [i["name"] for i in notifier.calls[-1]["identities"]] == ["White Tesla"]
+
+
+async def test_lpr_vehicle_nickname_redacted_from_free_text_context_when_propagation_disabled(
+    tmp_path: Path,
+):
+    """Finding 5: LPR vehicle nicknames must never leak via free-text cross-camera context
+    when propagation is disabled or similarity is below identity threshold."""
+    worker, _rec, lpr, vision, embedder, notifier, _ = _make_worker(
+        tmp_path,
+        faces_enabled=False,
+        lpr_enabled=True,
+        vehicles={"8ABC123": "Alice's white sedan"},
+    )
+    assert lpr is not None
+    worker.config.faces.propagate = False
+
+    lpr.script = [
+        PlateEventResult(
+            plates=[
+                PlateDetection(
+                    text="8ABC123",
+                    confidence=0.95,
+                    det_score=0.92,
+                    box_norm=(0.4, 0.5, 0.5, 0.55),
+                    box_1000=(400, 500, 100, 50),
+                    vehicle_tracker_id=1,
+                )
+            ],
+            frames_scanned=1,
+            detections=1,
+        ),
+        PlateEventResult(frames_scanned=1),
+    ]
+    embedder.by_camera["cam_gate"] = [_vec({0: 1.0})]
+    vision.script.append(VisionResult(description="Alice's white sedan enters gate.", tags=["sedan"]))
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job("cam_gate", "ev_1", 13_000_000, thumb_meta=[_roi(1, 13_003_000, [300, 200, 300, 250], "vehicle")])
+    )
+
+    embedder.by_camera["cam_garage"] = [_cos_vec(0.37, base_axis=0, ortho_axis=1)]
+    vision.script.append(VisionResult(description="White sedan enters garage.", tags=["sedan"]))
+    embedder.current_camera = "cam_garage"
+    await worker._run_recognize_keyframes(
+        _job("cam_garage", "ev_2", 13_025_000, thumb_meta=[_roi(2, 13_028_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert "Alice" not in vision.calls[-1]["hint"]
+    assert "8ABC123" not in vision.calls[-1]["hint"]
+    assert vision.calls[-1]["people"] == []
+    assert notifier.calls[-1]["identities"] == []
+
+
+async def test_companion_similarity_floor_never_lowered_below_configured_value(tmp_path: Path):
+    """Finding 6: Setting propagation_companion_min_similarity above cross_camera_min_similarity
+    must still be honored as a hard floor for both person-companion and vehicle propagation."""
+    worker, recognizer, lpr, vision, embedder, notifier, _ = _make_worker(
+        tmp_path,
+        faces_enabled=True,
+        lpr_enabled=True,
+        vehicles={"8ABC123": "Colin's Tesla"},
+    )
+    assert recognizer is not None and lpr is not None
+    worker.config.vision.cross_camera_min_similarity = 0.62
+    worker.config.faces.propagation_companion_min_similarity = 0.95
+
+    recognizer.script = [_face_result("Colin"), _face_result()]
+    lpr.script = [
+        PlateEventResult(
+            plates=[
+                PlateDetection(
+                    text="8ABC123",
+                    confidence=0.95,
+                    det_score=0.92,
+                    box_norm=(0.4, 0.5, 0.5, 0.55),
+                    box_1000=(400, 500, 100, 50),
+                    vehicle_tracker_id=1,
+                )
+            ],
+            frames_scanned=1,
+            detections=1,
+        ),
+        PlateEventResult(frames_scanned=1),
+    ]
+    embedder.by_camera["cam_gate"] = [_vec({0: 1.0})]
+    vision.script.append(VisionResult(description="Colin sits in Colin's Tesla at gate.", tags=["tesla"]))
+    embedder.current_camera = "cam_gate"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_gate",
+            "ev_1",
+            14_000_000,
+            thumb_meta=[_roi(1, 14_003_000, [300, 200, 300, 250], "vehicle")],
+            face_meta=[_roi(2, 14_003_000, [420, 230, 50, 50], "face")],
+        )
+    )
+
+    # Similarity 0.70 is above 0.62 vision threshold, but below configured 0.95 companion floor -> BLOCKED!
+    embedder.by_camera["cam_garage"] = [_cos_vec(0.70, base_axis=0, ortho_axis=1), _vec({5: 1.0})]
+    vision.script.append(VisionResult(description="White sedan enters garage, person exits.", tags=["sedan"]))
+    embedder.current_camera = "cam_garage"
+    await worker._run_recognize_keyframes(
+        _job(
+            "cam_garage",
+            "ev_2",
+            14_025_000,
+            thumb_meta=[
+                _roi(3, 14_028_000, [300, 200, 300, 250], "vehicle"),
+                _roi(4, 14_028_000, [400, 220, 90, 140], "person"),
+            ],
+        )
+    )
+    assert vision.calls[-1]["people"] == []
+    assert notifier.calls[-1]["identities"] == []
+
+
+async def test_temporal_episode_tie_prefers_nearest_sighting_over_oldest(tmp_path: Path):
+    """Finding 7: When multiple temporal sightings tie on tier/similarity, episode selection
+    must choose the closer sighting in time rather than comparing -abs(delta_s) to episode_id."""
+    worker, _rec, _lpr, vision, _embedder, _notifier, _ = _make_worker(
+        tmp_path, faces_enabled=False, clip_enabled=False
+    )
+
+    # Older vehicle at t=0s (episode 1)
+    vision.script.append(VisionResult(description="Red pickup truck passes gate.", tags=["truck"]))
+    await worker._run_recognize_keyframes(
+        _job("cam_gate", "ev_old", 15_000_000, thumb_meta=[_roi(1, 15_003_000, [300, 200, 300, 250], "vehicle")])
+    )
+    old_ep = worker._recent_sightings[-1].episode_id
+
+    # Nearer distinct delivery van at t=35s on a separate camera (force distinct episode 2)
+    vision.script.append(
+        VisionResult(
+            description="Blue Amazon delivery van stops on driveway.",
+            tags=["van", "amazon", "delivery"],
+            attributes={"carrier": "Amazon"},
+        )
+    )
+    await worker._run_recognize_keyframes(
+        _job("cam_front", "ev_near", 15_035_000, thumb_meta=[_roi(2, 15_038_000, [300, 200, 300, 250], "vehicle")])
+    )
+    near_ep = old_ep + 10
+    worker._recent_sightings[-1].episode_id = near_ep
+
+    # Third camera at t=45s sees vehicle -> nearer cam_front (10s ago) must win episode over cam_gate (45s ago)!
+    vision.script.append(
+        VisionResult(
+            description="Blue Amazon delivery van backs near garage.",
+            tags=["van", "amazon", "delivery"],
+            attributes={"carrier": "Amazon"},
+        )
+    )
+    await worker._run_recognize_keyframes(
+        _job("cam_garage", "ev_mid", 15_045_000, thumb_meta=[_roi(3, 15_048_000, [300, 200, 300, 250], "vehicle")])
+    )
+    assert worker._recent_sightings[-1].episode_id == near_ep
+
+

@@ -215,6 +215,7 @@ export interface Identity {
   source?: string
   kind?: string
   plate?: string
+  viaClass?: string
   similarity?: number
   margin?: number
   fromCamera?: string

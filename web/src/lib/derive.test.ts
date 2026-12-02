@@ -104,6 +104,18 @@ describe("activity feed", () => {
     expect(itemCategories({ kind: "lpr" })).toEqual(["lpr"])
     expect(itemCategories({ tags: ["Parcel"] })).toEqual(["caption", "package"])
     expect(itemCategories({ kind: "stt", transcript: "hi" })).toEqual(["audio"])
+    expect(
+      itemCategories({
+        kind: "caption",
+        identities: [{ name: "Colin's white Tesla Model 3", source: "propagated", kind: "vehicle", plate: "8ABC123" }],
+      }),
+    ).toEqual(["caption", "lpr"])
+    expect(
+      itemCategories({
+        kind: "caption",
+        identities: [{ name: "Colin", source: "propagated", kind: "person", viaClass: "vehicle" }],
+      }),
+    ).toEqual(["caption", "face"])
   })
 
   it("labels kinds", () => {
