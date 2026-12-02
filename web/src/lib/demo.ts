@@ -2,6 +2,7 @@
 // renders have no API to poll, so the page animates its own sample data:
 // counters advance like a busy AI Port and queued sample events "arrive".
 
+import { uniquePlates } from "@/lib/derive"
 import { num } from "@/lib/format"
 import type { FeedEvent, KeystoneStatus } from "@/lib/types"
 
@@ -45,22 +46,51 @@ export function advanceDemo(status: KeystoneStatus, dtSec: number, tSec: number)
   return { ...status, aiport: { ...status.aiport, pairedCameras } }
 }
 
-/** Count a newly arrived sample event in the matching subsystem totals. */
+/** Count a newly arrived sample event in every total it would move on a real Keystone. */
 export function applyDemoEvent(status: KeystoneStatus, event: FeedEvent): KeystoneStatus {
   const kind = String(event.kind ?? event.type ?? "").toLowerCase()
+  const speech = kind === "stt" || kind === "speechtotext"
+  const audio = kind === "audio"
+  const smart = !speech && !audio
+  const plates = uniquePlates(event).length
+  const faceMatches = (event.identities ?? []).filter((i) => String(i?.source ?? "").toLowerCase() === "face").length
+  const faceScan = Boolean(event.faces && num(event.faces.framesScanned) > 0)
+
   const ap = { ...status.aiport }
-  const worker = { ...status.worker }
-  const cams = (ap.pairedCameras ?? []).map((c) =>
-    c.deviceId && c.deviceId === event.cameraId
-      ? kind === "audio"
-        ? { ...c, audioEventsEmitted: num(c.audioEventsEmitted) + 1 }
-        : { ...c, eventsEmitted: num(c.eventsEmitted) + 1 }
-      : c,
-  )
-  ap.pairedCameras = cams
-  if (kind === "audio") ap.totalAudioEvents = num(ap.totalAudioEvents) + 1
-  else ap.totalSmartEvents = num(ap.totalSmartEvents) + 1
+  ap.pairedCameras = (ap.pairedCameras ?? []).map((c) => {
+    if (!c.deviceId || c.deviceId !== event.cameraId || speech) return c
+    return {
+      ...c,
+      eventsEmitted: num(c.eventsEmitted) + (smart ? 1 : 0),
+      audioEventsEmitted: num(c.audioEventsEmitted) + (audio ? 1 : 0),
+      platesRecognized: num(c.platesRecognized) + plates,
+      facesDetected: num(c.facesDetected) + faceMatches,
+      packagesDetected: num(c.packagesDetected) + (kind === "package" ? 1 : 0),
+    }
+  })
+  if (smart) ap.totalSmartEvents = num(ap.totalSmartEvents) + 1
+  if (audio) ap.totalAudioEvents = num(ap.totalAudioEvents) + 1
   if (kind === "package") ap.totalPackages = num(ap.totalPackages) + 1
-  if (kind === "" || kind === "caption") worker.completed = num(worker.completed) + 1
-  return { ...status, aiport: ap, worker }
+  if (plates) ap.totalPlates = num(ap.totalPlates) + plates
+  if (faceMatches) ap.totalFaces = num(ap.totalFaces) + faceMatches
+
+  const next: KeystoneStatus = { ...status, aiport: ap }
+  if (kind === "" || kind === "caption") {
+    next.worker = { ...status.worker, completed: num(status.worker?.completed) + 1 }
+  }
+  if (speech) {
+    const done = num(status.stt?.completed ?? status.stt?.transcriptions) + 1
+    next.stt = { ...status.stt, completed: done, transcriptions: done, segments: num(status.stt?.segments) + num(event.sttSegments) }
+  }
+  if (plates) {
+    next.lpr = { ...status.lpr, platesRecognized: num(status.lpr?.platesRecognized) + plates }
+  }
+  if (faceScan || faceMatches) {
+    next.faces = {
+      ...status.faces,
+      eventsScanned: num(status.faces?.eventsScanned) + 1,
+      facesMatched: num(status.faces?.facesMatched) + faceMatches,
+    }
+  }
+  return next
 }
