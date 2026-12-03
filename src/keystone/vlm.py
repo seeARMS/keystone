@@ -20,6 +20,10 @@ from .config import VisionConfig
 LOG = logging.getLogger(__name__)
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
+SUBJECT_TYPES = ("person", "vehicle", "animal", "package")
+VEHICLE_INTERACTIONS = ("none", "passing", "occupant")
+_SUBJECT_SET = frozenset(SUBJECT_TYPES)
+_VEHICLE_INTERACTION_SET = frozenset(VEHICLE_INTERACTIONS)
 
 
 def normalize_frame_layout(value: str) -> str:
@@ -39,20 +43,20 @@ NAME_RULES = (
 )
 
 DEFAULT_SYSTEM_PROMPT = (
-    "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
+    "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
     "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); compare positions for motion "
-    "(driving past, turning in, pulling out, walking, parked). Never assume parked unless stationary across frames "
-    "(or unmistakably parked in a single frame).\n"
-    "Use camera layout hints for direction (entering/exiting, toward/away, passing) and related-camera sightings "
-    "to carry over specific details (vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "Otherwise only state clearly visible details — "
-    "vehicles: color, clear brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (sedan, SUV, pickup truck, van, motorcycle; do not guess unconfirmed models); "
-    "people: clothing, accessories (backpack, hat, package), action; "
-    "animals: species, color.\n"
+    "(driving past, turning in, pulling out, walking, parked). Only say parked if stationary across frames or unmistakable.\n"
+    "Use layout hints for direction and related sightings to carry over details "
+    "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
+    "State only clearly visible details — vehicles: color, brand (Tesla, Toyota, Ford, UPS, FedEx, Amazon, USPS), body type (no guessed models); "
+    "people: clothing, accessories, action; animals: species, color.\n"
     f"{NAME_RULES}"
-    'Schema: {"description":"<=22 word sentence with subject, specifics, motion","tags":["lowercase tags"],"attributes":{}}\n'
-    "Attribute keys (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): "
-    "ONLY include keys with a non-empty value; omit empty keys entirely."
+    'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
+    '"subjects":["person"|"vehicle"|"animal"|"package"],'
+    '"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}\n'
+    "subjects: visible classes ([] if empty). animals: visible species ([] if none). "
+    "vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.\n"
+    "attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys."
 )
 
 _JSON_SCHEMA: dict[str, Any] = {
@@ -60,6 +64,15 @@ _JSON_SCHEMA: dict[str, Any] = {
     "properties": {
         "description": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}},
+        "subjects": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(SUBJECT_TYPES)},
+        },
+        "animals": {"type": "array", "items": {"type": "string"}},
+        "vehicle_interaction": {
+            "type": "string",
+            "enum": list(VEHICLE_INTERACTIONS),
+        },
         "attributes": {
             "type": "object",
             "properties": {
@@ -100,6 +113,9 @@ class VisionResult:
     description: str
     tags: list[str] = field(default_factory=list)
     attributes: dict[str, Any] = field(default_factory=dict)
+    subjects: list[str] | None = None
+    animals: list[str] | None = None
+    vehicle_interaction: str | None = None
 
 
 def build_people_line(people: list[str] | None) -> str:
@@ -252,9 +268,46 @@ def parse_vision_output(raw_text: str) -> VisionResult:
         if isinstance(raw_attrs, dict)
         else {}
     )
+    raw_subjects = parsed.get("subjects")
+    subjects: list[str] | None = None
+    if isinstance(raw_subjects, list):
+        subjects = list(
+            dict.fromkeys(
+                s
+                for item in raw_subjects
+                if isinstance(item, str)
+                for s in (item.strip().lower(),)
+                if s in _SUBJECT_SET
+            )
+        )
+    raw_animals = parsed.get("animals")
+    animals: list[str] | None = None
+    if isinstance(raw_animals, list):
+        animals = list(
+            dict.fromkeys(
+                a
+                for item in raw_animals
+                if isinstance(item, str)
+                for a in (" ".join(item.strip().lower().split()),)
+                if a
+            )
+        )
+    raw_interaction = parsed.get("vehicle_interaction")
+    vehicle_interaction: str | None = None
+    if isinstance(raw_interaction, str):
+        norm_interaction = raw_interaction.strip().lower()
+        if norm_interaction in _VEHICLE_INTERACTION_SET:
+            vehicle_interaction = norm_interaction
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
-    return VisionResult(description=desc, tags=tags, attributes=attrs)
+    return VisionResult(
+        description=desc,
+        tags=tags,
+        attributes=attrs,
+        subjects=subjects,
+        animals=animals,
+        vehicle_interaction=vehicle_interaction,
+    )
 
 
 class VisionClient:

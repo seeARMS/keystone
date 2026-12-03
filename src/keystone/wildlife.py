@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .embedder import Embedder, l2_normalize
-from .ram_tags import RamTagVocabulary
+from .ram_tags import RamTagVocabulary, _singular_variants
 
 SPECIES = (
     "bear",
@@ -55,71 +54,167 @@ MIN_BG_MARGIN = 0.04
 MIN_SPECIES_MARGIN = 0.02
 _VLM_SPECIES_CONFIDENCE = 0.9
 
-# Canonical species patterns (singular, plural, and unambiguous common subtypes/synonyms).
-_CANONICAL_SPECIES_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (species, re.compile(rf"\b(?:{pattern})\b", re.IGNORECASE))
-    for species, pattern in (
-        ("bear", r"bears?"),
-        ("bird", r"birds?"),
-        ("bobcat", r"bobcats?"),
-        ("cat", r"cats?|kittens?|tabb(?:y|ies)|felines?"),
-        ("chicken", r"chickens?|roosters?|chicks?"),
-        ("coyote", r"coyotes?"),
-        ("crow", r"crows?"),
-        ("deer", r"deer|fawns?|stags?"),
-        (
-            "dog",
-            r"dogs?|pupp(?:y|ies)|hounds?|canines?|retrievers?|labradors?|poodles?|terriers?|"
-            r"bulldogs?|beagles?|husk(?:y|ies)|corgis?|dachshunds?|spaniels?|collies?|"
-            r"chihuahuas?|rottweilers?|dobermans?|mastiffs?|greyhounds?|german shepherds?|"
-            r"australian shepherds?|pitbulls?|pit bulls?|pugs?|shibas?|maltese",
-        ),
-        ("duck", r"ducks?(?!\s+(?:under|down|behind|into|away|out|through)\b)|ducklings?"),
-        ("eagle", r"eagles?"),
-        ("fox", r"fox(?:es)?"),
-        ("goat", r"goats?"),
-        ("hawk", r"hawks?"),
-        ("hen", r"hens?"),
-        ("horse", r"horses?|pon(?:y|ies)|foals?|mares?|stallions?"),
-        ("mouse", r"mouse|mice"),
-        ("opossum", r"opossums?|possums?"),
-        ("owl", r"owls?"),
-        ("rabbit", r"rabbits?|bunn(?:y|ies)|hares?"),
-        ("raccoon", r"raccoons?"),
-        ("rat", r"rats?"),
-        ("raven", r"ravens?"),
-        ("skunk", r"skunks?"),
-        ("snake", r"snakes?"),
-        ("squirrel", r"squirrels?"),
-        ("turkey", r"turkeys?"),
-        ("wolf", r"wol(?:f|ves)"),
-    )
-)
+_IRREGULAR_SINGULARS: dict[str, str] = {
+    "bunnies": "bunny",
+    "foxes": "fox",
+    "geese": "goose",
+    "huskies": "husky",
+    "mice": "mouse",
+    "ponies": "pony",
+    "puppies": "puppy",
+    "tabbies": "tabby",
+    "wallabies": "wallaby",
+    "wolves": "wolf",
+}
 
-_OTHER_BIRD_SPECIES_RE = re.compile(
-    r"\b(?:"
-    r"geese|goose|swans?|herons?|egrets?|pelicans?|falcons?|ospreys?|vultures?|pigeons?|"
-    r"sparrows?|cardinals?|blue ?jays?|magpies?|woodpeckers?|hummingbirds?|seagulls?|"
-    r"gulls?|peacocks?|parrots?|finches?|starlings?|pheasants?|quails?|partridges?|"
-    r"storks?|ibis(?:es)?|roadrunners?|mockingbirds?|blackbirds?|grackles?"
-    r")\b",
-    re.IGNORECASE,
+_GENERIC_ANIMAL_WORDS = frozenset(
+    {
+        "animal",
+        "animals",
+        "wildlife",
+        "pet",
+        "pets",
+        "creature",
+        "creatures",
+        "critter",
+        "critters",
+        "predator",
+        "predators",
+    }
 )
+_EMPTY_ANIMAL_VALUES = frozenset({"none", "no", "n", "na", "unknown", "unspecified"})
 
-# Specific non-generic animal species outside CLIP's 28-class list so a VLM identifying e.g.
-# "mountain lion" or "goose" still suppresses contradicting CLIP guesses like "bobcat".
-_OTHER_NON_BIRD_SPECIES_RE = re.compile(
-    r"\b(?:"
-    r"elk|moose|antelope|cougars?|mountain lions?|lynx(?:es)?|badgers?|beavers?|otters?|"
-    r"chipmunks?|groundhogs?|woodchucks?|gophers?|marmots?|porcupines?|armadillos?|"
-    r"weasels?|ferrets?|minks?|hedgehogs?|javelinas?|boars?|pigs?|hogs?|cows?|cattle|"
-    r"sheep|lambs?|donkeys?|llamas?|alpacas?|kangaroos?|wallab(?:y|ies)|monkeys?|"
-    r"lizards?|iguanas?|geckos?|turtles?|tortoises?|frogs?|toads?|alligators?|crocodiles?"
-    r")\b",
-    re.IGNORECASE,
+_SINGLE_SPECIES_ALIASES: dict[str, str] = {
+    **{species: species for species in SPECIES},
+    "kitten": "cat",
+    "tabby": "cat",
+    "feline": "cat",
+    "rooster": "chicken",
+    "chick": "chicken",
+    "fawn": "deer",
+    "stag": "deer",
+    "puppy": "dog",
+    "hound": "dog",
+    "canine": "dog",
+    "retriever": "dog",
+    "labrador": "dog",
+    "poodle": "dog",
+    "terrier": "dog",
+    "bulldog": "dog",
+    "beagle": "dog",
+    "husky": "dog",
+    "corgi": "dog",
+    "dachshund": "dog",
+    "spaniel": "dog",
+    "collie": "dog",
+    "chihuahua": "dog",
+    "rottweiler": "dog",
+    "doberman": "dog",
+    "mastiff": "dog",
+    "greyhound": "dog",
+    "pitbull": "dog",
+    "pug": "dog",
+    "shiba": "dog",
+    "maltese": "dog",
+    "duckling": "duck",
+    "pony": "horse",
+    "foal": "horse",
+    "mare": "horse",
+    "stallion": "horse",
+    "possum": "opossum",
+    "bunny": "rabbit",
+    "hare": "rabbit",
+}
+_BIGRAM_SPECIES_ALIASES: dict[tuple[str, str], str] = {
+    ("german", "shepherd"): "dog",
+    ("australian", "shepherd"): "dog",
+    ("pit", "bull"): "dog",
+}
+
+_OTHER_BIRD_SINGULARS = frozenset(
+    {
+        "blackbird",
+        "bluejay",
+        "cardinal",
+        "egret",
+        "falcon",
+        "finch",
+        "goose",
+        "grackle",
+        "gull",
+        "heron",
+        "hummingbird",
+        "ibis",
+        "magpie",
+        "mockingbird",
+        "osprey",
+        "parrot",
+        "partridge",
+        "peacock",
+        "pelican",
+        "pheasant",
+        "pigeon",
+        "quail",
+        "roadrunner",
+        "seagull",
+        "sparrow",
+        "starling",
+        "stork",
+        "swan",
+        "vulture",
+        "woodpecker",
+    }
 )
+_OTHER_BIRD_BIGRAMS = frozenset({("blue", "jay")})
 
-# Superclass tags that should collapse when a more specific subtype is also extracted.
+_OTHER_NON_BIRD_SINGULARS = frozenset(
+    {
+        "alligator",
+        "alpaca",
+        "antelope",
+        "armadillo",
+        "badger",
+        "beaver",
+        "boar",
+        "cattle",
+        "chipmunk",
+        "cougar",
+        "cow",
+        "crocodile",
+        "donkey",
+        "elk",
+        "ferret",
+        "frog",
+        "gecko",
+        "gopher",
+        "groundhog",
+        "hedgehog",
+        "hog",
+        "iguana",
+        "javelina",
+        "kangaroo",
+        "lamb",
+        "lizard",
+        "llama",
+        "lynx",
+        "marmot",
+        "mink",
+        "monkey",
+        "moose",
+        "otter",
+        "pig",
+        "porcupine",
+        "sheep",
+        "toad",
+        "tortoise",
+        "turtle",
+        "wallaby",
+        "weasel",
+        "woodchuck",
+    }
+)
+_OTHER_NON_BIRD_BIGRAMS = frozenset({("mountain", "lion")})
+
 _BIRD_SPECIES = frozenset(
     {"chicken", "crow", "duck", "eagle", "hawk", "hen", "owl", "raven", "turkey"}
 )
@@ -127,8 +222,6 @@ _SPECIES_SUPERCLASSES: dict[str, tuple[str, ...]] = {
     **{species: ("bird",) for species in _BIRD_SPECIES},
     "hen": ("chicken", "bird"),
 }
-# Category tags that VLMs commonly emit alongside a wild relative (e.g. tags=["bobcat", "cat"]);
-# only collapse these when the broader term did not appear in the description itself.
 _TAG_ONLY_SUPERCLASSES: dict[str, tuple[str, ...]] = {
     "bobcat": ("cat",),
     "coyote": ("dog",),
@@ -136,25 +229,53 @@ _TAG_ONLY_SUPERCLASSES: dict[str, tuple[str, ...]] = {
     "fox": ("dog",),
 }
 
-_CLAUSE_SPLIT_RE = re.compile(r"[.;!\n]+")
-_NEGATION_RE = re.compile(r"\b(?:no|not|without|neither|nor)\b", re.IGNORECASE)
-_CONTRAST_RE = re.compile(
-    r"\b(?:but|however|except|only|while|whereas|instead|though|although)\b", re.IGNORECASE
+_DUCK_VERB_FOLLOWERS = frozenset({"under", "down", "behind", "into", "away", "out", "through"})
+_NEGATION_WORDS = frozenset({"no", "not", "without", "neither", "nor"})
+_CONTRAST_WORDS = frozenset(
+    {"but", "however", "except", "only", "while", "whereas", "instead", "though", "although"}
 )
-_CLAUSE_PREDICATE_RE = re.compile(
-    r"\b(?:is|are|was|were|be|been|visible|detected|present|seen|found|shown|spotted|"
-    r"observed|identified|moving|walking|standing|running|sitting|parked|passing|"
-    r"crossing|entering|leaving|approaching)\b",
-    re.IGNORECASE,
+_CLAUSE_PREDICATES = frozenset(
+    {
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "visible",
+        "detected",
+        "present",
+        "seen",
+        "found",
+        "shown",
+        "spotted",
+        "observed",
+        "identified",
+        "moving",
+        "walking",
+        "standing",
+        "running",
+        "sitting",
+        "parked",
+        "passing",
+        "crossing",
+        "entering",
+        "leaving",
+        "approaching",
+    }
 )
-_NEW_SUBJECT_AFTER_COMMA_RE = re.compile(
-    r"^\s*(?:and|a|an|the|one|two|three|several|multiple|some)\b", re.IGNORECASE
+_NEW_SUBJECT_STARTERS = frozenset(
+    {"and", "a", "an", "the", "one", "two", "three", "several", "multiple", "some"}
 )
-_GENERIC_ANIMAL_RE = re.compile(r"\b(?:animals?|wildlife|pets?)\b", re.IGNORECASE)
-_EMPTY_SCENE_RE = re.compile(
-    r"\b(?:nothing visible|empty scene|no motion detected|no subjects? visible|no activity visible)\b",
-    re.IGNORECASE,
+EMPTY_SCENE_PHRASES = (
+    "nothing visible",
+    "empty scene",
+    "no motion detected",
+    "no subject visible",
+    "no subjects visible",
+    "no activity visible",
 )
+_SENTENCE_BREAKS = str.maketrans(".;!", "\n\n\n")
 
 
 @dataclass(frozen=True)
@@ -196,29 +317,51 @@ def species_ram_tags(species: str, vocab: RamTagVocabulary) -> tuple[str, ...]:
     return (tag,) if tag else ()
 
 
-def _is_negated_in_clause(clause: str, match_start: int) -> bool:
-    """Return True when a match is governed by an earlier negation in the same phrase."""
-    prefix = clause[:match_start]
-    neg_matches = list(_NEGATION_RE.finditer(prefix))
-    if not neg_matches:
-        return False
-    after_neg = prefix[neg_matches[-1].end() :]
-    if _CONTRAST_RE.search(after_neg) is not None:
-        return False
-    # A completed predicate followed by "and" starts a new coordinated clause
-    # (e.g. "No people are visible and a deer crosses the driveway").
-    if re.search(rf"{_CLAUSE_PREDICATE_RE.pattern}.*\band\b", after_neg, re.IGNORECASE):
-        return False
-    if "," in after_neg:
-        before_last_comma, after_last_comma = after_neg.rsplit(",", 1)
-        if _CLAUSE_PREDICATE_RE.search(before_last_comma) is not None:
-            return False
-        if (
-            not re.match(r"^\s*(?:or|nor)\b", after_last_comma, re.IGNORECASE)
-            and _NEW_SUBJECT_AFTER_COMMA_RE.search(after_last_comma) is not None
-        ):
-            return False
-    return True
+def tokenize_words(text: str) -> list[str]:
+    """Split text into lowercase ASCII alphanumeric words."""
+    return "".join(ch if ch.isascii() and ch.isalnum() else " " for ch in text.lower()).split()
+
+
+def _singular_candidates(word: str) -> list[str]:
+    out = [word]
+    if word in _IRREGULAR_SINGULARS:
+        out.append(_IRREGULAR_SINGULARS[word])
+    for variant in _singular_variants(word):
+        if variant not in out:
+            out.append(variant)
+    return out
+
+
+def _match_token_species(
+    tokens: list[str], idx: int
+) -> tuple[str | None, str | None, bool, int]:
+    """Match a canonical or known non-CLIP animal at ``tokens[idx]``.
+
+    Returns ``(canonical, other, is_bird, consumed_tokens)``.
+    """
+    tok = tokens[idx]
+    if idx + 1 < len(tokens):
+        nxt_cands = _singular_candidates(tokens[idx + 1])
+        for nxt in nxt_cands:
+            bg = (tok, nxt)
+            if bg in _BIGRAM_SPECIES_ALIASES:
+                return _BIGRAM_SPECIES_ALIASES[bg], None, False, 2
+            if bg in _OTHER_BIRD_BIGRAMS:
+                return None, f"{tok} {nxt}", True, 2
+            if bg in _OTHER_NON_BIRD_BIGRAMS:
+                return None, f"{tok} {nxt}", False, 2
+
+    if tok == "ducks" and idx + 1 < len(tokens) and tokens[idx + 1] in _DUCK_VERB_FOLLOWERS:
+        return None, None, False, 1
+
+    for cand in _singular_candidates(tok):
+        if cand in _SINGLE_SPECIES_ALIASES:
+            return _SINGLE_SPECIES_ALIASES[cand], None, False, 1
+        if cand in _OTHER_BIRD_SINGULARS:
+            return None, cand, True, 1
+        if cand in _OTHER_NON_BIRD_SINGULARS:
+            return None, cand, False, 1
+    return None, None, False, 1
 
 
 def _collapse_superclass_species(
@@ -241,8 +384,60 @@ def _collapse_superclass_species(
     return [species for species in canonical if species not in to_drop]
 
 
+def _extract_structured_animals(
+    animals: Sequence[str],
+    subjects: Sequence[str] | None,
+) -> VlmAnimalExtraction:
+    """Normalize structured ``VisionResult.animals`` / ``subjects`` without prose parsing."""
+    canonical: list[str] = []
+    other: list[str] = []
+    has_other_bird = False
+
+    for raw in animals:
+        tokens = tokenize_words(str(raw or ""))
+        if not tokens:
+            continue
+        if all(t in _GENERIC_ANIMAL_WORDS or t in _EMPTY_ANIMAL_VALUES for t in tokens):
+            continue
+        matched_any = False
+        i = 0
+        while i < len(tokens):
+            can, oth, is_bird, step = _match_token_species(tokens, i)
+            if can is not None:
+                matched_any = True
+                if can not in canonical:
+                    canonical.append(can)
+            elif oth is not None:
+                matched_any = True
+                if is_bird:
+                    has_other_bird = True
+                if oth not in other:
+                    other.append(oth)
+            i += step
+        if not matched_any:
+            label = " ".join(tokens)
+            if label not in other:
+                other.append(label)
+
+    # Collapse hierarchical pairs (e.g. ["hawk", "bird"] -> ["hawk"], ["hen", "chicken"] -> ["hen"]).
+    canonical = _collapse_superclass_species(
+        canonical, set(canonical), has_other_bird=has_other_bird
+    )
+    denies_animals = (
+        not canonical
+        and not other
+        and subjects is not None
+        and "animal" not in subjects
+    )
+    return VlmAnimalExtraction(
+        canonical=tuple(canonical),
+        other=tuple(other),
+        denies_animals=denies_animals,
+    )
+
+
 def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimalExtraction:
-    """Extract non-negated specific animal species named by the VLM."""
+    """Token-based fallback extractor for unstructured VLM captions (custom prompts / mocks)."""
     text = (description or "").strip()
     canonical: list[str] = []
     desc_canonical: set[str] = set()
@@ -252,56 +447,85 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
     negated_other: set[str] = set()
     denies_animals = False
 
-    for clause in _CLAUSE_SPLIT_RE.split(text):
-        clause = clause.strip()
-        if not clause:
+    for sentence in text.translate(_SENTENCE_BREAKS).splitlines():
+        low = " ".join(tokenize_words(sentence))
+        if not low:
             continue
-        if _EMPTY_SCENE_RE.search(clause):
+        if any(phrase in low for phrase in EMPTY_SCENE_PHRASES):
             denies_animals = True
-        for m in _GENERIC_ANIMAL_RE.finditer(clause):
-            if _is_negated_in_clause(clause, m.start()):
-                denies_animals = True
-        for species, pat in _CANONICAL_SPECIES_PATTERNS:
-            for m in pat.finditer(clause):
-                if _is_negated_in_clause(clause, m.start()):
-                    negated_canonical.add(species)
-                else:
-                    desc_canonical.add(species)
-                    if species not in canonical:
-                        canonical.append(species)
-        for is_bird, other_re in (
-            (True, _OTHER_BIRD_SPECIES_RE),
-            (False, _OTHER_NON_BIRD_SPECIES_RE),
-        ):
-            for m in other_re.finditer(clause):
-                label = " ".join(m.group(0).lower().split())
-                if _is_negated_in_clause(clause, m.start()):
-                    negated_other.add(label)
-                else:
-                    if is_bird:
-                        has_other_bird = True
-                    if label not in other:
-                        other.append(label)
+
+        negated = False
+        saw_predicate = False
+        for seg_idx, segment in enumerate(sentence.split(",")):
+            tokens = tokenize_words(segment)
+            if not tokens:
+                continue
+            if seg_idx > 0 and negated:
+                if saw_predicate or (
+                    tokens[0] not in ("or", "nor") and tokens[0] in _NEW_SUBJECT_STARTERS
+                ):
+                    negated = False
+                    saw_predicate = False
+
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                if tok in _NEGATION_WORDS:
+                    negated = True
+                    saw_predicate = False
+                    i += 1
+                    continue
+                if tok in _CONTRAST_WORDS:
+                    negated = False
+                    saw_predicate = False
+                    i += 1
+                    continue
+                if tok == "and" and negated and saw_predicate:
+                    negated = False
+                    saw_predicate = False
+                    i += 1
+                    continue
+                if negated and tok in _CLAUSE_PREDICATES:
+                    saw_predicate = True
+
+                if tok in _GENERIC_ANIMAL_WORDS:
+                    if negated:
+                        denies_animals = True
+                    i += 1
+                    continue
+
+                can, oth, is_bird, step = _match_token_species(tokens, i)
+                if can is not None:
+                    if negated:
+                        negated_canonical.add(can)
+                    else:
+                        desc_canonical.add(can)
+                        if can not in canonical:
+                            canonical.append(can)
+                elif oth is not None:
+                    if negated:
+                        negated_other.add(oth)
+                    else:
+                        if is_bird:
+                            has_other_bird = True
+                        if oth not in other:
+                            other.append(oth)
+                i += step
 
     # Also inspect VLM tags unless the description explicitly denied animals without naming one.
     if not (denies_animals and not canonical and not other):
         for raw_tag in tags:
-            tag = str(raw_tag or "").strip()
-            if not tag:
-                continue
-            for species, pat in _CANONICAL_SPECIES_PATTERNS:
-                if species not in canonical and species not in negated_canonical and pat.search(tag):
-                    canonical.append(species)
-            for is_bird, other_re in (
-                (True, _OTHER_BIRD_SPECIES_RE),
-                (False, _OTHER_NON_BIRD_SPECIES_RE),
-            ):
-                for m in other_re.finditer(tag):
-                    label = " ".join(m.group(0).lower().split())
-                    if label not in other and label not in negated_other:
-                        if is_bird:
-                            has_other_bird = True
-                        other.append(label)
+            tokens = tokenize_words(str(raw_tag or ""))
+            i = 0
+            while i < len(tokens):
+                can, oth, is_bird, step = _match_token_species(tokens, i)
+                if can is not None and can not in canonical and can not in negated_canonical:
+                    canonical.append(can)
+                elif oth is not None and oth not in other and oth not in negated_other:
+                    if is_bird:
+                        has_other_bird = True
+                    other.append(oth)
+                i += step
 
     canonical = _collapse_superclass_species(
         canonical, desc_canonical, has_other_bird=has_other_bird
@@ -363,12 +587,13 @@ def reconcile_wildlife_with_vlm(
     vision_enabled: bool,
     has_animal_detection: bool,
     vocab: RamTagVocabulary,
+    vlm_animals: Sequence[str] | None = None,
+    vlm_subjects: Sequence[str] | None = None,
 ) -> ReconciledWildlife:
-    """Reconcile zero-shot CLIP wildlife guesses against the VLM's multi-frame caption.
+    """Reconcile zero-shot CLIP wildlife guesses against the VLM's multi-frame output.
 
-    The VLM inspects multiple full-resolution frames (and already receives CLIP's guess as an
-    advisory hint). When the VLM identifies a specific animal species, CLIP must never override
-    or contradict it with a different "Detected animal: ..." label or conflicting tags.
+    Prefers structured ``vlm_animals`` / ``vlm_subjects`` from the VLM JSON schema, falling back
+    to token extraction only when a custom prompt or plain-text response omits structured fields.
     """
     if not vision_enabled:
         extracted = extract_vlm_animals(description, ())
@@ -380,7 +605,18 @@ def reconcile_wildlife_with_vlm(
             overridden_clip=(),
         )
 
-    extracted = extract_vlm_animals(description, vlm_tags)
+    if vlm_animals is not None:
+        extracted = _extract_structured_animals(vlm_animals, vlm_subjects)
+        # If the VLM said an animal is present (or omitted subjects) but left animals=[], check
+        # description/tags as a safety net so we still never contradict a species named in prose.
+        if not extracted.has_specific_animal and not extracted.denies_animals:
+            fallback = extract_vlm_animals(description, vlm_tags)
+            if fallback.has_specific_animal or fallback.denies_animals or fallback.negated_canonical:
+                extracted = fallback
+    elif vlm_subjects is not None and "animal" not in vlm_subjects:
+        extracted = VlmAnimalExtraction(canonical=(), other=(), denies_animals=True)
+    else:
+        extracted = extract_vlm_animals(description, vlm_tags)
 
     if extracted.has_specific_animal:
         overridden = tuple(sp for sp in clip_species if sp not in extracted.canonical)

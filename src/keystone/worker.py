@@ -40,16 +40,18 @@ from .lpr import (
 )
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
-from .ram_tags import RamTagVocabulary
+from .ram_tags import _OBJECT_FILTER_WORDS, RamTagVocabulary
 from .reid import REID_MODEL, project_to_reid_1024
 from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
 from .tls import PinnedTCPConnector
-from .vlm import VisionClient, VisionResult
+from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
+    EMPTY_SCENE_PHRASES,
     WildlifeClassifier,
     WildlifeResult,
     consolidate_wildlife_crops,
     reconcile_wildlife_with_vlm,
+    tokenize_words,
 )
 
 if TYPE_CHECKING:
@@ -67,55 +69,115 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
 _MAX_SIGHTING_EMBEDDINGS = 4
-_DELIVERY_RE = re.compile(
-    r"\b(?:ups|fedex|amazon|usps|dhl|ontrac|lasership|delivery|courier|mail\s*truck|postal|"
-    r"postman|mailman)\b",
-    re.IGNORECASE,
+_DELIVERY_TOKENS = frozenset(
+    {
+        "ups",
+        "fedex",
+        "amazon",
+        "usps",
+        "dhl",
+        "ontrac",
+        "lasership",
+        "delivery",
+        "courier",
+        "postal",
+        "postman",
+        "mailman",
+    }
 )
-_PASSING_VEHICLE_RE = re.compile(
-    r"\b(?:walks?|walked|walking|runs?|running|jogs?|jogging|passes?|passed|passing|"
-    r"strolls?|strolling|cycles?|cycling|bikes?|biking)\s+(?:past|by|near|alongside)\b",
-    re.IGNORECASE,
+_PASSING_VERBS = frozenset(
+    {
+        "walk",
+        "walks",
+        "walked",
+        "walking",
+        "run",
+        "runs",
+        "running",
+        "jog",
+        "jogs",
+        "jogging",
+        "pass",
+        "passes",
+        "passed",
+        "passing",
+        "stroll",
+        "strolls",
+        "strolling",
+        "cycle",
+        "cycles",
+        "cycling",
+        "bike",
+        "bikes",
+        "biking",
+    }
 )
-_VEHICLE_OCCUPANCY_RE = re.compile(
-    r"\b(?:sits?|sitting|sat|drives?|driving|drove|driver|enters?|entering|entered|"
-    r"gets?\s+(?:in|into)|getting\s+(?:in|into)|steps?\s+(?:in|into)|stepping\s+(?:in|into)|"
-    r"inside|behind\s+the\s+wheel)\b",
-    re.IGNORECASE,
+_PASSING_PREPS = frozenset({"past", "by", "near", "alongside"})
+_OCCUPANCY_TOKENS = frozenset(
+    {
+        "sit",
+        "sits",
+        "sitting",
+        "sat",
+        "drive",
+        "drives",
+        "driving",
+        "drove",
+        "driver",
+        "enter",
+        "enters",
+        "entering",
+        "entered",
+        "inside",
+    }
 )
-_EMPTY_SCENE_RE = re.compile(
-    r"\b(?:no people or vehicles|no person or vehicle|nothing visible|empty scene|"
-    r"no motion detected|no subjects? visible|no activity visible)\b",
-    re.IGNORECASE,
+_OCCUPANCY_PHRASES = (
+    "get in",
+    "gets in",
+    "getting in",
+    "get into",
+    "gets into",
+    "getting into",
+    "step in",
+    "steps in",
+    "stepping in",
+    "step into",
+    "steps into",
+    "stepping into",
+    "behind the wheel",
 )
-_CLASS_MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
-    "vehicle": re.compile(
-        r"\b(?:car|cars|sedan|suv|truck|pickup|van|minivan|tesla|vehicle|vehicles|coupe|"
-        r"wagon|hatchback|crossover|jeep|motorcycle|motorbike|scooter|bike|bicycle|bus|"
-        r"camper|rv|trailer|ford|toyota|honda|chevrolet|chevy|bmw|mercedes|porsche|rivian|"
-        r"subaru|nissan|audi|lexus|hyundai|kia|mazda|volkswagen|vw|volvo|gmc|ram|dodge)\b",
-        re.IGNORECASE,
+_EMPTY_SCENE_PHRASES = (
+    "no people or vehicles",
+    "no person or vehicle",
+    *EMPTY_SCENE_PHRASES,
+)
+_FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
+    "vehicle": _OBJECT_FILTER_WORDS["vehicle"]
+    | frozenset({"wagon", "crossover", "camper", "rv", "chevy", "vw", "volvo", "gmc", "ram", "dodge"}),
+    "person": _OBJECT_FILTER_WORDS["person"]
+    | frozenset(
+        {
+            "someone",
+            "individual",
+            "figure",
+            "cyclist",
+            "mailman",
+            "shirt",
+            "jacket",
+            "coat",
+            "hoodie",
+            "sweater",
+            "shorts",
+            "pants",
+            "jeans",
+            "dress",
+            "hat",
+            "cap",
+            "backpack",
+        }
     ),
-    "person": re.compile(
-        r"\b(?:person|people|man|men|woman|women|boy|girl|child|children|kid|kids|someone|"
-        r"individual|figure|driver|pedestrian|walker|runner|cyclist|visitor|courier|"
-        r"postman|mailman|worker|shirt|t-shirt|jacket|coat|hoodie|sweater|shorts|pants|"
-        r"jeans|dress|hat|cap|backpack)\b",
-        re.IGNORECASE,
-    ),
-    "animal": re.compile(
-        r"\b(?:animal|animals|dog|dogs|puppy|puppies|cat|cats|kitten|kittens|bird|birds|"
-        r"deer|fawn|fawns|coyote|coyotes|fox|foxes|squirrel|squirrels|raccoon|raccoons|"
-        r"rabbit|rabbits|bear|bears|pet|pets|wildlife|horse|horses|chicken|chickens|hen|hens|"
-        r"rooster|roosters|duck|ducks|hawk|hawks|owl|owls|crow|crows|raven|ravens|eagle|eagles|"
-        r"turkey|turkeys|goat|goats|wolf|wolves|snake|snakes|bobcat|bobcats|skunk|skunks|"
-        r"opossum|opossums|possum|possums|mouse|mice|rat|rats)\b",
-        re.IGNORECASE,
-    ),
-    "package": re.compile(
-        r"\b(?:package|packages|parcel|parcels|box|boxes|cardboard|envelope|mailer)\b",
-        re.IGNORECASE,
-    ),
+    "animal": _OBJECT_FILTER_WORDS["animal"] | frozenset({"fawn", "fawns", "possum", "possums"}),
+    "package": _OBJECT_FILTER_WORDS["package"] | frozenset({"cardboard", "mailer"}),
 }
 
 
@@ -133,8 +195,11 @@ def _is_usable_context_region(region: tuple[float, float, float, float]) -> bool
     return w >= _MIN_CONTEXT_CROP_SIDE and h >= _MIN_CONTEXT_CROP_SIDE and (w * h) >= _MIN_CONTEXT_CROP_AREA
 
 
-def _is_empty_description(description: str) -> bool:
-    return bool(_EMPTY_SCENE_RE.search(description))
+def _is_empty_description(description: str, *, subjects: Sequence[str] | None = None) -> bool:
+    if subjects is not None:
+        return len(subjects) == 0
+    low = " ".join(tokenize_words(description))
+    return any(phrase in low for phrase in _EMPTY_SCENE_PHRASES)
 
 
 def _description_mentions_class(
@@ -142,8 +207,12 @@ def _description_mentions_class(
     tags: list[str] | None,
     attributes: dict[str, Any] | None,
     object_class: str,
+    *,
+    subjects: Sequence[str] | None = None,
 ) -> bool:
     cls = object_class.lower()
+    if subjects is not None:
+        return cls in subjects
     if attributes:
         if cls == "vehicle" and any(
             attributes.get(k) for k in ("vehicle_color", "vehicle_make", "vehicle_type")
@@ -151,13 +220,11 @@ def _description_mentions_class(
             return True
         if cls == "person" and any(attributes.get(k) for k in ("clothing", "accessories")):
             return True
-    pat = _CLASS_MENTION_PATTERNS.get(cls)
-    if pat is None:
+    vocab_words = _FALLBACK_CLASS_TOKENS.get(cls)
+    if vocab_words is None:
         return True
-    haystack = description
-    if tags:
-        haystack = f"{haystack} {' '.join(tags)}"
-    return bool(pat.search(haystack))
+    haystack = f"{description} {' '.join(tags)}" if tags else description
+    return any(tok in vocab_words for tok in tokenize_words(haystack))
 
 
 def _filter_attributes_for_object(
@@ -471,20 +538,34 @@ def _sighting_is_delivery(
 ) -> bool:
     if attributes and str(attributes.get("carrier") or "").strip():
         return True
-    if _DELIVERY_RE.search(description):
+    haystack = f"{description} {' '.join(tags)}" if tags else description
+    tokens = tokenize_words(haystack)
+    if any(tok in _DELIVERY_TOKENS for tok in tokens):
         return True
-    if tags and any(_DELIVERY_RE.search(t) for t in tags):
-        return True
-    return False
+    return "mail truck" in " ".join(tokens)
 
 
-def _is_plausible_vehicle_person_link(description: str, *, face_inside_vehicle: bool) -> bool:
+def _is_plausible_vehicle_person_link(
+    description: str,
+    *,
+    face_inside_vehicle: bool,
+    vehicle_interaction: str | None = None,
+) -> bool:
     """True when evidence indicates the person occupies/enters/drives the vehicle, not passing or standing beside it."""
     if face_inside_vehicle:
         return True
-    if not description or _PASSING_VEHICLE_RE.search(description):
+    if vehicle_interaction is not None:
+        return vehicle_interaction == "occupant"
+    if not description:
         return False
-    return bool(_VEHICLE_OCCUPANCY_RE.search(description))
+    tokens = tokenize_words(description)
+    for i in range(len(tokens) - 1):
+        if tokens[i] in _PASSING_VERBS and tokens[i + 1] in _PASSING_PREPS:
+            return False
+    if any(tok in _OCCUPANCY_TOKENS for tok in tokens):
+        return True
+    joined = " ".join(tokens)
+    return any(phrase in joined for phrase in _OCCUPANCY_PHRASES)
 
 
 def _face_inside_vehicle_boxes(
@@ -1512,6 +1593,8 @@ class WorkerService:
         person_count: int = 0,
         class_trackers: dict[str, int] | None = None,
         trigger_objects: Sequence[str] | None = None,
+        subjects: Sequence[str] | None = None,
+        vehicle_interaction: str | None = None,
     ) -> None:
         # Verified identities (people AND known vehicle nicknames/plates) never leak into shared
         # free-text cross-camera context; identity travels only via structured fields under strict guards.
@@ -1533,7 +1616,7 @@ class WorkerService:
         desc = _redact_extra_names(self._redact_names(desc), person_names, replacement="a person")
         if (
             not desc
-            or _is_empty_description(desc)
+            or _is_empty_description(desc, subjects=subjects)
             or self.config.vision.cross_camera_context_seconds <= 0
         ):
             return
@@ -1562,9 +1645,13 @@ class WorkerService:
             if attributes
             else {}
         )
-        person_mentioned = _description_mentions_class(desc, tags, attributes, "person")
+        person_mentioned = _description_mentions_class(
+            desc, tags, attributes, "person", subjects=subjects
+        )
         event_classes_set: set[str] = {
-            c for c in distinct_classes if _description_mentions_class(desc, tags, attributes, c)
+            c
+            for c in distinct_classes
+            if _description_mentions_class(desc, tags, attributes, c, subjects=subjects)
         }
         if person_mentioned:
             event_classes_set.add("person")
@@ -1584,14 +1671,18 @@ class WorkerService:
 
         added = 0
         for norm_class, raw_vecs in grouped.items():
-            if norm_class and not _description_mentions_class(desc, tags, attributes, norm_class):
+            if norm_class and not _description_mentions_class(
+                desc, tags, attributes, norm_class, subjects=subjects
+            ):
                 # In mixed-class events (e.g. vehicle + distant person), never attach a
                 # vehicle-only caption to the person class; also guard single-class events
                 # whose caption clearly describes a different object class instead.
                 other_mentioned = any(
                     other != norm_class
-                    and _description_mentions_class(desc, tags, attributes, other)
-                    for other in _CLASS_MENTION_PATTERNS
+                    and _description_mentions_class(
+                        desc, tags, attributes, other, subjects=subjects
+                    )
+                    for other in SUBJECT_TYPES
                 )
                 if multi_class or other_mentioned:
                     continue
@@ -1627,7 +1718,9 @@ class WorkerService:
                         elif person_mentioned and (
                             norm_class != "vehicle"
                             or _is_plausible_vehicle_person_link(
-                                desc, face_inside_vehicle=face_inside_vehicle
+                                desc,
+                                face_inside_vehicle=face_inside_vehicle,
+                                vehicle_interaction=vehicle_interaction,
                             )
                         ):
                             sighting_links.append(linked)
@@ -3544,6 +3637,8 @@ class WorkerService:
                     person_count=person_trackers,
                     class_trackers=class_trackers,
                     trigger_objects=trigger_objects,
+                    subjects=vlm_result.subjects,
+                    vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
@@ -3562,6 +3657,8 @@ class WorkerService:
             vision_enabled=self.vision.enabled,
             has_animal_detection=has_animal_detection,
             vocab=self.vocab,
+            vlm_animals=vlm_result.animals,
+            vlm_subjects=vlm_result.subjects,
         )
         if reconciled_wildlife.overridden_clip:
             LOG.info(
@@ -3907,6 +4004,8 @@ class WorkerService:
                     linked_identities=linked_for_sightings,
                     redact_vehicle_names=redact_vehicle_names,
                     trigger_objects=trigger_objects,
+                    subjects=vlm_result.subjects,
+                    vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         ram_tags = self.vocab.map_event_tags(
             candidate_tags=vlm_result.tags,
