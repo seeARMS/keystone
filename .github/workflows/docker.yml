@@ -3,6 +3,10 @@ name: Docker
 # Publishes ghcr.io/seearms/keystone, keystone-postgres and keystone-aio (both in
 # one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
 # pushes :X.Y.Z, :X.Y and :latest. Pull requests build the images without pushing.
+#
+# Each platform builds on a native runner, because emulating arm64 with QEMU made the
+# pip install layer about ten times slower. On pushes, each build uploads its image by
+# digest and the merge job tags one multi-platform manifest per image.
 
 on:
   push:
@@ -19,20 +23,27 @@ concurrency:
 
 jobs:
   image:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: ghcr.io/seearms/keystone
+        image: &images
+          - name: keystone
             dockerfile: Dockerfile
-          - image: ghcr.io/seearms/keystone-postgres
+          - name: keystone-postgres
             dockerfile: docker/Dockerfile.postgres
-          - image: ghcr.io/seearms/keystone-aio
+          - name: keystone-aio
             dockerfile: docker/Dockerfile.aio
+        platform:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env: &image-env
+      IMAGE: ghcr.io/seearms/${{ matrix.image.name }}
 
     steps:
       - uses: actions/checkout@v4
@@ -46,7 +57,6 @@ jobs:
             exit 1
           fi
 
-      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -56,23 +66,85 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Labels only; the merge job applies these tags to the multi-platform manifest.
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ matrix.image }}
-          tags: |
+          images: ${{ env.IMAGE }}
+          tags: &tags |
             type=edge,branch=main
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          file: ${{ matrix.image.dockerfile }}
+          platforms: linux/${{ matrix.platform.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=${{ env.IMAGE }}-${{ matrix.platform.arch }}
+          # A pull request's cache would serve only that pull request and could evict main's.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-{1}', env.IMAGE, matrix.platform.arch) || '' }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      # Arch comes first so the merge job's pattern for keystone doesn't also match keystone-aio.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: digest-${{ matrix.platform.arch }}-${{ matrix.image.name }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: *images
+    env: *image-env
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*-${{ matrix.image.name }}
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: *tags
+
+      - name: Tag the multi-platform image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "--tag=" + .' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:$DOCKER_METADATA_OUTPUT_VERSION"
