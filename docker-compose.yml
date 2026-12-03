@@ -1,5 +1,8 @@
 services:
   postgres:
+    # Prebuilt images come from GitHub Container Registry; `docker compose up --build`
+    # builds them from this checkout instead.
+    image: ghcr.io/seearms/keystone-postgres:${KEYSTONE_IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: docker/Dockerfile.postgres
@@ -13,8 +16,6 @@ services:
       KEYSTONE_CONTROLLER_IP: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
-      - ./docker/init-protect-db.sql:/docker-entrypoint-initdb.d/01-protect.sql:ro
-      - ./docker/init-protect-ssl.sh:/docker-entrypoint-initdb.d/02-ssl.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d unifi-protect"]
       interval: 5s
@@ -22,6 +23,7 @@ services:
       retries: 10
 
   keystone:
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}
     build: .
     container_name: keystone
     network_mode: host

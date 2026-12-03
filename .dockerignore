@@ -3,6 +3,8 @@
 !Dockerfile
 !docker/
 !docker/Dockerfile.postgres
+!docker/init-protect-db.sql
+!docker/init-protect-ssl.sh
 !pyproject.toml
 !README.md
 !LICENSE

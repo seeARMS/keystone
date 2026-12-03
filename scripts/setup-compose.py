@@ -94,7 +94,7 @@ def main() -> None:
     )
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
-    print("Set vision.base_url and vision.model in config.yaml, then run docker compose up -d --build.")
+    print("Set vision.base_url and vision.model in config.yaml, then run docker compose up -d.")
 
 
 if __name__ == "__main__":
