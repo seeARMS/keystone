@@ -75,6 +75,12 @@ vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
   base_url: http://192.0.2.20:11434 # Address of your Ollama server (or http://127.0.0.1:11434 if local)
   model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
+  # For oMLX, LM Studio, or another OpenAI-compatible server, set provider to openai-compatible,
+  # use its API base URL (e.g. http://192.0.2.20:1234/v1), and set model to the served model ID.
+  # api_key: ""                     # Set if the server requires a bearer token
+  # extra_body:                     # Optional request fields for openai and openai-compatible
+  #   chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
+  #   response_format: null       # Skip requesting JSON mode
   keep_alive: 30m
   timeout_seconds: 75
   max_tokens: 220

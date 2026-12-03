@@ -106,6 +106,7 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
 }
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.IGNORECASE | re.DOTALL)
 
 
 @dataclass
@@ -231,11 +232,11 @@ def make_frame_strip(
 
 def parse_vision_output(raw_text: str) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
-    text = (raw_text or "").strip()
-    if not text:
+    text = _THINK_RE.sub("", raw_text or "").strip()
+    cleaned = _FENCE_RE.sub("", text).strip()
+    if not cleaned:
         raise ValueError("Vision model returned empty output")
 
-    cleaned = _FENCE_RE.sub("", text).strip()
     candidate = cleaned
     if not candidate.startswith("{"):
         start = candidate.find("{")
@@ -323,6 +324,7 @@ class VisionClient:
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
         self._session: aiohttp.ClientSession | None = None
+        self._openai_use_response_format = True
 
     @property
     def enabled(self) -> bool:
@@ -523,21 +525,32 @@ class VisionClient:
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         payload: dict[str, Any] = {
+            "max_tokens": max_tokens or self.config.max_tokens,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            **self.config.extra_body,
             "model": self.config.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
             ],
-            "max_tokens": max_tokens or self.config.max_tokens,
-            "temperature": 0,
-            "response_format": {"type": "json_object"},
         }
+        if not self._openai_use_response_format or payload["response_format"] is None:
+            payload.pop("response_format")
         session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:300]
-                raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body}")
-            data = await resp.json()
+        while True:
+            async with session.post(url, json=payload, headers=headers) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    break
+                if resp.status not in {400, 422} or "response_format" not in payload:
+                    body = (await resp.text())[:300]
+                    raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body}")
+
+                payload.pop("response_format")
+                if self._openai_use_response_format:
+                    self._openai_use_response_format = False
+                    LOG.warning("OpenAI-compatible HTTP %d; retrying without response_format", resp.status)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("OpenAI-compatible provider returned no choices")

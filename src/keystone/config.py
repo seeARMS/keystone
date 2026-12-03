@@ -74,7 +74,7 @@ class DeviceConfig:
 
 @dataclass
 class VisionConfig:
-    provider: str = "ollama"  # "ollama", "openai", "anthropic", "disabled"
+    provider: str = "ollama"  # "ollama", "openai", "openai-compatible", "anthropic", "disabled"
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen3.5:9b"
     api_key: str = ""
@@ -91,6 +91,7 @@ class VisionConfig:
     cross_camera_min_similarity: float = 0.62
     cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
+    extra_body: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -677,6 +678,9 @@ def load_config(config_path: str | Path | None = None) -> Config:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"Config file must be a YAML mapping: {path}")
+        vision = raw.get("vision")
+        if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
+            raise ValueError("vision.extra_body must be a mapping")
         _merge_dict(cfg, raw)
 
     # Environment variable overrides (all keyed through brand.env_var)
