@@ -88,7 +88,7 @@ async def test_control_rotates_password_even_if_pg_sync_fails_and_uses_pgpasswor
     cfg.resolve_defaults()
 
     # Password must go into PGPASSWORD env, never on psql argv
-    cmd, env = ControlService._build_psql_command(cfg.device.postgres_admin_url)
+    cmd, env = ControlService._build_psql_command(cfg.device.postgres_admin_url, "psql")
     assert all("s3cr" not in arg for arg in cmd)
     assert cmd[:2] == ["psql", "postgresql://postgres@127.0.0.1:5432/postgres"]
     assert env is not None and env["PGPASSWORD"] == "s3cr@t!"
@@ -343,7 +343,7 @@ def test_docker_postgres_init_scripts_are_hardened(tmp_path: Path):
     )
     assert "SUPERUSER" not in sql_body.upper()
     assert "'ubnt'" not in sql_body
-    assert 'CREATE ROLE "unifi-protect" WITH LOGIN;' in sql_body
+    assert 'CREATE ROLE "unifi-protect" WITH LOGIN' in sql_body
 
     ssl_script = repo_root / "docker" / "init-protect-ssl.sh"
     assert os.access(ssl_script, os.X_OK)

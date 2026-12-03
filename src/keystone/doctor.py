@@ -1,0 +1,223 @@
+"""Read-only checks for the local daemon and its configured dependencies."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
+
+import yaml
+
+from .brand import env_var
+from .config import Config, load_config
+from .control import ControlService
+from .homebrew import installed_prefix, resolve_tool
+from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
+
+
+def _tcp_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def ollama_reachable(base_url: str) -> bool:
+    try:
+        if urlsplit(base_url).scheme not in {"http", "https"}:
+            return False
+        with urlopen(f"{base_url.rstrip('/')}/api/tags", timeout=2) as response:
+            return response.status == 200
+    except (OSError, ValueError):
+        return False
+
+
+def _postgres_tls(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=2) as sock:
+            sock.sendall(struct.pack("!II", 8, 80877103))  # PostgreSQL SSLRequest
+            if sock.recv(1) != b"S":
+                return False
+            ctx = ssl.create_default_context()
+            # Setups use a self-signed certificate. This probe measures TLS availability.
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                return tls.version() in {"TLSv1.2", "TLSv1.3"}
+    except OSError:
+        return False
+
+
+def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> str | None:
+    try:
+        result = subprocess.run(
+            argv, input=stdin, env=env, capture_output=True, text=True, timeout=8
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def _parse_pg_port(raw: str | None) -> int:
+    if not raw:
+        return PG_PORT
+    value = raw.split(",", 1)[0].strip()
+    if not value:
+        return PG_PORT
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Invalid PostgreSQL port: {raw!r}")
+    return port
+
+
+def _first_tcp_host(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    for candidate in raw.split(","):
+        host = candidate.strip()
+        if host and not host.startswith("/"):
+            return host
+    return None
+
+
+def _postgres_tcp_target(dsn: str) -> tuple[str, int]:
+    """Resolve the TCP host and port for libpq URIs and keyword/value connection strings."""
+    cleaned = dsn.strip()
+    if not cleaned:
+        return "127.0.0.1", PG_PORT
+    if "://" in cleaned:
+        endpoint = urlsplit(cleaned)
+        params = parse_qs(endpoint.query, keep_blank_values=False)
+        host = endpoint.hostname
+        if not host or host.startswith("/"):
+            host = (
+                _first_tcp_host(params.get("hostaddr", [""])[0])
+                or _first_tcp_host(params.get("host", [""])[0])
+                or "127.0.0.1"
+            )
+        port = endpoint.port if endpoint.port is not None else _parse_pg_port(params.get("port", [""])[0])
+        return host, port
+
+    params_kv: dict[str, str] = {}
+    for token in shlex.split(cleaned):
+        key, sep, value = token.partition("=")
+        if sep:
+            params_kv[key.strip().lower()] = value.strip()
+    host = (
+        _first_tcp_host(params_kv.get("hostaddr"))
+        or _first_tcp_host(params_kv.get("host"))
+        or "127.0.0.1"
+    )
+    port = _parse_pg_port(params_kv.get("port"))
+    return host, port
+
+
+def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
+    dsn = cfg.device.postgres_admin_url
+    # The server advertised to Protect is local except when a TCP admin URL is
+    # configured (for example a sidecar). Unix-socket setups still need TCP TLS.
+    host, port = _postgres_tcp_target(dsn)
+    tls = _postgres_tls(host, port)
+
+    argv, env = ControlService._build_psql_command(dsn, psql)
+    role = _probe_process(
+        argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+    ) is not None
+
+    # The Homebrew peer role may connect only to postgres. Inspect the database
+    # using the original cluster owner, without granting the rotation role more access.
+    pg_sql = f"SELECT count(*) FROM pg_extension WHERE extname IN ({PG_EXTENSIONS});"
+    if sys.platform == "darwin" and dsn == PG_ADMIN_URL:
+        pg_argv = [psql, "-XwqAt", "-h", PG_SOCKET, "-p", str(PG_PORT), "-d", "unifi-protect"]
+        env = {key: val for key, val in os.environ.items() if not key.startswith("PG")}
+    else:
+        pg_argv = argv
+        pg_sql = '\\connect unifi-protect\n\\pset tuples_only on\n\\pset format unaligned\n' + pg_sql
+    extensions = _probe_process(pg_argv, stdin=pg_sql, env=env) == "3"
+    return tls, role, extensions
+
+
+def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, kind) as sock:
+        try:
+            sock.bind((host or "0.0.0.0", port))
+            status = "available"
+        except PermissionError:
+            status = "requires a privileged listener (use launchd for AI Port on macOS)"
+        except OSError as exc:
+            status = f"unavailable ({exc.strerror})"
+    print(f"INFO  {label} on port {port}: {status}")
+
+
+def command(path: str | None) -> int:
+    try:
+        if path is None and sys.platform == "darwin" and not os.environ.get(env_var("CONFIG")):
+            from .macos_cli import config_path
+
+            try:
+                default = config_path(installed_prefix())
+                if default.is_file():
+                    path = str(default)
+            except RuntimeError:
+                pass
+        cfg = load_config(path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"doctor: {exc}", file=sys.stderr)
+        return 1
+
+    results: list[bool] = []
+
+    def check(label: str, ok: bool) -> None:
+        print(f"{'OK' if ok else 'FAIL':4}  {label}")
+        results.append(ok)
+
+    check("FFmpeg executable", _probe_process([cfg.ffmpeg_path, "-version"]) is not None)
+    if cfg.device.sync_postgres_password:
+        psql = cfg.device.psql_path or resolve_tool("psql") or "psql"
+        if _probe_process([psql, "--version"]) is not None:
+            check("psql executable", True)
+            try:
+                tls, role, extensions = _postgres_checks(cfg, psql)
+            except ValueError:
+                tls, role, extensions = False, False, False
+            check("PostgreSQL supports TLS 1.2 or newer", tls)
+            check("PostgreSQL can rotate the Protect login (rolled back)", role)
+            check("PostgreSQL database has vector, pg_trgm and intarray", extensions)
+        else:
+            check("psql executable", False)
+    else:
+        print("INFO  PostgreSQL password sync disabled")
+    ports = [cfg.controller.control_port, cfg.controller.media_port]
+    if cfg.embeddings.enabled:
+        ports.insert(1, cfg.controller.search_port)
+    for port in dict.fromkeys(ports):
+        check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
+    if cfg.vision.provider.lower() == "ollama":
+        check("Ollama API", ollama_reachable(cfg.vision.base_url))
+    _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
+    if cfg.aiport.enabled:
+        _listener("AI Port TCP", cfg.device.bind_host, cfg.aiport.mgmt_port, socket.SOCK_STREAM)
+    if cfg.device.discovery_enabled:
+        _listener("Discovery UDP", "0.0.0.0", cfg.device.discovery_port, socket.SOCK_DGRAM)
+    if cfg.web.enabled:
+        _listener("Dashboard TCP", cfg.web.bind_host, cfg.web.port, socket.SOCK_STREAM)
+    if sys.platform == "darwin":
+        from .macos_cli import PMSET
+
+        power = _probe_process([PMSET, "-g", "custom"])
+        print("INFO  macOS power settings")
+        print(power or "Unavailable")
+        for option in ("--getglobalstate", "--getblockall"):
+            firewall = _probe_process(["/usr/libexec/ApplicationFirewall/socketfilterfw", option])
+            print(f"INFO  macOS firewall: {firewall or 'status unavailable'}")
+    return 0 if all(results) else 1

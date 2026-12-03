@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keystone"
-version = "0.1.2"
+version = "0.1.3"
 description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aware VLM descriptions, native tag mapping, CLIP Find Anything search, and ONVIF YOLOX object detection."
 readme = "README.md"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ keywords = ["unifi-protect", "ai-key", "ai-port", "ollama", "clip", "yolox", "on
 classifiers = [
     "Development Status :: 4 - Beta",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -57,7 +58,7 @@ Issues = "https://github.com/seeARMS/keystone/issues"
 where = ["src"]
 
 [tool.setuptools.package-data]
-keystone = ["data/*.txt", "ui/*.html"]
+keystone = ["data/*.txt", "data/*.sql", "ui/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1598,3 +1598,35 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     )
     assert reply == {"status": "error", "description": "missing streamUrl"}
     assert "AABBCCDDEE11" not in svc._cameras
+
+
+async def test_aiport_accepts_launchd_socket(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.advertise_ip = "127.0.0.1"
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(svc, "_run_loop", AsyncMock())
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        monkeypatch.setattr(aiport, "activated_sockets", lambda name: [listener])
+        await svc.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"https://127.0.0.1:{port}/", ssl=False) as response:
+                    assert response.status == 404
+        finally:
+            await svc.stop()
+        assert listener.fileno() == -1
+
+
+async def test_aiport_macos_privileged_port_reports_launchd_guidance(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.advertise_ip = "127.0.0.1"
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(aiport, "activated_sockets", lambda name: [])
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(web.TCPSite, "start", AsyncMock(side_effect=PermissionError))
+    with pytest.raises(PermissionError, match="macos install-daemons"):
+        await svc.start()
+    assert not svc._mgmt_runner.sites

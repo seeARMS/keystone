@@ -106,6 +106,49 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
 
 Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP, enter your Protect controller's IP (and optionally a vision provider/URL for descriptions), and apply. Everything is stored in `/mnt/user/appdata/keystone`; template fields override the matching settings in `config.yaml`.
 
+### macOS / Apple Silicon (Homebrew)
+
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs directly on macOS, so Protect can discover it over UDP without a Docker VM. Once the tap has a release, run these commands as the Homebrew owner:
+
+```bash
+brew tap seearms/keystone
+brew install keystone
+keystone macos setup
+brew services start postgresql@18
+brew services start keystone
+keystone doctor
+```
+
+Enter the Protect console's IPv4 address during setup. For unattended setup, run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` and uses a compatible cluster already serving the standard PostgreSQL socket on port 5432. Use the PostgreSQL formula printed by setup if it differs from `postgresql@18`. If it was already running, restart it through its service manager to apply the new listen address.
+
+Open the dashboard at `http://127.0.0.1:8088` and adopt **AI Key** in **UniFi Protect → UniFi Devices**. Allow incoming Local Network access if macOS prompts. Protect needs TCP 8080 for AI Key management, UDP 10001 for discovery and TCP 5432 for Find Anything over TLS. Setup restricts the Protect database login to the controller's IPv4 address, and Protect sets its password during adoption. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password rotation permissions, listeners, controller, and configured Ollama endpoint.
+
+Configuration lives at `$(brew --prefix)/etc/keystone/config.yaml`. State and downloaded models live under `$(brew --prefix)/var/lib/keystone`, with service logs under `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone` and restart Keystone with the service method you use below. These paths persist across upgrades.
+
+#### Headless Mac mini and AI Port TCP 443
+
+Use system LaunchDaemons for startup before login or to enable the virtual AI Port on TCP 443. After setup, set `aiport.enabled: true` in the Keystone config if you want the AI Port, then run:
+
+```bash
+sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+```
+
+This switches the managed processes from their user-level Homebrew services to system jobs running as the non-root Homebrew owner. When the AI Port uses port 443, launchd binds the socket and hands it to Keystone. Rerun the install command after changing the AI Port port or enablement. To update a running system job after upgrading, rerun the install command with the same options. Remove the jobs with `sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons`.
+
+Keystone holds an idle-sleep assertion while running. Set `KEYSTONE_MACOS_PREVENT_SLEEP=false` in its environment to opt out. For a dedicated headless Mac, add `--configure-power` to set system idle sleep off, start automatically after power loss, and enable Wake on LAN (`sudo pmset -a sleep 0 autorestart 1 womp 1`). If you use FileVault, confirm how your Mac handles the first unlock after a cold boot. Apple Silicon may require a login to unlock the startup volume before services can run.
+
+For interactive development, you can run the AI Port on an unprivileged port and redirect TCP 443 with macOS PF. Set `aiport.mgmt_port: 8443` and use an active PF `rdr-anchor "keystone"` in your PF configuration's translation section. Substitute your network interface, Protect address, and Mac address in this anchor rule.
+
+```pf
+rdr pass on en0 inet proto tcp from 192.0.2.10 to 192.0.2.50 port 443 -> 192.0.2.50 port 8443
+```
+
+Load the rule into that anchor with `sudo pfctl -a keystone -f /path/to/keystone.pf` after checking that PF is enabled and the parent ruleset calls the anchor. The redirect keeps the controller's source IP for Keystone's peer check. Run Keystone interactively with `keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"`.
+
+#### Optional local vision with Ollama
+
+Install Ollama with `brew install ollama`. On a desktop, start it with `brew services start ollama`. For headless startup, pass `--with-ollama` to `keystone macos install-daemons` instead. Pull your selected model (for example `ollama pull qwen3.5:9b`), then set `vision.provider: ollama` and `vision.base_url: http://127.0.0.1:11434` in Keystone's config and restart Keystone. A remote Ollama or a supported [vision backend](#vision-backends-ollama-omlx-lm-studio-llamacpp-vllm-apis) works with the same native installation.
+
 <details>
 <summary>Manual install (Python 3.12+ / systemd without Docker)</summary>
 

@@ -12,9 +12,11 @@ from pathlib import Path
 
 import yaml
 
+from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION
 from .config import Config, load_config
+from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
     cert_fingerprint_sha256,
@@ -45,14 +47,15 @@ async def _run_daemon(config: Config) -> None:
         except NotImplementedError:
             pass
 
-    await runtime.start()
-    try:
-        await stop_event.wait()
-        # A deliberate stop/restart (SIGTERM/SIGINT) means "try the GPU again" next time;
-        # automatic GPU-loss restarts exit via os._exit and keep their history.
-        GPU_WATCHDOG.clear_history()
-    finally:
-        await runtime.stop()
+    with prevent_idle_sleep():
+        await runtime.start()
+        try:
+            await stop_event.wait()
+            # A deliberate stop/restart (SIGTERM/SIGINT) means "try the GPU again" next time;
+            # automatic GPU-loss restarts exit via os._exit and keep their history.
+            GPU_WATCHDOG.clear_history()
+        finally:
+            await runtime.stop()
 
 
 def _cmd_trust(args: argparse.Namespace) -> int:
@@ -313,7 +316,15 @@ def main(argv: list[str] | None = None) -> int:
     fp.add_argument("--fps", type=float, default=2.0, help="Video sampling rate")
     fp.add_argument("--max-frames", type=int, default=60, help="Max frames per video")
 
+    macos_cli.add_commands(sub)
+    p_doctor = sub.add_parser("doctor", help="Check Keystone dependencies and network readiness")
+    p_doctor.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+
     args = parser.parse_args(argv)
+    if args.subcommand == "macos":
+        return macos_cli.command(args)
+    if args.subcommand == "doctor":
+        return doctor.command(args.config)
     if args.subcommand == "init":
         return _cmd_init(args)
     if args.subcommand == "trust":

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import shutil
 import socket
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +12,7 @@ from typing import Any
 import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
+from .homebrew import resolve_tool
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -72,6 +72,7 @@ class DeviceConfig:
     username: str = "ubnt"
     password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
     sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
+    psql_path: str = ""  # Optional override for the PostgreSQL client executable
     postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
 
 
@@ -351,7 +352,7 @@ class Config:
     def resolve_defaults(self) -> Config:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
-            self.ffmpeg_path = shutil.which("ffmpeg") or "/usr/bin/ffmpeg"
+            self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
         if not self.device.advertise_ip:
             self.device.advertise_ip = detect_local_ip(self.controller.host)
         if self.device.mac:
@@ -699,10 +700,10 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, value)
 
 
-def load_config(config_path: str | Path | None = None) -> Config:
+def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
     """Load config from YAML file (if present) and overlay environment variables."""
     cfg = Config()
-    path_str = str(config_path) if config_path else os.environ.get(env_var("CONFIG"), "")
+    path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
     if path_str:
         path = Path(path_str).expanduser()
         if not path.is_file():
@@ -714,6 +715,9 @@ def load_config(config_path: str | Path | None = None) -> Config:
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
         _merge_dict(cfg, raw)
+
+    if not use_env:
+        return cfg.resolve_defaults()
 
     # Environment variable overrides (all keyed through brand.env_var)
     env_map: list[tuple[str, Any, str, Any]] = [
@@ -737,6 +741,7 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("DEVICE_USERNAME", cfg.device, "username", str),
         ("DEVICE_PASSWORD", cfg.device, "password", str),
         ("DEVICE_SYNC_POSTGRES_PASSWORD", cfg.device, "sync_postgres_password", _as_bool),
+        ("DEVICE_PSQL_PATH", cfg.device, "psql_path", str),
         ("DEVICE_POSTGRES_ADMIN_URL", cfg.device, "postgres_admin_url", str),
         ("AIPORT_ENABLED", cfg.aiport, "enabled", _as_bool),
         ("AIPORT_HOSTNAME", cfg.aiport, "hostname", str),

@@ -68,6 +68,7 @@ from .control import DeviceStateStore
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
+from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .ort_runtime import probe_vaapi_device, probe_videotoolbox
 from .tls import (
@@ -823,13 +824,31 @@ class AiPortService:
         mgmt_app = self.create_mgmt_app()
         self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
         await self._mgmt_runner.setup()
-        site = web.TCPSite(
-            self._mgmt_runner,
-            host=self.config.device.bind_host,
-            port=self.config.aiport.mgmt_port,
-            ssl_context=self._server_ssl,
-        )
-        await site.start()
+        sockets = []
+        port = self.config.aiport.mgmt_port
+        try:
+            if port == 443:
+                sockets = activated_sockets(AIPORT_SOCKET)
+            if sockets:
+                for sock in sockets:
+                    await web.SockSite(self._mgmt_runner, sock, ssl_context=self._server_ssl).start()
+            else:
+                await web.TCPSite(
+                    self._mgmt_runner,
+                    host=self.config.device.bind_host,
+                    port=port,
+                    ssl_context=self._server_ssl,
+                ).start()
+        except BaseException as exc:
+            await self._mgmt_runner.cleanup()
+            for sock in sockets:
+                sock.close()
+            if isinstance(exc, PermissionError) and sys.platform == "darwin" and port == 443:
+                raise PermissionError(
+                    "AI Port TCP 443 requires launchd socket activation. Run "
+                    "'sudo keystone macos install-daemons', or use the README's pf redirect."
+                ) from exc
+            raise
         LOG.info(
             "AI Port management %s listening on %s:%d (MAC=%s, model=%s)",
             "HTTPS" if self._server_ssl else "HTTP",

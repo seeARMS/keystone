@@ -78,6 +78,21 @@ def test_unraid_template_variables():
     assert api_key.get("Mask") == "true"
     assert api_key.get("Display") == "advanced"
 
+    for target in ("KEYSTONE_STT_ENABLED", "KEYSTONE_LPR_ENABLED", "KEYSTONE_ENHANCE_ENABLED"):
+        field = variables[target]
+        assert field.get("Default") == "true|false"
+        assert field.text == "true"
+        assert field.get("Required") == "false"
+
+    faces = variables["KEYSTONE_FACES_ENABLED"]
+    assert faces.get("Default") == "false|true"
+    assert faces.text == "false"
+    assert "non-commercial" in faces.get("Description", "")
+
+    aiport = variables["KEYSTONE_AIPORT_ENABLED"]
+    assert aiport.get("Default") == "false|true"
+    assert aiport.text == "false"
+
 
 @pytest.fixture(scope="module")
 def aio_bash():

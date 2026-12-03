@@ -1,0 +1,119 @@
+name: Homebrew
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/homebrew.yml'
+      - 'scripts/generate-brew-formula.py'
+      - 'pyproject.toml'
+      - 'src/keystone/**'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+
+jobs:
+  generate:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install uv
+      - name: Generate and validate formula
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+            git archive --prefix="keystone-$version/" --format=tar.gz HEAD > "keystone-$version.tar.gz"
+            python scripts/generate-brew-formula.py --tag "v$version" --source-url "file://$GITHUB_WORKSPACE/keystone-$version.tar.gz"
+          else
+            [[ "$GITHUB_REF_TYPE" == "tag" ]] || { echo "Select a release tag when dispatching this workflow."; exit 1; }
+            python scripts/generate-brew-formula.py --tag "$GITHUB_REF_NAME"
+          fi
+          ruby -c Formula/keystone.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: |
+            Formula/keystone.rb
+            keystone-*.tar.gz
+
+  smoke-test:
+    needs: generate
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+      - name: Install Homebrew Python on Intel
+        if: runner.arch == 'X64'
+        # The Intel image ships python.org symlinks where Homebrew links its versioned commands.
+        run: brew install --overwrite python@3.13
+      - name: Install, test and audit formula
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            # GitHub's runner-specific workspace path may differ across architectures.
+            sed -i '' "s|file://.*/keystone-|file://$PWD/keystone-|" Formula/keystone.rb
+          fi
+          git init
+          git add Formula/keystone.rb
+          git -c user.name=CI -c user.email=ci@example.com commit -m "Stage formula for smoke test"
+          brew tap seearms/keystone "$PWD"
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust --formula seearms/keystone/keystone
+          fi
+          brew install --build-from-source seearms/keystone/keystone
+          brew test seearms/keystone/keystone
+          brew audit --formula seearms/keystone/keystone
+
+  publish:
+    if: github.ref_type == 'tag' && github.repository == 'seeARMS/keystone'
+    needs: smoke-test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: homebrew-tap-${{ github.ref }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+      - name: Open a release PR in the tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          : "${GH_TOKEN:?Set HOMEBREW_TAP_TOKEN with Contents and Pull requests write access to the tap}"
+          tap=seeARMS/homebrew-keystone
+          branch="keystone-$GITHUB_REF_NAME"
+          gh auth setup-git
+          gh repo clone "$tap" tap -- --branch main
+          if git -C tap show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            git -C tap switch --track "origin/$branch"
+          else
+            git -C tap switch -c "$branch"
+          fi
+          install -D -m 0644 Formula/keystone.rb tap/Formula/keystone.rb
+          cd tap
+          git add Formula/keystone.rb
+          if ! git diff --cached --quiet; then
+            git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+              commit -m "Keystone $GITHUB_REF_NAME"
+            git push -u origin "$branch"
+          fi
+          if ! git diff --quiet origin/main HEAD -- Formula/keystone.rb &&
+             [[ -z "$(gh pr list --repo "$tap" --state open --head "$branch" --json number --jq '.[0].number')" ]]; then
+            gh pr create --repo "$tap" --base main --head "$branch" \
+              --title "Keystone $GITHUB_REF_NAME" \
+              --body "Update the Keystone formula for https://github.com/seeARMS/keystone/releases/tag/$GITHUB_REF_NAME."
+          fi

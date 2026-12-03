@@ -11,7 +11,9 @@ import json
 import logging
 import math
 import os
+import shlex
 import ssl
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
@@ -29,6 +31,8 @@ from .auth import (
     verify_credential_sync,
 )
 from .config import Config, generate_unicast_mac, normalize_mac
+from .homebrew import resolve_tool
+from .macos_metrics import memory_percent
 from .tls import PinnedTCPConnector
 from .ucp4 import (
     MAX_RECORD_BYTES,
@@ -831,18 +835,21 @@ class ControlService:
         raise CommandError(95, f"Unsupported command: {action}")
 
     def _collect_system_metrics(self) -> dict[str, Any]:
-        """Return lightweight Linux host/container metrics for Protect's systemMetrics poll."""
+        """Return lightweight host/container metrics for Protect's systemMetrics poll."""
         mem_pct = 0.0
         try:
-            meminfo: dict[str, int] = {}
-            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-                parts = line.split()
-                if len(parts) >= 2 and parts[0].endswith(":"):
-                    meminfo[parts[0][:-1]] = int(parts[1])
-            total = meminfo.get("MemTotal", 0)
-            avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
-            if total > 0:
-                mem_pct = round(100.0 * (total - avail) / total, 1)
+            if sys.platform == "darwin":
+                mem_pct = memory_percent()
+            else:
+                meminfo: dict[str, int] = {}
+                for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].endswith(":"):
+                        meminfo[parts[0][:-1]] = int(parts[1])
+                total = meminfo.get("MemTotal", 0)
+                avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+                if total > 0:
+                    mem_pct = round(100.0 * (total - avail) / total, 1)
         except OSError:
             pass
 
@@ -892,11 +899,15 @@ class ControlService:
             return
 
     @staticmethod
-    def _build_psql_command(admin_url: str) -> tuple[list[str], dict[str, str] | None]:
+    def _build_psql_command(admin_url: str, psql_path: str = "") -> tuple[list[str], dict[str, str] | None]:
         """Build psql argv without exposing any password on the command line (uses PGPASSWORD)."""
         cleaned = admin_url.strip()
+        psql = psql_path or (resolve_tool("psql") if sys.platform == "darwin" else None) or "psql"
+        flags = ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-q"]
         if not cleaned:
-            return ["su", "-s", "/bin/sh", "postgres", "-c", "psql -v ON_ERROR_STOP=1 -q"], None
+            if sys.platform == "darwin":
+                return [psql, "-h", "/tmp", "-d", "postgres", *flags], None
+            return ["su", "-s", "/bin/sh", "postgres", "-c", shlex.join([psql, *flags])], None
 
         parsed = urlsplit(cleaned)
         if parsed.scheme in {"postgres", "postgresql"} and parsed.password is not None:
@@ -913,15 +924,17 @@ class ControlService:
             sanitized_url = urlunsplit(
                 (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
             )
-            return ["psql", sanitized_url, "-v", "ON_ERROR_STOP=1", "-q"], env
+            return [psql, sanitized_url, *flags], env
 
-        return ["psql", cleaned, "-v", "ON_ERROR_STOP=1", "-q"], None
+        return [psql, cleaned, *flags], None
 
     async def _sync_postgres_password(self, new_password: str) -> None:
         """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
         escaped = new_password.replace("'", "''")
         sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
-        cmd, env = self._build_psql_command(self.config.device.postgres_admin_url)
+        cmd, env = self._build_psql_command(
+            self.config.device.postgres_admin_url, self.config.device.psql_path
+        )
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,

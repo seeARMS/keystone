@@ -156,6 +156,20 @@ jobs:
       - name: Run pytest
         run: pytest -v
 
+  macos-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install FFmpeg
+        run: brew install ffmpeg
+      - name: Install dependencies
+        run: python -m pip install -e ".[dev]"
+      - run: ruff check src tests
+      - run: pytest -v
+
   dashboard:
     runs-on: ubuntu-latest
     defaults:
