@@ -1,10 +1,12 @@
 """Prepare the local files used by docker-compose.yml on a Linux Docker host."""
 
 import ipaddress
+import json
 import os
 import re
 import secrets
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -32,7 +34,7 @@ def parse_env(text: str) -> dict[str, str]:
     return values
 
 
-def controller_address(env: dict[str, str]) -> ipaddress.IPv4Address:
+def controller_address(env: Mapping[str, str]) -> ipaddress.IPv4Address:
     # Reuse the value from an earlier setup if only config.yaml is missing.
     try:
         return ipaddress.IPv4Address(env.get("KEYSTONE_CONTROLLER_IP", ""))
@@ -42,6 +44,21 @@ def controller_address(env: dict[str, str]) -> ipaddress.IPv4Address:
         return ipaddress.IPv4Address(input("UniFi Protect controller IPv4 address: ").strip())
     except (EOFError, ValueError) as exc:
         raise SystemExit("Enter a single IPv4 address for LAN discovery.") from exc
+
+
+def vision_server_url() -> str:
+    url = os.environ.get("KEYSTONE_VISION_BASE_URL", os.environ.get("KEYSTONE_OLLAMA_URL"))
+    if url is None:
+        try:
+            url = input(
+                "Ollama or OpenAI-compatible URL for event descriptions, e.g. "
+                "http://192.0.2.20:11434 (Enter to disable descriptions for now): "
+            ).strip()
+        except EOFError:
+            url = ""
+    if url and not url.startswith(("http://", "https://")):
+        raise SystemExit("The vision server URL must start with http:// or https://.")
+    return url
 
 
 def main() -> None:
@@ -64,18 +81,19 @@ def main() -> None:
             print("Use the controller.host address from your existing config.yaml.")
         create_private_file(
             env_file,
-            f"KEYSTONE_CONTROLLER_IP={controller_address({})}\n"
-            f"KEYSTONE_PG_ADMIN_PASSWORD={secrets.token_hex(32)}\n",
+            f"KEYSTONE_CONTROLLER_IP={controller_address(os.environ)}\n"
+            f"KEYSTONE_PG_ADMIN_PASSWORD={secrets.token_hex(32)}\n"
+            f"KEYSTONE_CONFIG_GID={os.getgid() or KEYSTONE_ID}\n",
         )
     env_text = env_file.read_text(encoding="utf-8")
     env = parse_env(env_text)
     if "KEYSTONE_CONFIG_GID" not in env:
-        # Keystone reads config.yaml through this group (group_add in docker-compose.yml).
-        # It is the operator's group, so files that editors save as replacements keep it.
+        # Migrate .env files from before Compose used the operator's group to read config.yaml.
         env["KEYSTONE_CONFIG_GID"] = str(os.getgid() or KEYSTONE_ID)
         separator = "" if env_text.endswith("\n") else "\n"
         with env_file.open("a", encoding="utf-8") as f:
             f.write(f"{separator}KEYSTONE_CONFIG_GID={env['KEYSTONE_CONFIG_GID']}\n")
+    vision_url = None
     if not config.exists():
         template = (REPO / "config.example.yaml").read_text(encoding="utf-8")
         contents, count = re.subn(
@@ -83,6 +101,22 @@ def main() -> None:
         )
         if count != 1:
             raise SystemExit("Could not find controller.host in config.example.yaml.")
+        vision_url = vision_server_url()
+        if vision_url:
+            field = "base_url"
+            # JSON quoting plus YAML's escapes for non-ASCII characters, without a PyYAML dependency.
+            value = json.dumps(vision_url, ensure_ascii=False)
+            value = value.encode("ascii", "backslashreplace").decode("ascii")
+            value = value.replace("\x7f", r"\x7f")
+        else:
+            field, value = "provider", "disabled"
+        contents, count = re.subn(
+            rf"(?m)^(vision:\n(?:  .*\n)*?  {field}:) .+$",
+            lambda match: f"{match[1]} {value}",
+            contents,
+        )
+        if count != 1:
+            raise SystemExit(f"Could not find vision.{field} in config.example.yaml.")
         create_private_file(config, contents)
 
     # The operator edits the config and Keystone reads it. Keystone owns state.
@@ -94,7 +128,21 @@ def main() -> None:
     )
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
-    print("Set vision.base_url and vision.model in config.yaml, then run docker compose up -d.")
+    if vision_url == "":
+        print(
+            "Event descriptions are disabled. "
+            "Find Anything and detections work without a vision server."
+        )
+        print(
+            "To enable descriptions later, set vision.provider, vision.base_url, "
+            "and vision.model in config.yaml."
+        )
+    elif vision_url:
+        print(
+            "Confirm vision.model in config.yaml. "
+            "For an OpenAI-compatible server, set vision.provider to openai-compatible."
+        )
+    print("Run docker compose up -d to start Keystone.")
 
 
 if __name__ == "__main__":
