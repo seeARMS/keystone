@@ -16,24 +16,38 @@ jobs:
       - name: Check first-time setup and reruns
         run: |
           printf '%s\n' '192.0.2.10' | python3 scripts/setup-compose.py
+          gid=$(id -g)
           grep -Fxq 'KEYSTONE_CONTROLLER_IP=192.0.2.10' .env
           grep -Eq '^KEYSTONE_PG_ADMIN_PASSWORD=[0-9a-f]{64}$' .env
+          grep -Fxq "KEYSTONE_CONFIG_GID=$gid" .env
           grep -Fxq '  host: "192.0.2.10"' config.yaml
           test "$(stat -c %a .env)" = 600
-          test "$(stat -c %g:%a config.yaml)" = 10001:640
+          test "$(stat -c %g:%a config.yaml)" = "$gid:640"
           test "$(stat -c %u:%g:%a state)" = 10001:10001:700
-          sudo setpriv --reuid=10001 --regid=10001 --clear-groups sh -ec '
+          # The keystone user with the group docker-compose.yml adds
+          as_keystone() { sudo setpriv --reuid=10001 --regid=10001 --groups="$gid" "$@"; }
+          as_keystone sh -ec '
             test -r config.yaml
             test ! -r .env
             touch state/probe
             rm state/probe
           '
+          # Edits that replace config.yaml keep it readable
+          sed -i 's/^log_level: INFO$/log_level: DEBUG/' config.yaml
+          as_keystone test -r config.yaml
           docker compose config --quiet
+          test "$(docker compose config --format json | jq -r '.services.keystone.group_add[0]')" = "$gid"
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)
           sudo python3 scripts/setup-compose.py </dev/null
           test "$(sha256sum .env config.yaml)" = "$original"
+          test "$(stat -c %g:%a config.yaml)" = "$gid:640"
+
+          # An .env from before KEYSTONE_CONFIG_GID gains it
+          sed -i '/^KEYSTONE_CONFIG_GID=/d' .env
+          python3 scripts/setup-compose.py </dev/null
+          grep -Fxq "KEYSTONE_CONFIG_GID=$gid" .env
 
           mv config.yaml "$RUNNER_TEMP/original-config.yaml"
           python3 scripts/setup-compose.py </dev/null

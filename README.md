@@ -51,7 +51,7 @@ cd keystone
 python3 scripts/setup-compose.py
 ```
 
-Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script generates a random PostgreSQL admin password in an owner-only `.env` and uses `sudo` when needed to give the container access to `config.yaml` and `state/`. You can rerun it after an update. It keeps your existing settings and password.
+Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script generates a random PostgreSQL admin password in an owner-only `.env`. It lets the container read `config.yaml` through your user's group, so the file stays private and keeps working after you edit it. It uses `sudo` to give the container ownership of `state/`. You can rerun it after an update. It keeps your existing settings and password.
 
 Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From the repository directory, start Keystone and its local `pgvector` database.
 
