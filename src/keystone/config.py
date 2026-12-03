@@ -101,6 +101,10 @@ class AccelerationConfig:
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
+    # Pass OpenVINO's GPU_ENABLE_LARGE_ALLOCATIONS=YES on GPU sessions so OpenCL USM
+    # buffers bypass Intel NEO's 16 MiB device USM pool, preventing xe CCS page-fault
+    # CAT errors on Intel Xe2/Xe3 GPUs. Ignored on CPU/NPU-only configs.
+    openvino_gpu_large_allocations: bool = True
     ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi"
     ffmpeg_device: str = "/dev/dri/renderD128"
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
@@ -559,6 +563,11 @@ class Config:
         acc.provider = normalize_accel_provider(acc.provider)
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
+        acc.openvino_gpu_large_allocations = (
+            _as_bool(acc.openvino_gpu_large_allocations)
+            if isinstance(acc.openvino_gpu_large_allocations, str)
+            else bool(acc.openvino_gpu_large_allocations)
+        )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
         acc.restart_on_gpu_loss = (
@@ -741,6 +750,12 @@ def load_config(config_path: str | Path | None = None) -> Config:
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
         ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
+        (
+            "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
+            cfg.acceleration,
+            "openvino_gpu_large_allocations",
+            _as_bool,
+        ),
         ("ACCEL_FFMPEG_HWACCEL", cfg.acceleration, "ffmpeg_hwaccel", str),
         ("ACCEL_FFMPEG_DEVICE", cfg.acceleration, "ffmpeg_device", str),
         ("EMBEDDINGS_ENABLED", cfg.embeddings, "enabled", _as_bool),

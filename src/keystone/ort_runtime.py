@@ -422,12 +422,47 @@ def _make_session_options(ort: Any, threads: int) -> Any:
     return opts
 
 
+# OpenVINO GPU hint that sets CL_MEM_ALLOW_UNRESTRICTED_SIZE_INTEL on OpenCL USM
+# allocations. That flag causes Intel compute-runtime (NEO) to bypass its 16 MiB
+# device USM pool (UsmMemAllocPool::flagsAreAllowed rejects it), avoiding xe CCS
+# page-fault / CAT-error engine resets where pooled tensors are packed flush
+# against an unmapped pool upper bound (intel/compute-runtime#1017, #1064).
+_OPENVINO_GPU_LARGE_ALLOCATIONS_CONFIG = json.dumps(
+    {"GPU": {"GPU_ENABLE_LARGE_ALLOCATIONS": "YES"}}
+)
+
+
+def _device_targets_gpu(device: str) -> bool:
+    """Return True if an OpenVINO device spec can schedule work on a GPU."""
+    for token in re.split(r"[:,]", device or ""):
+        base = token.strip().upper().split(".", 1)[0].split("_", 1)[0]
+        if base == "GPU":
+            return True
+    return False
+
+
+def _is_load_config_rejection(exc: Exception) -> bool:
+    """Return True when an older OpenVINO/ORT rejected our injected ``load_config``."""
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "gpu_enable_large_allocations",
+            "load_config",
+            "supported properties",
+            "unsupported property",
+            "unknown option",
+        )
+    )
+
+
 def build_openvino_provider_options(
     *,
     device: str,
     cache_dir: str = "",
     precision: str = "",
     threads: int = 2,
+    gpu_large_allocations: bool = True,
 ) -> dict[str, str]:
     """Build string-valued ONNX Runtime OpenVINOExecutionProvider options."""
     dev = (device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
@@ -444,6 +479,8 @@ def build_openvino_provider_options(
     prec = (precision or "").strip().upper()
     if prec and dev.upper() != "CPU":
         opts["precision"] = prec
+    if gpu_large_allocations and _device_targets_gpu(dev):
+        opts["load_config"] = _OPENVINO_GPU_LARGE_ALLOCATIONS_CONFIG
     return opts
 
 
@@ -484,6 +521,11 @@ def create_onnx_session(
         if acceleration is not None
         else "FP16"
     )
+    gpu_large_allocations = (
+        bool(getattr(acceleration, "openvino_gpu_large_allocations", True))
+        if acceleration is not None
+        else True
+    )
 
     available = list(ort.get_available_providers() or ())
     want_ov = allow_openvino and provider_mode in {"auto", "openvino"} and not GPU_WATCHDOG.suspended
@@ -494,7 +536,9 @@ def create_onnx_session(
             cache_dir=cache_dir,
             precision=precision,
             threads=n_threads,
+            gpu_large_allocations=gpu_large_allocations,
         )
+        sess: Any = None
         try:
             sess = ort.InferenceSession(
                 path_str,
@@ -502,6 +546,45 @@ def create_onnx_session(
                 providers=[OPENVINO_EP, CPU_EP],
                 provider_options=[ov_opts, {}],
             )
+        except Exception as exc:
+            if "load_config" in ov_opts and _is_load_config_rejection(exc):
+                LOG.warning(
+                    "OpenVINO rejected GPU_ENABLE_LARGE_ALLOCATIONS for %s (device=%s, model=%s): "
+                    "%s; retrying OpenVINO without load_config",
+                    tag,
+                    ov_opts["device_type"],
+                    Path(model_path).name,
+                    exc,
+                )
+                retry_opts = {k: v for k, v in ov_opts.items() if k != "load_config"}
+                try:
+                    sess = ort.InferenceSession(
+                        path_str,
+                        _make_session_options(ort, n_threads),
+                        providers=[OPENVINO_EP, CPU_EP],
+                        provider_options=[retry_opts, {}],
+                    )
+                except Exception as retry_exc:
+                    LOG.warning(
+                        "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
+                        "falling back to %s",
+                        tag,
+                        retry_opts["device_type"],
+                        Path(model_path).name,
+                        retry_exc,
+                        CPU_EP,
+                    )
+            else:
+                LOG.warning(
+                    "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
+                    "falling back to %s",
+                    tag,
+                    ov_opts["device_type"],
+                    Path(model_path).name,
+                    exc,
+                    CPU_EP,
+                )
+        if sess is not None:
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
             sess = guard_session(sess, label=tag, provider=active)
             LOG.debug(
@@ -512,16 +595,6 @@ def create_onnx_session(
                 ov_opts.get("cache_dir", "disabled"),
             )
             return sess, active
-        except Exception as exc:
-            LOG.warning(
-                "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
-                "falling back to %s",
-                tag,
-                ov_opts["device_type"],
-                Path(model_path).name,
-                exc,
-                CPU_EP,
-            )
     elif want_ov and provider_mode == "openvino":
         LOG.warning(
             "OpenVINOExecutionProvider requested for %s but unavailable (available=%s); "

@@ -187,6 +187,7 @@ class KeystoneRuntime:
             "openvinoDevice": accel.openvino_device,
             "cacheDir": accel.openvino_cache_dir,
             "precision": accel.openvino_precision,
+            "gpuLargeAllocations": accel.openvino_gpu_large_allocations,
             "ffmpegHwaccel": accel.ffmpeg_hwaccel,
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,

@@ -152,6 +152,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert cfg.acceleration.openvino_device == "AUTO:GPU,CPU"
     assert cfg.acceleration.openvino_cache_dir == str(tmp_path.resolve() / "ov_cache")
     assert cfg.acceleration.openvino_precision == "FP16"
+    assert cfg.acceleration.openvino_gpu_large_allocations is True
     assert cfg.acceleration.ffmpeg_hwaccel == "none"
     assert cfg.acceleration.ffmpeg_device == "/dev/dri/renderD128"
 
@@ -163,6 +164,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
         "  provider: openvino\n"
         "  openvino_device: NPU\n"
         "  openvino_precision: FP32\n"
+        "  openvino_gpu_large_allocations: false\n"
         "  ffmpeg_hwaccel: auto\n"
         "  ffmpeg_device: /dev/dri/renderD129\n",
         encoding="utf-8",
@@ -171,6 +173,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert loaded.acceleration.provider == "openvino"
     assert loaded.acceleration.openvino_device == "NPU"
     assert loaded.acceleration.openvino_precision == "FP32"
+    assert loaded.acceleration.openvino_gpu_large_allocations is False
     assert loaded.acceleration.ffmpeg_hwaccel == "auto"
     assert loaded.acceleration.ffmpeg_device == "/dev/dri/renderD129"
 
@@ -178,6 +181,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_DEVICE", "AUTO:NPU,GPU,CPU")
     monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_CACHE_DIR", str(tmp_path / "custom_ov"))
     monkeypatch.setenv("KEYSTONE_ACCEL_PRECISION", "ACCURACY")
+    monkeypatch.setenv("KEYSTONE_ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS", "true")
     monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_HWACCEL", "vaapi")
     monkeypatch.setenv("KEYSTONE_ACCEL_FFMPEG_DEVICE", "/dev/dri/renderD130")
     overridden = load_config(yml)
@@ -185,6 +189,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert overridden.acceleration.openvino_device == "AUTO:NPU,GPU,CPU"
     assert overridden.acceleration.openvino_cache_dir == str(tmp_path / "custom_ov")
     assert overridden.acceleration.openvino_precision == "ACCURACY"
+    assert overridden.acceleration.openvino_gpu_large_allocations is True
     assert overridden.acceleration.ffmpeg_hwaccel == "vaapi"
     assert overridden.acceleration.ffmpeg_device == "/dev/dri/renderD130"
 
@@ -236,6 +241,7 @@ def test_create_onnx_session_openvino_auto_and_cache_dir(
             "num_of_threads": "4",
             "cache_dir": str(cache_dir),
             "precision": "FP16",
+            "load_config": json.dumps({"GPU": {"GPU_ENABLE_LARGE_ALLOCATIONS": "YES"}}),
         },
         {},
     ]
@@ -252,12 +258,153 @@ def test_openvino_cpu_device_omits_precision(tmp_path: Path):
     assert opts["device_type"] == "CPU"
     assert opts["num_of_threads"] == "3"
     assert "precision" not in opts
+    assert "load_config" not in opts
 
     gpu_opts = build_openvino_provider_options(
         device="GPU", cache_dir="", precision="FP16", threads=2
     )
     assert gpu_opts["precision"] == "FP16"
     assert "cache_dir" not in gpu_opts
+    assert json.loads(gpu_opts["load_config"]) == {"GPU": {"GPU_ENABLE_LARGE_ALLOCATIONS": "YES"}}
+
+
+@pytest.mark.parametrize(
+    ("device", "expect_load_config"),
+    [
+        ("GPU", True),
+        ("GPU.0", True),
+        ("GPU_FP16", True),
+        ("AUTO:GPU,CPU", True),
+        ("AUTO:NPU,GPU.0,CPU", True),
+        ("HETERO:GPU,CPU", True),
+        ("CPU", False),
+        ("NPU", False),
+        ("AUTO:NPU,CPU", False),
+    ],
+)
+def test_openvino_gpu_large_allocations_device_filtering_and_opt_out(
+    device: str, expect_load_config: bool
+):
+    opts = build_openvino_provider_options(device=device, threads=2)
+    if expect_load_config:
+        assert json.loads(opts["load_config"]) == {"GPU": {"GPU_ENABLE_LARGE_ALLOCATIONS": "YES"}}
+    else:
+        assert "load_config" not in opts
+
+    disabled = build_openvino_provider_options(
+        device=device, threads=2, gpu_large_allocations=False
+    )
+    assert "load_config" not in disabled
+
+
+@pytest.mark.parametrize(
+    "error_msg",
+    [
+        "[GPU] Property GPU_ENABLE_LARGE_ALLOCATIONS is not in a list of supported properties",
+        "Invalid provider_option key: load_config",
+    ],
+)
+def test_create_onnx_session_retries_without_load_config_on_older_openvino(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error_msg: str,
+):
+    calls: list[dict[str, Any]] = []
+
+    class _CompatOrt:
+        class GraphOptimizationLevel:
+            ORT_ENABLE_ALL = 99
+
+        class SessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+                self.log_severity_level = 0
+                self.graph_optimization_level = None
+
+        class InferenceSession:
+            def __init__(
+                self,
+                path: str,
+                sess_options: Any = None,
+                providers: list[str] | None = None,
+                provider_options: list[dict[str, Any]] | None = None,
+            ) -> None:
+                calls.append({"providers": list(providers or []), "opts": provider_options})
+                if provider_options and "load_config" in (provider_options[0] or {}):
+                    raise RuntimeError(error_msg)
+                self._providers = list(providers or [CPU_EP])
+
+            def get_providers(self) -> list[str]:
+                return list(self._providers)
+
+        @staticmethod
+        def get_available_providers() -> list[str]:
+            return [OPENVINO_EP, CPU_EP]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _CompatOrt)
+    accel = AccelerationConfig(provider="openvino", openvino_device="GPU")
+    with caplog.at_level(logging.WARNING):
+        sess, label = create_onnx_session(
+            tmp_path / "model.onnx", threads=2, acceleration=accel, label="face:det"
+        )
+    assert label == "OpenVINOExecutionProvider(GPU)"
+    assert sess.get_providers() == [OPENVINO_EP, CPU_EP]
+    assert len(calls) == 2
+    assert "load_config" in calls[0]["opts"][0]
+    assert "load_config" not in calls[1]["opts"][0]
+    assert "retrying OpenVINO without load_config" in caplog.text
+
+
+def test_create_onnx_session_falls_back_to_cpu_when_retry_also_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    calls: list[list[str]] = []
+
+    class _AlwaysFailOvOrt:
+        class GraphOptimizationLevel:
+            ORT_ENABLE_ALL = 99
+
+        class SessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+                self.log_severity_level = 0
+                self.graph_optimization_level = None
+
+        class InferenceSession:
+            def __init__(
+                self,
+                path: str,
+                sess_options: Any = None,
+                providers: list[str] | None = None,
+                provider_options: list[dict[str, Any]] | None = None,
+            ) -> None:
+                calls.append(list(providers or []))
+                if providers and OPENVINO_EP in providers:
+                    if provider_options and "load_config" in (provider_options[0] or {}):
+                        raise RuntimeError("Unsupported property GPU_ENABLE_LARGE_ALLOCATIONS")
+                    raise RuntimeError("GPU compile error")
+                self._providers = [CPU_EP]
+
+            def get_providers(self) -> list[str]:
+                return list(self._providers)
+
+        @staticmethod
+        def get_available_providers() -> list[str]:
+            return [OPENVINO_EP, CPU_EP]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _AlwaysFailOvOrt)
+    accel = AccelerationConfig(provider="openvino", openvino_device="GPU")
+    with caplog.at_level(logging.WARNING):
+        sess, label = create_onnx_session(
+            tmp_path / "model.onnx", threads=2, acceleration=accel, label="face:det"
+        )
+    assert label == CPU_EP
+    assert sess.get_providers() == [CPU_EP]
+    assert calls == [[OPENVINO_EP, CPU_EP], [OPENVINO_EP, CPU_EP], [CPU_EP]]
+    assert "falling back to CPUExecutionProvider" in caplog.text
 
 
 def test_create_onnx_session_cpu_override_and_allow_openvino_false(
@@ -598,6 +745,7 @@ def test_runtime_status_includes_acceleration_report(
     assert acc["openvinoDevice"] == "AUTO:NPU,GPU,CPU"
     assert acc["cacheDir"] == str(tmp_path.resolve() / "ov_cache")
     assert acc["precision"] == "FP16"
+    assert acc["gpuLargeAllocations"] is True
     assert acc["ffmpegHwaccel"] == "auto"
     assert acc["ffmpegDevice"] == "/dev/dri/renderD128"
     assert set(acc["activeProviders"]) >= {
