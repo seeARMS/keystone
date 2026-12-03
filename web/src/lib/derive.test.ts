@@ -204,14 +204,14 @@ describe("services", () => {
     const media404 = "recognizeKeyFrames (camera=cam1): MediaFetchError: Protect media GET /internal/aiprocessors/video/export returned HTTP 404"
 
     // One failed job right after a restart: shown, but not an alarm.
-    const one = service("vision", { vision: vis, worker: { completed: 0, failed: 1, consecutiveFailed: 1, lastError: media404 } }, [])
-    expect(one).toMatchObject({ tone: "ok", state: "Ready", error: media404, errorLabel: "Last job failed" })
+    const one = service("vision", { vision: vis, worker: { completed: 0, failed: 1, captionConsecutiveFailed: 1, captionLastError: media404 } }, [])
+    expect(one).toMatchObject({ tone: "ok", state: "Ready", error: media404, errorLabel: "Last caption job failed" })
 
-    const streak = service("vision", { vision: vis, worker: { completed: 4, failed: 7, consecutiveFailed: 3, lastError: media404 } }, [])
-    expect(streak).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 jobs failed in a row" })
+    const streak = service("vision", { vision: vis, worker: { completed: 4, failed: 7, captionConsecutiveFailed: 3, captionLastError: media404 } }, [])
+    expect(streak).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 caption jobs failed in a row" })
 
     // Old failures followed by a success: healthy, and the stale error is hidden.
-    const recovered = service("vision", { vision: vis, worker: { completed: 2, failed: 9, consecutiveFailed: 0, lastError: media404 } }, [])
+    const recovered = service("vision", { vision: vis, worker: { completed: 2, failed: 9, captionConsecutiveFailed: 0, captionLastError: media404 } }, [])
     expect(recovered).toMatchObject({ tone: "ok", state: "Ready" })
     expect(recovered.error).toBeUndefined()
 

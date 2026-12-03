@@ -514,11 +514,13 @@ function execLabel(provider: string, device: string): string {
 export const JOB_FAILING_AFTER = 3
 
 /**
- * Jobs failed in a row. Older runtimes only report lifetime totals, so fall back to
+ * Caption jobs failed in a row. Older runtimes only report lifetime totals, so fall back to
  * "failures and no success at all" there.
  */
 export function captionFailureStreak(worker: WorkerStatus): number {
-  if (worker.consecutiveFailed !== undefined) return Math.max(0, Math.trunc(num(worker.consecutiveFailed)))
+  if (worker.captionConsecutiveFailed !== undefined) {
+    return Math.max(0, Math.trunc(num(worker.captionConsecutiveFailed)))
+  }
   return num(worker.completed) === 0 ? Math.trunc(num(worker.failed)) : 0
 }
 
@@ -639,10 +641,10 @@ export function deriveServices(
           : { tone: "ok" as const, state: "Ready" }),
     // Only while the most recent job failed: one bad job (e.g. Protect had no clip yet)
     // is shown, not alarmed on; a streak turns the service Failing.
-    ...(vOn && streak > 0 && str(wrk.lastError)
+    ...(vOn && streak > 0 && str(wrk.captionLastError)
       ? {
-          error: str(wrk.lastError),
-          errorLabel: visionFailing ? `${streak} jobs failed in a row` : "Last job failed",
+          error: str(wrk.captionLastError),
+          errorLabel: visionFailing ? `${streak} caption jobs failed in a row` : "Last caption job failed",
         }
       : {}),
     headline: vOn ? vModel : undefined,
