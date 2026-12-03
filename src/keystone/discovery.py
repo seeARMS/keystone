@@ -167,7 +167,7 @@ class DiscoveryService:
         LOG.info("UDP discovery listening on 0.0.0.0:%d (advertising %s)", self._port, summary)
 
     def _join_multicast(self, sock: socket.socket) -> None:
-        """Join Ubiquiti multicast discovery on advertised LAN interfaces, falling back to 0.0.0.0."""
+        """Join Ubiquiti multicast discovery on advertised LAN interfaces and the default interface."""
         ifaces: list[str] = []
         for target in self._targets:
             try:
@@ -178,19 +178,13 @@ class DiscoveryService:
                 ip_str = str(addr)
                 if ip_str not in ifaces:
                     ifaces.append(ip_str)
+        ifaces.append("0.0.0.0")
 
         joined = False
         last_exc: OSError | None = None
-        for iface in ifaces or ["0.0.0.0"]:
+        for iface in ifaces:
             try:
                 mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton(iface)
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-                joined = True
-            except OSError as exc:
-                last_exc = exc
-        if not joined and ifaces:
-            try:
-                mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton("0.0.0.0")
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
                 joined = True
             except OSError as exc:

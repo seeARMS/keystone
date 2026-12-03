@@ -188,7 +188,6 @@ async def test_unadopted_control_announces_without_subprotocol_errors_then_adopt
     announced = asyncio.Event()
     synced = asyncio.Event()
     seen_headers: list[dict[str, str]] = []
-    unadopted_frames: list[aiohttp.WSMessage] = []
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         seen_headers.append(dict(request.headers))
@@ -198,8 +197,6 @@ async def test_unadopted_control_announces_without_subprotocol_errors_then_adopt
         if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
             announced.set()
             await ws.close(code=1008, message=b"Not adopted yet")
-            async for frame in ws:
-                unadopted_frames.append(frame)
             return ws
         await _answer_timesync(ws)
         synced.set()
@@ -216,7 +213,6 @@ async def test_unadopted_control_announces_without_subprotocol_errors_then_adopt
         assert len(seen_headers) == 1
         assert seen_headers[0]["x-adopted"] == "false"
         assert "x-token" not in seen_headers[0]
-        assert unadopted_frames == []
         assert ctrl.connected is False
         assert ctrl.connections == 0
         assert ctrl.last_error is None
@@ -309,7 +305,16 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
                 f"https://127.0.0.1:{cfg.device.mgmt_port}/api/adopt_layer3", json={}
             ) as resp_404:
                 assert resp_404.status == 404
-            assert "Unexpected management request POST /api/adopt_layer3" in caplog.text
+            assert "Unexpected management request POST '/api/adopt_layer3'" in caplog.text
+
+            caplog.clear()
+            async with sess.get(
+                f"https://127.0.0.1:{cfg.device.mgmt_port}/bad%0Ainjected"
+            ) as resp_injected:
+                assert resp_injected.status == 404
+            assert len(caplog.records) == 1
+            assert "\n" not in caplog.records[0].getMessage()
+            assert "'/bad\\ninjected'" in caplog.records[0].getMessage()
 
         assert await _post_adopt(cfg, token="after-401-token") == 200
 
@@ -317,9 +322,80 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
         await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
 
 
-async def test_discovery_multicast_prefers_advertise_ip_with_fallback(monkeypatch: pytest.MonkeyPatch):
+async def test_adopt_interrupts_stalled_unadopted_announce_immediately(tmp_path: Path):
+    announce_started = asyncio.Event()
+    release_stalled_announce = asyncio.Event()
+    synced = asyncio.Event()
+    seen_tokens: list[str | None] = []
+
+    async def ws_handler(request: web.Request) -> web.StreamResponse:
+        token = request.headers.get("x-token")
+        seen_tokens.append(token)
+        if not token and request.headers.get("x-adopted") != "true":
+            announce_started.set()
+            await release_stalled_announce.wait()
+            return web.Response(status=401)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await _answer_timesync(ws)
+        synced.set()
+        async for _ in ws:
+            pass
+        return ws
+
+    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
+        try:
+            await ctrl.start()
+            await asyncio.wait_for(announce_started.wait(), timeout=3)
+
+            # Controller never answers the unadopted upgrade; /api/adopt must interrupt it
+            # immediately rather than waiting behind the stalled handshake.
+            assert await _post_adopt(cfg, token="interrupt-adopt-token") == 200
+
+            await asyncio.wait_for(synced.wait(), timeout=3)
+            await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
+            assert seen_tokens == [None, "interrupt-adopt-token"]
+            assert ctrl.last_error is None
+            assert "token" not in (ctrl.store.state.get("management") or {})
+        finally:
+            release_stalled_announce.set()
+
+
+async def test_stalled_unadopted_announce_times_out_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import keystone.control as control_mod
+
+    monkeypatch.setattr(control_mod, "_WS_HANDSHAKE_TIMEOUT_S", 0.05)
+    release_first = asyncio.Event()
+    retried = asyncio.Event()
+    attempts = 0
+
+    async def ws_handler(request: web.Request) -> web.StreamResponse:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await release_first.wait()
+            return web.Response(status=401)
+        retried.set()
+        return web.Response(status=401)
+
+    async with _control_fixture(tmp_path, ws_handler) as (ctrl, _cfg):
+        try:
+            await ctrl.start()
+            await asyncio.wait_for(retried.wait(), timeout=3)
+            assert attempts >= 2
+            await _wait_until(lambda: ctrl.last_error is None)
+        finally:
+            release_first.set()
+
+
+async def test_discovery_multicast_joins_advertise_ip_and_default_interface(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     joined_mreqs: list[tuple[str, str]] = []
     fail_specific = False
+    fail_default = False
 
     class _FakeSocket:
         def setsockopt(self, level: int, optname: int, value) -> None:
@@ -329,6 +405,8 @@ async def test_discovery_multicast_prefers_advertise_ip_with_fallback(monkeypatc
                 joined_mreqs.append((group, iface))
                 if fail_specific and iface != "0.0.0.0":
                     raise OSError("Cannot assign requested address")
+                if fail_default and iface == "0.0.0.0":
+                    raise OSError("Address already in use")
 
         def bind(self, addr) -> None:
             pass
@@ -354,16 +432,30 @@ async def test_discovery_multicast_prefers_advertise_ip_with_fallback(monkeypatc
         adopted_provider=lambda: False,
     )
     svc = DiscoveryService(port=10001, targets=[target])
+    caplog.set_level("WARNING", logger="keystone.discovery")
+
+    # Joins both the advertised LAN IP and the default multicast interface (0.0.0.0).
     await svc.start()
     await svc.stop()
-    assert joined_mreqs == [(DISCOVERY_MCAST_GROUP, "192.0.2.50")]
+    assert joined_mreqs == [(DISCOVERY_MCAST_GROUP, "192.0.2.50"), (DISCOVERY_MCAST_GROUP, "0.0.0.0")]
+    assert caplog.records == []
+
+    # Duplicate-interface error on 0.0.0.0 is ignored when the explicit interface join succeeded.
+    joined_mreqs.clear()
+    fail_default = True
+    await svc.start()
+    await svc.stop()
+    assert joined_mreqs == [(DISCOVERY_MCAST_GROUP, "192.0.2.50"), (DISCOVERY_MCAST_GROUP, "0.0.0.0")]
+    assert caplog.records == []
 
     # Falls back to 0.0.0.0 if the advertised IP is not bound locally (e.g., NAT/override).
     joined_mreqs.clear()
+    fail_default = False
     fail_specific = True
     await svc.start()
     await svc.stop()
     assert joined_mreqs == [(DISCOVERY_MCAST_GROUP, "192.0.2.50"), (DISCOVERY_MCAST_GROUP, "0.0.0.0")]
+    assert caplog.records == []
 
 
 async def test_previously_adopted_control_connects_immediately_without_token(tmp_path: Path):

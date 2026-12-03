@@ -13,7 +13,7 @@ import math
 import os
 import ssl
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -54,6 +54,7 @@ _QUEUE_FIELDS = (
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
 _UNADOPTED_ANNOUNCE_INTERVAL_S = 30.0
+_WS_HANDSHAKE_TIMEOUT_S = 15.0
 
 
 def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) -> dict[str, int]:
@@ -252,7 +253,7 @@ class ControlService:
             except web.HTTPException as exc:
                 if exc.status in (404, 405):
                     LOG.warning(
-                        "Unexpected management request %s %s from %s (HTTP %d)",
+                        "Unexpected management request %s %r from %s (HTTP %d)",
                         request.method,
                         request.path,
                         request.remote,
@@ -430,24 +431,61 @@ class ControlService:
         self._session = None
         self.connected = False
 
+    async def _run_until_wake(self, coro: Coroutine[Any, Any, None]) -> bool:
+        """Run a control-socket attempt until it exits or ``_wake`` signals an adoption change."""
+        task = asyncio.create_task(coro)
+        wake_task = asyncio.create_task(self._wake.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {task, wake_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if wake_task in done:
+                if not task.done():
+                    task.cancel()
+                (res,) = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(res, BaseException) and not isinstance(
+                    res, (asyncio.CancelledError, Exception)
+                ):
+                    raise res
+                return True
+            wake_task.cancel()
+            await asyncio.gather(wake_task, return_exceptions=True)
+            task.result()
+            return False
+        except BaseException:
+            for pending in (task, wake_task):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, wake_task, return_exceptions=True)
+            raise
+
     async def _run_loop(self) -> None:
         backoff = 1.0
         announced_logged = False
         while True:
-            self._wake.clear()
             async with self._lock:
+                self._wake.clear()
                 ready = self.store.adopted or bool(
                     (self.store.state.get("management") or {}).get("token")
                 )
             try:
                 if not ready:
-                    await self._announce_unadopted(log_wait=not announced_logged)
+                    interrupted = await self._run_until_wake(
+                        self._announce_unadopted(log_wait=not announced_logged)
+                    )
+                    if interrupted:
+                        backoff = 1.0
+                        continue
                     announced_logged = True
                     backoff = 1.0
                     wait_s = _UNADOPTED_ANNOUNCE_INTERVAL_S
                 else:
                     announced_logged = False
-                    await self._connect_once()
+                    interrupted = await self._run_until_wake(self._connect_once())
+                    if interrupted:
+                        backoff = 1.0
+                        continue
                     backoff = 1.0
                     wait_s = backoff
             except asyncio.CancelledError:
@@ -465,6 +503,31 @@ class ControlService:
             except TimeoutError:
                 pass
 
+    @contextlib.asynccontextmanager
+    async def _open_control_socket(
+        self, headers: dict[str, str]
+    ) -> AsyncIterator[aiohttp.ClientWebSocketResponse]:
+        assert self._session is not None
+        try:
+            ws = await asyncio.wait_for(
+                self._session.ws_connect(
+                    self.control_url,
+                    protocols=("ucp4",),
+                    headers=headers,
+                    heartbeat=20,
+                    max_msg_size=MAX_RECORD_BYTES + 64,
+                    autoclose=True,
+                    autoping=True,
+                ),
+                timeout=_WS_HANDSHAKE_TIMEOUT_S,
+            )
+        except TimeoutError:
+            raise TimeoutError(
+                f"Control WSS handshake timed out after {_WS_HANDSHAKE_TIMEOUT_S:.0f}s"
+            ) from None
+        async with ws:
+            yield ws
+
     async def _announce_unadopted(self, *, log_wait: bool) -> None:
         """Announce this unadopted AI Key on :7442 so Protect lists it even without UDP 10001.
 
@@ -472,7 +535,6 @@ class ControlService:
         reach) register an unadopted AI Key candidate from the outbound :7442 headers before
         calling HTTPS /api/adopt. Never sends timeSync or dispatches commands while unadopted.
         """
-        assert self._session is not None
         async with self._lock:
             if self.store.adopted or (self.store.state.get("management") or {}).get("token"):
                 return
@@ -491,15 +553,7 @@ class ControlService:
                 )
 
         try:
-            async with self._session.ws_connect(
-                self.control_url,
-                protocols=("ucp4",),
-                headers=headers,
-                heartbeat=20,
-                max_msg_size=MAX_RECORD_BYTES + 64,
-                autoclose=True,
-                autoping=True,
-            ) as ws:
+            async with self._open_control_socket(headers) as ws:
                 resp = getattr(ws, "_response", None)
                 raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
                 if ws.protocol != "ucp4" and raw_proto is not None:
@@ -516,9 +570,8 @@ class ControlService:
                     await ws.close()
                     return
 
-                _log_waiting()
-
                 try:
+                    _log_waiting()
                     async for frame in ws:
                         if frame.type == aiohttp.WSMsgType.ERROR:
                             break
@@ -534,7 +587,6 @@ class ControlService:
             raise
 
     async def _connect_once(self) -> None:
-        assert self._session is not None
         async with self._lock:
             headers = self._ws_headers()
             self._pending_token = headers.get("x-token")
@@ -542,15 +594,7 @@ class ControlService:
 
         profile = self.config.controller.control_profile
         handlers: set[asyncio.Task[None]] = set()
-        async with self._session.ws_connect(
-            self.control_url,
-            protocols=("ucp4",),
-            headers=headers,
-            heartbeat=20,
-            max_msg_size=MAX_RECORD_BYTES + 64,
-            autoclose=True,
-            autoping=True,
-        ) as ws:
+        async with self._open_control_socket(headers) as ws:
             resp = getattr(ws, "_response", None)
             raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
             accepted_ds = (
@@ -581,18 +625,18 @@ class ControlService:
             if superseded:
                 await ws.close()
                 return
-            LOG.info(
-                "Connected control WSS to %s (adopted=%s, subprotocol=%s)",
-                self.control_url,
-                self.store.adopted,
-                ws.protocol or "device-service",
-            )
-
-            self._time_sync_t0 = now_ms()
-            self._time_sync_id, wire = make_request("timeSync", {"t0": self._time_sync_t0})
-            await ws.send_bytes(wire)
-
             try:
+                LOG.info(
+                    "Connected control WSS to %s (adopted=%s, subprotocol=%s)",
+                    self.control_url,
+                    self.store.adopted,
+                    ws.protocol or "device-service",
+                )
+
+                self._time_sync_t0 = now_ms()
+                self._time_sync_id, wire = make_request("timeSync", {"t0": self._time_sync_t0})
+                await ws.send_bytes(wire)
+
                 async for frame in ws:
                     if frame.type == aiohttp.WSMsgType.BINARY:
                         task = asyncio.create_task(self._handle_frame(ws, frame.data))
