@@ -132,7 +132,9 @@ setup_env=$(umask 077 && mktemp)
   printf 'export KEYSTONE_ENHANCE_ENABLED=%q\n' "$enhance_enabled"
   printf 'export KEYSTONE_FACES_ENABLED=%q\n' "$faces_enabled"
   printf 'export KEYSTONE_AIPORT_ENABLED=%q\n' "$aiport_enabled"
-  printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"
+  if [ -n "${web_bind_host:-}" ]; then
+    printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"
+  fi
   if [ -n "${KEYSTONE_REF:-}" ]; then
     printf 'export KEYSTONE_REF=%q\n' "$KEYSTONE_REF"
   fi

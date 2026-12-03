@@ -275,13 +275,47 @@ def test_compose_setup_from_env_with_features_and_cloud_provider(
     assert config.web.bind_host == "0.0.0.0"
 
 
-def test_compose_setup_web_bind_host_ipv6_and_validation(setup_compose, tmp_path, monkeypatch):
+def test_compose_setup_web_bind_host_ipv6_and_validation(
+    setup_compose, tmp_path, monkeypatch, capsys
+):
     with monkeypatch.context() as setup_vars:
         setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
         setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
         setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "::")
         setup_compose.main()
     assert load_config(tmp_path / "config.yaml").web.bind_host == "::"
+
+    # Custom web.port in local template is reflected in summary URL.
+    (tmp_path / "config.yaml").unlink()
+    template = (tmp_path / "config.example.yaml").read_text(encoding="utf-8")
+    (tmp_path / "config.example.yaml").write_text(
+        template.replace("  port: 8088", "  port: 9000", 1), encoding="utf-8"
+    )
+    capsys.readouterr()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
+        setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "0.0.0.0")
+        setup_compose.main()
+    assert "http://<host-ip>:9000 (exposed on LAN without login)" in capsys.readouterr().out
+
+    # Local template omitting optional web: section still succeeds for default and LAN binds.
+    (tmp_path / "config.yaml").unlink()
+    no_web_template = template.partition("\nweb:\n")[0] + "\n"
+    (tmp_path / "config.example.yaml").write_text(no_web_template, encoding="utf-8")
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
+        setup_compose.main()
+    assert load_config(tmp_path / "config.yaml").web.bind_host == "127.0.0.1"
+
+    (tmp_path / "config.yaml").unlink()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
+        setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "0.0.0.0")
+        setup_compose.main()
+    assert load_config(tmp_path / "config.yaml").web.bind_host == "0.0.0.0"
 
     (tmp_path / "config.yaml").unlink()
     with monkeypatch.context() as setup_vars:
@@ -576,6 +610,78 @@ def test_install_config_generation_interactive_lan_dashboard(tmp_path):
         check=True,
     )
     assert load_config(config_path).web.bind_host == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "expected_probe"),
+    [
+        ("0.0.0.0", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("::", "[::1]"),
+        ("::1", "[::1]"),
+        ("fd00::1", "[fd00::1]"),
+    ],
+)
+def test_install_health_probe_brackets_ipv6(bind_host, expected_probe):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition('\ncase "$web_host" in\n')
+    body, end, _ = tail.partition("\nesac\n")
+    assert start and end
+    snippet = f'web_host={shlex.quote(bind_host)}\n{start}{body}{end}printf "%s\\n" "$web_probe_host"\n'
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == expected_probe
+
+
+def test_install_template_without_web_section(tmp_path):
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    template = (REPO / "config.example.yaml").read_text(encoding="utf-8")
+    (src_dir / "config.example.yaml").write_text(
+        template.partition("\nweb:\n")[0] + "\n", encoding="utf-8"
+    )
+    config_path = tmp_path / "etc" / "keystone" / "config.yaml"
+    harness = (
+        f"{_source_install_lib()}"
+        'ask() { die "Unexpected setup prompt"; }\n'
+        'ask_secret() { die "Unexpected secret prompt"; }\n'
+        'write_if_changed() { cat > "$1"; }\n'
+        "write_config\n"
+    )
+    fake_venv = _make_fake_venv(tmp_path)
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", harness],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "SRC_DIR": str(src_dir),
+            "CONFIG": str(config_path),
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+        },
+        check=True,
+    )
+    assert load_config(config_path).web.bind_host == "127.0.0.1"
+
+
+def test_proxmox_lxc_export_tolerates_unset_web_bind_host():
+    script = (SCRIPTS / "proxmox-lxc.sh").read_text(encoding="utf-8")
+    _, start, tail = script.partition('  if [ -n "${web_bind_host:-}" ]; then\n')
+    assert start
+    line_end = tail.find("  fi\n")
+    assert line_end != -1
+    snippet = f"{start}{tail[: line_end + 5]}"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout == ""
 
 
 def test_install_status_readback_ignores_shell_vision_env(tmp_path):

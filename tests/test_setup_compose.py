@@ -264,18 +264,55 @@ def test_docker_compose_cmd_detects_inaccessible_docker_sock(
     mod = _load_setup_module()
     sock = tmp_path / "docker.sock"
     sock.write_text("", encoding="utf-8")
+    missing_cfg = tmp_path / "missing-config.json"
     monkeypatch.setattr(Path, "is_socket", lambda self: self == sock)
     monkeypatch.setattr(os, "access", lambda path, _mode: path != sock)
 
-    assert mod.docker_compose_cmd({}, euid=1000, docker_sock=sock) == "sudo docker compose"
-    assert mod.docker_compose_cmd({}, euid=0, docker_sock=sock) == "docker compose"
     assert (
-        mod.docker_compose_cmd({"DOCKER_HOST": "tcp://127.0.0.1:2375"}, euid=1000, docker_sock=sock)
+        mod.docker_compose_cmd({}, euid=1000, docker_sock=sock, docker_config=missing_cfg)
+        == "sudo docker compose"
+    )
+    assert (
+        mod.docker_compose_cmd({}, euid=0, docker_sock=sock, docker_config=missing_cfg)
+        == "docker compose"
+    )
+    assert (
+        mod.docker_compose_cmd(
+            {"DOCKER_HOST": "tcp://127.0.0.1:2375"},
+            euid=1000,
+            docker_sock=sock,
+            docker_config=missing_cfg,
+        )
+        == "docker compose"
+    )
+    assert (
+        mod.docker_compose_cmd(
+            {"DOCKER_CONTEXT": "rootless"},
+            euid=1000,
+            docker_sock=sock,
+            docker_config=missing_cfg,
+        )
         == "docker compose"
     )
 
+    # Non-default currentContext in Docker config.json also opts out of sudo.
+    custom_cfg = tmp_path / "config.json"
+    custom_cfg.write_text('{"currentContext": "rootless"}\n', encoding="utf-8")
+    assert (
+        mod.docker_compose_cmd({}, euid=1000, docker_sock=sock, docker_config=custom_cfg)
+        == "docker compose"
+    )
+    custom_cfg.write_text('{"currentContext": "default"}\n', encoding="utf-8")
+    assert (
+        mod.docker_compose_cmd({}, euid=1000, docker_sock=sock, docker_config=custom_cfg)
+        == "sudo docker compose"
+    )
+
     monkeypatch.setattr(os, "access", lambda _path, _mode: True)
-    assert mod.docker_compose_cmd({}, euid=1000, docker_sock=sock) == "docker compose"
+    assert (
+        mod.docker_compose_cmd({}, euid=1000, docker_sock=sock, docker_config=missing_cfg)
+        == "docker compose"
+    )
 
 
 def test_tcp_port_in_use_parses_proc_net_tcp(tmp_path: Path):

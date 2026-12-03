@@ -73,7 +73,7 @@ keystone_collect_setup() {
   enhance_enabled=""
   faces_enabled=""
   aiport_enabled=""
-  web_bind_host=""
+  web_bind_host="127.0.0.1"
 
   _parse_bool() {
     case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
@@ -253,11 +253,7 @@ keystone_collect_setup() {
   elif [ "$interactive" = 1 ]; then
     if [ "$(_ask_yn "Expose status dashboard on LAN (0.0.0.0:8088; no login, shows recent events)" false)" = true ]; then
       web_bind_host="0.0.0.0"
-    else
-      web_bind_host="127.0.0.1"
     fi
-  else
-    web_bind_host="127.0.0.1"
   fi
 }
 
@@ -342,13 +338,12 @@ for section, env_key in (
         contents, section, "enabled", "true" if os.environ[env_key] == "true" else "false"
     )
 bind_host = os.environ["_KS_WEB_BIND_HOST"]
-contents = set_field(
-    contents,
-    "web",
-    "bind_host",
-    quote(bind_host) if ":" in bind_host else bind_host,
-    insert_if_missing=True,
-)
+bind_yaml = quote(bind_host) if ":" in bind_host else bind_host
+if re.search(r"(?m)^web:\n", contents):
+    contents = set_field(contents, "web", "bind_host", bind_yaml, insert_if_missing=True)
+elif bind_host != "127.0.0.1":
+    separator = "" if contents.endswith("\n") else "\n"
+    contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
 
 print(contents, end="")
 PY
@@ -515,13 +510,18 @@ systemctl daemon-reload
 systemctl enable --quiet keystone
 systemctl restart keystone
 pid=$(systemctl show -p MainPID --value keystone)
-case "$web_host" in 0.0.0.0 | :: | "") web_host=127.0.0.1 ;; esac
+case "$web_host" in
+  0.0.0.0 | "") web_probe_host=127.0.0.1 ;;
+  ::) web_probe_host='[::1]' ;;
+  *:*) web_probe_host="[$web_host]" ;;
+  *) web_probe_host=$web_host ;;
+esac
 healthy=false
 for _ in $(seq 450); do  # up to 15 minutes, for the model download on slow links
   sleep 2
   [ "$(systemctl show -p MainPID --value keystone)" = "$pid" ] || break  # it exited
   if [ "$web_enabled" = 1 ]; then
-    curl -fsS -o /dev/null "http://$web_host:$web_port/healthz" 2>/dev/null && healthy=true && break
+    curl -g -fsS -o /dev/null "http://$web_probe_host:$web_port/healthz" 2>/dev/null && healthy=true && break
   elif systemctl is-active --quiet keystone; then
     healthy=true && break
   fi

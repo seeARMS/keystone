@@ -411,15 +411,28 @@ def docker_compose_cmd(
     *,
     euid: int | None = None,
     docker_sock: Path = Path("/var/run/docker.sock"),
+    docker_config: Path | None = None,
 ) -> str:
     env = os.environ if environ is None else environ
     uid = os.geteuid() if euid is None else euid
-    if uid != 0 and not env.get("DOCKER_HOST"):
-        try:
-            if docker_sock.is_socket() and not os.access(docker_sock, os.R_OK | os.W_OK):
-                return "sudo docker compose"
-        except OSError:
-            pass
+    if uid == 0 or env.get("DOCKER_HOST") or env.get("DOCKER_CONTEXT"):
+        return "docker compose"
+    config_path = docker_config
+    if config_path is None:
+        config_dir = Path(env["DOCKER_CONFIG"]) if env.get("DOCKER_CONFIG") else Path.home() / ".docker"
+        config_path = config_dir / "config.json"
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        ctx = data.get("currentContext") if isinstance(data, dict) else None
+        if isinstance(ctx, str) and ctx.strip() and ctx.strip() != "default":
+            return "docker compose"
+    except (OSError, ValueError):
+        pass
+    try:
+        if docker_sock.is_socket() and not os.access(docker_sock, os.R_OK | os.W_OK):
+            return "sudo docker compose"
+    except OSError:
+        pass
     return "docker compose"
 
 
@@ -466,7 +479,11 @@ def render_config(
     for section, enabled in features.items():
         contents = set_yaml_field(contents, section, "enabled", "true" if enabled else "false")
     bind_yaml = yaml_quote(web_bind_host) if ":" in web_bind_host else web_bind_host
-    contents = set_yaml_field(contents, "web", "bind_host", bind_yaml, insert_if_missing=True)
+    if re.search(r"(?m)^web:\n", contents):
+        contents = set_yaml_field(contents, "web", "bind_host", bind_yaml, insert_if_missing=True)
+    elif web_bind_host != "127.0.0.1":
+        separator = "" if contents.endswith("\n") else "\n"
+        contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
     return contents
 
 
@@ -476,8 +493,9 @@ def print_summary(
     *,
     written_model: str | None = None,
     web_bind_host: str = "127.0.0.1",
+    web_port: str = "8088",
     compose_cmd: str = "docker compose",
-    port_443_in_use: bool = False,
+    warn_aiport_port_conflict: bool = False,
 ) -> None:
     vision_on = vision.provider != "disabled"
     vision_model = vision.model or written_model or DEFAULT_MODELS.get(vision.provider, "qwen3.5:9b")
@@ -526,7 +544,7 @@ def print_summary(
         note = on_note if enabled else off_note
         print(f"  {mark} {name:<28}({note})")
 
-    if features.get("aiport") and port_443_in_use:
+    if warn_aiport_port_conflict:
         print("\nWarning: TCP port 443 is already in use on this host.")
         print("  UniFi Protect hardcodes port 443 for AI Port adoption (changing aiport.mgmt_port")
         print("  alone will fail adoption). Move the conflicting service off 443 (e.g. TrueNAS Web UI")
@@ -560,11 +578,11 @@ def print_summary(
         step += 1
     host_disp = f"[{web_bind_host}]" if ":" in web_bind_host else web_bind_host
     if web_bind_host in {"127.0.0.1", "::1"}:
-        print(f"  {step}. Status dashboard: http://{host_disp}:8088 (SSH tunnel on a headless host).")
+        print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (SSH tunnel on a headless host).")
     elif web_bind_host in {"0.0.0.0", "::"}:
-        print(f"  {step}. Status dashboard: http://<host-ip>:8088 (exposed on LAN without login).")
+        print(f"  {step}. Status dashboard: http://<host-ip>:{web_port} (exposed on LAN without login).")
     else:
-        print(f"  {step}. Status dashboard: http://{host_disp}:8088 (no login).")
+        print(f"  {step}. Status dashboard: http://{host_disp}:{web_port} (no login).")
 
 
 def main(target: Path | None = None) -> None:
@@ -604,10 +622,7 @@ def main(target: Path | None = None) -> None:
         with env_file.open("a", encoding="utf-8") as f:
             f.write(f"{separator}KEYSTONE_CONFIG_GID={env['KEYSTONE_CONFIG_GID']}\n")
 
-    vision: VisionChoice | None = None
-    features: dict[str, bool] | None = None
-    web_bind_host = "127.0.0.1"
-    written_model: str | None = None
+    created: tuple[VisionChoice, dict[str, bool], str | None, str, str] | None = None
     if not config.exists():
         example_path = work_dir / "config.example.yaml"
         if example_path.is_file():
@@ -624,7 +639,9 @@ def main(target: Path | None = None) -> None:
             template, controller, vision, features, web_bind_host=web_bind_host
         )
         written_model = get_yaml_field(contents, "vision", "model")
+        web_port = get_yaml_field(contents, "web", "port") or "8088"
         create_file(config, contents)
+        created = (vision, features, written_model, web_bind_host, web_port)
 
     compose_file = work_dir / "docker-compose.yml"
     if not any((work_dir / name).is_file() for name in COMPOSE_FILENAMES):
@@ -642,14 +659,16 @@ def main(target: Path | None = None) -> None:
     subprocess.run([*privileged, "chgrp", env["KEYSTONE_CONFIG_GID"], config], check=True)
     subprocess.run([*privileged, "chmod", "0640", config], check=True)
     compose_cmd = docker_compose_cmd(os.environ)
-    if vision is not None and features is not None:
+    if created is not None:
+        vision, features, written_model, web_bind_host, web_port = created
         print_summary(
             vision,
             features,
             written_model=written_model,
             web_bind_host=web_bind_host,
+            web_port=web_port,
             compose_cmd=compose_cmd,
-            port_443_in_use=bool(features.get("aiport")) and tcp_port_in_use(443),
+            warn_aiport_port_conflict=bool(features.get("aiport")) and tcp_port_in_use(443),
         )
     else:
         print(f"Existing config.yaml kept. Run {compose_cmd} up -d to start Keystone.")
