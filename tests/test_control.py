@@ -25,12 +25,6 @@ from keystone.tls import (
 from keystone.ucp4 import decode_message, make_response
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while not predicate():
@@ -56,12 +50,12 @@ async def _control_fixture(
     )
     ctrl_fp = cert_fingerprint_sha256(ctrl_der)
 
-    control_port = _free_port()
     ctrl_app = web.Application()
     ctrl_app.router.add_get("/", ws_handler)
     ctrl_runner = web.AppRunner(ctrl_app, access_log=None)
     await ctrl_runner.setup()
-    await web.TCPSite(ctrl_runner, "127.0.0.1", control_port, ssl_context=ctrl_ssl).start()
+    await web.TCPSite(ctrl_runner, "127.0.0.1", 0, ssl_context=ctrl_ssl).start()
+    control_port = ctrl_runner.addresses[0][1]
 
     cfg = Config(state_dir=tmp_path / "state")
     cfg.controller.host = "127.0.0.1"
@@ -69,7 +63,6 @@ async def _control_fixture(
     cfg.controller.control_profile = profile
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.device.bind_host = "127.0.0.1"
-    cfg.device.mgmt_port = _free_port()
     cfg.resolve_defaults()
 
     store = DeviceStateStore(cfg.state_dir)
@@ -102,7 +95,8 @@ async def _control_fixture(
 
     mgmt_runner = web.AppRunner(ctrl.create_mgmt_app(), access_log=None)
     await mgmt_runner.setup()
-    await web.TCPSite(mgmt_runner, "127.0.0.1", cfg.device.mgmt_port, ssl_context=server_ssl).start()
+    await web.TCPSite(mgmt_runner, "127.0.0.1", 0, ssl_context=server_ssl).start()
+    cfg.device.mgmt_port = mgmt_runner.addresses[0][1]
 
     try:
         yield ctrl, cfg
@@ -327,6 +321,55 @@ async def test_stale_timesync_does_not_consume_newer_readopt_token(tmp_path: Pat
     await ctrl._handle_response({"id": "ts-1", "errorCode": 0}, {"t0": 1, "t1": 2, "t2": 3})
     assert store.adopted is False
     assert store.state["management"]["token"] == "newer-token"
+
+
+async def test_readopt_during_inflight_upgrade_replaces_socket_immediately(tmp_path: Path):
+    first_upgrade_started = asyncio.Event()
+    allow_first_upgrade = asyncio.Event()
+    second_synced = asyncio.Event()
+    seen_tokens: list[str | None] = []
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        token = request.headers.get("x-token")
+        seen_tokens.append(token)
+        if token == "initial-token":
+            first_upgrade_started.set()
+            await allow_first_upgrade.wait()
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if token == "replacement-token":
+            await _answer_timesync(ws)
+            second_synced.set()
+        async for _ in ws:
+            pass
+        return ws
+
+    async with _control_fixture(tmp_path, ws_handler, pending_token="initial-token") as (ctrl, cfg):
+        await ctrl.start()
+        await asyncio.wait_for(first_upgrade_started.wait(), timeout=3)
+
+        insecure = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        insecure.check_hostname = False
+        insecure.verify_mode = ssl.CERT_NONE
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=insecure)) as sess:
+            async with sess.post(
+                f"https://127.0.0.1:{cfg.device.mgmt_port}/api/readopt",
+                json={
+                    "username": "ubnt",
+                    "password": "ubnt",
+                    "protocol": "wss",
+                    "mode": 0,
+                    "token": "replacement-token",
+                    "hosts": [f"127.0.0.1:{cfg.controller.control_port}"],
+                },
+            ) as resp:
+                assert resp.status == 200
+
+        allow_first_upgrade.set()
+        await asyncio.wait_for(second_synced.wait(), timeout=3)
+        await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
+        assert seen_tokens == ["initial-token", "replacement-token"]
+        assert "token" not in (ctrl.store.state.get("management") or {})
 
 
 async def test_adopt_accepts_hostname_resolved_peer_and_logs_rejections(

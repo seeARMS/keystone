@@ -160,6 +160,7 @@ class ControlService:
         self._time_sync_id: str | None = None
         self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
+        self._adoption_generation = 0
 
         self.connected = False
         self.last_error: str | None = None
@@ -311,11 +312,7 @@ class ControlService:
         async with self._lock:
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if self.store.adopted and not is_readopt:
-                LOG.warning(
-                    "Rejected %s from %s: device is already adopted (remove device-state.json to re-adopt)",
-                    request.path,
-                    request.remote,
-                )
+                LOG.warning("Rejected %s from %s: device is already adopted", request.path, request.remote)
                 return web.json_response({"error": "Already adopted"}, status=409)
 
             protocol = body.get("protocol")
@@ -358,6 +355,7 @@ class ControlService:
             }
             self.store.save()
             self.last_error = None
+            self._adoption_generation += 1
             self._wake.set()
             ws_to_close = self._ws
             LOG.info("Accepted Protect adoption request from %s; connecting control socket", request.remote)
@@ -416,7 +414,6 @@ class ControlService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
-        waiting_logged = False
         while True:
             self._wake.clear()
             async with self._lock:
@@ -424,20 +421,17 @@ class ControlService:
                     (self.store.state.get("management") or {}).get("token")
                 )
             if not ready:
-                if not waiting_logged:
-                    LOG.info(
-                        "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s)",
-                        "https" if self.config.device.mgmt_use_tls else "http",
-                        self.config.device.advertise_ip,
-                        self.config.device.mgmt_port,
-                        self.store.mac,
-                        self.config.controller.host,
-                    )
-                    waiting_logged = True
+                LOG.info(
+                    "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s)",
+                    "https" if self.config.device.mgmt_use_tls else "http",
+                    self.config.device.advertise_ip,
+                    self.config.device.mgmt_port,
+                    self.store.mac,
+                    self.config.controller.host,
+                )
                 await self._wake.wait()
                 backoff = 1.0
                 continue
-            waiting_logged = False
             try:
                 await self._connect_once()
                 backoff = 1.0
@@ -459,8 +453,9 @@ class ControlService:
         async with self._lock:
             headers = self._ws_headers()
             self._pending_token = headers.get("x-token")
+            generation = self._adoption_generation
 
-        profile = (self.config.controller.control_profile or "device-service").strip().lower()
+        profile = self.config.controller.control_profile
         handlers: set[asyncio.Task[None]] = set()
         async with self._session.ws_connect(
             self.control_url,
@@ -489,10 +484,18 @@ class ControlService:
                     )
                 raise UCP4Error(f"Unexpected WebSocket subprotocol: {ws.protocol!r}")
 
-            self._ws = ws
-            self.connected = True
-            self.last_error = None
-            self.connections += 1
+            superseded = False
+            async with self._lock:
+                if generation != self._adoption_generation:
+                    superseded = True
+                else:
+                    self._ws = ws
+                    self.connected = True
+                    self.last_error = None
+                    self.connections += 1
+            if superseded:
+                await ws.close()
+                return
             LOG.info(
                 "Connected control WSS to %s (adopted=%s, subprotocol=%s)",
                 self.control_url,
@@ -522,7 +525,8 @@ class ControlService:
                     task.cancel()
                 if handlers:
                     await asyncio.gather(*handlers, return_exceptions=True)
-                self._ws = None
+                if self._ws is ws:
+                    self._ws = None
                 self.connected = False
 
     async def _handle_frame(self, ws: aiohttp.ClientWebSocketResponse, data: bytes) -> None:
