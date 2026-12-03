@@ -9,10 +9,11 @@
 # again to update: it keeps your config, database and state.
 #
 # Optional environment variables:
-#   KEYSTONE_CONTROLLER_IP  UniFi Protect's IPv4 address (asked for on first install)
-#   KEYSTONE_OLLAMA_URL     Ollama base URL for event descriptions (asked for on first install)
-#   KEYSTONE_REF            Git tag or branch to install (default: the newest release)
-#   KEYSTONE_SRC            Install from this local checkout instead of GitHub
+#   KEYSTONE_CONTROLLER_IP    UniFi Protect's IPv4 address (asked for on first install)
+#   KEYSTONE_VISION_BASE_URL  Ollama or OpenAI-compatible URL (empty disables event descriptions)
+#   KEYSTONE_OLLAMA_URL       Fallback for KEYSTONE_VISION_BASE_URL when unset
+#   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
+#   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
 
 REPO_URL=https://github.com/seeARMS/keystone.git
@@ -49,6 +50,45 @@ write_if_changed() {
   fi
   install -m "$2" -o "${3%:*}" -g "${3#*:}" "$tmp" "$1"
   rm -f "$tmp"
+}
+
+write_config() {
+  local controller vision_url contents
+  controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
+  "$VENV/bin/python" -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
+    die "Enter a single IPv4 address for the Protect controller (got '$controller')."
+  vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-$(ask "Ollama or OpenAI-compatible URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to disable descriptions for now): ")}}
+  case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
+
+  contents=$("$VENV/bin/python" - "$SRC_DIR/config.example.yaml" "$controller" "$vision_url" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+template, controller, vision_url = sys.argv[1:]
+contents = Path(template).read_text(encoding="utf-8")
+vision_field, vision_value = "provider", "disabled"
+if vision_url:
+    vision_field = "base_url"
+    vision_value = yaml.safe_dump(vision_url, default_style='"', width=float("inf")).strip()
+for section, field, value in (
+    ("controller", "host", f'"{controller}"'),
+    ("vision", vision_field, vision_value),
+):
+    contents, count = re.subn(
+        rf"(?m)^({section}:\n(?:  .*\n)*?  {field}:) .+$",
+        lambda match: f"{match[1]} {value}",
+        contents,
+    )
+    if count != 1:
+        sys.exit(f"Could not set {section}.{field} from {template}.")
+print(contents, end="")
+PY
+  )
+  mkdir -p "$(dirname "$CONFIG")"
+  printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
 
 pg() { (cd / && runuser -u postgres -- psql -v ON_ERROR_STOP=1 -qtA "$@"); }
@@ -100,17 +140,7 @@ fi
 
 if [ ! -f "$CONFIG" ]; then
   say "Writing $CONFIG"
-  controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
-  "$VENV/bin/python" -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
-    die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-  ollama=${KEYSTONE_OLLAMA_URL-$(ask "Ollama URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to set it later): ")}
-  case "$ollama" in "" | http://* | https://*) ;; *) die "The Ollama URL must start with http:// or https://." ;; esac
-  ollama=$(printf '%s' "$ollama" | sed 's/[\\&|]/\\&/g')  # escaped for the sed replacement below
-  mkdir -p "$(dirname "$CONFIG")"
-  sed -e "/^controller:/,/^[^ #]/ s|^  host: .*|  host: \"$controller\"|" \
-    ${ollama:+-e "/^vision:/,/^[^ #]/ s|^  base_url: [^#]*|  base_url: $ollama |"} \
-    "$SRC_DIR/config.example.yaml" | write_if_changed "$CONFIG" 0640 root:keystone
-  grep -Fxq "  host: \"$controller\"" "$CONFIG" || die "Could not set controller.host in $CONFIG."
+  write_config
 fi
 
 # Settings this script manages for Keystone; config.yaml can't override them.
@@ -142,11 +172,12 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
-# Read settings back through Keystone's own loader, so they match what it will use.
-read -r controller web_host web_port web_enabled < <(KEYSTONE_CONFIG=$CONFIG "$VENV/bin/python" -c '
+# Read settings back through Keystone's own loader with a clean environment so shell
+# KEYSTONE_* variables can't differ from what the systemd unit will actually load.
+read -r controller web_host web_port web_enabled vision_provider < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
 from keystone.config import load_config
 c = load_config()
-print(c.controller.host, c.web.bind_host, c.web.port, int(c.web.enabled))
+print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower())
 ') || die "Could not read $CONFIG."
 
 say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
@@ -214,14 +245,19 @@ if ! $healthy; then
   die "$version is installed but didn't start. Check controller.host in $CONFIG, then: journalctl -u keystone -f"
 fi
 say "$version is running on $ip"
+if [ "$vision_provider" = disabled ]; then
+  echo "Event descriptions are disabled. Find Anything and detections work without a vision server."
+  echo "To enable descriptions later, set vision.provider, vision.base_url, and vision.model in $CONFIG."
+else
+  echo "Confirm vision.model in $CONFIG. For an OpenAI-compatible server, set vision.provider to openai-compatible."
+fi
 cat <<EOF
 
 Next:
-  1. Set vision.base_url and vision.model in $CONFIG if you haven't,
-     then run: systemctl restart keystone
-  2. In UniFi Protect, open UniFi Devices and adopt the AI Key named "keystone".
-  3. Optional: set aiport.enabled: true in $CONFIG to pair ONVIF cameras.
+  1. In UniFi Protect, open UniFi Devices and adopt the AI Key named "keystone".
+  2. Optional: set aiport.enabled: true in $CONFIG to pair ONVIF cameras.
 
+Apply config changes: systemctl restart keystone
 Dashboard: ssh -L 8088:127.0.0.1:8088 root@$ip, then open http://127.0.0.1:8088
 Logs:      journalctl -u keystone -f
 Update:    run this script again.

@@ -69,7 +69,38 @@ END $$;
 GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
 
-setpriv --reuid=keystone --regid=keystone --init-groups -- keystone run &
+# Resolve container-only vision defaults on every start. The YAML stays editable
+# and adding a URL later takes effect without undoing a persisted setting.
+setpriv --reuid=keystone --regid=keystone --init-groups -- python3 - <<'PY' &
+import os
+from pathlib import Path
+
+import yaml
+
+provider = os.environ.get("KEYSTONE_VISION_PROVIDER", "").strip().lower()
+
+if not os.environ.get("KEYSTONE_VISION_BASE_URL") and provider != "disabled":
+    config = yaml.safe_load(Path(os.environ["KEYSTONE_CONFIG"]).read_text(encoding="utf-8")) or {}
+    vision = config.get("vision") or {}
+    file_url = vision.get("base_url")
+    is_example_url = file_url == "http://192.0.2.20:11434"
+    has_custom_url = bool(file_url) and not is_example_url
+    effective_provider = provider or str(vision.get("provider") or "ollama").strip().lower()
+    if effective_provider != "disabled" and not has_custom_url:
+        cloud_url = {
+            "openai": "https://api.openai.com",
+            "anthropic": "https://api.anthropic.com",
+        }.get(effective_provider)
+        if cloud_url:
+            os.environ["KEYSTONE_VISION_BASE_URL"] = cloud_url
+        elif effective_provider == "openai-compatible" or (
+            effective_provider == "ollama" and is_example_url
+        ):
+            os.environ["KEYSTONE_VISION_PROVIDER"] = "disabled"
+            print("Vision is disabled. Set a vision server URL to enable event descriptions.", flush=True)
+
+os.execvp("keystone", ["keystone", "run"])
+PY
 ks_pid=$!
 
 stop_all() {

@@ -4,8 +4,8 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
 #
-# It asks for your UniFi Protect controller's IP and your Ollama URL, creates the
-# container (2 cores, 4 GiB RAM, 16 GiB disk) and runs scripts/install.sh inside it.
+# It asks for your UniFi Protect controller's IP and an optional vision server URL,
+# creates the container (2 cores, 4 GiB RAM, 16 GiB disk) and runs scripts/install.sh inside it.
 # To update Keystone later, run install.sh again inside the container.
 #
 # Optional environment variables:
@@ -15,7 +15,9 @@
 #   KEYSTONE_VLAN     VLAN tag (default: none)
 #   KEYSTONE_IP       Static IPv4 address in CIDR form, e.g. 192.0.2.50/24 (default: DHCP)
 #   KEYSTONE_GATEWAY  Gateway for a static address
-#   KEYSTONE_CONTROLLER_IP, KEYSTONE_OLLAMA_URL, KEYSTONE_REF are passed to install.sh.
+#   KEYSTONE_CONTROLLER_IP and KEYSTONE_REF are passed to install.sh.
+#   KEYSTONE_VISION_BASE_URL  Ollama or OpenAI-compatible URL (empty disables event descriptions)
+#   KEYSTONE_OLLAMA_URL       Fallback for KEYSTONE_VISION_BASE_URL when unset
 set -euo pipefail
 
 INSTALL_URL=https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh
@@ -48,7 +50,8 @@ template_storage=$(first_storage vztmpl local)
 controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
 python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
   die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-ollama=${KEYSTONE_OLLAMA_URL-$(ask "Ollama URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to set it later): ")}
+vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-$(ask "Ollama or OpenAI-compatible URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to disable descriptions for now): ")}}
+case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
 
 say "Downloading the Debian 13 template"
 pveam update >/dev/null
@@ -77,6 +80,6 @@ installer=$(mktemp)
 curl -fsSL "$INSTALL_URL" -o "$installer"
 pct push "$ctid" "$installer" /root/keystone-install.sh --perms 0755
 rm -f "$installer"
-pct exec "$ctid" -- env KEYSTONE_CONTROLLER_IP="$controller" KEYSTONE_OLLAMA_URL="$ollama" \
+pct exec "$ctid" -- env KEYSTONE_CONTROLLER_IP="$controller" KEYSTONE_VISION_BASE_URL="$vision_url" \
   ${KEYSTONE_REF:+KEYSTONE_REF="$KEYSTONE_REF"} bash /root/keystone-install.sh
 echo "To update Keystone later, open the container (pct enter $ctid) and run the install.sh one-liner from the README."

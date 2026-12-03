@@ -68,17 +68,35 @@ jobs:
           gid=$(id -g)
           as_keystone() { sudo setpriv --reuid=10001 --regid=10001 --groups="$gid" "$@"; }
 
+          # Serve the checked-out revision locally so clone-free fetches validate this PR, not main.
+          srv_root="$RUNNER_TEMP/raw-mirror"
+          mkdir -p "$srv_root"
+          ln -s "$GITHUB_WORKSPACE" "$srv_root/main"
+          port_file="$RUNNER_TEMP/raw-mirror.port"
+          python3 -c '
+          import functools, http.server, pathlib, sys
+          handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])
+          server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+          pathlib.Path(sys.argv[2]).write_text(str(server.server_address[1]), encoding="utf-8")
+          server.serve_forever()
+          ' "$srv_root" "$port_file" &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 50); do [ -s "$port_file" ] && break; sleep 0.1; done
+          raw_base="http://127.0.0.1:$(cat "$port_file")"
+
           standalone="$RUNNER_TEMP/standalone"
           mkdir -p "$standalone"
           cp docker-compose.yml "$standalone/docker-compose.yml"
           cp scripts/setup-compose.py "$standalone/setup-compose.py"
           (
             cd "$standalone"
-            printf '%s\n' '192.0.2.10' | python3 setup-compose.py
+            printf '%s\n' '192.0.2.10' | KEYSTONE_RAW_BASE_URL="$raw_base" python3 setup-compose.py
             grep -Fxq 'KEYSTONE_CONTROLLER_IP=192.0.2.10' .env
             grep -Eq '^KEYSTONE_PG_ADMIN_PASSWORD=[0-9a-f]{64}$' .env
             grep -Fxq "KEYSTONE_CONFIG_GID=$gid" .env
             grep -Fxq '  host: "192.0.2.10"' config.yaml
+            grep -Fxq '  provider: disabled' config.yaml
             test "$(stat -c %a .env)" = 600
             test "$(stat -c %g:%a config.yaml)" = "$gid:640"
             test "$(stat -c %u:%g:%a state)" = 10001:10001:700
@@ -99,12 +117,15 @@ jobs:
           mkdir -p "$oneliner"
           (
             cd "$oneliner"
-            KEYSTONE_CONTROLLER_IP=192.0.2.10 python3 -c "$(cat "$GITHUB_WORKSPACE/scripts/setup-compose.py")"
+            KEYSTONE_RAW_BASE_URL="$raw_base" KEYSTONE_CONTROLLER_IP=192.0.2.10 KEYSTONE_VISION_BASE_URL="" \
+              python3 -c "$(cat "$GITHUB_WORKSPACE/scripts/setup-compose.py")"
+            cmp -s docker-compose.yml "$GITHUB_WORKSPACE/docker-compose.yml"
             test "$(stat -c %a docker-compose.yml)" = 644
             test "$(stat -c %a .env)" = 600
             test "$(stat -c %g:%a config.yaml)" = "$gid:640"
             test "$(stat -c %u:%g:%a state)" = 10001:10001:700
-            docker compose config --quiet
+            oneliner_json=$(docker compose config --format json)
+            test "$(jq -r '[.services[] | has("build")] | any' <<<"$oneliner_json")" = false
           )
 
   lint-and-test:

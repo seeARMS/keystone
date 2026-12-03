@@ -9,9 +9,9 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/seeARMS/keystone/issues</Support>
   <Project>https://github.com/seeARMS/keystone</Project>
-  <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Protect adopts Keystone like Ubiquiti's hardware and sends it the same work: plain-English Find Anything search, event descriptions, and smart detections for third-party ONVIF cameras, done by open models on your own network.&#xD;
+  <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Keystone brings plain-English Find Anything search to UniFi cameras (G4 and newer) and third-party ONVIF cameras. Enable the virtual AI Port to add smart detections to paired ONVIF cameras. Search and detections work without a vision server. Optional event descriptions use Ollama, OpenAI, an OpenAI-compatible server, or Anthropic.&#xD;
 &#xD;
-Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, plus an Ollama server for descriptions. Then adopt the AI Key in UniFi Protect, under UniFi Devices.&#xD;
+Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, then adopt the AI Key in UniFi Protect under UniFi Devices.&#xD;
 &#xD;
 This image includes the PostgreSQL search database Protect uses for Find Anything. Everything is stored under the appdata path. Other settings are in config.yaml there; the fields below override it.</Overview>
   <Category>HomeAutomation: Security: Tools:Utilities</Category>
@@ -20,11 +20,13 @@ This image includes the PostgreSQL search database Protect uses for Find Anythin
   <Icon>https://raw.githubusercontent.com/seeARMS/keystone/main/docs/images/icon.png</Icon>
   <ExtraParams/>
   <PostArgs/>
-  <Requires>A UniFi Protect 7.3+ controller on your network, and an Ollama server with a vision model for event descriptions.</Requires>
+  <Requires>A UniFi Protect 7.3+ controller on your network with UniFi cameras (G4 and newer) or third-party ONVIF cameras. For optional event descriptions, configure a vision model served by Ollama, OpenAI, an OpenAI-compatible server, or Anthropic.</Requires>
   <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/keystone" Mode="rw" Description="Config, models, Keystone's state and the PostgreSQL search database." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/keystone</Config>
   <Config Name="Protect controller IP" Target="KEYSTONE_CONTROLLER_HOST" Default="" Mode="" Description="IP address of your UniFi Protect console. Only this address may log in to the search database." Type="Variable" Display="always" Required="true" Mask="false"/>
-  <Config Name="Ollama URL" Target="KEYSTONE_VISION_BASE_URL" Default="" Mode="" Description="Ollama server for event descriptions, for example http://192.0.2.20:11434" Type="Variable" Display="always" Required="false" Mask="false"/>
-  <Config Name="Vision model" Target="KEYSTONE_VISION_MODEL" Default="qwen3.5:9b" Mode="" Description="A vision model installed in Ollama." Type="Variable" Display="always" Required="false" Mask="false">qwen3.5:9b</Config>
+  <Config Name="Vision provider" Target="KEYSTONE_VISION_PROVIDER" Default="|ollama|openai-compatible|openai|anthropic|disabled" Mode="" Description="Leave blank to use the provider in config.yaml (Ollama by default), or pick ollama, openai-compatible, openai, anthropic, or disabled." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Vision server URL" Target="KEYSTONE_VISION_BASE_URL" Default="" Mode="" Description="Base URL for Ollama (for example http://192.0.2.50:11434), an OpenAI-compatible server such as oMLX, LM Studio, llama.cpp or vLLM, or an OpenAI or Anthropic endpoint. With the default config, leave blank to disable event descriptions for Ollama or OpenAI-compatible. OpenAI and Anthropic use their public API when no custom URL is configured." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Vision model" Target="KEYSTONE_VISION_MODEL" Default="" Mode="" Description="Name of a vision-capable model available from your selected provider. Leave blank to use the model in config.yaml (qwen3.5:9b by default)." Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Vision API key" Target="KEYSTONE_VISION_API_KEY" Default="" Mode="" Description="API key for your vision provider, if required." Type="Variable" Display="advanced" Required="false" Mask="true"/>
   <Config Name="AI Port" Target="KEYSTONE_AIPORT_ENABLED" Default="false|true" Mode="" Description="true adds a virtual AI Port, so third-party ONVIF cameras in Protect get smart detections." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
   <Config Name="Dashboard listen address" Target="KEYSTONE_WEB_BIND_HOST" Default="127.0.0.1|0.0.0.0" Mode="" Description="0.0.0.0 opens the status dashboard on port 8088 to your LAN. It has no login and shows recent events." Type="Variable" Display="advanced" Required="false" Mask="false">127.0.0.1</Config>
 </Container>

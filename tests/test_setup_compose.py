@@ -1,4 +1,4 @@
-"""Tests for scripts/setup-compose.py and standalone Docker Compose files."""
+"""Tests for clone-free scripts/setup-compose.py and standalone Docker Compose files."""
 
 from __future__ import annotations
 
@@ -18,21 +18,24 @@ EXAMPLE_YAML = (REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8")
 COMPOSE_YAML = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 
 
+@pytest.fixture(autouse=True)
+def _clean_setup_env(monkeypatch: pytest.MonkeyPatch):
+    for name in (
+        "KEYSTONE_CONTROLLER_IP",
+        "KEYSTONE_VISION_BASE_URL",
+        "KEYSTONE_OLLAMA_URL",
+        "KEYSTONE_REF",
+        "KEYSTONE_RAW_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _load_setup_module():
     spec = importlib.util.spec_from_file_location("setup_compose", SCRIPT_PATH)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-class _FakeResponse(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-        return False
 
 
 def _stub_privileged_cmds(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
@@ -50,7 +53,7 @@ def _stub_privileged_cmds(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
 
 
 def test_compose_files_separate_prebuilt_and_build_override():
-    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    compose = yaml.safe_load(COMPOSE_YAML)
     for name in ("postgres", "keystone"):
         svc = compose["services"][name]
         assert "image" in svc
@@ -97,7 +100,6 @@ def test_resolve_target_dir_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 def test_github_ref_validation(monkeypatch: pytest.MonkeyPatch):
     mod = _load_setup_module()
 
-    monkeypatch.delenv("KEYSTONE_REF", raising=False)
     assert mod.github_ref() == "main"
 
     for valid in ("main", "v0.1.1", "release/0.2"):
@@ -113,8 +115,6 @@ def test_github_ref_validation(monkeypatch: pytest.MonkeyPatch):
 def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     mod = _load_setup_module()
     calls = _stub_privileged_cmds(monkeypatch)
-    monkeypatch.delenv("KEYSTONE_CONTROLLER_IP", raising=False)
-    monkeypatch.delenv("KEYSTONE_REF", raising=False)
 
     existing_compose = "services:\n  # custom\n"
     (tmp_path / "docker-compose.yml").write_text(existing_compose, encoding="utf-8")
@@ -124,10 +124,11 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     def fake_urlopen(req, timeout=30):
         fetched_urls.append(req.full_url)
         assert req.full_url == "https://raw.githubusercontent.com/seeARMS/keystone/main/config.example.yaml"
-        return _FakeResponse(EXAMPLE_YAML.encode("utf-8"))
+        return io.BytesIO(EXAMPLE_YAML.encode("utf-8"))
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "192.0.2.10")
+    answers = iter(["192.0.2.10", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
 
     mod.main(target=tmp_path)
 
@@ -139,17 +140,18 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     assert "KEYSTONE_CONTROLLER_IP=192.0.2.10\n" in env_text
     assert f"KEYSTONE_CONFIG_GID={os.getgid() or '10001'}\n" in env_text
     assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) == 0o600
-    assert '  host: "192.0.2.10"' in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    config_text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert '  host: "192.0.2.10"' in config_text
+    assert "  provider: disabled" in config_text
     assert (tmp_path / "state").is_dir()
     assert len(calls) == 3
 
     # Rerun makes zero network calls and preserves existing files.
     fetched_urls.clear()
-    original_config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
     mod.main(target=tmp_path)
     assert fetched_urls == []
     assert (tmp_path / ".env").read_text(encoding="utf-8") == env_text
-    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == original_config
+    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == config_text
 
 
 def test_clone_free_setup_fetches_missing_compose_file_and_uses_env_ip(
@@ -158,6 +160,7 @@ def test_clone_free_setup_fetches_missing_compose_file_and_uses_env_ip(
     mod = _load_setup_module()
     _stub_privileged_cmds(monkeypatch)
     monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.25")
+    monkeypatch.setenv("KEYSTONE_VISION_BASE_URL", "")
     monkeypatch.setenv("KEYSTONE_REF", "v0.1.1")
 
     fetched: list[str] = []
@@ -165,9 +168,9 @@ def test_clone_free_setup_fetches_missing_compose_file_and_uses_env_ip(
     def fake_urlopen(req, timeout=30):
         fetched.append(req.full_url)
         if req.full_url.endswith("/config.example.yaml"):
-            return _FakeResponse(EXAMPLE_YAML.encode("utf-8"))
+            return io.BytesIO(EXAMPLE_YAML.encode("utf-8"))
         if req.full_url.endswith("/docker-compose.yml"):
-            return _FakeResponse(COMPOSE_YAML.encode("utf-8"))
+            return io.BytesIO(COMPOSE_YAML.encode("utf-8"))
         raise AssertionError(f"Unexpected URL: {req.full_url}")
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
@@ -191,6 +194,7 @@ def test_setup_respects_alternate_compose_filename_and_local_example(
     mod = _load_setup_module()
     _stub_privileged_cmds(monkeypatch)
     monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.30")
+    monkeypatch.setenv("KEYSTONE_VISION_BASE_URL", "")
 
     (tmp_path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
     (tmp_path / "config.example.yaml").write_text(EXAMPLE_YAML, encoding="utf-8")
@@ -208,16 +212,21 @@ def test_setup_respects_alternate_compose_filename_and_local_example(
 def test_setup_error_and_safety_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     mod = _load_setup_module()
     _stub_privileged_cmds(monkeypatch)
-    monkeypatch.delenv("KEYSTONE_REF", raising=False)
+    monkeypatch.setenv("KEYSTONE_VISION_BASE_URL", "")
 
-    # Invalid KEYSTONE_CONTROLLER_IP env var fails cleanly.
-    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "not-an-ip")
+    # Invalid controller IP fails cleanly.
+    monkeypatch.setattr("builtins.input", lambda _prompt: "not-an-ip")
     with pytest.raises(SystemExit, match="IPv4"):
         mod.main(target=tmp_path)
 
-    # Network error when fetching config.example.yaml fails with a clear message.
+    # Disallowed URL scheme in KEYSTONE_RAW_BASE_URL is rejected.
     monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.40")
+    monkeypatch.setenv("KEYSTONE_RAW_BASE_URL", "file:///etc")
+    with pytest.raises(SystemExit, match="Invalid KEYSTONE_RAW_BASE_URL"):
+        mod.main(target=tmp_path)
+    monkeypatch.delenv("KEYSTONE_RAW_BASE_URL", raising=False)
 
+    # Network error when fetching config.example.yaml fails with a clear message.
     def boom(_req, timeout=30):
         raise urllib.error.URLError("offline")
 
