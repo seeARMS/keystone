@@ -474,6 +474,8 @@ class ControlService:
         """
         assert self._session is not None
         async with self._lock:
+            if self.store.adopted or (self.store.state.get("management") or {}).get("token"):
+                return
             headers = self._ws_headers()
             generation = self._adoption_generation
 
@@ -503,18 +505,18 @@ class ControlService:
                 if ws.protocol != "ucp4" and raw_proto is not None:
                     raise UCP4Error(f"Unexpected WebSocket subprotocol: {raw_proto!r}")
 
-                self.last_error = None
-                _log_waiting()
-
                 superseded = False
                 async with self._lock:
                     if generation != self._adoption_generation:
                         superseded = True
                     else:
                         self._ws = ws
+                        self.last_error = None
                 if superseded:
                     await ws.close()
                     return
+
+                _log_waiting()
 
                 try:
                     async for frame in ws:
