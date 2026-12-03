@@ -63,6 +63,16 @@ Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key*
 
 > **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and connect directly on the ports it expects. PostgreSQL restricts `postgres` to `127.0.0.1` and `unifi-protect` (non-superuser, no password until first adoption sync) strictly to `KEYSTONE_CONTROLLER_IP` over TLS; the Keystone container runs as a non-root user with only `NET_BIND_SERVICE` granted to `python3` (so `ffmpeg` runs unprivileged with zero capabilities).
 
+## Quick start (Proxmox LXC, Debian or Ubuntu)
+
+On Proxmox, create a Debian 13 LXC container with 2 cores, 4 GiB of RAM and a 16 GiB disk on the same network as Protect. Then run the install script as root inside it:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
+```
+
+It asks for your Protect controller's IPv4 address and your Ollama URL. Then it installs PostgreSQL with `pgvector` for Find Anything, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. Settings are in `/etc/keystone/config.yaml`; run `systemctl restart keystone` after you edit it. The first start downloads about 1.6 GB of models. To update, run the script again. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
+
 ## Quick start (Python 3.12+ / LXC / systemd)
 
 ```bash
