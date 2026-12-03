@@ -22,8 +22,10 @@ VENV=$APP_DIR/venv
 CONFIG=/etc/keystone/config.yaml
 UNIT=/etc/systemd/system/keystone.service
 # Keystone runs as the `keystone` user and connects over the local socket as the
-# `keystone` role, which can only set the password Protect rotates for its search
-# database (device.sync_postgres_password).
+# `keystone` role to set the password Protect rotates for its search database
+# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
+# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
+# `unifi-protect`.
 ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
@@ -69,7 +71,9 @@ echo "initdb_options = '--encoding=UTF8 --locale=C.UTF-8'" >/etc/postgresql-comm
 apt-get install -y -qq --no-install-recommends ssl-cert >/dev/null
 apt-get install -y -qq --no-install-recommends \
   ca-certificates curl ffmpeg git postgresql python3 python3-venv >/dev/null
-pg_major=$(find /usr/lib/postgresql -mindepth 1 -maxdepth 1 -printf "%f\n" | sort -n | tail -n1)
+# Protect connects to port 5432, so use the cluster there.
+read -r pg_major pg_cluster < <(pg_lsclusters --no-header | awk '$3 == 5432 {print $1, $2; exit}') ||
+  die "No PostgreSQL cluster uses port 5432, which Protect connects to. See: pg_lsclusters"
 apt-get install -y -qq --no-install-recommends "postgresql-$pg_major-pgvector" >/dev/null
 
 say "Installing Keystone"
@@ -101,6 +105,7 @@ if [ ! -f "$CONFIG" ]; then
     die "Enter a single IPv4 address for the Protect controller (got '$controller')."
   ollama=${KEYSTONE_OLLAMA_URL-$(ask "Ollama URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to set it later): ")}
   case "$ollama" in "" | http://* | https://*) ;; *) die "The Ollama URL must start with http:// or https://." ;; esac
+  ollama=$(printf '%s' "$ollama" | sed 's/[\\&|]/\\&/g')  # escaped for the sed replacement below
   mkdir -p "$(dirname "$CONFIG")"
   sed -e "/^controller:/,/^[^ #]/ s|^  host: .*|  host: \"$controller\"|" \
     ${ollama:+-e "/^vision:/,/^[^ #]/ s|^  base_url: [^#]*|  base_url: $ollama |"} \
@@ -144,8 +149,8 @@ c = load_config()
 print(c.controller.host, c.web.bind_host, c.web.port, int(c.web.enabled))
 ') || die "Could not read $CONFIG."
 
-say "Setting up PostgreSQL $pg_major for Find Anything"
-pg_conf=/etc/postgresql/$pg_major/main
+say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
+pg_conf=/etc/postgresql/$pg_major/$pg_cluster
 restart_pg=false
 write_if_changed "$pg_conf/conf.d/keystone.conf" 0644 postgres:postgres <<'EOF' && restart_pg=true
 # Managed by Keystone's install.sh. Protect connects over TLS on 5432 for Find Anything.
@@ -168,11 +173,11 @@ esac
     "# END keystone"
 } | write_if_changed "$pg_conf/pg_hba.conf" 0640 postgres:postgres && restart_pg=true
 if $restart_pg; then
-  systemctl restart postgresql
+  systemctl restart "postgresql@$pg_major-$pg_cluster"
 fi
 if [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'")" != 1 ]; then
   [ "$(pg -c 'SHOW server_encoding')" = UTF8 ] ||
-    die "PostgreSQL $pg_major's existing cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major main && pg_createcluster --locale C.UTF-8 --start $pg_major main"
+    die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
   pg -f "$SRC_DIR/docker/init-protect-db.sql"
 fi
 pg <<'EOF'
