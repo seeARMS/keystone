@@ -64,8 +64,7 @@ class _InlineScriptExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
         self.bodies: list[str] = []
-        self._capturing = False
-        self._chunks: list[str] = []
+        self._chunks: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag.lower() != "script":
@@ -80,20 +79,18 @@ class _InlineScriptExtractor(HTMLParser):
         media_type = raw_type.split(";", 1)[0].strip()
         if raw_type not in _SCRIPT_TYPE_KEYWORDS and media_type not in _JS_MIME_TYPES:
             return
-        self._capturing = True
         self._chunks = []
 
     def handle_data(self, data: str) -> None:
-        if self._capturing:
+        if self._chunks is not None:
             self._chunks.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if self._capturing and tag.lower() == "script":
+        if self._chunks is not None and tag.lower() == "script":
             body = "".join(self._chunks)
             if body:
                 self.bodies.append(body)
-            self._capturing = False
-            self._chunks = []
+            self._chunks = None
 
 
 def _extract_inline_scripts(document: str) -> list[str]:

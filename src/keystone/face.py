@@ -1238,10 +1238,7 @@ class FaceGallery:
 
     def redact_names(self, text: str, replacement: str = "a person") -> str:
         """Replace any gallery name in ``text`` (used to keep names out of shared context)."""
-        pat = self._names_pattern
-        if not text or pat is None:
-            return text
-        return redact_names(text, replacement=replacement, pattern=pat)
+        return redact_names(text, replacement=replacement, pattern=self._names_pattern)
 
     def mentioned_names(self, text: str) -> set[str]:
         pat = self._names_pattern

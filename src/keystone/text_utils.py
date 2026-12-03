@@ -92,8 +92,7 @@ def find_mentioned_names(
 
 def name_mentioned(text: str, name: str) -> bool:
     """Return True if ``name`` (or its possessive) appears as a whole name in ``text``."""
-    cleaned = name.strip() if name else ""
-    if not text or not cleaned:
+    if not text:
         return False
-    pat = compile_names_pattern((cleaned,))
+    pat = compile_names_pattern((name,))
     return pat is not None and pat.search(text) is not None

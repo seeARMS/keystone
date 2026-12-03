@@ -23,17 +23,11 @@ def singular_candidates(word: str) -> list[str]:
     if word in IRREGULAR_SINGULARS:
         out.append(IRREGULAR_SINGULARS[word])
     if len(word) > 4 and word.endswith("ies"):
-        cand = word[:-3] + "y"
-        if cand not in out:
-            out.append(cand)
+        out.append(word[:-3] + "y")
     if len(word) > 4 and word.endswith("es"):
-        cand = word[:-2]
-        if cand not in out:
-            out.append(cand)
+        out.append(word[:-2])
     if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-        cand = word[:-1]
-        if cand not in out:
-            out.append(cand)
+        out.append(word[:-1])
     return out
 
 
