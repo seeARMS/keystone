@@ -5,7 +5,7 @@ Operational and development rules for working in this repository.
 ## Development workflow
 
 - **Work on branches/PRs targeting `main`.** Do not commit unreviewed work directly to production.
-- **Simplify before committing:** after writing code and before every commit, run the `simplify` skill (`.agents/skills/simplify/SKILL.md`, which Claude Code also loads as `/simplify`). It covers reuse, simplification, efficiency, and altitude. on your changes. Then run the checks below.
+- **Simplify before committing:** after writing code and before every commit, run the `simplify` skill (`.agents/skills/simplify/SKILL.md`, which Claude Code also loads as `/simplify`) on your changes. It covers reuse, simplification, efficiency, and altitude. Then run the checks below.
 - **Run local checks before pushing:**
   - Python: `ruff check src tests` and `pytest -q`
   - Dashboard (`web/`): whenever files under `web/` change, run `npm run typecheck && npm run lint && npm test && npm run build` inside `web/` and commit the updated `src/keystone/ui/index.html` bundle.
