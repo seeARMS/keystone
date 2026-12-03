@@ -210,8 +210,15 @@ docker compose stop keystone
 docker compose run --rm keystone reset-adoption --yes
 docker compose up -d
 
-# Linux / systemd or macOS Homebrew (stop the service first)
-keystone reset-adoption -c /path/to/config.yaml --yes
+# Linux / Proxmox LXC (systemd)
+systemctl stop keystone
+/opt/keystone/venv/bin/keystone reset-adoption -c /etc/keystone/config.yaml --state-dir /var/lib/keystone --yes
+systemctl start keystone
+
+# macOS Homebrew
+brew services stop keystone
+keystone reset-adoption --yes
+brew services start keystone
 ```
 
 Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates; if Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry.

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import yaml
 
+from .brand import env_var
 from .config import Config, VisionConfig, load_config
 from .homebrew import POSTGRES_FORMULAS, installed_prefix
 from .launchd import AIPORT_SOCKET
@@ -34,6 +35,18 @@ POWER_OPTIONS = ("-a", "sleep", "0", "autorestart", "1", "womp", "1")
 
 def config_path(prefix: Path) -> Path:
     return prefix / "etc/keystone/config.yaml"
+
+
+def default_config_path(config_arg: str | None) -> str | None:
+    """Fall back to the Homebrew config on macOS when no path or KEYSTONE_CONFIG is set."""
+    if config_arg is None and sys.platform == "darwin" and not os.environ.get(env_var("CONFIG")):
+        try:
+            default = config_path(installed_prefix())
+            if default.is_file():
+                return str(default)
+        except RuntimeError:
+            pass
+    return config_arg
 
 
 def add_commands(parsers) -> None:

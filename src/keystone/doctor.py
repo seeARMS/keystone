@@ -14,10 +14,10 @@ from urllib.request import urlopen
 
 import yaml
 
-from .brand import env_var
 from .config import Config, load_config
 from .control import ControlService
-from .homebrew import installed_prefix, resolve_tool
+from .homebrew import resolve_tool
+from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
 
 
@@ -161,16 +161,7 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None
 
 def command(path: str | None) -> int:
     try:
-        if path is None and sys.platform == "darwin" and not os.environ.get(env_var("CONFIG")):
-            from .macos_cli import config_path
-
-            try:
-                default = config_path(installed_prefix())
-                if default.is_file():
-                    path = str(default)
-            except RuntimeError:
-                pass
-        cfg = load_config(path)
+        cfg = load_config(default_config_path(path))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"doctor: {exc}", file=sys.stderr)
         return 1

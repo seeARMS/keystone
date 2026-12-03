@@ -8,6 +8,7 @@ import contextlib
 import hmac
 import logging
 import os
+import shlex
 import signal
 import sys
 from pathlib import Path
@@ -18,7 +19,6 @@ from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
 from .config import Config, load_config
-from .homebrew import installed_prefix
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
@@ -287,17 +287,6 @@ _CONTROLLER_PIN_FILES = (
 _RESET_TARGETS = ("all", "aikey", "aiport")
 
 
-def _default_config_path(config_arg: str | None) -> str | None:
-    if config_arg is None and sys.platform == "darwin" and not os.environ.get(env_var("CONFIG")):
-        try:
-            default = macos_cli.config_path(installed_prefix())
-            if default.is_file():
-                return str(default)
-        except RuntimeError:
-            pass
-    return config_arg
-
-
 def _unresolved_state_dir(config_path: str | None) -> Path:
     """Return configured state_dir before symlink resolution (matching load_config precedence)."""
     env_state = os.environ.get(env_var("STATE_DIR"))
@@ -355,9 +344,13 @@ def reset_adoption_state(
     return removed
 
 
+def _uses_factory_creds(username: str, password: str) -> bool:
+    return username in {"ui", "ubnt"} and password in {"ui", "ubnt"}
+
+
 def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     cfg: Config | None = None
-    config_path = _default_config_path(args.config)
+    config_path = macos_cli.default_config_path(args.config)
     if config_path or not args.state_dir:
         try:
             cfg = load_config(config_path)
@@ -448,18 +441,37 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
         print(f"  - {path.relative_to(state_dir)}")
     print("Preserved models, face gallery, and activity history.")
     _warn_static_macs()
-    if (
-        cfg is not None
-        and clear_tls_pins
-        and not cfg.controller.auto_pin_tls
-        and not cfg.controller.control_fingerprint
-    ):
-        print(
-            "Note: controller.auto_pin_tls is false; run `keystone trust --pin` before starting Keystone."
+    if cfg is not None and clear_tls_pins and not cfg.controller.auto_pin_tls:
+        missing_control = not cfg.controller.control_fingerprint
+        missing_search = cfg.embeddings.enabled and not cfg.controller.search_fingerprint
+        if missing_control or missing_search:
+            trust_parts: list[str] = []
+            if args.state_dir:
+                trust_parts.append(f"KEYSTONE_STATE_DIR={shlex.quote(str(state_dir))}")
+            trust_parts.extend([APP_SLUG, "trust"])
+            if config_path:
+                trust_parts.extend(["-c", shlex.quote(config_path)])
+            trust_parts.append("--pin")
+            print(
+                f"Note: controller.auto_pin_tls is false; run `{' '.join(trust_parts)}` before starting Keystone."
+            )
+
+    if cfg is None:
+        creds_hint = "using your configured enrollment credentials; default: ubnt / ubnt"
+    else:
+        checks: list[bool] = []
+        if args.target in ("all", "aikey"):
+            checks.append(_uses_factory_creds(cfg.device.username, cfg.device.password))
+        if args.target in ("all", "aiport") and (args.target == "aiport" or cfg.aiport.enabled):
+            checks.append(_uses_factory_creds(cfg.aiport.username, cfg.aiport.password))
+        creds_hint = (
+            "ubnt / ubnt"
+            if all(checks)
+            else "using your configured enrollment credentials"
         )
     print("\nNext steps:")
     print("  1. Start Keystone (if it was still running, stop and restart it now) to generate fresh MAC(s) and cert(s).")
-    print("  2. Re-adopt the virtual device(s) in UniFi Protect -> UniFi Devices (ubnt / ubnt).")
+    print(f"  2. Re-adopt the virtual device(s) in UniFi Protect -> UniFi Devices ({creds_hint}).")
     print(
         "  3. If Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect."
     )

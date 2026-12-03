@@ -119,12 +119,13 @@ def test_reset_adoption_cli_confirm_dry_run_and_warnings(
     assert "pass --yes" in capsys.readouterr().err
     assert (state_dir / "device-state.json").is_file()
 
-    # --yes executes reset and prints auto_pin_tls warning + Protect cache note.
+    # --yes executes reset and prints auto_pin_tls warning (with -c path) + Protect cache note.
     rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
     assert rc == 0
     out = capsys.readouterr()
     assert "Reset adoption state" in out.out
-    assert "keystone trust --pin" in out.out
+    assert f"keystone trust -c {cfg_path} --pin" in out.out
+    assert "(ubnt / ubnt)" in out.out
     assert "hard-refresh your browser and restart UniFi Protect" in out.out
     assert not (state_dir / "device-state.json").exists()
     _assert_preserved(state_dir)
@@ -133,6 +134,40 @@ def test_reset_adoption_cli_confirm_dry_run_and_warnings(
     rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
     assert rc == 0
     assert "already clean" in capsys.readouterr().out
+
+
+def test_reset_adoption_cli_warns_for_search_pin_and_custom_creds(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    state_dir = tmp_path / "state"
+    _seed_state(state_dir)
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "state_dir": str(state_dir),
+                "controller": {
+                    "host": "192.0.2.10",
+                    "auto_pin_tls": False,
+                    "control_fingerprint": "a" * 64,
+                },
+                "device": {
+                    "advertise_ip": "192.0.2.50",
+                    "username": "admin",
+                    "password": "custom-secret-password",
+                },
+                "embeddings": {"enabled": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f"keystone trust -c {cfg_path} --pin" in out
+    assert "configured enrollment credentials" in out
+    assert "(ubnt / ubnt)" not in out
 
 
 def test_reset_adoption_cli_state_dir_override_and_keep_pins(
