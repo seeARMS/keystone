@@ -74,13 +74,21 @@ Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key*
 
 ## Quick start (Proxmox LXC, Debian or Ubuntu)
 
-On Proxmox, create a Debian 13 LXC container with 2 cores, 4 GiB of RAM and a 16 GiB disk on the same network as Protect. Then run the install script as root inside it:
+On Proxmox, run this in the host's shell. It creates a Debian 13 LXC container (2 cores, 4 GiB of RAM, a 16 GiB disk) and installs Keystone in it:
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
+```
+
+It uses `vmbr0` with DHCP. For a VLAN or a static address, set `KEYSTONE_VLAN`, or `KEYSTONE_IP` and `KEYSTONE_GATEWAY`, first. The other options are listed at the top of [the script](scripts/proxmox-lxc.sh). Give the container a fixed address, through a DHCP reservation or `KEYSTONE_IP`, so Protect keeps finding it.
+
+To install into a container or VM you already have, run the install script as root inside it:
 
 ```bash
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
 ```
 
-It asks for your Protect controller's IPv4 address and your Ollama URL. Then it installs PostgreSQL with `pgvector` for Find Anything, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. Settings are in `/etc/keystone/config.yaml`; run `systemctl restart keystone` after you edit it. The first start downloads about 1.6 GB of models. To update, run the script again. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
+Either way, you're asked for your Protect controller's IPv4 address and your Ollama URL. The install script installs PostgreSQL with `pgvector` for Find Anything, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. Settings are in `/etc/keystone/config.yaml`; run `systemctl restart keystone` after you edit it. The first start downloads about 1.6 GB of models. To update, run the install script again inside the container. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
 
 ## Quick start (Unraid)
 
