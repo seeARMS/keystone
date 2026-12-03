@@ -53,6 +53,7 @@ _QUEUE_FIELDS = (
 # Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
+_UNADOPTED_ANNOUNCE_INTERVAL_S = 30.0
 
 
 def build_task_queue_info(counts: dict[str, int], *, retroactive_enabled: bool) -> dict[str, int]:
@@ -244,7 +245,22 @@ class ControlService:
         }
 
     def create_mgmt_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 * 1024)
+        @web.middleware
+        async def _log_unexpected(request: web.Request, handler) -> web.StreamResponse:
+            try:
+                return await handler(request)
+            except web.HTTPException as exc:
+                if exc.status in (404, 405):
+                    LOG.warning(
+                        "Unexpected management request %s %s from %s (HTTP %d)",
+                        request.method,
+                        request.path,
+                        request.remote,
+                        exc.status,
+                    )
+                raise
+
+        app = web.Application(client_max_size=64 * 1024, middlewares=[_log_unexpected])
         app.router.add_get("/api/info", self._http_info)
         app.router.add_post("/api/info", self._http_info)
         app.router.add_post("/api/adopt", self._http_adopt)
@@ -292,6 +308,8 @@ class ControlService:
             _, err_resp = await self._parse_and_authenticate(request)
             if err_resp is not None:
                 return err_resp
+        if not self.store.adopted:
+            LOG.info("Answered %s %s from %s (unadopted)", request.method, request.path, request.remote)
         return web.json_response(self.get_info())
 
     async def _http_adopt(self, request: web.Request) -> web.Response:
@@ -414,39 +432,104 @@ class ControlService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
+        announced_logged = False
         while True:
             self._wake.clear()
             async with self._lock:
                 ready = self.store.adopted or bool(
                     (self.store.state.get("management") or {}).get("token")
                 )
-            if not ready:
-                LOG.info(
-                    "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s)",
-                    "https" if self.config.device.mgmt_use_tls else "http",
-                    self.config.device.advertise_ip,
-                    self.config.device.mgmt_port,
-                    self.store.mac,
-                    self.config.controller.host,
-                )
-                await self._wake.wait()
-                backoff = 1.0
-                continue
             try:
-                await self._connect_once()
-                backoff = 1.0
+                if not ready:
+                    await self._announce_unadopted(log_wait=not announced_logged)
+                    announced_logged = True
+                    backoff = 1.0
+                    wait_s = _UNADOPTED_ANNOUNCE_INTERVAL_S
+                else:
+                    announced_logged = False
+                    await self._connect_once()
+                    backoff = 1.0
+                    wait_s = backoff
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                LOG.warning("Control WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
+                action = "Control WSS disconnected" if ready else "Control WSS announce failed"
+                LOG.warning("%s (%s); retrying in %.0fs", action, self.last_error, backoff)
+                wait_s = backoff
                 backoff = min(30.0, backoff * 2)
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+                await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
                 backoff = 1.0
             except TimeoutError:
                 pass
+
+    async def _announce_unadopted(self, *, log_wait: bool) -> None:
+        """Announce this unadopted AI Key on :7442 so Protect lists it even without UDP 10001.
+
+        UniFi Protect controllers (especially UNVRs on separate VLANs where L2 discovery does not
+        reach) register an unadopted AI Key candidate from the outbound :7442 headers before
+        calling HTTPS /api/adopt. Never sends timeSync or dispatches commands while unadopted.
+        """
+        assert self._session is not None
+        async with self._lock:
+            headers = self._ws_headers()
+            generation = self._adoption_generation
+
+        def _log_waiting() -> None:
+            if log_wait:
+                LOG.info(
+                    "Announced AI Key to %s; waiting for Protect adoption on %s://%s:%d (MAC=%s)",
+                    self.control_url,
+                    "https" if self.config.device.mgmt_use_tls else "http",
+                    self.config.device.advertise_ip,
+                    self.config.device.mgmt_port,
+                    self.store.mac,
+                )
+
+        try:
+            async with self._session.ws_connect(
+                self.control_url,
+                protocols=("ucp4",),
+                headers=headers,
+                heartbeat=20,
+                max_msg_size=MAX_RECORD_BYTES + 64,
+                autoclose=True,
+                autoping=True,
+            ) as ws:
+                resp = getattr(ws, "_response", None)
+                raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
+                if ws.protocol != "ucp4" and raw_proto is not None:
+                    raise UCP4Error(f"Unexpected WebSocket subprotocol: {raw_proto!r}")
+
+                self.last_error = None
+                _log_waiting()
+
+                superseded = False
+                async with self._lock:
+                    if generation != self._adoption_generation:
+                        superseded = True
+                    else:
+                        self._ws = ws
+                if superseded:
+                    await ws.close()
+                    return
+
+                try:
+                    async for frame in ws:
+                        if frame.type == aiohttp.WSMsgType.ERROR:
+                            break
+                        LOG.debug("Ignoring frame type=%s on unadopted announce socket", frame.type)
+                finally:
+                    if self._ws is ws:
+                        self._ws = None
+        except aiohttp.WSServerHandshakeError as exc:
+            if exc.status in (401, 403):
+                self.last_error = None
+                _log_waiting()
+                return
+            raise
 
     async def _connect_once(self) -> None:
         assert self._session is not None
