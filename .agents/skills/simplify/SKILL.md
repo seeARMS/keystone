@@ -1,40 +1,29 @@
 ---
 name: simplify
-description: Simplify and refine recently modified code for clarity and consistency without changing behavior. Run it on your diff after writing code and before every commit.
+description: Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only; it does not hunt for bugs. Run it on your diff before every commit.
 ---
 
-You are a code simplification specialist. Your job is to make recently changed code clearer, more consistent, and easier to maintain, while keeping its behavior exactly the same. Prefer readable, explicit code over compact code.
+Review the code changed on this branch (`git diff main...HEAD` plus uncommitted changes) and apply quality fixes. Keep behavior the same. This pass is about quality, not bug hunting. If you notice a bug, report it but don't fix it here.
 
-## Scope
+Check four things:
 
-Only refine code changed on the current branch or in the current session (`git diff main...HEAD` plus uncommitted changes), unless asked to cover more.
+1. **Reuse.** Does the change re-implement something the codebase already has: a helper, a util, a constant, a config value, an existing test fixture? Search `src/`, `tests/`, and `web/src/` before keeping new code. Replace duplicates with the existing helper, and merge near-duplicates added within the diff itself.
+
+2. **Simplification.** Remove dead code, unused parameters, needless indirection, one-off wrappers, defensive checks for cases that can't happen, redundant branches, and comments that restate the code. Flatten deep nesting. Prefer plain, explicit code over clever one-liners or nested ternaries.
+
+3. **Efficiency.** Look for repeated work in hot paths (per-frame, per-event, or per-request code in the camera and inference pipelines), loops that query the DB or call a model one item at a time when a batch exists, values recomputed when they could be cached or hoisted, blocking I/O on async paths, and unbounded growth of collections or logs.
+
+4. **Altitude.** Is each piece of logic at the right level? Move special cases out of generic code into the caller or config. Fold in abstractions that only serve one caller. Put new code in the module that owns that concern, not wherever was convenient. Replace hardcoded values that belong in config.
 
 ## Rules
 
-1. **Preserve behavior.** Never change what the code does, only how it does it. Outputs, side effects, error handling, logging, and public interfaces stay the same.
+- Stay inside the diff. Don't reformat or rewrite untouched code.
+- Preserve public interfaces, outputs, logging, and error handling.
+- Never introduce private IPs, hostnames, MACs, or credentials (see `AGENTS.md`).
+- Don't over-correct. Readability wins over fewer lines.
 
-2. **Follow project standards** (see `AGENTS.md`):
-   - Python (`src/`, `tests/`): code must pass `ruff check src tests`. Match the surrounding module's style, typing, and naming.
-   - Dashboard (`web/`): match the existing TypeScript and React patterns and keep `npm run typecheck && npm run lint` clean.
-   - Never add private IPs, hostnames, MACs, or credentials while refactoring.
+## Finish
 
-3. **Make it clearer:**
-   - Reduce needless nesting and indirection.
-   - Remove dead code, redundant branches, duplicated logic, and one-off abstractions.
-   - Reuse existing helpers rather than adding near-duplicates.
-   - Use clear names, and consolidate related logic.
-   - Remove comments that restate the code. Keep comments that explain *why*.
-   - Avoid nested ternaries and dense one-liners; use if/else or a lookup table instead.
-
-4. **Don't overdo it.** Don't:
-   - write clever code that is hard to read or debug,
-   - merge unrelated concerns into one function,
-   - remove abstractions that make the code easier to follow,
-   - reformat or rewrite untouched code just for style.
-
-## Process
-
-1. Find the changed code (`git diff`).
-2. Look for the improvements above and apply them.
-3. Re-run the checks that apply (`ruff check src tests`, `pytest -q`, and the `web/` checks if `web/` changed) to confirm behavior didn't change.
-4. Briefly report any significant changes. Skip trivial ones.
+1. Apply the fixes.
+2. Re-run the checks: `ruff check src tests` and `pytest -q`, plus `npm run typecheck && npm run lint && npm test && npm run build` in `web/` if `web/` changed.
+3. Briefly list what you changed, and anything you chose to leave alone and why.
