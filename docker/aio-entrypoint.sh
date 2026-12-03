@@ -77,10 +77,7 @@ from pathlib import Path
 
 import yaml
 
-provider = os.environ.get("KEYSTONE_VISION_PROVIDER", "").lower()
-if provider == "auto":
-    del os.environ["KEYSTONE_VISION_PROVIDER"]
-    provider = ""
+provider = os.environ.get("KEYSTONE_VISION_PROVIDER", "").strip().lower()
 
 if not os.environ.get("KEYSTONE_VISION_BASE_URL") and provider != "disabled":
     config = yaml.safe_load(Path(os.environ["KEYSTONE_CONFIG"]).read_text(encoding="utf-8")) or {}
@@ -88,18 +85,19 @@ if not os.environ.get("KEYSTONE_VISION_BASE_URL") and provider != "disabled":
     file_url = vision.get("base_url")
     is_example_url = file_url == "http://192.0.2.20:11434"
     has_custom_url = bool(file_url) and not is_example_url
-    effective_provider = provider or (vision.get("provider") or "ollama").lower()
-    cloud_url = {
-        "openai": "https://api.openai.com",
-        "anthropic": "https://api.anthropic.com",
-    }.get(provider)
-    if cloud_url and not has_custom_url:
-        os.environ["KEYSTONE_VISION_BASE_URL"] = cloud_url
-    elif (provider == "openai-compatible" and not has_custom_url) or (
-        effective_provider == "ollama" and is_example_url
-    ):
-        os.environ["KEYSTONE_VISION_PROVIDER"] = "disabled"
-        print("Vision is disabled. Set a vision server URL to enable event descriptions.", flush=True)
+    effective_provider = provider or str(vision.get("provider") or "ollama").strip().lower()
+    if effective_provider != "disabled" and not has_custom_url:
+        cloud_url = {
+            "openai": "https://api.openai.com",
+            "anthropic": "https://api.anthropic.com",
+        }.get(effective_provider)
+        if cloud_url:
+            os.environ["KEYSTONE_VISION_BASE_URL"] = cloud_url
+        elif effective_provider == "openai-compatible" or (
+            effective_provider == "ollama" and is_example_url
+        ):
+            os.environ["KEYSTONE_VISION_PROVIDER"] = "disabled"
+            print("Vision is disabled. Set a vision server URL to enable event descriptions.", flush=True)
 
 os.execvp("keystone", ["keystone", "run"])
 PY

@@ -59,14 +59,14 @@ def test_unraid_template_variables():
 
     provider = variables["KEYSTONE_VISION_PROVIDER"]
     assert provider.attrib["Default"].split("|") == [
-        "auto",
+        "",
         "ollama",
         "openai-compatible",
         "openai",
         "anthropic",
         "disabled",
     ]
-    assert provider.text == "auto"
+    assert not provider.text
 
     for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         assert variables[f"KEYSTONE_VISION_{target}"].get("Required") == "false"
@@ -151,7 +151,7 @@ PY
     return start, config_path
 
 
-@pytest.mark.parametrize("provider", [None, "", "auto", "ollama"])
+@pytest.mark.parametrize("provider", [None, "", "ollama"])
 def test_aio_enables_ollama_after_adding_url(aio_start, provider):
     start, config_path = aio_start
     env = (
@@ -204,7 +204,7 @@ def test_aio_disables_vision_without_usable_provider(aio_start, provider, url):
     assert not vision["enabled"]
 
 
-@pytest.mark.parametrize("env", [{}, {"KEYSTONE_VISION_PROVIDER": "auto"}])
+@pytest.mark.parametrize("env", [{}, {"KEYSTONE_VISION_PROVIDER": ""}])
 @pytest.mark.parametrize(
     ("edits", "provider", "enabled"),
     [
@@ -226,6 +226,28 @@ def test_aio_preserves_manual_config(aio_start, env, edits, provider, enabled):
     assert vision["provider"] == provider
     assert vision["base_url"] == config["vision"]["base_url"]
     assert config_path.read_text() == contents
+
+
+@pytest.mark.parametrize(
+    ("yaml_provider", "expected_enabled", "expected_url"),
+    [
+        ("openai", True, "https://api.openai.com"),
+        ("anthropic", True, "https://api.anthropic.com"),
+        ("openai-compatible", False, "http://192.0.2.20:11434"),
+    ],
+)
+def test_aio_handles_yaml_provider_with_example_url(
+    aio_start, yaml_provider, expected_enabled, expected_url
+):
+    start, config_path = aio_start
+    assert not start()["enabled"]
+    config = yaml.safe_load(config_path.read_text())
+    config["vision"]["provider"] = yaml_provider
+    config_path.write_text(yaml.safe_dump(config))
+
+    vision = start(KEYSTONE_VISION_PROVIDER="", KEYSTONE_VISION_BASE_URL="")
+    assert vision["enabled"] == expected_enabled
+    assert vision["base_url"] == expected_url
 
 
 @pytest.mark.parametrize("provider", ["openai-compatible", "openai", "anthropic"])
