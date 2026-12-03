@@ -357,6 +357,58 @@ def test_create_onnx_session_retries_without_load_config_on_older_openvino(
     assert "retrying OpenVINO without load_config" in caplog.text
 
 
+def test_create_onnx_session_retries_on_silent_cpu_fallback_from_load_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    calls: list[dict[str, Any]] = []
+
+    class _SilentFallbackOrt:
+        class GraphOptimizationLevel:
+            ORT_ENABLE_ALL = 99
+
+        class SessionOptions:
+            def __init__(self) -> None:
+                self.intra_op_num_threads = 0
+                self.inter_op_num_threads = 0
+                self.log_severity_level = 0
+                self.graph_optimization_level = None
+
+        class InferenceSession:
+            def __init__(
+                self,
+                path: str,
+                sess_options: Any = None,
+                providers: list[str] | None = None,
+                provider_options: list[dict[str, Any]] | None = None,
+            ) -> None:
+                calls.append({"providers": list(providers or []), "opts": provider_options})
+                if provider_options and "load_config" in (provider_options[0] or {}):
+                    # Mimic ORT silently catching the EP init error and returning a CPU session.
+                    self._providers = [CPU_EP]
+                else:
+                    self._providers = list(providers or [CPU_EP])
+
+            def get_providers(self) -> list[str]:
+                return list(self._providers)
+
+        @staticmethod
+        def get_available_providers() -> list[str]:
+            return [OPENVINO_EP, CPU_EP]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _SilentFallbackOrt)
+    accel = AccelerationConfig(provider="openvino", openvino_device="GPU")
+    with caplog.at_level(logging.WARNING):
+        sess, label = create_onnx_session(
+            tmp_path / "model.onnx", threads=2, acceleration=accel, label="face:det"
+        )
+    assert label == "OpenVINOExecutionProvider(GPU)"
+    assert sess.get_providers() == [OPENVINO_EP, CPU_EP]
+    assert len(calls) == 2
+    assert "load_config" in calls[0]["opts"][0]
+    assert "load_config" not in calls[1]["opts"][0]
+    assert "retrying OpenVINO without load_config" in caplog.text
+
+
 def test_create_onnx_session_falls_back_to_cpu_when_retry_also_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):

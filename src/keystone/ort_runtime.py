@@ -456,6 +456,14 @@ def _is_load_config_rejection(exc: Exception) -> bool:
     )
 
 
+def _session_dropped_openvino(session: Any) -> bool:
+    """Return True when ORT silently dropped OpenVINOExecutionProvider on init."""
+    getter = getattr(session, "get_providers", None)
+    if not callable(getter):
+        return False
+    return OPENVINO_EP not in list(getter() or ())
+
+
 def build_openvino_provider_options(
     *,
     device: str,
@@ -539,6 +547,7 @@ def create_onnx_session(
             gpu_large_allocations=gpu_large_allocations,
         )
         sess: Any = None
+        retry_without_load_config = False
         try:
             sess = ort.InferenceSession(
                 path_str,
@@ -546,6 +555,17 @@ def create_onnx_session(
                 providers=[OPENVINO_EP, CPU_EP],
                 provider_options=[ov_opts, {}],
             )
+            if "load_config" in ov_opts and _session_dropped_openvino(sess):
+                LOG.warning(
+                    "OpenVINO silently fell back to %s for %s with GPU_ENABLE_LARGE_ALLOCATIONS "
+                    "(device=%s, model=%s); retrying OpenVINO without load_config",
+                    session_provider_label(sess),
+                    tag,
+                    ov_opts["device_type"],
+                    Path(model_path).name,
+                )
+                sess = None
+                retry_without_load_config = True
         except Exception as exc:
             if "load_config" in ov_opts and _is_load_config_rejection(exc):
                 LOG.warning(
@@ -556,24 +576,7 @@ def create_onnx_session(
                     Path(model_path).name,
                     exc,
                 )
-                retry_opts = {k: v for k, v in ov_opts.items() if k != "load_config"}
-                try:
-                    sess = ort.InferenceSession(
-                        path_str,
-                        _make_session_options(ort, n_threads),
-                        providers=[OPENVINO_EP, CPU_EP],
-                        provider_options=[retry_opts, {}],
-                    )
-                except Exception as retry_exc:
-                    LOG.warning(
-                        "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
-                        "falling back to %s",
-                        tag,
-                        retry_opts["device_type"],
-                        Path(model_path).name,
-                        retry_exc,
-                        CPU_EP,
-                    )
+                retry_without_load_config = True
             else:
                 LOG.warning(
                     "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
@@ -582,6 +585,25 @@ def create_onnx_session(
                     ov_opts["device_type"],
                     Path(model_path).name,
                     exc,
+                    CPU_EP,
+                )
+        if retry_without_load_config:
+            retry_opts = {k: v for k, v in ov_opts.items() if k != "load_config"}
+            try:
+                sess = ort.InferenceSession(
+                    path_str,
+                    _make_session_options(ort, n_threads),
+                    providers=[OPENVINO_EP, CPU_EP],
+                    provider_options=[retry_opts, {}],
+                )
+            except Exception as retry_exc:
+                LOG.warning(
+                    "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
+                    "falling back to %s",
+                    tag,
+                    retry_opts["device_type"],
+                    Path(model_path).name,
+                    retry_exc,
                     CPU_EP,
                 )
         if sess is not None:
