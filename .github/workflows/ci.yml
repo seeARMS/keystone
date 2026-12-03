@@ -14,7 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check first-time setup and reruns
+        shell: bash
         run: |
+          trap 'echo "::error::Compose setup check failed at $BASH_COMMAND"' ERR
           printf '%s\n' '192.0.2.10' | python3 scripts/setup-compose.py
           gid=$(id -g)
           grep -Fxq 'KEYSTONE_CONTROLLER_IP=192.0.2.10' .env
