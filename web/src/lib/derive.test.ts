@@ -53,6 +53,23 @@ describe("acceleration", () => {
     })).toMatchObject({ label: "Core AI", hardware: false, models: [{ provider: "Core AI", hardware: false }] })
   })
 
+  it("reports loaded CUDA sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "cuda", precision: "FP16", activeProviders },
+    })
+    const lazy = { faceEnhancer: "unloaded" }
+    const cuda = { ...lazy, faceDetector: "CUDAExecutionProvider" }
+    expect(view(cuda)).toMatchObject({
+      label: "CUDA · GPU", detail: "CUDAExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "CUDA", hardware: true }],
+    })
+    const cpu = { ...lazy, faceRecognizer: "CPUExecutionProvider" }
+    expect(view({ ...cuda, ...cpu })).toMatchObject({ label: "CUDA + CPU", detail: "CUDAExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", hardware: false })
+    for (const providers of [cuda, cpu, lazy]) expect(view(providers).precision).toBeUndefined()
+  })
+
   it("shows active CoreML compute units and reflects CPU fallback", () => {
     const acceleration = {
       provider: "auto",

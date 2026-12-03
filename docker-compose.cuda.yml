@@ -1,0 +1,10 @@
+services:
+  keystone:
+    image: keystone-cuda:local
+    build:
+      context: .
+      target: cuda
+    pull_policy: build
+    gpus: all
+    environment:
+      KEYSTONE_ACCEL_PROVIDER: ${KEYSTONE_ACCEL_PROVIDER:-cuda}

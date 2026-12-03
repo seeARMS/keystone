@@ -102,7 +102,7 @@ class VisionConfig:
 class AccelerationConfig:
     """Hardware acceleration for ONNX inference and AI Port video decode."""
 
-    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml"
+    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache

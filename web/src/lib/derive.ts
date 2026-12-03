@@ -226,6 +226,18 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
       loaded: str(provider).toLowerCase() !== "unloaded",
     }
   })
+  const cudaCount = models.filter((m) => m.provider === "CUDA").length
+  if (cudaCount) {
+    const loadedCount = models.filter((m) => m.loaded).length
+    const label = models.some((m) => m.provider === "CPU") ? "CUDA + CPU" : "CUDA · GPU"
+    return { models, label, detail: `CUDAExecutionProvider on ${cudaCount}/${loadedCount} loaded models`, hardware: true }
+  }
+  if (accel.provider === "cuda") {
+    if (models.some((m) => m.provider === "CPU")) {
+      return { models, label: "CPU", detail: "CPUExecutionProvider", hardware: false }
+    }
+    return { models, label: "Idle", detail: "No CUDA sessions loaded", hardware: false }
+  }
   const coremlActive = models.some((m) => m.provider === "CoreML")
   const openvinoActive = models.some((m) => m.provider.startsWith("OpenVINO"))
   const precision = str(coremlActive ? accel.coremlModelFormat : accel.precision) || undefined

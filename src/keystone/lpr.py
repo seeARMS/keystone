@@ -600,6 +600,7 @@ class LicensePlateRecognizer:
             threads=threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            allow_cuda=True,
             allow_coreml=allow_coreml,
             label=label,
         )

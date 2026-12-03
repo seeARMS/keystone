@@ -899,6 +899,7 @@ class FaceAnalyzer:
                     det_path,
                     threads=threads,
                     acceleration=self.acceleration,
+                    allow_cuda=True,
                     allow_openvino=True,
                     # Both SCRFD exports benefited at Keystone's 640px input size.
                     allow_coreml=self.config.det_size == 640,
@@ -908,6 +909,7 @@ class FaceAnalyzer:
                     rec_path,
                     threads=threads,
                     acceleration=self.acceleration,
+                    allow_cuda=True,
                     allow_openvino=True,
                     allow_coreml=self.config.recognizer == "w600k_r50",
                     label=f"face:{self.config.recognizer}",

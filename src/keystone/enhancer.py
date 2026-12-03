@@ -407,6 +407,7 @@ class FaceEnhancer:
                 threads=self.config.threads,
                 acceleration=self.acceleration,
                 allow_openvino=True,
+                allow_cuda=True,
                 allow_coreml=(
                     self.spec == GFPGAN_V14
                     and self.acceleration is not None

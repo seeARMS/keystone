@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml")
+ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda")
 OPENVINO_PRECISIONS = ("FP16", "FP32", "ACCURACY")
 COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
 COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
@@ -32,6 +32,7 @@ FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi", "videotoolbox")
 
 OPENVINO_EP = "OpenVINOExecutionProvider"
 COREML_EP = "CoreMLExecutionProvider"
+CUDA_EP = "CUDAExecutionProvider"
 CPU_EP = "CPUExecutionProvider"
 
 
@@ -588,6 +589,7 @@ def create_onnx_session(
     acceleration: AccelerationConfig | None = None,
     allow_openvino: bool = True,
     allow_coreml: bool = False,
+    allow_cuda: bool = False,
     label: str = "",
 ) -> tuple[Any, str]:
     """Return a guarded ONNX session and its initial provider label."""
@@ -630,6 +632,35 @@ def create_onnx_session(
             path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
         )
 
+    def create_with_cpu_fallback(ep: str, options: dict[str, str]) -> tuple[GuardedSession, str]:
+        session = ort.InferenceSession(
+            path_str,
+            _make_session_options(ort, n_threads),
+            providers=[ep, CPU_EP],
+            provider_options=[options, {}],
+        )
+        active = session_provider_label(session)
+        if active == ep:
+            session.disable_fallback()
+            return GuardedSession(session, label=tag, provider=active, cpu_fallback=create_cpu), active
+        LOG.warning("%s session for %s initialized on %s", ep, tag, active)
+        return guard_session(session, label=tag, provider=active), active
+
+    if allow_cuda and provider_mode == "cuda" and not GPU_WATCHDOG.suspended:
+        if CUDA_EP in available:
+            # Limit arena growth and cuDNN workspace across concurrent model sessions.
+            cuda_options = {
+                "arena_extend_strategy": "kSameAsRequested",
+                "cudnn_conv_algo_search": "HEURISTIC",
+                "cudnn_conv_use_max_workspace": "0",
+            }
+            try:
+                return create_with_cpu_fallback(CUDA_EP, cuda_options)
+            except Exception as exc:
+                LOG.warning("CUDA session init failed for %s: %s; falling back to CPU", tag, exc)
+        else:
+            LOG.warning("CUDAExecutionProvider requested for %s but unavailable; using CPU", tag)
+
     want_coreml = allow_coreml and acceleration is not None and (
         provider_mode == "coreml"
         or (provider_mode == "auto" and sys.platform == "darwin" and platform.machine() == "arm64")
@@ -638,20 +669,7 @@ def create_onnx_session(
         if sys.platform == "darwin" and COREML_EP in available:
             try:
                 coreml_opts = _coreml_options(Path(model_path), acceleration, ort.__version__)
-                sess = ort.InferenceSession(
-                    path_str,
-                    _make_session_options(ort, n_threads),
-                    providers=[COREML_EP, CPU_EP],
-                    provider_options=[coreml_opts, {}],
-                )
-                active = session_provider_label(sess)
-                if active == COREML_EP:
-                    sess.disable_fallback()
-                    return GuardedSession(
-                        sess, label=tag, provider=active, cpu_fallback=create_cpu
-                    ), active
-                LOG.warning("CoreML session for %s initialized on %s", tag, active)
-                return guard_session(sess, label=tag, provider=active), active
+                return create_with_cpu_fallback(COREML_EP, coreml_opts)
             except Exception as exc:
                 LOG.warning("CoreML session init failed for %s: %s; falling back to CPU", tag, exc)
         elif provider_mode == "coreml":

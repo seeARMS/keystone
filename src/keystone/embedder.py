@@ -228,7 +228,6 @@ class ClipOnnxEmbedder:
         self._unload_task: asyncio.Task[None] | None = None
         self.text_model_loads = 0
         self.text_model_unloads = 0
-        self.text_active_provider: str = "unloaded"
         self._openvino_device: str | None = None
 
     @property
@@ -242,6 +241,10 @@ class ClipOnnxEmbedder:
     @property
     def active_provider(self) -> str:
         return session_provider_label(self._vision_sess) if self._vision_sess is not None else "unloaded"
+
+    @property
+    def text_active_provider(self) -> str:
+        return session_provider_label(self._text_sess) if self._text_sess is not None else "unloaded"
 
     @property
     def _vision_model_name(self) -> str:
@@ -298,6 +301,7 @@ class ClipOnnxEmbedder:
             path,
             threads=self.config.threads,
             acceleration=self.acceleration,
+            allow_cuda=True,
             label=f"clip:{encoder}",
         )
         if provider == CPU_EP:
@@ -314,7 +318,7 @@ class ClipOnnxEmbedder:
                 mask[0, :2] = 1
                 feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
             if outputs_are_finite(sess.run(None, feed)):
-                return sess, provider
+                return sess, session_provider_label(sess)
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
             LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
@@ -387,7 +391,6 @@ class ClipOnnxEmbedder:
             self._ensure_files_sync()
         started = time.monotonic()
         sess, provider = self._load_clip_session(self._text_path, encoder="text")
-        self.text_active_provider = provider
         self.text_model_loads += 1
         LOG.info(
             "Loaded CLIP text encoder %s in %.2fs (provider=%s, load #%d)",
@@ -429,7 +432,6 @@ class ClipOnnxEmbedder:
                 return
             # In-flight encodes hold their own session reference, so dropping ours is safe.
             self._text_sess = None
-            self.text_active_provider = "unloaded"
             self.text_model_unloads += 1
             LOG.info("Unloaded idle CLIP text encoder after %.0fs without text queries", idle)
 
@@ -551,7 +553,6 @@ class ClipOnnxEmbedder:
         self._vision_sess = None
         self._tokenizer = None
         self._ready = False
-        self.text_active_provider = "unloaded"
         self._openvino_device = None
 
 

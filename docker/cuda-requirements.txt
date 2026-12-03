@@ -1,0 +1,9 @@
+# CUDA 13.0 libraries tested with the Linux ARM64 wheel on NVIDIA DGX Spark.
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+nvidia-cuda-runtime==13.0.96
+nvidia-cuda-nvrtc==13.0.88
+nvidia-cublas==13.1.0.3
+nvidia-cufft==12.0.0.61
+nvidia-curand==10.4.0.35
+nvidia-nvjitlink==13.0.88
+nvidia-cudnn-cu13==9.14.0.64

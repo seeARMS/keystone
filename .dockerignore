@@ -6,6 +6,7 @@
 !docker/init-protect-db.sql
 !docker/init-protect-ssl.sh
 !docker/Dockerfile.aio
+!docker/cuda-requirements.txt
 !docker/aio-entrypoint.sh
 !config.example.yaml
 !pyproject.toml
