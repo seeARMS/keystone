@@ -68,6 +68,21 @@ describe("acceleration", () => {
     expect(detectAcceleration({
       acceleration: { ...acceleration, provider: "coreml", activeProviders: { faceDetector: "CPUExecutionProvider" } },
     })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        precision: "FP16",
+        activeProviders: { embeddingsVision: "OpenVINOExecutionProvider(AUTO:GPU,CPU)" },
+      },
+    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO on AUTO:GPU,CPU", precision: "FP16", hardware: true })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+      },
+    })).toMatchObject({ label: "CPU", hardware: false })
   })
 
   it("prefers the explicit label and lists per-model providers", () => {
@@ -243,7 +258,11 @@ describe("services", () => {
     expect(service("vision", { vision: vis, worker: { completed: 0, failed: 1 } }, [])).toMatchObject({ state: "Ready" })
     expect(service("vision", { vision: vis, worker: { completed: 2, failed: 9 } }, [])).toMatchObject({ state: "Ready" })
 
-    expect(service("vision", {}, [])).toMatchObject({ tone: "off", state: "Disabled" })
+    expect(service("vision", {}, [])).toMatchObject({
+      tone: "off",
+      state: "Disabled",
+      disabledHint: "vision.provider, base_url, model",
+    })
   })
 
   it("rolls subsystem tones up into one headline", () => {

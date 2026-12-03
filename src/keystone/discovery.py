@@ -157,11 +157,7 @@ class DiscoveryService:
             except OSError:
                 pass
         sock.bind(("0.0.0.0", self._port))
-        try:
-            mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton("0.0.0.0")
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        except OSError as exc:
-            LOG.warning("Multicast join on %s skipped (%s); unicast UDP %d active", DISCOVERY_MCAST_GROUP, exc, self._port)
+        self._join_multicast(sock)
         sock.setblocking(False)
         self._transport, _ = await loop.create_datagram_endpoint(
             lambda: DiscoveryProtocol(self._targets),
@@ -169,6 +165,37 @@ class DiscoveryService:
         )
         summary = ", ".join(f"{t.hostname}@{t.advertise_ip}({t.mac})" for t in self._targets)
         LOG.info("UDP discovery listening on 0.0.0.0:%d (advertising %s)", self._port, summary)
+
+    def _join_multicast(self, sock: socket.socket) -> None:
+        """Join Ubiquiti multicast discovery on advertised LAN interfaces and the default interface."""
+        ifaces: list[str] = []
+        for target in self._targets:
+            try:
+                addr = ipaddress.IPv4Address(target.advertise_ip)
+            except ValueError:
+                continue
+            if not (addr.is_loopback or addr.is_unspecified or addr.is_multicast):
+                ip_str = str(addr)
+                if ip_str not in ifaces:
+                    ifaces.append(ip_str)
+        ifaces.append("0.0.0.0")
+
+        joined = False
+        last_exc: OSError | None = None
+        for iface in ifaces:
+            try:
+                mreq = socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton(iface)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                joined = True
+            except OSError as exc:
+                last_exc = exc
+        if not joined and last_exc is not None:
+            LOG.warning(
+                "Multicast join on %s skipped (%s); unicast UDP %d active",
+                DISCOVERY_MCAST_GROUP,
+                last_exc,
+                self._port,
+            )
 
     async def stop(self) -> None:
         if self._transport is not None:

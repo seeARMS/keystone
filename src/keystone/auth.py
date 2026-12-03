@@ -10,6 +10,7 @@ import secrets
 import socket
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 _CRYPT64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _SHA512_CRYPT_DEFAULT_ROUNDS = 5000
@@ -233,6 +234,67 @@ def is_controller_peer(remote: str | None, controller_host: str) -> bool:
         return False
     resolved = {normalize_ip(info[4][0]) for info in infos}
     return remote_ip in resolved
+
+
+def matches_controller_hosts(
+    hosts: list[Any],
+    controller_host: str,
+    control_port: int,
+    *,
+    peer_ip: str | None = None,
+) -> bool:
+    """Return True iff ``hosts`` contains an entry targeting ``controller_host:control_port``.
+
+    ``peer_ip`` may be passed after ``is_controller_peer`` has verified the request origin so
+    hostname-configured controllers accept their own resolved IP in Protect's adoption ``hosts``.
+    """
+    host = (controller_host or "").strip()
+    if not host:
+        return False
+
+    allowed: set[str] = set()
+    ctrl_ip = normalize_ip(host)
+    if ctrl_ip is not None:
+        allowed.add(ctrl_ip)
+    else:
+        allowed.add(host.lower())
+        norm_peer = normalize_ip(peer_ip)
+        if norm_peer is not None:
+            allowed.add(norm_peer)
+
+    for entry in hosts:
+        if not isinstance(entry, str):
+            continue
+        raw = entry.strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            if not raw.lower().startswith("wss://"):
+                continue
+            candidate = raw
+        elif ":" in raw and not raw.startswith("[") and normalize_ip(raw) is not None:
+            candidate = f"wss://[{raw}]"
+        else:
+            candidate = f"wss://{raw}"
+        try:
+            parsed = urlsplit(candidate)
+            port = parsed.port or 7442
+        except ValueError:
+            continue
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+            or port != control_port
+        ):
+            continue
+        entry_host = normalize_ip(parsed.hostname) or parsed.hostname.lower()
+        if entry_host in allowed:
+            return True
+    return False
 
 
 class AuthRateLimiter:

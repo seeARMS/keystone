@@ -875,6 +875,24 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     assert "scale_vaapi" not in sw_vf
     assert "scale=w='trunc(min(iw,960)/2)*2':h=-2" in sw_vf
 
+    vt = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        hwaccel_backend="videotoolbox",
+    )
+    vt_i = vt.index("-i")
+    assert vt[vt_i - 4 : vt_i] == [
+        "-hwaccel",
+        "videotoolbox",
+        "-hwaccel_output_format",
+        "videotoolbox_vld",
+    ]
+    assert vt[vt.index("-vf") + 1] == (
+        "fps=1.0,hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    )
+
 
 class _FakeDetector:
     active_provider = "CPUExecutionProvider"

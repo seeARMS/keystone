@@ -584,7 +584,14 @@ class LicensePlateRecognizer:
     def ocr_provider(self) -> str:
         return session_provider_label(self._ocr_session) if self._ocr_session is not None else "unloaded"
 
-    def _create_session(self, path: Path, *, label: str, allow_coreml: bool) -> Any:
+    def _load_verified(self, spec: LprModelSpec, *, label: str, allow_coreml: bool = False) -> Any:
+        path = ensure_lpr_model(
+            spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
+        )
+        # Re-verify immediately before load so a file swapped after the check is never trusted.
+        digest = _sha256_file(path)
+        if digest != spec.sha256:
+            raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
         threads = max(1, int(self.config.threads))
         if self._session_factory is not None:
             return self._session_factory(path, threads)
@@ -597,16 +604,6 @@ class LicensePlateRecognizer:
             label=label,
         )
         return sess
-
-    def _load_verified(self, spec: LprModelSpec, *, label: str, allow_coreml: bool = False) -> Any:
-        path = ensure_lpr_model(
-            spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
-        )
-        # Re-verify immediately before load so a file swapped after the check is never trusted.
-        digest = _sha256_file(path)
-        if digest != spec.sha256:
-            raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
-        return self._create_session(path, label=label, allow_coreml=allow_coreml)
 
     def _load_sync(self) -> None:
         det = self._load_verified(

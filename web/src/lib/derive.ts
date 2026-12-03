@@ -226,6 +226,7 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
     }
   })
   const coremlActive = models.some((m) => m.provider === "CoreML")
+  const openvinoActive = models.some((m) => m.provider.startsWith("OpenVINO"))
   const precision = str(coremlActive ? accel.coremlModelFormat : accel.precision) || undefined
   const base = { models, precision }
 
@@ -249,7 +250,7 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
         hardware: !coremlCpuOnly,
       }
     }
-    if (lb.includes("openvino") || accel.openvino) {
+    if (openvinoActive || lb.includes("openvino") || accel.openvino) {
       const d = (device || "AUTO").toUpperCase()
       return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: d !== "CPU" }
     }
@@ -685,7 +686,7 @@ export function deriveServices(
           { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
         ]
       : undefined,
-    disabledHint: vOn ? undefined : "vision.provider",
+    disabledHint: vOn ? undefined : "vision.provider, base_url, model",
     raw: { ...vis, worker: wrk },
   }
 
@@ -1033,7 +1034,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
     })
 }
 
-function decodeLabel(cam: NonNullable<AiPortStatus["pairedCameras"]>[number]): string | null {
+function decodeLabel(cam: PairedCamera): string | null {
   if (cam.hwaccelBackend === "videotoolbox") return "VideoToolbox"
   if (cam.hwaccelBackend === "vaapi" || (cam.hwaccelBackend === undefined && cam.vaapiActive)) {
     return "VA-API"

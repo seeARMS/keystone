@@ -300,7 +300,7 @@ class ClipOnnxEmbedder:
                 mask[0, :2] = 1
                 feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
             if outputs_are_finite(sess.run(None, feed)):
-                return sess, getattr(sess, "provider", provider)
+                return sess, provider
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
             LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)

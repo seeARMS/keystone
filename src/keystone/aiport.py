@@ -60,6 +60,7 @@ from .auth import (
     AuthRateLimiter,
     hash_password_sync,
     is_controller_peer,
+    matches_controller_hosts,
     verify_credential_sync,
 )
 from .config import Config
@@ -118,6 +119,8 @@ class PairedCameraState:
     hwaccel_backend: str | None = None
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
+    # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
+    ui_source: dict[str, Any] | None = None
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
@@ -185,24 +188,34 @@ _URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
 _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 
 
-def analyzer_video_filter(detect_fps: float, max_width: int, *, vaapi: bool = False) -> str:
+def analyzer_video_filter(
+    detect_fps: float,
+    max_width: int,
+    *,
+    vaapi: bool = False,
+    hwaccel: str | None = None,
+) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
     Height is derived (-2 keeps aspect ratio and an even height). Detector boxes, zone tests and
     snapshot crops all work in normalized 0..1 / 0..1000 coordinates of whatever frame size this
     produces, so lowering the cap only reduces decode/scale/JPEG CPU and snapshot resolution.
 
-    When ``vaapi=True``, frames stay on GPU surfaces through ``fps`` and ``scale_vaapi`` so only
-    the downscaled ``detect_fps`` frames are copied to system RAM instead of downloading every
-    full-resolution decoded frame before dropping 90%+ of them.
+    When ``vaapi=True`` (or ``hwaccel="vaapi"``), frames stay on GPU surfaces through ``fps`` and
+    ``scale_vaapi`` so only the downscaled ``detect_fps`` frames are copied to system RAM. When
+    ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces through ``fps`` before
+    ``hwdownload,format=nv12`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
+    fail instead of silently falling back to software decode while Keystone reports VideoToolbox.
     """
     width = max(2, int(max_width))
     width -= width % 2
-    if vaapi:
+    if vaapi or hwaccel == "vaapi":
         return (
             f"fps={detect_fps},scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,"
             "hwdownload,format=nv12"
         )
+    if hwaccel == "videotoolbox":
+        return f"fps={detect_fps},hwdownload,format=nv12,scale=w='trunc(min(iw,{width})/2)*2':h=-2"
     return f"fps={detect_fps},scale=w='trunc(min(iw,{width})/2)*2':h=-2"
 
 
@@ -225,9 +238,19 @@ def build_analyzer_ffmpeg_args(
         "-rtsp_transport",
         "tcp",
     ]
+    filter_hwaccel: str | None = None
     if hwaccel_backend == "videotoolbox":
-        args.extend(["-hwaccel", "videotoolbox"])
+        filter_hwaccel = "videotoolbox"
+        args.extend(
+            [
+                "-hwaccel",
+                "videotoolbox",
+                "-hwaccel_output_format",
+                "videotoolbox_vld",
+            ]
+        )
     elif vaapi_device:
+        filter_hwaccel = "vaapi"
         args.extend(
             [
                 "-hwaccel",
@@ -244,7 +267,7 @@ def build_analyzer_ffmpeg_args(
             stream_url,
             "-an",
             "-vf",
-            analyzer_video_filter(detect_fps, analyze_max_width, vaapi=bool(vaapi_device)),
+            analyzer_video_filter(detect_fps, analyze_max_width, hwaccel=filter_hwaccel),
             "-q:v",
             "4",
             "-f",
@@ -753,20 +776,12 @@ class AiPortService:
             if self.store.adopted:
                 return web.json_response({"error": "Already adopted"}, status=409)
 
-            allowed_hosts = {self.config.controller.host.lower()}
-            matched = False
-            for entry in hosts:
-                if not isinstance(entry, str):
-                    continue
-                parsed = urlsplit("wss://" + entry)
-                if (
-                    parsed.hostname
-                    and parsed.hostname.lower() in allowed_hosts
-                    and (parsed.port or 7442) == self.config.controller.control_port
-                ):
-                    matched = True
-                    break
-            if not matched:
+            if not matches_controller_hosts(
+                hosts,
+                self.config.controller.host,
+                self.config.controller.control_port,
+                peer_ip=request.remote,
+            ):
                 LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 
@@ -1101,7 +1116,8 @@ class AiPortService:
                         "deviceID": cam.device_id,
                         "points": 3,
                         "streamUrl": cam.stream_url,
-                        "type": "onvif",
+                        "type": "ui" if cam.ui_source else "onvif",
+                        **(cam.ui_source or {}),
                     }
                     for cam in self._cameras.values()
                 ]
@@ -1119,6 +1135,10 @@ class AiPortService:
         if fn == "OnvifStreamControl":
             async with self._cameras_lock:
                 return await self._handle_onvif_stream_control(payload)
+
+        if fn == "UiStreamControl":
+            async with self._cameras_lock:
+                return await self._handle_ui_stream_control(payload)
 
         if fn == "ChangeVideoSettings":
             async with self._cameras_lock:
@@ -1209,6 +1229,25 @@ class AiPortService:
         LOG.debug("AI Port acknowledging unhandled RPC %s", fn)
         return payload
 
+    async def _handle_ui_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Pair a UniFi camera without on-camera AI (Protect's ``UiStreamControl``).
+
+        Instead of a ``streamUrl``, Protect sends its own RTSP restream of the camera as
+        ``ip``, ``port`` (7447) and ``uri`` (the stream token); otherwise it is the ONVIF path.
+        """
+        keys = ("ip", "port", "uri")
+        source = {k: payload[k] for k in keys} if all(payload.get(k) for k in keys) else None
+        if source and not payload.get("streamUrl"):
+            host = str(source["ip"])
+            if ":" in host:
+                host = f"[{host}]"
+            payload = {**payload, "streamUrl": f"rtsp://{host}:{source['port']}/{source['uri']}"}
+        reply = await self._handle_onvif_stream_control(payload)
+        cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
+        if cam is not None and source:
+            cam.ui_source = source
+        return reply
+
     async def _handle_onvif_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         streaming = bool(payload.get("streaming", False))
@@ -1272,7 +1311,7 @@ class AiPortService:
         await self._sync_audio_vad(cam)
         used_points = len(self._cameras) * 3
         LOG.info(
-            "AI Port paired ONVIF camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
+            "AI Port paired camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
             dev_id,
             cam.width,
             cam.height,

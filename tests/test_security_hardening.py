@@ -14,7 +14,13 @@ from aiohttp.test_utils import make_mocked_request
 
 from keystone import aiport_detector, embedder
 from keystone.aiport import AiPortService
-from keystone.auth import AuthRateLimiter, is_controller_peer, sha512_crypt, verify_sha512_crypt
+from keystone.auth import (
+    AuthRateLimiter,
+    is_controller_peer,
+    matches_controller_hosts,
+    sha512_crypt,
+    verify_sha512_crypt,
+)
 from keystone.config import Config
 from keystone.control import CommandError, ControlService, DeviceStateStore
 
@@ -47,6 +53,28 @@ def test_controller_peer_normalization():
     assert is_controller_peer("::ffff:192.168.1.1", "192.168.1.1") is True
     assert is_controller_peer("192.168.1.99", "192.168.1.1") is False
     assert is_controller_peer(None, "192.168.1.1") is False
+
+
+def test_matches_controller_hosts_normalization_and_validation():
+    assert matches_controller_hosts(["192.0.2.1:7442"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["wss://192.0.2.1:7442"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["192.0.2.1"], "192.0.2.1", 7442) is True
+    assert matches_controller_hosts(["[fd00::1]:7442"], "fd00:0::1", 7442) is True
+    assert matches_controller_hosts(["fd00::1"], "[fd00:0::1]", 7442) is True
+    assert (
+        matches_controller_hosts(
+            ["192.0.2.1:7442"], "protect.example.invalid", 7442, peer_ip="192.0.2.1"
+        )
+        is True
+    )
+    # IP-configured controller never widens allowed hosts via peer_ip
+    assert matches_controller_hosts(["192.0.2.99:7442"], "192.0.2.1", 7442, peer_ip="192.0.2.99") is False
+    # Malformed ports, wrong schemes, paths, credentials, and wrong ports are rejected safely
+    assert matches_controller_hosts(["192.0.2.1:badport"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["http://192.0.2.1:7442"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["192.0.2.1:7442/extra"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["user@192.0.2.1:7442"], "192.0.2.1", 7442) is False
+    assert matches_controller_hosts(["192.0.2.1:9999"], "192.0.2.1", 7442) is False
 
 
 async def test_control_rotates_password_even_if_pg_sync_fails_and_uses_pgpassword(
