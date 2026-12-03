@@ -3,7 +3,13 @@ name: simplify
 description: Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only; it does not hunt for bugs. Run it on your diff before every commit.
 ---
 
-Review the code changed on this branch (`git diff main...HEAD` plus uncommitted changes) and apply quality fixes. Keep behavior the same. This pass is about quality, not bug hunting. If you notice a bug, report it but don't fix it here.
+Review the code changed on this branch and apply quality fixes. Find every change, including staged and untracked files:
+
+- `git diff main...HEAD`: changes already committed on the branch
+- `git diff HEAD`: staged and unstaged changes to tracked files
+- `git status --short`: lists untracked files (`??`). Read these in full, since they are entirely new code.
+
+Keep behavior the same. This pass is about quality, not bug hunting. If you notice a bug, report it but don't fix it here.
 
 Check four things:
 
