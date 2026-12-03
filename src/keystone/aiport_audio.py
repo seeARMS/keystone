@@ -426,25 +426,28 @@ def score_yamnet_alarms(
     )
 
     # alrmCmonx: conservative high-confidence smoke/alarm/beep (393, 394, 475). Prefer alrmSmoke
-    # when smoke/fire is stronger on the same window unless beep itself is very high-confidence.
-    alarm_context = max(smoke, s_alarm)
+    # when raw smoke/fire is stronger on the same window unless beep itself is very high-confidence,
+    # and ignore generic Alarm when domestic appliances/speech/music dominate.
+    alarm_confounder = max(smoke_confounder, s_blender, s_vacuum)
+    effective_alarm = _suppress_if_dominated(
+        s_alarm, alarm_confounder, min_confounder=0.40, max_suppressed=0.65
+    )
+    alarm_context = max(smoke, effective_alarm)
     if alarm_context >= 0.20:
         cmonx_raw = min(1.0, 0.70 * s_beep + 0.35 * alarm_context)
     else:
         cmonx_raw = 0.75 * s_beep
-    if smoke > s_beep and smoke >= 0.30 and s_beep < 0.65:
+    if smoke_raw > s_beep and smoke_raw >= 0.30 and s_beep < 0.65:
         cmonx = 0.0
     else:
         cmonx = _suppress_if_dominated(
             cmonx_raw, s_microwave, min_confounder=0.40, max_suppressed=0.70, evidence=s_beep
         )
 
-    # alrmBurglar: Car alarm (304) and generic Alarm (382) when not dominated by smoke/fire/siren
-    # or domestic appliances/speech.
-    effective_alarm = _suppress_if_dominated(
-        s_alarm, smoke_confounder, min_confounder=0.40, max_suppressed=0.65
-    )
-    dominant_alarm = max(smoke, siren)
+    # alrmBurglar: Car alarm (304) and generic Alarm (382) when not dominated by raw smoke/fire/siren
+    # or domestic appliances/speech. Arbitrate against raw smoke/siren so suppressing a
+    # music/appliance-dominated smoke or siren cannot expose a weaker alarm or car-alarm score.
+    dominant_alarm = max(smoke_raw, s_siren_raw)
     if dominant_alarm >= 0.30 and dominant_alarm >= effective_alarm:
         burglar = s_car_alarm if s_car_alarm > dominant_alarm else 0.0
     else:
@@ -479,17 +482,14 @@ def score_yamnet_alarms(
             glass_raw,
             min(1.0, 0.45 * s_break_support + 0.35 * s_glass + 0.30 * s_shatter),
         )
-    if glass_raw > 0.0:
-        if kitchen_confounder >= 0.25 and kitchen_confounder >= s_break_evidence:
-            glass_break = 0.0
-        elif s_speech >= 0.50 and s_speech > s_break_evidence and s_shatter < 0.55:
-            glass_break = 0.0
-        elif kitchen_confounder >= 0.25:
-            glass_break = max(0.0, glass_raw - 0.50 * kitchen_confounder)
-        else:
-            glass_break = glass_raw
-    else:
+    if kitchen_confounder >= 0.25 and kitchen_confounder >= s_break_evidence:
         glass_break = 0.0
+    elif s_speech >= 0.50 and s_speech > s_break_evidence and s_shatter < 0.55:
+        glass_break = 0.0
+    elif kitchen_confounder >= 0.25:
+        glass_break = max(0.0, glass_raw - 0.50 * kitchen_confounder)
+    else:
+        glass_break = glass_raw
 
     return {
         "alrmBark": bark,
@@ -569,6 +569,12 @@ def default_alarm_rules(
             min_rms=alarm_min_rms,
         )
 
+    # An isolated <=450 ms pulse overlaps at most ceil((W + 450) / hop) consecutive W-ms
+    # YAMNet windows; requiring one more guarantees the first and last qualifying windows
+    # are separated by > 450 ms regardless of alarm_hop_ms (4 at 480 ms hop, 16 at 100 ms).
+    sustained = math.ceil((YAMNET_WINDOW_MS + 450) / hop) + 1
+    car_horn_windows = math.ceil(YAMNET_HOP_MS / hop) + 1
+
     speak_thr = float(speak_threshold)
     speak_min = max(0, int(speak_min_speech_ms))
     return {
@@ -584,19 +590,15 @@ def default_alarm_rules(
             backdate_ms=speak_min,
             min_rms=dbfs_to_rms(speak_min_dbfs),
         ),
-        # Because YAMNet uses 975 ms windows with a 480 ms hop (~50% overlap), a single brief
-        # <0.5 s cough/thud/beep spans two consecutive windows; sustained alarms require >= 3-4
-        # windows so only genuine multi-second events trigger.
-        "alrmBark": _yamnet_rule(0.15, min_windows=3),
-        "alrmBabyCry": _yamnet_rule(0.15, min_windows=3),
-        "alrmSmoke": _yamnet_rule(0.15, min_windows=4, hangover_ms=max(hang, 4000)),
-        # Conservative high threshold + 4 consecutive windows (~2.4 s) to avoid appliance beeps.
+        "alrmBark": _yamnet_rule(0.15, min_windows=sustained),
+        "alrmBabyCry": _yamnet_rule(0.15, min_windows=sustained),
+        "alrmSmoke": _yamnet_rule(0.15, min_windows=sustained, hangover_ms=max(hang, 4000)),
         "alrmCmonx": _yamnet_rule(
-            0.30, min_windows=4, hangover_ms=max(hang, 4000), cooldown_ms=max(cool, 8000)
+            0.30, min_windows=sustained, hangover_ms=max(hang, 4000), cooldown_ms=max(cool, 8000)
         ),
-        "alrmSiren": _yamnet_rule(0.15, min_windows=4),
-        "alrmBurglar": _yamnet_rule(0.15, min_windows=4),
-        "alrmCarHorn": _yamnet_rule(0.20, min_windows=2),
+        "alrmSiren": _yamnet_rule(0.15, min_windows=sustained),
+        "alrmBurglar": _yamnet_rule(0.15, min_windows=sustained),
+        "alrmCarHorn": _yamnet_rule(0.20, min_windows=car_horn_windows),
         "alrmGlassBreak": _yamnet_rule(0.20, min_windows=1, hangover_ms=min(hang, 2500)),
     }
 
