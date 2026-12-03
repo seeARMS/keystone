@@ -30,6 +30,8 @@ from typing import Any
 
 import numpy as np
 
+from .ort_runtime import guard_session
+
 LOG = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------------------------
@@ -935,7 +937,8 @@ class SileroVadDetector:
         opts.intra_op_num_threads = self.threads
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 3
-        return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        return guard_session(session, label="aiport:vad", provider="CPUExecutionProvider")
 
     def _load_sync(self) -> None:
         path = ensure_silero_vad_model(
@@ -1105,7 +1108,8 @@ class YamnetAudioClassifier:
         opts.intra_op_num_threads = self.threads
         opts.inter_op_num_threads = 1
         opts.log_severity_level = 3
-        return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        return guard_session(session, label="aiport:yamnet", provider="CPUExecutionProvider")
 
     def _inspect_io(self, session: Any) -> tuple[str, int, str | None]:
         inputs = list(session.get_inputs())

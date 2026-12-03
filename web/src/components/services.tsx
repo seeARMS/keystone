@@ -90,12 +90,14 @@ function useIsClamped<T extends HTMLElement>(enabled: boolean) {
  * when the text is actually cut off; the sheet shows all of it, line breaks
  * intact, with a copy button.
  */
-function ErrorNote({ error, expanded }: { error: string; expanded: boolean }) {
+function ErrorNote({ error, label, expanded }: { error: string; label?: string; expanded: boolean }) {
   const [previewRef, clipped] = useIsClamped<HTMLParagraphElement>(!expanded)
   return (
     <div className="rounded-md bg-danger-soft px-2.5 py-2 text-danger">
       <div className="mb-1 flex items-center justify-between gap-2">
-        <p className="text-[11.5px] font-medium">Last error</p>
+        <p className="min-w-0 truncate text-[11.5px] font-medium" title={label}>
+          {label ?? "Last error"}
+        </p>
         {expanded && <CopyButton text={error} label="Copy error" size="xs" className="h-6 bg-card text-foreground" />}
       </div>
       {expanded ? (
@@ -201,7 +203,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
           Disabled. Enable with <code className="rounded bg-muted px-1 py-0.5 font-mono text-[11.5px]">{s.disabledHint}</code>
         </p>
       )}
-      {s.error && <ErrorNote error={s.error} expanded={expanded} />}
+      {s.error && <ErrorNote error={s.error} label={s.errorLabel} expanded={expanded} />}
     </>
   )
 }

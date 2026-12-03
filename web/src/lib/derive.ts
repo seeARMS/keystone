@@ -2,6 +2,7 @@ import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AiPortStatus,
   DetectorInfo,
+  InferenceHealth,
   FeedEvent,
   KeystoneStatus,
   PairedCamera,
@@ -47,6 +48,8 @@ export interface ServiceView {
   rejections?: Chip[]
   disabledHint?: string
   error?: string
+  /** Heading for `error`: "Last error" (may predate a recovery) or the failing model. */
+  errorLabel?: string
   raw: unknown
 }
 
@@ -772,7 +775,53 @@ export function deriveServices(
     raw: status.enhance ?? {},
   }
 
-  return [control, aiport, vision, search, faces, plates, speech, enhance]
+  const services = [control, aiport, vision, search, faces, plates, speech, enhance]
+  return services.map((svc) => applyModelHealth(svc, status.inference))
+}
+
+/** Which ONNX session labels (by prefix) belong to each service. */
+export const SERVICE_MODELS: Partial<Record<ServiceId, string[]>> = {
+  aiport: ["aiport:"],
+  search: ["clip:"],
+  faces: ["face:"],
+  lpr: ["lpr"],
+  stt: ["stt:"],
+  enhance: ["enhance:"],
+}
+
+export function modelsFor(id: ServiceId, inference: KeystoneStatus["inference"]): [string, InferenceHealth][] {
+  const prefixes = SERVICE_MODELS[id] ?? []
+  return Object.entries(obj<Record<string, InferenceHealth>>(inference)).filter(([label]) =>
+    prefixes.some((p) => label.startsWith(p)),
+  )
+}
+
+/**
+ * Overlay live model health on a service. "Ready" only means a model loaded;
+ * if its runs keep failing (e.g. after the GPU resets) the service is Failing,
+ * and a failure since its last success makes it Degraded.
+ */
+export function applyModelHealth(svc: ServiceView, inference: KeystoneStatus["inference"]): ServiceView {
+  if (svc.tone === "off") return svc
+  const models = modelsFor(svc.id, inference)
+  const failing = models.filter(([, h]) => h.failing)
+  const erroring = models.filter(([, h]) => num(h.consecutiveFailures) > 0)
+  const worst = (failing.length ? failing : erroring).sort(
+    (a, b) => num(b[1].lastErrorAt) - num(a[1].lastErrorAt),
+  )[0]
+  if (!worst) return svc
+  const [label, health] = worst
+  const streak = num(health.consecutiveFailures)
+  return {
+    ...svc,
+    ...(failing.length
+      ? { tone: "error" as const, state: "Failing" }
+      : svc.tone === "error"
+        ? {}
+        : { tone: "warn" as const, state: "Degraded" }),
+    error: str(health.lastError) || svc.error,
+    errorLabel: `${label} · ${streak} failed run${streak === 1 ? "" : "s"} in a row`,
+  }
 }
 
 export interface HealthView {

@@ -18,7 +18,7 @@ from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
-from .ort_runtime import openvino_available
+from .ort_runtime import inference_health, openvino_available
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -125,6 +125,7 @@ class KeystoneRuntime:
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
             "acceleration": self._acceleration_status(),
+            "inference": inference_health(),
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(),

@@ -1480,6 +1480,8 @@ class FaceRecognizer:
                 else:
                     result.matches.append(face.match)
         result.elapsed_ms = round((time.monotonic() - started) * 1000)
+        # A completed scan means the models work again; callers set last_error on failure.
+        self.last_error = None
         self.events_scanned += 1
         self.faces_matched += len(result.matches)
         if result.rejected_reasons:

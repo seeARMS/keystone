@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
+import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +87,109 @@ def session_provider_label(session: Any, *, openvino_device: str = "") -> str:
     if providers:
         return str(providers[0])
     return CPU_EP
+
+
+# ---------------------------------------------------------------------------
+# Inference health: every session records the outcome of each run().
+# ---------------------------------------------------------------------------
+
+#: Consecutive failed runs after which a model is reported as failing.
+FAILING_AFTER = 3
+_MAX_ERROR_CHARS = 2000
+
+_REGISTRY: dict[str, weakref.WeakSet[GuardedSession]] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class GuardedSession:
+    """An ``InferenceSession`` that records whether each ``run()`` succeeds.
+
+    Everything else is forwarded to the wrapped session, so callers are unchanged.
+    Before this, an inference error was only a per-call log line: a model that
+    failed on every call still reported itself ready.
+    """
+
+    def __init__(self, session: Any, *, label: str, provider: str = "") -> None:
+        self._session = session
+        self.label = label
+        self.provider = provider
+        self.created_at = _now_ms()
+        self.runs = 0
+        self.failures = 0
+        self.consecutive_failures = 0
+        self.last_error: str | None = None
+        self.last_error_at: int | None = None
+        self.last_success_at: int | None = None
+        self._lock = threading.Lock()
+        with _REGISTRY_LOCK:
+            _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        try:
+            out = self._session.run(*args, **kwargs)
+        except Exception as exc:
+            with self._lock:
+                self.runs += 1
+                self.failures += 1
+                self.consecutive_failures += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+                self.last_error_at = _now_ms()
+            raise
+        with self._lock:
+            self.runs += 1
+            self.consecutive_failures = 0
+            self.last_success_at = _now_ms()
+        return out
+
+    @property
+    def failing(self) -> bool:
+        return self.consecutive_failures >= FAILING_AFTER
+
+    @property
+    def wrapped(self) -> Any:
+        return self._session
+
+    def __getattr__(self, name: str) -> Any:
+        # Only called for attributes not found on the wrapper: delegate to the session.
+        return getattr(self._session, name)
+
+
+def guard_session(session: Any, *, label: str, provider: str = "") -> GuardedSession:
+    """Wrap ``session`` (idempotent) so its runs count toward ``inference_health()``."""
+    if isinstance(session, GuardedSession):
+        return session
+    return GuardedSession(session, label=label, provider=provider)
+
+
+def inference_health() -> dict[str, dict[str, Any]]:
+    """Per-model run health, keyed by session label (e.g. ``face:scrfd_2.5g``).
+
+    Sessions sharing a label (a model reloaded, or a helper copy) are combined:
+    the label is failing if any live session is, and reports its newest error.
+    """
+    with _REGISTRY_LOCK:
+        groups = {label: list(sessions) for label, sessions in _REGISTRY.items()}
+    report: dict[str, dict[str, Any]] = {}
+    for label, sessions in sorted(groups.items()):
+        if not sessions:
+            continue
+        newest_error = max(sessions, key=lambda s: s.last_error_at or 0)
+        newest = max(sessions, key=lambda s: s.created_at)
+        report[label] = {
+            "provider": newest.provider,
+            "runs": sum(s.runs for s in sessions),
+            "failures": sum(s.failures for s in sessions),
+            "consecutiveFailures": max(s.consecutive_failures for s in sessions),
+            "failing": any(s.failing for s in sessions),
+            "lastError": newest_error.last_error,
+            "lastErrorAt": newest_error.last_error_at,
+            "lastSuccessAt": max((s.last_success_at or 0) for s in sessions) or None,
+        }
+    return report
 
 
 def _make_session_options(ort: Any, threads: int) -> Any:
@@ -178,6 +284,7 @@ def create_onnx_session(
                 provider_options=[ov_opts, {}],
             )
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
+            sess = guard_session(sess, label=tag, provider=active)
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",
                 tag,
@@ -210,4 +317,5 @@ def create_onnx_session(
         _make_session_options(ort, n_threads),
         providers=[CPU_EP],
     )
-    return sess, session_provider_label(sess)
+    active = session_provider_label(sess)
+    return guard_session(sess, label=tag, provider=active), active

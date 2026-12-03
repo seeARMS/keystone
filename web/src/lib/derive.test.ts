@@ -17,6 +17,7 @@ import {
   safeThumb,
   uniquePlates,
   audioChip,
+  modelsFor,
 } from "@/lib/derive"
 import { fmtBytes, fmtLatency, fmtRelative } from "@/lib/format"
 import type { FeedEvent, KeystoneStatus } from "@/lib/types"
@@ -247,5 +248,54 @@ describe("cameras", () => {
   it("totals the relay", () => {
     expect(cameraTotals(cams)).toMatchObject({ count: 7, streaming: 7, bytesLabel: "7.19 GB" })
     expect(deriveCameras({ aiport: { enabled: false, pairedCameras: [{ deviceId: "x" }] } })).toEqual([])
+  })
+})
+
+describe("model health", () => {
+  const gpuLost =
+    "RuntimeException: [ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running OpenVINO-EP-subgraph_2 node.\n[GPU] CL_OUT_OF_RESOURCES exception."
+  const withInference = (inference: KeystoneStatus["inference"]): KeystoneStatus => ({ ...status, inference })
+
+  it("leaves services alone while their models are healthy", () => {
+    const s = withInference({
+      "face:scrfd_2.5g": { runs: 40, consecutiveFailures: 0, failing: false },
+      "aiport:yolox_m": { runs: 9000, consecutiveFailures: 0, failing: false },
+    })
+    expect(service("faces", s)).toMatchObject({ tone: "ok", state: "Ready", error: undefined })
+    expect(service("aiport", s)).toMatchObject({ tone: "ok", state: "Online" })
+  })
+
+  it("marks a service Failing when its models keep erroring, with the current error", () => {
+    const s = withInference({
+      "face:scrfd_2.5g": { consecutiveFailures: 7, failing: true, lastError: gpuLost, lastErrorAt: 2000 },
+      "face:w600k_r50": { consecutiveFailures: 0, failing: false },
+      "aiport:yolox_m": { consecutiveFailures: 2032, failing: true, lastError: gpuLost, lastErrorAt: 3000 },
+      "aiport:vad": { consecutiveFailures: 0, failing: false },
+    })
+    const faces = service("faces", s)
+    expect(faces).toMatchObject({ tone: "error", state: "Failing", error: gpuLost })
+    expect(faces.errorLabel).toBe("face:scrfd_2.5g · 7 failed runs in a row")
+    expect(service("aiport", s)).toMatchObject({ tone: "error", state: "Failing" })
+    expect(service("lpr", s)).toMatchObject({ tone: "ok", state: "Ready" })
+
+    const feed = mergeFeed(events, activity, s.cameras)
+    const health = overallHealth(deriveServices(s, events, feed))
+    expect(health.tone).toBe("error")
+    expect(health.attention.map((x) => x.id)).toEqual(["aiport", "faces"])
+  })
+
+  it("shows Degraded after a failure that hasn't repeated yet", () => {
+    const s = withInference({ "lpr:yolox_s": { consecutiveFailures: 1, failing: false, lastError: "boom", lastErrorAt: 5 } })
+    expect(service("lpr", s)).toMatchObject({ tone: "warn", state: "Degraded", error: "boom" })
+    expect(service("lpr", s).errorLabel).toBe("lpr:yolox_s · 1 failed run in a row")
+  })
+
+  it("ignores disabled services and maps models by label prefix", () => {
+    const s: KeystoneStatus = { faces: { enabled: false }, inference: { "face:scrfd_2.5g": { failing: true, consecutiveFailures: 9 } } }
+    expect(service("faces", s, [])).toMatchObject({ tone: "off", state: "Off" })
+    const inference = { "clip:vision": {}, "clip:text": {}, "stt:whisper-small.en:encoder": {}, "aiport:package": {} }
+    expect(modelsFor("search", inference).map(([k]) => k)).toEqual(["clip:vision", "clip:text"])
+    expect(modelsFor("aiport", inference).map(([k]) => k)).toEqual(["aiport:package"])
+    expect(modelsFor("control", inference)).toEqual([])
   })
 })

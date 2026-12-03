@@ -37,6 +37,7 @@ from PIL import Image
 from .aiport_detector import Detection, _iou_norm, _nms
 from .brand import USER_AGENT
 from .embedder import Embedder, OllamaTextEmbedder
+from .ort_runtime import guard_session
 
 LOG = logging.getLogger(__name__)
 
@@ -427,7 +428,8 @@ class DFinePackageDetector:
         opts.log_severity_level = 3
         # onnxruntime's extended QDQ optimizer aborts on dfine_s_obj365 int8; BASIC runs cleanly.
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-        return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+        return guard_session(session, label="aiport:package", provider="CPUExecutionProvider")
 
     def _load_sync(self) -> None:
         path = ensure_package_model(

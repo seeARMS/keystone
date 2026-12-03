@@ -190,6 +190,18 @@ export interface AiPortStatus {
   pairedCameras?: PairedCamera[]
 }
 
+/** Run health of one ONNX model, keyed by session label (e.g. "face:scrfd_2.5g"). */
+export interface InferenceHealth {
+  provider?: string
+  runs?: number
+  failures?: number
+  consecutiveFailures?: number
+  failing?: boolean
+  lastError?: string | null
+  lastErrorAt?: number | null
+  lastSuccessAt?: number | null
+}
+
 export interface KeystoneStatus {
   app?: string
   version?: string
@@ -208,6 +220,7 @@ export interface KeystoneStatus {
   stt?: SttStatus
   enhance?: EnhanceStatus
   aiport?: AiPortStatus
+  inference?: Record<string, InferenceHealth>
 }
 
 export interface Identity {
