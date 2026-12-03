@@ -37,8 +37,11 @@ jobs:
           sed -i 's/^log_level: INFO$/log_level: DEBUG/' config.yaml
           stat -c "Edited config owner=%u group=%g mode=%a" config.yaml
           as_keystone grep -Fxq "log_level: DEBUG" config.yaml
-          docker compose config --quiet
-          test "$(docker compose config --format json | jq -r '.services.keystone.group_add[0]')" = "$gid"
+          compose_json=$(docker compose config --format json)
+          test "$(jq -r '.services.keystone.group_add[0]' <<<"$compose_json")" = "$gid"
+          test "$(jq -r '[.services[] | has("build")] | any' <<<"$compose_json")" = false
+          build_json=$(docker compose -f docker-compose.yml -f docker-compose.build.yml config --format json)
+          test "$(jq -r '[.services[] | has("build")] | all' <<<"$build_json")" = true
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)
@@ -58,6 +61,51 @@ jobs:
           mv .env "$RUNNER_TEMP/original.env"
           if python3 scripts/setup-compose.py </dev/null; then exit 1; fi
           test ! -e .env
+
+      - name: Check clone-free setup
+        shell: bash
+        run: |
+          gid=$(id -g)
+          as_keystone() { sudo setpriv --reuid=10001 --regid=10001 --groups="$gid" "$@"; }
+
+          standalone="$RUNNER_TEMP/standalone"
+          mkdir -p "$standalone"
+          cp docker-compose.yml "$standalone/docker-compose.yml"
+          cp scripts/setup-compose.py "$standalone/setup-compose.py"
+          (
+            cd "$standalone"
+            printf '%s\n' '192.0.2.10' | python3 setup-compose.py
+            grep -Fxq 'KEYSTONE_CONTROLLER_IP=192.0.2.10' .env
+            grep -Eq '^KEYSTONE_PG_ADMIN_PASSWORD=[0-9a-f]{64}$' .env
+            grep -Fxq "KEYSTONE_CONFIG_GID=$gid" .env
+            grep -Fxq '  host: "192.0.2.10"' config.yaml
+            test "$(stat -c %a .env)" = 600
+            test "$(stat -c %g:%a config.yaml)" = "$gid:640"
+            test "$(stat -c %u:%g:%a state)" = 10001:10001:700
+            as_keystone sh -ec '
+              test -r config.yaml
+              test ! -r .env
+              touch state/probe
+              rm state/probe
+            '
+            docker compose config --quiet
+            original=$(sha256sum .env config.yaml docker-compose.yml)
+            python3 setup-compose.py </dev/null
+            test "$(sha256sum .env config.yaml docker-compose.yml)" = "$original"
+          )
+          test ! -e "$RUNNER_TEMP/.env"
+
+          oneliner="$RUNNER_TEMP/one-liner"
+          mkdir -p "$oneliner"
+          (
+            cd "$oneliner"
+            KEYSTONE_CONTROLLER_IP=192.0.2.10 python3 -c "$(cat "$GITHUB_WORKSPACE/scripts/setup-compose.py")"
+            test "$(stat -c %a docker-compose.yml)" = 644
+            test "$(stat -c %a .env)" = 600
+            test "$(stat -c %g:%a config.yaml)" = "$gid:640"
+            test "$(stat -c %u:%g:%a state)" = 10001:10001:700
+            docker compose config --quiet
+          )
 
   lint-and-test:
     runs-on: ubuntu-latest

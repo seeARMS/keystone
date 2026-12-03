@@ -1,0 +1,232 @@
+"""Tests for scripts/setup-compose.py and standalone Docker Compose files."""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import os
+import stat
+import urllib.error
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "scripts" / "setup-compose.py"
+EXAMPLE_YAML = (REPO_ROOT / "config.example.yaml").read_text(encoding="utf-8")
+COMPOSE_YAML = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+
+
+def _load_setup_module():
+    spec = importlib.util.spec_from_file_location("setup_compose", SCRIPT_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def _stub_privileged_cmds(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, check=False, **_kwargs):
+        calls.append([str(part) for part in cmd])
+        # Emulate `install -d ... <state>` creating the state directory
+        if "install" in cmd:
+            Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+        return None
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    return calls
+
+
+def test_compose_files_separate_prebuilt_and_build_override():
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    for name in ("postgres", "keystone"):
+        svc = compose["services"][name]
+        assert "image" in svc
+        assert "build" not in svc
+
+    override = yaml.safe_load((REPO_ROOT / "docker-compose.build.yml").read_text(encoding="utf-8"))
+    assert override["services"]["postgres"]["build"] == {
+        "context": ".",
+        "dockerfile": "docker/Dockerfile.postgres",
+    }
+    assert override["services"]["keystone"]["build"] == "."
+
+
+def test_resolve_target_dir_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_setup_module()
+
+    # In a repo checkout, scripts/setup-compose.py resolves to the repo root regardless of cwd.
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert mod.resolve_target_dir() == REPO_ROOT.resolve()
+
+    # Standalone script downloaded into a working directory uses cwd, not its parent.
+    standalone = tmp_path / "keystone"
+    standalone.mkdir()
+    script_copy = standalone / "setup-compose.py"
+    script_copy.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.chdir(standalone)
+    monkeypatch.setattr(mod, "__file__", str(script_copy))
+    assert mod.resolve_target_dir() == standalone.resolve()
+
+    # Running via `python3 -c "$(curl ...)"` has no __file__ and uses cwd.
+    monkeypatch.delattr(mod, "__file__")
+    assert mod.resolve_target_dir() == standalone.resolve()
+
+    # A script under an unrelated scripts/ folder (no config.example.yaml) uses cwd.
+    unrelated = tmp_path / "other" / "scripts" / "setup-compose.py"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(mod, "__file__", str(unrelated), raising=False)
+    assert mod.resolve_target_dir() == standalone.resolve()
+
+
+def test_github_ref_validation(monkeypatch: pytest.MonkeyPatch):
+    mod = _load_setup_module()
+
+    monkeypatch.delenv("KEYSTONE_REF", raising=False)
+    assert mod.github_ref() == "main"
+
+    for valid in ("main", "v0.1.1", "release/0.2"):
+        monkeypatch.setenv("KEYSTONE_REF", valid)
+        assert mod.github_ref() == valid
+
+    for invalid in ("../evil", "main/../../evil", "/main", "main//x", "main?foo=bar", "main#x"):
+        monkeypatch.setenv("KEYSTONE_REF", invalid)
+        with pytest.raises(SystemExit, match="Invalid KEYSTONE_REF"):
+            mod.github_ref()
+
+
+def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_setup_module()
+    calls = _stub_privileged_cmds(monkeypatch)
+    monkeypatch.delenv("KEYSTONE_CONTROLLER_IP", raising=False)
+    monkeypatch.delenv("KEYSTONE_REF", raising=False)
+
+    existing_compose = "services:\n  # custom\n"
+    (tmp_path / "docker-compose.yml").write_text(existing_compose, encoding="utf-8")
+
+    fetched_urls: list[str] = []
+
+    def fake_urlopen(req, timeout=30):
+        fetched_urls.append(req.full_url)
+        assert req.full_url == "https://raw.githubusercontent.com/seeARMS/keystone/main/config.example.yaml"
+        return _FakeResponse(EXAMPLE_YAML.encode("utf-8"))
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "192.0.2.10")
+
+    mod.main(target=tmp_path)
+
+    assert fetched_urls == [
+        "https://raw.githubusercontent.com/seeARMS/keystone/main/config.example.yaml"
+    ]
+    assert (tmp_path / "docker-compose.yml").read_text(encoding="utf-8") == existing_compose
+    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
+    assert "KEYSTONE_CONTROLLER_IP=192.0.2.10\n" in env_text
+    assert f"KEYSTONE_CONFIG_GID={os.getgid() or '10001'}\n" in env_text
+    assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) == 0o600
+    assert '  host: "192.0.2.10"' in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    assert (tmp_path / "state").is_dir()
+    assert len(calls) == 3
+
+    # Rerun makes zero network calls and preserves existing files.
+    fetched_urls.clear()
+    original_config = (tmp_path / "config.yaml").read_text(encoding="utf-8")
+    mod.main(target=tmp_path)
+    assert fetched_urls == []
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == env_text
+    assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == original_config
+
+
+def test_clone_free_setup_fetches_missing_compose_file_and_uses_env_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_setup_module()
+    _stub_privileged_cmds(monkeypatch)
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.25")
+    monkeypatch.setenv("KEYSTONE_REF", "v0.1.1")
+
+    fetched: list[str] = []
+
+    def fake_urlopen(req, timeout=30):
+        fetched.append(req.full_url)
+        if req.full_url.endswith("/config.example.yaml"):
+            return _FakeResponse(EXAMPLE_YAML.encode("utf-8"))
+        if req.full_url.endswith("/docker-compose.yml"):
+            return _FakeResponse(COMPOSE_YAML.encode("utf-8"))
+        raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("builtins.input", lambda _prompt: pytest.fail("Should not prompt"))
+
+    mod.main(target=tmp_path)
+
+    assert fetched == [
+        "https://raw.githubusercontent.com/seeARMS/keystone/v0.1.1/config.example.yaml",
+        "https://raw.githubusercontent.com/seeARMS/keystone/v0.1.1/docker-compose.yml",
+    ]
+    compose_path = tmp_path / "docker-compose.yml"
+    assert compose_path.read_text(encoding="utf-8") == COMPOSE_YAML
+    assert stat.S_IMODE(compose_path.stat().st_mode) == 0o644
+    assert '  host: "192.0.2.25"' in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+
+
+def test_setup_respects_alternate_compose_filename_and_local_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_setup_module()
+    _stub_privileged_cmds(monkeypatch)
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.30")
+
+    (tmp_path / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (tmp_path / "config.example.yaml").write_text(EXAMPLE_YAML, encoding="utf-8")
+
+    def fail_urlopen(_req, timeout=30):
+        raise AssertionError("No network calls should happen when files exist locally")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", fail_urlopen)
+
+    mod.main(target=tmp_path)
+    assert not (tmp_path / "docker-compose.yml").exists()
+    assert '  host: "192.0.2.30"' in (tmp_path / "config.yaml").read_text(encoding="utf-8")
+
+
+def test_setup_error_and_safety_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_setup_module()
+    _stub_privileged_cmds(monkeypatch)
+    monkeypatch.delenv("KEYSTONE_REF", raising=False)
+
+    # Invalid KEYSTONE_CONTROLLER_IP env var fails cleanly.
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "not-an-ip")
+    with pytest.raises(SystemExit, match="IPv4"):
+        mod.main(target=tmp_path)
+
+    # Network error when fetching config.example.yaml fails with a clear message.
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.40")
+
+    def boom(_req, timeout=30):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    with pytest.raises(SystemExit, match="Could not download config.example.yaml"):
+        mod.main(target=tmp_path)
+
+    # Dangling symlink at docker-compose.yml is rejected when no compose file exists.
+    (tmp_path / "config.example.yaml").write_text(EXAMPLE_YAML, encoding="utf-8")
+    (tmp_path / "docker-compose.yml").symlink_to(tmp_path / "nonexistent")
+    with pytest.raises(SystemExit, match="regular local path for docker-compose.yml"):
+        mod.main(target=tmp_path)

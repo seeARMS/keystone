@@ -1,0 +1,10 @@
+# Build images from this checkout instead of pulling from GitHub Container Registry:
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+services:
+  postgres:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.postgres
+
+  keystone:
+    build: .

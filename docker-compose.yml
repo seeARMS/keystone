@@ -1,11 +1,9 @@
 services:
   postgres:
-    # Prebuilt images come from GitHub Container Registry; `docker compose up --build`
-    # builds them from this checkout instead.
+    # Prebuilt images come from GitHub Container Registry.
+    # To build from a local checkout instead:
+    #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
     image: ghcr.io/seearms/keystone-postgres:${KEYSTONE_IMAGE_TAG:-latest}
-    build:
-      context: .
-      dockerfile: docker/Dockerfile.postgres
     container_name: keystone-postgres
     network_mode: host
     restart: unless-stopped
@@ -24,7 +22,6 @@ services:
 
   keystone:
     image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}
-    build: .
     container_name: keystone
     network_mode: host
     restart: unless-stopped
@@ -32,7 +29,7 @@ services:
       - ALL
     cap_add:
       - NET_BIND_SERVICE
-    # Reads config.yaml through the operator's group, set by scripts/setup-compose.py.
+    # Reads config.yaml through the operator's group, set by setup-compose.py.
     group_add:
       - ${KEYSTONE_CONFIG_GID:-10001}
     depends_on:

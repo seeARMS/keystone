@@ -47,30 +47,30 @@ Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and opti
 
 ## Quick start (Docker Compose)
 
-On a Linux host with Git, Python 3, and Docker Compose, clone the repository and run setup.
+On a Linux host with Docker Compose and Python 3, download the Compose file and setup script — no repository clone needed — and run setup.
 
 ```bash
-git clone https://github.com/seeARMS/keystone.git
-cd keystone
-python3 scripts/setup-compose.py
+mkdir keystone && cd keystone
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/setup-compose.py
+python3 setup-compose.py
 ```
 
-Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script generates a random PostgreSQL admin password in an owner-only `.env`. It lets the container read `config.yaml` through your user's group, so the file stays private and keeps working after you edit it. It uses `sudo` to give the container ownership of `state/`. You can rerun it after an update. It keeps your existing settings and password.
+Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script fetches the starter `config.yaml`, generates a random PostgreSQL admin password in an owner-only `.env`, lets the container read `config.yaml` through your user's group (so the file stays private and keeps working after you edit it), and uses `sudo` to give the container ownership of `state/`. You can rerun it after an update; it keeps your existing settings and password.
 
-Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From the repository directory, start Keystone and its local `pgvector` database.
+Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From that directory, start Keystone and its local `pgvector` database.
 
 ```bash
 docker compose up -d
 ```
 
-Compose pulls prebuilt images for amd64 and arm64 from GitHub Container Registry (`ghcr.io/seearms/keystone` and `ghcr.io/seearms/keystone-postgres`). To build them from your checkout instead, add `--build`. To update, run setup again in case a release adds settings, then pull:
+Compose pulls prebuilt images for amd64 and arm64 from GitHub Container Registry (`ghcr.io/seearms/keystone` and `ghcr.io/seearms/keystone-postgres`). To update, pull the newest images and recreate the containers:
 
 ```bash
-git pull && python3 scripts/setup-compose.py
 docker compose pull && docker compose up -d
 ```
 
-`latest` tracks the newest release. To pin a version, or to follow `main` with `edge`, set `KEYSTONE_IMAGE_TAG` in `.env` (for example `KEYSTONE_IMAGE_TAG=0.1.0`).
+If a release changes `docker-compose.yml` or adds setup variables, re-download `docker-compose.yml` and `setup-compose.py` and rerun `python3 setup-compose.py` first. `latest` tracks the newest release. To pin a version, or to follow `main` with `edge`, set `KEYSTONE_IMAGE_TAG` in `.env` (for example `KEYSTONE_IMAGE_TAG=0.1.1`). To build images from a cloned checkout instead of pulling from GHCR, run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials default to `ubnt` / `ubnt` and are rotated automatically by Protect on adoption (factory credentials are rejected once adopted).
 
