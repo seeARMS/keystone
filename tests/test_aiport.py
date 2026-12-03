@@ -1540,6 +1540,46 @@ async def test_flv_relay_subprocess_stderr_redacts_path_keys_and_credentials(tmp
         await server.wait_closed()
 
 
+@pytest.mark.parametrize("include_audio", [False, True])
+async def test_flv_relay_reports_h264_requirement(tmp_path: Path, include_audio: bool):
+    from keystone.aiport_flv import FlvStreamRelay
+
+    fake_ffmpeg = tmp_path / "fake_codec_error_ffmpeg.py"
+    fake_ffmpeg.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[sys.argv.index('-tag:v') + 1] == '7'\n"
+        "print(\"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\","
+        " file=sys.stderr)\n"
+        "print('Error initializing output stream 0:0 --', file=sys.stderr)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    fake_ffmpeg.chmod(0o755)
+
+    server, port = await _start_discard_ingest_server()
+    relay = FlvStreamRelay(
+        ffmpeg_path=str(fake_ffmpeg),
+        device_id="CAM_CODEC",
+        rtsp_url="rtsp://192.0.2.10/stream",
+        destination=f"tcp://127.0.0.1:{port}",
+        include_audio=include_audio,
+    )
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            while relay.last_error is None:
+                await asyncio.sleep(0.05)
+        assert "Set the camera's main stream encoding to H.264" in relay.last_error
+        assert "incompatible with output codec id" in relay.last_error
+        assert relay.audio_active is include_audio
+        assert not relay.running
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
 async def test_flv_relay_start_ignored_while_stop_in_progress():
     from keystone.aiport_flv import FlvStreamRelay
 

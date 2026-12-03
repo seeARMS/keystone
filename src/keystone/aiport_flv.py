@@ -29,6 +29,7 @@ _RTSP_URL_RE = re.compile(
 _TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
+_STDERR_DRAIN_TIMEOUT = 0.2
 
 
 def redact_credentials(text: str) -> str:
@@ -59,6 +60,8 @@ _FLV_TAG_HEADER = struct.Struct(">B3s3sB3s")
 _FLV_AUDIO = 0x08
 _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
+_FLV_AVC_CODEC_TAG = 7
+_FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
 
 
 async def terminate_process(
@@ -110,8 +113,8 @@ def encode_amf0_object(mapping: dict[str, float | str]) -> bytes:
 _EXTENDED_TRAILER = struct.Struct(">IIq")
 
 
-class _AudioHeaderTimeoutError(TimeoutError):
-    """Raised when FFmpeg hangs waiting for a silent/muted RTSP audio track."""
+class _AudioHeaderError(Exception):
+    """FFmpeg stalled or exited before writing an FLV header with audio enabled."""
 
 
 def build_extended_trailer(dts_ms: int, *, clockrate: int = 1000, cts: int = 0) -> bytes:
@@ -315,7 +318,7 @@ class FlvStreamRelay:
         self.audio_retry_max_cooldown = max(
             self.audio_retry_cooldown, float(audio_retry_max_cooldown)
         )
-        self._audio_timeout_strikes = 0
+        self._audio_header_failures = 0
         self._next_audio_retry_mono = 0.0
         self.client_ssl_context = client_ssl_context
         self.expected_fingerprint = (
@@ -536,7 +539,7 @@ class FlvStreamRelay:
         self._last_stderr = ""
         self._consecutive_failures = 0
         self._use_audio = self.include_audio
-        self._audio_timeout_strikes = 0
+        self._audio_header_failures = 0
         self._next_audio_retry_mono = 0.0
         self._task = asyncio.create_task(self._run_loop(), name=f"keystone-flv-{self.device_id}")
 
@@ -598,28 +601,25 @@ class FlvStreamRelay:
                 last_warn_key = ""
             except asyncio.CancelledError:
                 raise
-            except _AudioHeaderTimeoutError:
+            except _AudioHeaderError as exc:
                 if self._stopped:
                     break
                 self._use_audio = False
                 just_fell_back_to_video = True
-                self._audio_timeout_strikes += 1
+                self._audio_header_failures += 1
                 retry_wait = min(
                     self.audio_retry_max_cooldown,
-                    self.audio_retry_cooldown * (2 ** min(self._audio_timeout_strikes - 1, 4)),
+                    self.audio_retry_cooldown * (2 ** min(self._audio_header_failures - 1, 4)),
                 )
                 self._next_audio_retry_mono = time.monotonic() + retry_wait
                 self.last_error = (
-                    f"RTSP audio track timed out after {self.audio_header_timeout:.1f}s; "
-                    f"using video-only (retrying audio on reconnect after {retry_wait:.0f}s)"
+                    f"{exc}. Using video-only and retrying audio on reconnect after {retry_wait:.0f}s"
                 )
                 LOG.info(
-                    "FLV header timed out after %.1fs with audio enabled for %s (%s); "
-                    "falling back to video-only (retrying audio on reconnect after %.0fs)",
-                    self.audio_header_timeout,
+                    "FLV relay for %s (%s). %s",
                     self.device_id,
                     self.stream_name or ",".join(self._sinks),
-                    retry_wait,
+                    self.last_error,
                 )
                 delay = 0.5
                 backoff = 1.0
@@ -770,6 +770,9 @@ class FlvStreamRelay:
             "0:v:0",
             "-c:v",
             "copy",
+            # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
+            "-tag:v",
+            str(_FLV_AVC_CODEC_TAG),
         ]
         if self._use_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
@@ -809,16 +812,26 @@ class FlvStreamRelay:
                     proc.stdout.readexactly(13),
                     timeout=header_timeout,
                 )
-            except TimeoutError as exc:
-                if self._use_audio:
-                    raise _AudioHeaderTimeoutError(
-                        f"timed out waiting {header_timeout:.1f}s for FLV header with audio"
-                    ) from exc
-                raise
+            except (TimeoutError, asyncio.IncompleteReadError) as exc:
+                if isinstance(exc, asyncio.IncompleteReadError):
+                    # Give stderr a chance to report why FFmpeg exited before falling back to video-only.
+                    await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
+                    if _FLV_AVC_TAG_REJECTION in self._last_stderr:
+                        raise RuntimeError(
+                            "AI Port live view and recording require H.264 (AVC). "
+                            "Set the camera's main stream encoding to H.264"
+                        ) from exc
+                if not self._use_audio:
+                    raise
+                if isinstance(exc, TimeoutError):
+                    reason = f"FLV header timed out after {header_timeout:.1f}s with audio enabled"
+                else:
+                    reason = "FFmpeg closed stdout before emitting a complete FLV header with audio enabled"
+                raise _AudioHeaderError(reason) from exc
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
             if self._use_audio:
-                self._audio_timeout_strikes = 0
+                self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
             self.last_error = None
@@ -955,7 +968,7 @@ class FlvStreamRelay:
                     await stderr_task
             else:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stderr_task, timeout=0.2)
+                    await asyncio.wait_for(stderr_task, timeout=_STDERR_DRAIN_TIMEOUT)
             await self._reset_all_sinks()
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
@@ -971,5 +984,6 @@ class FlvStreamRelay:
             )
             if text:
                 clipped = text[:240]
-                self._last_stderr = clipped
+                if _FLV_AVC_TAG_REJECTION not in self._last_stderr:
+                    self._last_stderr = clipped
                 LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
