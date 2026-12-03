@@ -16,7 +16,7 @@ jobs:
       - name: Check first-time setup and reruns
         shell: bash
         run: |
-          trap 'echo "::error::Compose setup check failed at $BASH_COMMAND"' ERR
+          set -x
           printf '%s\n' '192.0.2.10' | python3 scripts/setup-compose.py
           gid=$(id -g)
           grep -Fxq 'KEYSTONE_CONTROLLER_IP=192.0.2.10' .env
@@ -28,7 +28,7 @@ jobs:
           test "$(stat -c %u:%g:%a state)" = 10001:10001:700
           # The keystone user with the group docker-compose.yml adds
           as_keystone() { sudo setpriv --reuid=10001 --regid=10001 --groups="$gid" "$@"; }
-          as_keystone sh -ec '
+          as_keystone sh -exc '
             test -r config.yaml
             test ! -r .env
             touch state/probe
@@ -41,6 +41,7 @@ jobs:
           test "$(docker compose config --format json | jq -r '.services.keystone.group_add[0]')" = "$gid"
 
           echo '# Operator settings survive a rerun' >> config.yaml
+          set +x
           original=$(sha256sum .env config.yaml)
           sudo python3 scripts/setup-compose.py </dev/null
           test "$(sha256sum .env config.yaml)" = "$original"
