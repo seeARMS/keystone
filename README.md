@@ -2,6 +2,8 @@
 
 **A free, virtual AI Key and AI Port for UniFi Protect.**
 
+**[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start-docker-compose) · [FAQ](https://keystone.armstr.ng/#faq)
+
 UniFi Protect's best AI features — searching footage in plain English, detailed event descriptions, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras) hardware. **Keystone** is software that takes their place: run it on a computer you already have, and open, local models do the same jobs on your own network.
 
 Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and optionally a virtual AI Port, just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
