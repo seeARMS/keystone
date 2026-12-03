@@ -13,4 +13,4 @@ configuration:
     description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b.
   vision_api_key:
     name: Vision API key
-    description: Enter the key if your vision endpoint requires authentication.
+    description: Required for OpenAI and Anthropic. Optional for OpenAI-compatible endpoints that use bearer tokens.

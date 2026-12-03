@@ -24,7 +24,7 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 | `vision_provider` | Defaults to `ollama`. Other choices are `openai-compatible`, `openai`, `anthropic`, and `disabled`. |
 | `vision_base_url` | Required for Ollama or a compatible server when using descriptions. For Ollama, use its server URL, for example `http://192.0.2.20:11434`. For an OpenAI-compatible server, use its API base, for example `http://192.0.2.20:1234/v1`. Hosted OpenAI and Anthropic use their public endpoints when this is blank. |
 | `vision_model` | A vision-capable model served by the endpoint. Ollama defaults to `qwen3.5:9b`. Enter the exact model ID for other providers when enabling descriptions. |
-| `vision_api_key` | Required for OpenAI and Anthropic. For a local endpoint, enter a key only if it requires authentication. |
+| `vision_api_key` | Required for OpenAI and Anthropic. For an authenticated local endpoint, choose `openai-compatible` and enter its bearer token. |
 
 Run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence**. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
