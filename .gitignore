@@ -11,6 +11,7 @@ state/
 pgdata/
 models/
 config.yaml
+!/home-assistant/keystone/config.yaml
 config.local.yaml
 AGENTS.local.md
 .env

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Exercise the packaged image with the same /data mount used by Supervisor.
+set -euo pipefail
+
+image=${1:?Pass the tag of a built Keystone Home Assistant app image.}
+volume=$(docker volume create)
+app=
+
+cleanup() {
+  local status=$?
+  if [[ -n "$app" ]]; then
+    if ((status != 0)); then docker logs "$app" >&2 || true; fi
+    docker rm -f "$app" >/dev/null || true
+  fi
+  docker volume rm "$volume" >/dev/null
+}
+trap cleanup EXIT
+
+data_mount="type=volume,source=$volume,target=/data"
+edit_data() {
+  docker run --rm -i --network none --mount "$data_mount" --entrypoint bash "$image" -se
+}
+
+start() {
+  app=$(docker run -d --network none --mount "$data_mount" \
+    --cap-drop AUDIT_WRITE --cap-drop MKNOD --cap-drop NET_RAW --cap-drop SETFCAP \
+    -e KEYSTONE_EMBEDDINGS_BACKEND=ollama "$image")
+  for ((attempt = 0; attempt < 45; attempt++)); do
+    if status=$(docker exec "$app" python3 -c '
+from urllib.request import urlopen
+print(urlopen("http://127.0.0.1:8088/api/status", timeout=1).read().decode())
+' 2>/dev/null); then
+      return
+    fi
+    test "$(docker inspect -f '{{.State.Running}}' "$app")" = true || return 1
+    sleep 1
+  done
+  echo 'Keystone did not start within 45 seconds.' >&2
+  return 1
+}
+
+psql() {
+  docker exec -u postgres "$app" psql -h /run/postgresql -d unifi-protect -v ON_ERROR_STOP=1 -qtA "$@"
+}
+
+stop() {
+  docker stop -t 60 "$app" >/dev/null
+  test "$(docker inspect -f '{{.State.ExitCode}}' "$app")" = 0
+  docker rm "$app" >/dev/null
+  app=
+}
+
+# Preseed the TLS pins because there is no Protect console in CI. The Ollama
+# embedding backend also lets packaging tests run without downloading models.
+edit_data <<'BASH'
+printf '%s\n' '{"controller_ip":"192.0.2.10"}' >/data/options.json
+install -d -m 0700 -o keystone -g keystone /data/state
+printf '%064d\n' 0 | tee /data/state/controller-{control,search}.sha256 >/dev/null
+BASH
+start
+jq -e '.controllerHost == "192.0.2.10" and .vision.provider == "disabled" and .embeddings.enabled' \
+  <<<"$status" >/dev/null
+identity=$(jq -er .mac <<<"$status")
+certificate=$(docker exec "$app" sha256sum /data/state/device.crt)
+test "$(psql -c "SELECT type, address, netmask, auth_method FROM pg_hba_file_rules WHERE type <> 'local'")" \
+  = 'hostssl|192.0.2.10|255.255.255.255|scram-sha-256'
+psql -c "CREATE TABLE smoke_vectors (embedding vector(3)); INSERT INTO smoke_vectors VALUES ('[1,2,3]');"
+stop
+
+# Emulate an options save and retained adoption state before replacing the container.
+edit_data <<'BASH'
+printf '%s\n' '{"controller_ip":"192.0.2.10","vision_base_url":"http://192.0.2.20:11434","vision_model":"test-model"}' >/data/options.json
+printf '\n# Retained local setting\n' >>/data/config.yaml
+setpriv --reuid=keystone --regid=keystone --init-groups -- python3 - <<'PY'
+import json
+from pathlib import Path
+
+path = Path("/data/state/device-state.json")
+state = json.loads(path.read_text())
+state["adopted"] = True
+path.write_text(json.dumps(state))
+PY
+BASH
+start
+jq -e --arg mac "$identity" '
+  .mac == $mac and .control.adopted and .vision.provider == "ollama"
+  and .vision.baseUrl == "http://192.0.2.20:11434" and .vision.model == "test-model"
+' <<<"$status" >/dev/null
+test "$(docker exec "$app" sha256sum /data/state/device.crt)" = "$certificate"
+docker exec "$app" grep -Fxq '# Retained local setting' /data/config.yaml
+test "$(psql -c 'SELECT embedding::text FROM smoke_vectors')" = '[1,2,3]'
+stop

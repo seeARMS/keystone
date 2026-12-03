@@ -46,6 +46,16 @@ Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI K
 
 Pick the install method that matches your setup. Every method sets up both Keystone and the local search database Protect 7.3+ uses for Find Anything.
 
+### Home Assistant OS
+
+1. [Add the Keystone app repository](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FseeARMS%2Fkeystone). You can also add `https://github.com/seeARMS/keystone` under **Settings → Apps → Install app → ⋮ → Repositories**.
+2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Save, then start the app.
+3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address and follow the [Find Anything setup](#after-adopting-in-protect).
+
+Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for hardware sizing, port conflicts and troubleshooting.
+
+If you use **Home Assistant Container**, run Keystone alongside it with [Docker Compose](#docker-compose).
+
 ### Docker Compose
 
 On a Linux host with Docker Compose and Python 3 (no repository clone needed):

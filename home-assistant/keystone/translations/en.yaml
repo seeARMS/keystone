@@ -1,0 +1,16 @@
+configuration:
+  controller_ip:
+    name: Protect console IP
+    description: The LAN IPv4 address of your UniFi Protect console.
+  vision_provider:
+    name: Vision provider
+    description: Choose a provider for optional event descriptions.
+  vision_base_url:
+    name: Vision endpoint
+    description: Set the base URL of your local vision API. Leave blank for search only with Ollama, or to use the public OpenAI or Anthropic endpoint.
+  vision_model:
+    name: Vision model
+    description: The model ID served by your vision provider. Ollama defaults to qwen3.5:9b.
+  vision_api_key:
+    name: Vision API key
+    description: Enter the key if your vision endpoint requires authentication.

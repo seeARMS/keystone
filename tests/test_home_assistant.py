@@ -1,0 +1,71 @@
+import runpy
+from pathlib import Path
+
+import pytest
+
+APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
+app_environment = runpy.run_path(str(APP_DIR / "run.py"))["app_environment"]
+CONSOLE_IP = "192.0.2.10"
+
+
+@pytest.mark.parametrize("address", ["", "192.0.2.300", "192.0.2.10/24", "protect.example.com"])
+def test_console_address_must_be_one_ipv4_address(address):
+    with pytest.raises(ValueError, match="controller_ip"):
+        app_environment({"controller_ip": address})
+
+
+def test_vision_is_disabled_until_an_endpoint_is_configured():
+    assert app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None}) == {
+        "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
+        "KEYSTONE_VISION_PROVIDER": "disabled",
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "url", "model", "key"),
+    [
+        ("ollama", "http://192.0.2.20:11434", "", ""),
+        ("openai-compatible", "http://192.0.2.20:1234/v1", "my-model", ""),
+        ("openai", "", "gpt-4o", "example-key"),
+        ("anthropic", "", "my-model", "example-key"),
+        ("disabled", "http://192.0.2.20:11434", "my-model", "example-key"),
+    ],
+)
+def test_options_map_to_aio_environment(provider, url, model, key):
+    env = app_environment(
+        {
+            "controller_ip": CONSOLE_IP,
+            "vision_provider": provider,
+            "vision_base_url": url,
+            "vision_model": model,
+            "vision_api_key": key,
+        }
+    )
+    expected = {
+        "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
+        "KEYSTONE_VISION_PROVIDER": provider,
+    }
+    if provider != "disabled":
+        if url:
+            expected["KEYSTONE_VISION_BASE_URL"] = url
+        if model:
+            expected["KEYSTONE_VISION_MODEL"] = model
+        if key:
+            expected["KEYSTONE_VISION_API_KEY"] = key
+    assert env == expected
+
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"vision_base_url": "gopher://192.0.2.20"}, "vision_base_url"),
+        ({"vision_base_url": "https://user:example-key@192.0.2.20"}, "vision_base_url"),
+        ({"vision_provider": "openai-compatible"}, "vision_base_url"),
+        ({"vision_provider": "openai", "vision_api_key": "example-key"}, "vision_model"),
+        ({"vision_provider": "anthropic", "vision_model": "my-model"}, "vision_api_key"),
+    ],
+)
+def test_invalid_vision_options_report_the_field_without_secrets(options, error):
+    with pytest.raises(ValueError, match=error) as caught:
+        app_environment({"controller_ip": CONSOLE_IP, **options})
+    assert "example-key" not in str(caught.value)
