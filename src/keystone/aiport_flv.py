@@ -62,6 +62,11 @@ _FLV_VIDEO = 0x09
 _FLV_SCRIPT = 0x12
 _FLV_AVC_CODEC_TAG = 7
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
+# The relay maps video first, so the optional audio output is 0:1.
+_AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
+    r"^Error initializing output stream 0:1\b"
+    r"|^\[aost#0:1(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+)
 
 
 async def terminate_process(
@@ -812,22 +817,25 @@ class FlvStreamRelay:
                     proc.stdout.readexactly(13),
                     timeout=header_timeout,
                 )
-            except (TimeoutError, asyncio.IncompleteReadError) as exc:
-                if isinstance(exc, asyncio.IncompleteReadError):
-                    # Give stderr a chance to report why FFmpeg exited before falling back to video-only.
-                    await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
-                    if _FLV_AVC_TAG_REJECTION in self._last_stderr:
-                        raise RuntimeError(
-                            "AI Port live view and recording require H.264 (AVC). "
-                            "Set the camera's main stream encoding to H.264"
-                        ) from exc
-                if not self._use_audio:
-                    raise
-                if isinstance(exc, TimeoutError):
-                    reason = f"FLV header timed out after {header_timeout:.1f}s with audio enabled"
-                else:
-                    reason = "FFmpeg closed stdout before emitting a complete FLV header with audio enabled"
-                raise _AudioHeaderError(reason) from exc
+            except TimeoutError as exc:
+                if self._use_audio:
+                    raise _AudioHeaderError(
+                        f"FLV header timed out after {header_timeout:.1f}s with audio enabled"
+                    ) from exc
+                raise
+            except asyncio.IncompleteReadError as exc:
+                # FFmpeg can close stdout before its startup error arrives on stderr.
+                await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
+                if _FLV_AVC_TAG_REJECTION in self._last_stderr:
+                    raise RuntimeError(
+                        "AI Port live view and recording require H.264 (AVC). "
+                        "Set the camera's main stream encoding to H.264"
+                    ) from exc
+                if self._use_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
+                    raise _AudioHeaderError(
+                        "FFmpeg could not initialize audio before writing the FLV header"
+                    ) from exc
+                raise
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
             if self._use_audio:
@@ -984,6 +992,9 @@ class FlvStreamRelay:
             )
             if text:
                 clipped = text[:240]
-                if _FLV_AVC_TAG_REJECTION not in self._last_stderr:
+                if _FLV_AVC_TAG_REJECTION in clipped or not (
+                    _FLV_AVC_TAG_REJECTION in self._last_stderr
+                    or _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr)
+                ):
                     self._last_stderr = clipped
                 LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
