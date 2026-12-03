@@ -64,7 +64,7 @@ body:
     attributes:
       label: Keystone DEBUG logs
       description: |
-        Set `log_level: DEBUG` in `config.yaml` (or `KEYSTONE_LOG_LEVEL=DEBUG`), reproduce the issue, and paste the relevant lines:
+        Set `log_level: DEBUG` in `config.yaml`, restart Keystone (`sudo systemctl restart keystone` or `docker compose restart keystone`), reproduce the issue, then capture the relevant lines:
         - systemd / LXC: `journalctl -u keystone -n 100 --no-pager`
         - Docker Compose: `docker compose logs --tail=100 keystone`
       render: text

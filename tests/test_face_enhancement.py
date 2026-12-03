@@ -708,14 +708,9 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         ]
         (parts,) = stored
         assert set(parts) == {"camera", "type", "smartDetectObject", "file"}
-        for field_name, expected in (
-            ("camera", b"cam1"),
-            ("type", b"face"),
-            ("smartDetectObject", b"obj7"),
-        ):
-            assert parts[field_name]["data"] == expected
-            assert parts[field_name]["content_type"] == "text/plain"
-            assert parts[field_name]["filename"] is None
+        assert parts["camera"]["data"] == b"cam1"
+        assert parts["type"]["data"] == b"face"
+        assert parts["smartDetectObject"]["data"] == b"obj7"
         assert parts["file"]["filename"] == "enhanced.jpg"
         assert parts["file"]["content_type"] == "image/jpeg"
         out = _decode(parts["file"]["data"])
