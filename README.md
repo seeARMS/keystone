@@ -8,6 +8,8 @@ UniFi Protect's best AI features — searching footage in plain English, detaile
 
 Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and optionally a virtual AI Port, just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
 
+**It works with your UniFi cameras and third-party ones.** UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4 and G5 cameras also get face and license plate recognition. Third-party ONVIF cameras in Protect, such as Reolink, Amcrest, or Nest through Scrypted, pair with the virtual AI Port and get all of that plus Protect's smart detections.
+
 > Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74 and 7.4.112**.
 
 ![UniFi Protect showing Keystone adopted as AI Key and AI Port with 7 paired ONVIF cameras](docs/images/protect-devices.png)
