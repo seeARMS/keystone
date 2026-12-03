@@ -220,7 +220,11 @@ describe("services", () => {
     expect(service("vision", { vision: vis, worker: { completed: 0, failed: 1 } }, [])).toMatchObject({ state: "Ready" })
     expect(service("vision", { vision: vis, worker: { completed: 2, failed: 9 } }, [])).toMatchObject({ state: "Ready" })
 
-    expect(service("vision", {}, [])).toMatchObject({ tone: "off", state: "Disabled" })
+    expect(service("vision", {}, [])).toMatchObject({
+      tone: "off",
+      state: "Disabled",
+      disabledHint: "vision.provider, base_url, model",
+    })
   })
 
   it("rolls subsystem tones up into one headline", () => {

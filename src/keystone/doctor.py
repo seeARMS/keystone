@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import shlex
 import socket
 import ssl
 import struct
 import subprocess
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 import yaml
@@ -66,13 +67,65 @@ def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> st
     return None
 
 
+def _parse_pg_port(raw: str | None) -> int:
+    if not raw:
+        return PG_PORT
+    value = raw.split(",", 1)[0].strip()
+    if not value:
+        return PG_PORT
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Invalid PostgreSQL port: {raw!r}")
+    return port
+
+
+def _first_tcp_host(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    for candidate in raw.split(","):
+        host = candidate.strip()
+        if host and not host.startswith("/"):
+            return host
+    return None
+
+
+def _postgres_tcp_target(dsn: str) -> tuple[str, int]:
+    """Resolve the TCP host and port for libpq URIs and keyword/value connection strings."""
+    cleaned = dsn.strip()
+    if not cleaned:
+        return "127.0.0.1", PG_PORT
+    if "://" in cleaned:
+        endpoint = urlsplit(cleaned)
+        params = parse_qs(endpoint.query, keep_blank_values=False)
+        host = endpoint.hostname
+        if not host or host.startswith("/"):
+            host = (
+                _first_tcp_host(params.get("hostaddr", [""])[0])
+                or _first_tcp_host(params.get("host", [""])[0])
+                or "127.0.0.1"
+            )
+        port = endpoint.port if endpoint.port is not None else _parse_pg_port(params.get("port", [""])[0])
+        return host, port
+
+    params_kv: dict[str, str] = {}
+    for token in shlex.split(cleaned):
+        key, sep, value = token.partition("=")
+        if sep:
+            params_kv[key.strip().lower()] = value.strip()
+    host = (
+        _first_tcp_host(params_kv.get("hostaddr"))
+        or _first_tcp_host(params_kv.get("host"))
+        or "127.0.0.1"
+    )
+    port = _parse_pg_port(params_kv.get("port"))
+    return host, port
+
+
 def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     dsn = cfg.device.postgres_admin_url
     # The server advertised to Protect is local except when a TCP admin URL is
     # configured (for example a sidecar). Unix-socket setups still need TCP TLS.
-    endpoint = urlsplit(dsn) if "://" in dsn else None
-    host = (endpoint.hostname if endpoint else None) or "127.0.0.1"
-    port = (endpoint.port if endpoint else None) or PG_PORT
+    host, port = _postgres_tcp_target(dsn)
     tls = _postgres_tls(host, port)
 
     argv, env = ControlService._build_psql_command(dsn, psql)
@@ -144,7 +197,10 @@ def command(path: str | None) -> int:
             check("psql executable", False)
     else:
         print("INFO  PostgreSQL password sync disabled")
-    for port in dict.fromkeys((cfg.controller.control_port, cfg.controller.search_port, cfg.controller.media_port)):
+    ports = [cfg.controller.control_port, cfg.controller.media_port]
+    if cfg.embeddings.enabled:
+        ports.insert(1, cfg.controller.search_port)
+    for port in dict.fromkeys(ports):
         check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
     if cfg.vision.provider.lower() == "ollama":
         check("Ollama API", ollama_reachable(cfg.vision.base_url))

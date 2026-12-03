@@ -2667,7 +2667,8 @@ class WorkerService:
         if self.enhancer is None:
             raise CommandError(95, "Face enhancement is disabled")
         req_url = str(body.get("reqUrl") or "")
-        query = dict(parse_qsl(urlsplit(req_url).query))
+        req_parts = urlsplit(req_url)
+        query = dict(parse_qsl(req_parts.query))
         kind = str(body.get("type") or query.get("type") or "").strip().lower()
         if kind != "face":
             # Protect's /image/enhanced route only stores type === "face"; skip anything else.
@@ -2677,12 +2678,27 @@ class WorkerService:
             raise CommandError(22, "enhanceImage requires smartDetectObject")
         if not req_url:
             raise CommandError(22, "enhanceImage requires reqUrl")
-        camera = str(body.get("camera") or query.get("camera") or "").strip()
+        camera = str(
+            body.get("camera")
+            or body.get("cameraId")
+            or query.get("camera")
+            or query.get("cameraId")
+            or ""
+        ).strip()
         try:
             res_url = self._resolve_controller_url(str(body.get("resUrl") or ENHANCE_RES_PATH))
             self._resolve_controller_url(req_url)
         except ValueError as exc:
             raise CommandError(22, str(exc)) from exc
+        if LOG.isEnabledFor(logging.DEBUG):
+            LOG.debug(
+                "enhanceImage payload keys=%s camera=%r object=%r req=%s res=%s",
+                sorted(body),
+                camera,
+                obj_id,
+                req_parts.path,
+                urlsplit(res_url).path,
+            )
         payload = {**body, "type": "face", "camera": camera, "smartDetectObject": obj_id}
         return _QueuedJob(
             priority=_PRIORITY_ORDER["enhanceImage"],
@@ -2956,6 +2972,19 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "RAM callback HTTP %d %s (path=%s ram=%dB extras=%s images=%d "
+                            "resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            len(ram_bytes),
+                            {name: len(part_bytes) for name, part_bytes in extra_bytes},
+                            len(images or ()),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"RAM callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err
@@ -2986,6 +3015,18 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "JSON callback HTTP %d %s (path=%s bytes=%d keys=%s "
+                            "resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            len(body),
+                            sorted(payload),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err
@@ -3008,9 +3049,12 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             form = aiohttp.FormData()
-            form.add_field("camera", camera)
-            form.add_field("type", "face")
-            form.add_field("smartDetectObject", obj_id)
+            # Protect's multipartParser checks part Content-Type strictly against "text/plain";
+            # aiohttp's default for str fields is "text/plain; charset=utf-8", which causes
+            # Protect to drop the text fields and reject the upload with an empty HTTP 400.
+            form.add_field("camera", camera, content_type="text/plain")
+            form.add_field("type", "face", content_type="text/plain")
+            form.add_field("smartDetectObject", obj_id, content_type="text/plain")
             form.add_field("file", jpeg, filename="enhanced.jpg", content_type="image/jpeg")
             try:
                 async with self._session.post(
@@ -3019,6 +3063,19 @@ class WorkerService:
                     if 200 <= resp.status < 300:
                         return
                     text = (await resp.text())[:200]
+                    if LOG.isEnabledFor(logging.DEBUG):
+                        LOG.debug(
+                            "Enhanced image callback HTTP %d %s (path=%s camera=%r object=%r "
+                            "jpeg=%dB resp_ct=%r body=%r)",
+                            resp.status,
+                            resp.reason,
+                            urlsplit(url).path,
+                            camera,
+                            obj_id,
+                            len(jpeg),
+                            resp.headers.get("Content-Type"),
+                            text,
+                        )
                     err = RuntimeError(f"Enhanced image callback HTTP {resp.status}: {text}")
                     if resp.status < 500 and resp.status != 429:
                         raise err

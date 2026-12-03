@@ -9,6 +9,7 @@ import os
 import plistlib
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -124,11 +125,19 @@ def _setup(args: argparse.Namespace, prefix: Path) -> None:
     else:
         path.chmod(0o640)
 
+    default_path = config_path(prefix).expanduser().absolute()
     print(f"Configured {path}")
-    print(f"Desktop: brew services start {cluster.formula} && brew services start keystone")
-    print("Headless or AI Port TCP 443: sudo keystone macos install-daemons")
-    print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
-    print("Start the services, run keystone doctor, then adopt Keystone in UniFi Protect.")
+    if path == default_path:
+        print(f"Desktop: brew services start {cluster.formula} && brew services start keystone")
+        print("Headless or AI Port TCP 443: sudo keystone macos install-daemons")
+        print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
+        print("Start the services, run keystone doctor, then adopt Keystone in UniFi Protect.")
+    else:
+        quoted = shlex.quote(str(path))
+        print(f"Desktop: brew services start {cluster.formula} && keystone run -c {quoted}")
+        print(f"Headless or AI Port TCP 443: sudo keystone macos install-daemons -c {quoted}")
+        print(f"Dashboard port: {cfg.web.port}. Logs: {prefix / 'var/log/keystone'}")
+        print(f"Start the services, run keystone doctor -c {quoted}, then adopt Keystone in UniFi Protect.")
 
 
 def _plists(
@@ -174,18 +183,32 @@ def _plists(
     return plists
 
 
+def _is_loaded(target: str) -> bool:
+    return run(LAUNCHCTL, "print", target, check=False).returncode == 0
+
+
 def _bootout(target: str) -> None:
-    if run(LAUNCHCTL, "print", target, check=False).returncode == 0:
+    if _is_loaded(target):
         run(LAUNCHCTL, "bootout", target)
 
 
-def _stop_brew_agents(owner: pwd.struct_passwd, formulas: list[str]) -> None:
+def _stop_brew_agents(
+    owner: pwd.struct_passwd, formulas: list[str]
+) -> tuple[list[tuple[str, Path]], list[Path]]:
+    """Stop Homebrew LaunchAgents without deleting their plists yet so rollback can restore them."""
+    stopped: list[tuple[str, Path]] = []
+    agent_plists: list[Path] = []
     for formula in formulas:
         label = f"homebrew.mxcl.{formula}"
-        for domain in ("gui", "user"):
-            _bootout(f"{domain}/{owner.pw_uid}/{label}")
         plist = Path(owner.pw_dir) / "Library/LaunchAgents" / f"{label}.plist"
-        run("/bin/rm", "-f", plist, user=owner.pw_uid, group=owner.pw_gid, extra_groups=[])
+        agent_plists.append(plist)
+        for domain in ("gui", "user"):
+            target = f"{domain}/{owner.pw_uid}/{label}"
+            if _is_loaded(target):
+                run(LAUNCHCTL, "bootout", target)
+                if plist.is_file():
+                    stopped.append((f"{domain}/{owner.pw_uid}", plist))
+    return stopped, agent_plists
 
 
 def _install(args: argparse.Namespace, prefix: Path) -> None:
@@ -212,14 +235,21 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     formulas = ["keystone", cluster.formula]
     if args.with_ollama:
         formulas.append("ollama")
-    _stop_brew_agents(owner, formulas)
-    for label in LABELS:
-        _bootout(f"system/{label}")
-        if label not in plists:
-            (DAEMONS / f"{label}.plist").unlink(missing_ok=True)
 
-    loaded = []
+    previous_daemons: dict[str, tuple[bytes | None, bool]] = {}
+    for label in LABELS:
+        target = DAEMONS / f"{label}.plist"
+        old_bytes = target.read_bytes() if target.is_file() else None
+        previous_daemons[label] = (old_bytes, _is_loaded(f"system/{label}"))
+
+    stopped_agents: list[tuple[str, Path]] = []
+    agent_plists: list[Path] = []
+    loaded: list[str] = []
     try:
+        stopped_agents, agent_plists = _stop_brew_agents(owner, formulas)
+        for label in LABELS:
+            if previous_daemons[label][1]:
+                run(LAUNCHCTL, "bootout", f"system/{label}")
         for label, plist in plists.items():
             target = DAEMONS / f"{label}.plist"
             write_file(target, plistlib.dumps(plist), 0o644)
@@ -229,10 +259,26 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
             loaded.append(label)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         for label in reversed(loaded):
-            _bootout(f"system/{label}")
-        for label in plists:
-            (DAEMONS / f"{label}.plist").unlink(missing_ok=True)
+            run(LAUNCHCTL, "bootout", f"system/{label}", check=False)
+        for label, (old_bytes, was_loaded) in previous_daemons.items():
+            target = DAEMONS / f"{label}.plist"
+            if old_bytes is None:
+                target.unlink(missing_ok=True)
+            else:
+                write_file(target, old_bytes, 0o644)
+                os.chown(target, 0, 0)
+                if was_loaded:
+                    run(LAUNCHCTL, "enable", f"system/{label}", check=False)
+                    run(LAUNCHCTL, "bootstrap", "system", target, check=False)
+        for domain_target, agent_plist in stopped_agents:
+            run(LAUNCHCTL, "bootstrap", domain_target, agent_plist, check=False)
         raise
+
+    for label in LABELS:
+        if label not in plists:
+            (DAEMONS / f"{label}.plist").unlink(missing_ok=True)
+    for agent_plist in agent_plists:
+        run("/bin/rm", "-f", agent_plist, user=owner.pw_uid, group=owner.pw_gid, extra_groups=[])
     if args.configure_power:
         run(PMSET, *POWER_OPTIONS)
     else:

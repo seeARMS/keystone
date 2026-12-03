@@ -4,33 +4,39 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
 #
-# It asks for your UniFi Protect controller's IP and an optional vision server URL,
-# creates the container (2 cores, 4 GiB RAM, 16 GiB disk) and runs scripts/install.sh inside it.
+# It downloads scripts/install.sh, asks for your UniFi Protect controller's IP,
+# optional vision model, and which optional features to enable, creates the
+# container (2 cores, 4–6 GiB RAM, 16 GiB disk), and runs install.sh inside it.
 # To update Keystone later, run install.sh again inside the container.
 #
-# Optional environment variables:
-#   KEYSTONE_CTID     Container ID (default: the next free ID)
-#   KEYSTONE_STORAGE  Storage for the root disk (default: local-lvm, else the first that holds containers)
-#   KEYSTONE_BRIDGE   Network bridge (default: vmbr0)
-#   KEYSTONE_VLAN     VLAN tag (default: none)
-#   KEYSTONE_IP       Static IPv4 address in CIDR form, e.g. 192.0.2.50/24 (default: DHCP)
-#   KEYSTONE_GATEWAY  Gateway for a static address
-#   KEYSTONE_CONTROLLER_IP and KEYSTONE_REF are passed to install.sh.
-#   KEYSTONE_VISION_BASE_URL  Ollama or OpenAI-compatible URL (empty disables event descriptions)
-#   KEYSTONE_OLLAMA_URL       Fallback for KEYSTONE_VISION_BASE_URL when unset
+# Optional environment variables (for non-interactive installs):
+#   KEYSTONE_CTID             Container ID (default: the next free ID)
+#   KEYSTONE_STORAGE          Storage for the root disk (default: local-lvm, else first active)
+#   KEYSTONE_BRIDGE           Network bridge (default: vmbr0)
+#   KEYSTONE_VLAN             VLAN tag (default: none)
+#   KEYSTONE_IP               Static IPv4 address in CIDR form, e.g. 192.0.2.50/24 (default: DHCP)
+#   KEYSTONE_GATEWAY          Gateway for a static address
+#   KEYSTONE_MEMORY           Container RAM in MiB (default: 4096, or 6144 if faces or AI Port enabled)
+#   KEYSTONE_CONTROLLER_IP    UniFi Protect controller IPv4 address
+#   KEYSTONE_VISION_PROVIDER  ollama | openai-compatible | openai | anthropic | disabled
+#   KEYSTONE_VISION_BASE_URL  Vision server URL (empty disables event descriptions)
+#   KEYSTONE_VISION_MODEL     Vision model name
+#   KEYSTONE_VISION_API_KEY   API key (required for openai/anthropic; optional for openai-compatible)
+#   KEYSTONE_OLLAMA_URL       Legacy fallback for KEYSTONE_VISION_BASE_URL when using Ollama
+#   KEYSTONE_STT_ENABLED      true/false — Speech-to-Text transcripts (interactive default: Y)
+#   KEYSTONE_LPR_ENABLED      true/false — License plate recognition (interactive default: Y)
+#   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
+#   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
+#   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
+#   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
+#   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
+#   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
 set -euo pipefail
 
-INSTALL_URL=https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh
+INSTALL_URL=${KEYSTONE_INSTALL_URL:-https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh}
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
-
-ask() {  # ask PROMPT: prints the answer, read from the terminal
-  [ -r /dev/tty ] || die "No terminal to ask on. Set the KEYSTONE_* variables described at the top of this script."
-  local answer
-  read -r -p "$1" answer </dev/tty
-  printf '%s' "$answer"
-}
 
 first_storage() {  # first_storage CONTENT PREFERRED: an active storage for CONTENT
   local all
@@ -41,17 +47,51 @@ first_storage() {  # first_storage CONTENT PREFERRED: an active storage for CONT
 command -v pct >/dev/null || die "Run this on a Proxmox VE host. Inside a container or VM, use install.sh instead."
 [ "$(id -u)" -eq 0 ] || die "Run this as root."
 
+case "$INSTALL_URL" in http://* | https://*) ;; *) die "Invalid KEYSTONE_INSTALL_URL: '$INSTALL_URL'." ;; esac
+
 ctid=${KEYSTONE_CTID:-$(pvesh get /cluster/nextid)}
 storage=${KEYSTONE_STORAGE:-$(first_storage rootdir local-lvm)}
 template_storage=$(first_storage vztmpl local)
 [ -n "$storage" ] || die "No active storage holds containers. Set KEYSTONE_STORAGE."
 [ -n "$template_storage" ] || die "No active storage holds container templates."
 
-controller=${KEYSTONE_CONTROLLER_IP:-$(ask "UniFi Protect controller IPv4 address: ")}
-python3 -c 'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' "$controller" 2>/dev/null ||
-  die "Enter a single IPv4 address for the Protect controller (got '$controller')."
-vision_url=${KEYSTONE_VISION_BASE_URL-${KEYSTONE_OLLAMA_URL-$(ask "Ollama or OpenAI-compatible URL for event descriptions, e.g. http://192.0.2.20:11434 (Enter to disable descriptions for now): ")}}
-case "$vision_url" in "" | http://* | https://*) ;; *) die "The vision server URL must start with http:// or https://." ;; esac
+installer=""
+setup_env=""
+created_ct=0
+cleanup() {
+  rm -f "${installer:-}" "${setup_env:-}"
+  if [ "$created_ct" = 1 ]; then
+    pct exec "$ctid" -- rm -f /root/.keystone-setup.env >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+installer=$(mktemp)
+if [ -n "${KEYSTONE_INSTALL_SCRIPT:-}" ]; then
+  cp "$KEYSTONE_INSTALL_SCRIPT" "$installer"
+else
+  curl -fsSL "$INSTALL_URL" -o "$installer"
+fi
+
+# Verify the downloaded installer supports library mode before sourcing it on the host.
+grep -q 'KEYSTONE_INSTALL_LIB_ONLY' "$installer" ||
+  die "Downloaded install.sh does not match this proxmox-lxc.sh version. Set KEYSTONE_INSTALL_URL or KEYSTONE_INSTALL_SCRIPT to a matching install.sh."
+
+# Reuse install.sh's shared setup wizard so prompts, defaults, and validation stay in one place.
+KEYSTONE_INSTALL_LIB_ONLY=1
+# shellcheck source=scripts/install.sh
+source "$installer"
+unset KEYSTONE_INSTALL_LIB_ONLY
+keystone_collect_setup python3
+
+default_memory=4096
+if [ "$faces_enabled" = true ] || [ "$aiport_enabled" = true ]; then
+  default_memory=6144
+fi
+memory=${KEYSTONE_MEMORY:-$default_memory}
+case "$memory" in
+  '' | *[!0-9]*) die "KEYSTONE_MEMORY must be a positive integer in MiB (got '$memory')." ;;
+esac
 
 say "Downloading the Debian 13 template"
 pveam update >/dev/null
@@ -60,13 +100,14 @@ template=$(pveam available --section system | awk '{print $2}' |
 [ -n "$template" ] || die "Proxmox's template list has no Debian 13 image."
 pveam list "$template_storage" | grep -q "$template" || pveam download "$template_storage" "$template" >/dev/null
 
-say "Creating container $ctid on $storage"
+say "Creating container $ctid on $storage (${memory} MiB RAM)"
 net="name=eth0,bridge=${KEYSTONE_BRIDGE:-vmbr0},ip=${KEYSTONE_IP:-dhcp}"
 net+="${KEYSTONE_GATEWAY:+,gw=$KEYSTONE_GATEWAY}${KEYSTONE_VLAN:+,tag=$KEYSTONE_VLAN}"
 pct create "$ctid" "$template_storage:vztmpl/$template" \
   --hostname keystone --unprivileged 1 --features nesting=1 --onboot 1 \
-  --cores 2 --memory 4096 --swap 512 --rootfs "$storage:16" --net0 "$net" \
+  --cores 2 --memory "$memory" --swap 512 --rootfs "$storage:16" --net0 "$net" \
   --tags keystone --description "Keystone, a virtual AI Key and AI Port for UniFi Protect: https://github.com/seeARMS/keystone" >/dev/null
+created_ct=1
 pct start "$ctid"
 for _ in $(seq 30); do
   pct exec "$ctid" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
@@ -76,10 +117,28 @@ pct exec "$ctid" -- getent hosts deb.debian.org >/dev/null 2>&1 ||
   die "Container $ctid has no network. Check its bridge, VLAN and DHCP, then run install.sh inside it."
 
 say "Installing Keystone in container $ctid"
-installer=$(mktemp)
-curl -fsSL "$INSTALL_URL" -o "$installer"
 pct push "$ctid" "$installer" /root/keystone-install.sh --perms 0755
-rm -f "$installer"
-pct exec "$ctid" -- env KEYSTONE_CONTROLLER_IP="$controller" KEYSTONE_VISION_BASE_URL="$vision_url" \
-  ${KEYSTONE_REF:+KEYSTONE_REF="$KEYSTONE_REF"} bash /root/keystone-install.sh
+
+setup_env=$(umask 077 && mktemp)
+{
+  printf 'export KEYSTONE_CONTROLLER_IP=%q\n' "$controller"
+  printf 'export KEYSTONE_VISION_PROVIDER=%q\n' "$vision_provider"
+  printf 'export KEYSTONE_VISION_BASE_URL=%q\n' "$vision_url"
+  printf 'export KEYSTONE_VISION_MODEL=%q\n' "$vision_model"
+  printf 'export KEYSTONE_VISION_API_KEY=%q\n' "$vision_api_key"
+  printf 'export KEYSTONE_STT_ENABLED=%q\n' "$stt_enabled"
+  printf 'export KEYSTONE_LPR_ENABLED=%q\n' "$lpr_enabled"
+  printf 'export KEYSTONE_ENHANCE_ENABLED=%q\n' "$enhance_enabled"
+  printf 'export KEYSTONE_FACES_ENABLED=%q\n' "$faces_enabled"
+  printf 'export KEYSTONE_AIPORT_ENABLED=%q\n' "$aiport_enabled"
+  if [ -n "${KEYSTONE_REF:-}" ]; then
+    printf 'export KEYSTONE_REF=%q\n' "$KEYSTONE_REF"
+  fi
+} >"$setup_env"
+pct push "$ctid" "$setup_env" /root/.keystone-setup.env --perms 0600
+rm -f "$setup_env" "$installer"
+setup_env=""
+installer=""
+
+pct exec "$ctid" -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh
 echo "To update Keystone later, open the container (pct enter $ctid) and run the install.sh one-liner from the README."

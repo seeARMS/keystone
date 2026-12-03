@@ -22,8 +22,16 @@ COMPOSE_YAML = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
 def _clean_setup_env(monkeypatch: pytest.MonkeyPatch):
     for name in (
         "KEYSTONE_CONTROLLER_IP",
+        "KEYSTONE_VISION_PROVIDER",
         "KEYSTONE_VISION_BASE_URL",
+        "KEYSTONE_VISION_MODEL",
+        "KEYSTONE_VISION_API_KEY",
         "KEYSTONE_OLLAMA_URL",
+        "KEYSTONE_STT_ENABLED",
+        "KEYSTONE_LPR_ENABLED",
+        "KEYSTONE_ENHANCE_ENABLED",
+        "KEYSTONE_FACES_ENABLED",
+        "KEYSTONE_AIPORT_ENABLED",
         "KEYSTONE_REF",
         "KEYSTONE_RAW_BASE_URL",
     ):
@@ -127,7 +135,8 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
         return io.BytesIO(EXAMPLE_YAML.encode("utf-8"))
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
-    answers = iter(["192.0.2.10", ""])
+    # Controller IP, skip vision (5), then accept defaults for the 5 optional features.
+    answers = iter(["192.0.2.10", "5", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
 
     mod.main(target=tmp_path)
@@ -143,6 +152,12 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     config_text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
     assert '  host: "192.0.2.10"' in config_text
     assert "  provider: disabled" in config_text
+    parsed = yaml.safe_load(config_text)
+    assert parsed["stt"]["enabled"] is True
+    assert parsed["lpr"]["enabled"] is True
+    assert parsed["enhance"]["enabled"] is True
+    assert parsed["faces"]["enabled"] is False
+    assert parsed["aiport"]["enabled"] is False
     assert (tmp_path / "state").is_dir()
     assert len(calls) == 3
 

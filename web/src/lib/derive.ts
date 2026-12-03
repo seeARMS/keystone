@@ -666,7 +666,7 @@ export function deriveServices(
           { label: "Failed", value: fmtInt(wFailed), tone: wFailed > 0 ? "error" : undefined },
         ]
       : undefined,
-    disabledHint: vOn ? undefined : "vision.provider",
+    disabledHint: vOn ? undefined : "vision.provider, base_url, model",
     raw: { ...vis, worker: wrk },
   }
 

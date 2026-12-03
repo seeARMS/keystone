@@ -32,4 +32,6 @@ def installed_prefix() -> Path:
     for prefix in brew_prefixes():
         if (prefix / "bin/brew").is_file():
             return prefix
-    raise RuntimeError("Homebrew is required. Install Keystone with brew install seearms/keystone/keystone.")
+    raise RuntimeError(
+        "Homebrew is required. Install Keystone with: brew tap seearms/keystone && brew install keystone."
+    )

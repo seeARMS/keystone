@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a bug or UniFi Protect compatibility issue in Keystone
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove any passwords, API keys, webhook URLs, or personal details before submitting.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior, actual behavior, and steps to reproduce.
+      placeholder: |
+        Steps to reproduce:
+        1. ...
+        2. ...
+
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: input
+    id: keystone_version
+    attributes:
+      label: Keystone version / commit
+      description: Output of `keystone --version`, git commit SHA, or Docker image tag.
+      placeholder: v0.1.2 (f26359e)
+    validations:
+      required: true
+
+  - type: input
+    id: protect_env
+    attributes:
+      label: UniFi Protect, UniFi OS, and console
+      placeholder: Protect 7.3.74, UniFi OS 6.0.19, UDM-SE
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_method
+    attributes:
+      label: Installation method
+      options:
+        - Docker Compose
+        - Proxmox LXC script
+        - Unraid (AIO)
+        - Native / systemd
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant config (sanitized)
+      description: Paste the relevant section(s) of `config.yaml` with secrets removed.
+      render: yaml
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Keystone DEBUG logs
+      description: |
+        Set `log_level: DEBUG` in `config.yaml`, restart Keystone (`sudo systemctl restart keystone` or `docker compose restart keystone`), reproduce the issue, then capture the relevant lines:
+        - systemd / LXC: `journalctl -u keystone -n 100 --no-pager`
+        - Docker Compose: `docker compose logs --tail=100 keystone`
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Hardware/acceleration (CPU, OpenVINO, GPU), network topology (e.g. separate VLAN), what features are working, or Protect-side logs if available.

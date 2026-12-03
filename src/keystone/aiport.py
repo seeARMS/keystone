@@ -60,6 +60,7 @@ from .auth import (
     AuthRateLimiter,
     hash_password_sync,
     is_controller_peer,
+    matches_controller_hosts,
     verify_credential_sync,
 )
 from .config import Config
@@ -751,20 +752,12 @@ class AiPortService:
             if self.store.adopted:
                 return web.json_response({"error": "Already adopted"}, status=409)
 
-            allowed_hosts = {self.config.controller.host.lower()}
-            matched = False
-            for entry in hosts:
-                if not isinstance(entry, str):
-                    continue
-                parsed = urlsplit("wss://" + entry)
-                if (
-                    parsed.hostname
-                    and parsed.hostname.lower() in allowed_hosts
-                    and (parsed.port or 7442) == self.config.controller.control_port
-                ):
-                    matched = True
-                    break
-            if not matched:
+            if not matches_controller_hosts(
+                hosts,
+                self.config.controller.host,
+                self.config.controller.control_port,
+                peer_ip=request.remote,
+            ):
                 LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 

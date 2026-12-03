@@ -126,6 +126,16 @@ def find_cluster(prefix: Path, psql_path: str = "") -> Cluster:
     raise RuntimeError("No stopped Homebrew cluster is available on the standard PostgreSQL socket.")
 
 
+_REQUIRED_SETTINGS = {
+    "listen_addresses": "*",
+    "ssl": "on",
+    "ssl_min_protocol_version": "TLSv1.2",
+    "ssl_cert_file": "keystone-server.crt",
+    "ssl_key_file": "keystone-server.key",
+    "password_encryption": "scram-sha-256",
+}
+
+
 def _tls_settings(cluster: Cluster) -> str:
     cert = cluster.data / "keystone-server.crt"
     key = cluster.data / "keystone-server.key"
@@ -138,13 +148,35 @@ def _tls_settings(cluster: Cluster) -> str:
             )
             write_file(key, (Path(directory) / "server.key").read_bytes(), 0o600)
             write_file(cert, (Path(directory) / "server.crt").read_bytes(), 0o600)
-    return """listen_addresses = '*'
-ssl = on
-ssl_min_protocol_version = 'TLSv1.2'
-ssl_cert_file = 'keystone-server.crt'
-ssl_key_file = 'keystone-server.key'
-password_encryption = 'scram-sha-256'
-"""
+    return (
+        "listen_addresses = '*'\n"
+        "ssl = on\n"
+        "ssl_min_protocol_version = 'TLSv1.2'\n"
+        "ssl_cert_file = 'keystone-server.crt'\n"
+        "ssl_key_file = 'keystone-server.key'\n"
+        "password_encryption = 'scram-sha-256'\n"
+    )
+
+
+def _check_effective_settings(rows: str) -> None:
+    """Reject overrides (such as postgresql.auto.conf) that shadow keystone.conf."""
+    effective: dict[str, tuple[str, str]] = {}
+    for line in rows.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) == 3:
+            effective[parts[0]] = (parts[1], parts[2])
+    for name, expected in _REQUIRED_SETTINGS.items():
+        if name not in effective:
+            raise RuntimeError(f"PostgreSQL setting '{name}' was not loaded from keystone.conf.")
+        actual, source = effective[name]
+        ok = actual.lower() in {"on", "true"} if name == "ssl" else actual == expected
+        if not ok:
+            raise RuntimeError(
+                f"PostgreSQL setting '{name}' is overridden to {actual!r} by {source}; "
+                f"reset it (for example: ALTER SYSTEM RESET {name};) and rerun setup."
+            )
 
 
 def _provision(cluster: Cluster, directory: str, controller: str, user: str) -> None:
@@ -180,7 +212,6 @@ def _provision(cluster: Cluster, directory: str, controller: str, user: str) -> 
             conf.read_text(), "include_if_exists = 'keystone.conf'", first=False
         ),
         hba: managed_block(hba.read_text(), f"""local all "{user}" peer
-host all "{user}" all reject
 local postgres keystone peer map=keystone
 local all keystone reject
 host all keystone all reject
@@ -216,6 +247,14 @@ host all unifi-protect all reject"""),
         """)
         if errors:
             raise RuntimeError(f"PostgreSQL configuration validation failed: {errors}")
+        required_sql = ", ".join(f"'{name}'" for name in _REQUIRED_SETTINGS)
+        effective_rows = sql(f"""
+            SELECT DISTINCT ON (name) name || chr(9) || COALESCE(setting, '') || chr(9) || COALESCE(sourcefile, '')
+            FROM pg_file_settings
+            WHERE name IN ({required_sql})
+            ORDER BY name, seqno DESC;
+        """)
+        _check_effective_settings(effective_rows)
     except (OSError, RuntimeError, ValueError):
         for path, old in previous.items():
             if old is None:
