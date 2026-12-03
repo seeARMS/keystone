@@ -204,3 +204,15 @@
     scroll-behavior: auto !important;
   }
 }
+
+#third-party-notices {
+  @apply mx-auto max-w-[1200px] px-4 pb-6 text-xs text-muted-foreground sm:px-6;
+}
+
+#third-party-notices summary {
+  @apply w-fit cursor-pointer hover:text-foreground;
+}
+
+#third-party-notices pre {
+  @apply mt-3 whitespace-pre-wrap wrap-anywhere font-mono;
+}

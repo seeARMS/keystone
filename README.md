@@ -43,20 +43,19 @@ Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and opti
 
 ## Quick start (Docker Compose)
 
-The included [docker-compose.yml](docker-compose.yml) sets up both Keystone and the local `pgvector` database that UniFi Protect 7.3+ uses for Find Anything search:
+On a Linux host with Git, Python 3, and Docker Compose, clone the repository and run setup.
 
 ```bash
-cp config.example.yaml config.yaml
-# Edit controller.host and vision.base_url / vision.model
+git clone https://github.com/seeARMS/keystone.git
+cd keystone
+python3 scripts/setup-compose.py
+```
 
-# Required: set a local Postgres admin password and your Protect controller IP
-cat > .env <<'EOF'
-KEYSTONE_PG_ADMIN_PASSWORD=replace-with-a-random-password
-KEYSTONE_CONTROLLER_IP=192.168.1.1
-EOF
+Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script generates a random PostgreSQL admin password in an owner-only `.env` and uses `sudo` when needed to give the container access to `config.yaml` and `state/`. You can rerun it after an update. It keeps your existing settings and password.
 
-# Keystone runs as non-root UID 10001 inside Docker
-mkdir -p state && chown 10001:10001 state
+Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From the repository directory, start Keystone and its local `pgvector` database.
+
+```bash
 docker compose up -d --build
 ```
 
@@ -141,7 +140,7 @@ With `faces.enabled: true`, Keystone also feeds UniFi Protect's own **Faces / Kn
 - Only faces that pass `min_det_score`, `min_face_px`, `min_sharpness` and `max_yaw` are published, so blurry or distant faces stay out of the gallery. Local gallery names stay in captions; naming happens in Protect.
 - **Tip:** Keystone embeddings form their own clusters in Protect (separate from G6 cameras' native clusters). Merge the same person's groups in *Protect → Faces* once and later sightings from every camera follow.
 
-Model weights are fetched at runtime from the official InsightFace v0.7 release and verified by SHA-256. **InsightFace publishes these pretrained weights for non-commercial research use only** — review their license before enabling this feature for anything other than personal use. Keystone does not bundle or redistribute them.
+Model weights are fetched at runtime from the official InsightFace v0.7 release and verified by SHA-256. **InsightFace licenses these pretrained weights for non-commercial research only.** For other uses, including routine household monitoring, obtain appropriate rights before enabling face recognition. See [InsightFace’s licensing terms](https://github.com/deepinsight/insightface#license). Keystone does not bundle or redistribute them.
 
 > **Biometric & privacy notice:** When `faces.enabled: true`, Keystone computes a temporary face embedding for every quality face detected in person events (not only people in your gallery) in order to compare against the gallery. You are responsible for complying with applicable local biometric and privacy laws — such as the Illinois Biometric Information Privacy Act (BIPA) or GDPR — especially where cameras cover public or shared spaces.
 

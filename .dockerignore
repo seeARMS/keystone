@@ -1,0 +1,13 @@
+# Build images from the packaged application and its metadata.
+**
+!Dockerfile
+!docker/
+!docker/Dockerfile.postgres
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!src/
+!src/**
+**/__pycache__/
+**/*.pyc

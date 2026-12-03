@@ -4,6 +4,7 @@ import tailwindcss from "@tailwindcss/vite"
 import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
 import { viteSingleFile } from "vite-plugin-singlefile"
+import { dashboardNotices, licenseReport } from "./dashboard-notices.ts"
 
 // The dashboard ships inside the Python package as ONE self-contained HTML file
 // (no CDN, no extra routes): src/keystone/ui/index.html. Keystone injects the
@@ -11,7 +12,7 @@ import { viteSingleFile } from "vite-plugin-singlefile"
 const keystone = process.env.KEYSTONE_URL ?? "http://127.0.0.1:8088"
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), viteSingleFile({ removeViteModuleLoader: true })],
+  plugins: [react(), tailwindcss(), dashboardNotices(), viteSingleFile({ removeViteModuleLoader: true })],
   resolve: {
     alias: { "@": path.resolve(import.meta.dirname, "./src") },
   },
@@ -20,6 +21,7 @@ export default defineConfig({
     outDir: path.resolve(import.meta.dirname, "../src/keystone/ui"),
     emptyOutDir: true,
     reportCompressedSize: false,
+    license: { fileName: licenseReport },
   },
   server: {
     proxy: {

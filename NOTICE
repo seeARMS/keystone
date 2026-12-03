@@ -8,6 +8,10 @@ This project is unofficial and is not affiliated with, endorsed by, or
 sponsored by Ubiquiti Inc. No vendor firmware, proprietary binaries, or
 vendor model weights are included.
 
+The dashboard ships third-party JavaScript, CSS, icons, and fonts. Their
+copyright notices and license texts are embedded in src/keystone/ui/index.html
+under the element ID third-party-notices, including in rendered demo copies.
+
 Upstream code attribution & third-party model acknowledgments:
 - Portions of Keystone's UniFi Protect UCP4 AI Key control, adoption/management
   handlers, TLS pinning, worker/CLIP reverification, and AI Port adoption code

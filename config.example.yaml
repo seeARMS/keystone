@@ -137,7 +137,7 @@ embeddings:
 
 # Optional local face recognition (SCRFD + 512-dim ArcFace). Disabled by default.
 # Gallery layout: <gallery_dir>/<Person Name>/*.jpg|png|webp (5-10 clear photos each; chmod 700).
-# NOTE: InsightFace model weights are downloaded at runtime and licensed for non-commercial use.
+# NOTE: InsightFace model weights are downloaded at runtime and licensed for non-commercial research only.
 faces:
   enabled: false
   # gallery_dir: /state/faces       # Defaults to <state_dir>/faces
