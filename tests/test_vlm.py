@@ -324,13 +324,18 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-async def openai_server() -> AsyncIterator[tuple[VisionClient, list[int], list[dict[str, Any]]]]:
-    statuses: list[int] = []
+async def openai_server() -> AsyncIterator[
+    tuple[VisionClient, list[int | dict[str, Any]], list[dict[str, Any]]]
+]:
+    # Queued replies: an HTTP error status, or a completion body to return with 200.
+    replies: list[int | dict[str, Any]] = []
     payloads: list[dict[str, Any]] = []
 
     async def completions(request: web.Request) -> web.Response:
         payloads.append(await request.json())
-        status = statuses.pop(0) if statuses else 200
+        status = replies.pop(0) if replies else 200
+        if isinstance(status, dict):
+            return web.json_response(status)
         if status != 200:
             return web.Response(status=status, text="Request rejected")
         content = "<think>Check the frames.</think>Dog crosses the driveway."
@@ -343,7 +348,7 @@ async def openai_server() -> AsyncIterator[tuple[VisionClient, list[int], list[d
             VisionConfig(provider="openai-compatible", base_url=str(server.make_url("/v1")))
         )
         try:
-            yield client, statuses, payloads
+            yield client, replies, payloads
         finally:
             await client.close()
 
@@ -437,3 +442,87 @@ async def test_openai_null_response_format_omits_field_without_retrying(openai_s
         await client._call_openai("System", "User", ["aW1hZ2U="])
     (request,) = payloads
     assert "response_format" not in request
+
+
+def _completion(message: dict[str, Any], finish_reason: str = "stop", **extra: Any) -> dict[str, Any]:
+    return {"choices": [{"message": message, "finish_reason": finish_reason}], **extra}
+
+
+_REASONING_TRUNCATIONS = {
+    "reasoning_content": _completion({"content": "", "reasoning_content": "The dog"}, "length"),
+    "reasoning": _completion({"content": None, "reasoning": "The dog"}, "length"),
+    "reasoning_tokens": _completion(
+        {"content": ""},
+        "length",
+        usage={"completion_tokens": 220, "completion_tokens_details": {"reasoning_tokens": 220}},
+    ),
+    "thinking_part": _completion(
+        {"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "The dog"}]}]},
+        "length",
+    ),
+    "unclosed_think_tag": _completion({"content": "<think>The dog"}, "length"),
+}
+
+
+@pytest.mark.parametrize("truncation", list(_REASONING_TRUNCATIONS))
+async def test_openai_retries_reasoning_truncation_with_reasoning_budget(
+    openai_server, caplog, truncation
+):
+    client, replies, payloads = openai_server
+    replies.append(_REASONING_TRUNCATIONS[truncation])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+    assert (await client.describe(images, summary_only=True)).description == "Dog crosses the driveway."
+    client.config.model = "other-model"
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048, 220]
+    assert caplog.messages.count(
+        "OpenAI-compatible model qwen3.5:9b spent max_tokens=220 on reasoning; retrying with 2048"
+    ) == 1
+
+
+async def test_openai_raises_clear_error_when_reasoning_exhausts_retry_budget(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend([_REASONING_TRUNCATIONS["reasoning_content"]] * 2)
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=2048 budget on reasoning"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048]
+
+
+async def test_openai_reasoning_retry_can_be_disabled(openai_server):
+    client, replies, payloads = openai_server
+    client.config.reasoning_max_tokens = 0
+    replies.append(_REASONING_TRUNCATIONS["reasoning_content"])
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=220 budget on reasoning"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert len(payloads) == 1
+
+
+async def test_openai_does_not_retry_length_without_reasoning(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(_completion({"content": "Dog crosses the"}, "length"))
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the"
+    assert len(payloads) == 1
+
+
+async def test_openai_reads_text_parts_and_skips_thinking_parts(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(
+        _completion(
+            {
+                "content": [
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "A dog?"}]},
+                    {"type": "text", "text": "Dog crosses "},
+                    {"type": "text", "text": "the driveway."},
+                ]
+            }
+        )
+    )
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the driveway."
+    assert len(payloads) == 1

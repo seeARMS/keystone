@@ -85,6 +85,7 @@ class VisionConfig:
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
+    reasoning_max_tokens: int = 2048  # Retry budget for OpenAI-compatible reasoning models (0 disables)
     num_ctx: int = 4096
     max_image_side: int = 960
     max_frames: int = 3
@@ -629,11 +630,12 @@ class Config:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
     def validate_vision(self) -> None:
-        """Normalize and validate vision.* layout and cross-camera settings."""
+        """Normalize and validate vision.* layout, token budget and cross-camera settings."""
         from .vlm import normalize_frame_layout
 
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
+        self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
         if not 0.0 <= self.vision.cross_camera_min_similarity <= 1.0:
             raise ValueError("vision.cross_camera_min_similarity must be between 0.0 and 1.0")
