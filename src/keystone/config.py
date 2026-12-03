@@ -41,6 +41,9 @@ def normalize_mac(mac: str) -> str:
     return cleaned
 
 
+CONTROL_PROFILES = ("device-service", "ucp4")
+
+
 @dataclass
 class ControllerConfig:
     host: str = "192.168.1.1"
@@ -370,6 +373,7 @@ class Config:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
+        self.validate_controller()
         self.validate_acceleration()
         self.validate_vision()
         self.validate_resource_tuning()
@@ -380,6 +384,16 @@ class Config:
         if not self.stt.model_dir and self.stt.backend == "onnx":
             self.stt.model_dir = str(self.state_dir / "models" / self.stt.model)
         return self
+
+    def validate_controller(self) -> None:
+        """Normalize and validate controller.* settings."""
+        profile = (self.controller.control_profile or "device-service").strip().lower()
+        if profile not in CONTROL_PROFILES:
+            raise ValueError(
+                f"controller.control_profile must be one of {CONTROL_PROFILES} "
+                f"(got {self.controller.control_profile!r})"
+            )
+        self.controller.control_profile = profile
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""

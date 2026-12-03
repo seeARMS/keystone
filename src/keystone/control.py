@@ -25,6 +25,7 @@ from .auth import (
     AuthRateLimiter,
     hash_password_sync,
     is_controller_peer,
+    matches_controller_hosts,
     verify_credential_sync,
 )
 from .config import Config, generate_unicast_mac, normalize_mac
@@ -249,51 +250,18 @@ class ControlService:
         app.router.add_post("/api/readopt", self._http_adopt)
         return app
 
-    async def _http_info(self, request: web.Request) -> web.Response:
-        if request.method == "POST":
-            try:
-                body = await request.json()
-            except ValueError:
-                return web.json_response({"error": "Invalid JSON"}, status=422)
-            if not isinstance(body, dict):
-                return web.json_response({"error": "JSON object required"}, status=422)
-            async with self._lock:
-                stored_cred, adopted = self._credential_snapshot()
-            matched, retry_after = await self._auth_limiter.verify_password(
-                request.remote,
-                body.get("username"),
-                body.get("password"),
-                stored_cred=stored_cred,
-                adopted=adopted,
-                config_username=self.config.device.username,
-                config_password=self.config.device.password,
-            )
-            if retry_after > 0:
-                return web.json_response(
-                    {"error": "Too many authentication attempts"},
-                    status=429,
-                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
-                )
-            if not matched:
-                return web.json_response({"error": "Invalid credentials"}, status=401)
-        return web.json_response(self.get_info())
-
-    async def _http_adopt(self, request: web.Request) -> web.Response:
-        if not is_controller_peer(request.remote, self.config.controller.host):
-            LOG.warning(
-                "Rejected %s from non-controller peer %s (expected %s)",
-                request.path,
-                request.remote,
-                self.config.controller.host,
-            )
-            return web.json_response({"error": "Controller host not allowed"}, status=403)
-
+    async def _parse_and_authenticate(
+        self, request: web.Request
+    ) -> tuple[dict[str, Any] | None, web.Response | None]:
+        """Parse a JSON object body and verify management credentials with rate limiting."""
         try:
             body = await request.json()
         except ValueError:
-            return web.json_response({"error": "Invalid JSON"}, status=422)
+            LOG.warning("Rejected %s from %s: invalid JSON body", request.path, request.remote)
+            return None, web.json_response({"error": "Invalid JSON"}, status=422)
         if not isinstance(body, dict):
-            return web.json_response({"error": "JSON object required"}, status=422)
+            LOG.warning("Rejected %s from %s: JSON object required", request.path, request.remote)
+            return None, web.json_response({"error": "JSON object required"}, status=422)
 
         async with self._lock:
             stored_cred, adopted = self._credential_snapshot()
@@ -307,42 +275,76 @@ class ControlService:
             config_password=self.config.device.password,
         )
         if retry_after > 0:
-            return web.json_response(
+            LOG.warning("Rate-limited %s from %s (retry in %.0fs)", request.path, request.remote, retry_after)
+            return None, web.json_response(
                 {"error": "Too many authentication attempts"},
                 status=429,
                 headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
             )
         if not matched:
             LOG.warning("Rejected %s from %s: invalid credentials", request.path, request.remote)
-            return web.json_response({"error": "Invalid credentials"}, status=401)
+            return None, web.json_response({"error": "Invalid credentials"}, status=401)
+        return body, None
+
+    async def _http_info(self, request: web.Request) -> web.Response:
+        if request.method == "POST":
+            _, err_resp = await self._parse_and_authenticate(request)
+            if err_resp is not None:
+                return err_resp
+        return web.json_response(self.get_info())
+
+    async def _http_adopt(self, request: web.Request) -> web.Response:
+        if not is_controller_peer(request.remote, self.config.controller.host):
+            LOG.warning(
+                "Rejected %s from non-controller peer %s (expected %s)",
+                request.path,
+                request.remote,
+                self.config.controller.host,
+            )
+            return web.json_response({"error": "Controller host not allowed"}, status=403)
+
+        body, err_resp = await self._parse_and_authenticate(request)
+        if err_resp is not None:
+            return err_resp
+        assert body is not None
 
         async with self._lock:
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if self.store.adopted and not is_readopt:
+                LOG.warning(
+                    "Rejected %s from %s: device is already adopted (remove device-state.json to re-adopt)",
+                    request.path,
+                    request.remote,
+                )
                 return web.json_response({"error": "Already adopted"}, status=409)
 
+            protocol = body.get("protocol")
             token = body.get("token")
             hosts = body.get("hosts")
-            if body.get("protocol") != "wss" or not isinstance(token, str) or not token:
+            if (
+                not isinstance(protocol, str)
+                or protocol.strip().lower() != "wss"
+                or not isinstance(token, str)
+                or not token
+            ):
+                LOG.warning(
+                    "Rejected %s from %s: invalid adoption payload (protocol=%r, has_token=%s)",
+                    request.path,
+                    request.remote,
+                    protocol,
+                    isinstance(token, str) and bool(token),
+                )
                 return web.json_response({"error": "Invalid adoption payload"}, status=400)
             if not isinstance(hosts, list) or not hosts:
+                LOG.warning("Rejected %s from %s: missing adoption hosts list", request.path, request.remote)
                 return web.json_response({"error": "Adoption hosts list required"}, status=400)
 
-            allowed_hosts = {self.config.controller.host.lower()}
-
-            matched_host = False
-            for entry in hosts:
-                if not isinstance(entry, str):
-                    continue
-                parsed = urlsplit("wss://" + entry)
-                if (
-                    parsed.hostname
-                    and parsed.hostname.lower() in allowed_hosts
-                    and (parsed.port or 7442) == self.config.controller.control_port
-                ):
-                    matched_host = True
-                    break
-            if not matched_host:
+            if not matches_controller_hosts(
+                hosts,
+                self.config.controller.host,
+                self.config.controller.control_port,
+                peer_ip=request.remote,
+            ):
                 LOG.warning("Rejected %s: controller host mismatch (%r)", request.path, hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 
@@ -355,12 +357,14 @@ class ControlService:
                 "token": token,
             }
             self.store.save()
+            self.last_error = None
             self._wake.set()
-            ws = self._ws
-            if ws is not None and not ws.closed:
-                await ws.close()
+            ws_to_close = self._ws
             LOG.info("Accepted Protect adoption request from %s; connecting control socket", request.remote)
-            return web.json_response({"status": "ok"})
+
+        if ws_to_close is not None and not ws_to_close.closed:
+            await ws_to_close.close()
+        return web.json_response({"status": "ok"})
 
     def _ws_headers(self) -> dict[str, str]:
         headers = {
@@ -412,8 +416,28 @@ class ControlService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
+        waiting_logged = False
         while True:
             self._wake.clear()
+            async with self._lock:
+                ready = self.store.adopted or bool(
+                    (self.store.state.get("management") or {}).get("token")
+                )
+            if not ready:
+                if not waiting_logged:
+                    LOG.info(
+                        "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s)",
+                        "https" if self.config.device.mgmt_use_tls else "http",
+                        self.config.device.advertise_ip,
+                        self.config.device.mgmt_port,
+                        self.store.mac,
+                        self.config.controller.host,
+                    )
+                    waiting_logged = True
+                await self._wake.wait()
+                backoff = 1.0
+                continue
+            waiting_logged = False
             try:
                 await self._connect_once()
                 backoff = 1.0
@@ -424,8 +448,11 @@ class ControlService:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning("Control WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
                 backoff = min(30.0, backoff * 2)
-            with contextlib.suppress(asyncio.TimeoutError):
+            try:
                 await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+                backoff = 1.0
+            except TimeoutError:
+                pass
 
     async def _connect_once(self) -> None:
         assert self._session is not None
@@ -433,7 +460,7 @@ class ControlService:
             headers = self._ws_headers()
             self._pending_token = headers.get("x-token")
 
-        profile = self.config.controller.control_profile
+        profile = (self.config.controller.control_profile or "device-service").strip().lower()
         handlers: set[asyncio.Task[None]] = set()
         async with self._session.ws_connect(
             self.control_url,
@@ -444,12 +471,22 @@ class ControlService:
             autoclose=True,
             autoping=True,
         ) as ws:
+            resp = getattr(ws, "_response", None)
+            raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
             accepted_ds = (
                 profile == "device-service"
                 and ws.protocol is None
+                and raw_proto is None
                 and (bool(headers.get("x-token")) or headers.get("x-adopted") == "true")
             )
             if ws.protocol != "ucp4" and not accepted_ds:
+                if raw_proto is not None:
+                    raise UCP4Error(f"Unexpected WebSocket subprotocol: {raw_proto!r}")
+                if profile != "device-service":
+                    raise UCP4Error(
+                        "Unexpected WebSocket subprotocol: None "
+                        f"(controller.control_profile={profile!r}; use 'device-service' for Protect 7.3+)"
+                    )
                 raise UCP4Error(f"Unexpected WebSocket subprotocol: {ws.protocol!r}")
 
             self._ws = ws
@@ -475,9 +512,11 @@ class ControlService:
                         task.add_done_callback(handlers.discard)
                     elif frame.type == aiohttp.WSMsgType.TEXT:
                         await ws.close(code=1003, message=b"Binary UCP4 required")
-                        break
+                        raise UCP4Error("Unexpected text frame on UCP4 control socket")
                     elif frame.type == aiohttp.WSMsgType.ERROR:
                         raise ConnectionError(f"Control WSS error (close_code={ws.close_code})")
+                if ws.close_code not in (None, 1000, 1001):
+                    raise ConnectionError(f"Control WSS closed (close_code={ws.close_code})")
             finally:
                 for task in handlers:
                     task.cancel()
@@ -528,11 +567,15 @@ class ControlService:
             return
         newly_adopted = False
         async with self._lock:
-            if not self.store.adopted and self._pending_token:
+            mgmt = self.store.state.get("management")
+            if (
+                not self.store.adopted
+                and self._pending_token
+                and isinstance(mgmt, dict)
+                and mgmt.get("token") == self._pending_token
+            ):
                 self.store.state["adopted"] = True
-                mgmt = self.store.state.get("management")
-                if isinstance(mgmt, dict):
-                    mgmt.pop("token", None)
+                mgmt.pop("token", None)
                 self.store.save()
                 self._pending_token = None
                 newly_adopted = True
