@@ -150,9 +150,11 @@ def test_reset_adoption_cli_state_dir_override_and_keep_pins(
     _assert_preserved(state_dir)
 
 
-def test_reset_adoption_rejects_symlinks(tmp_path: Path):
+def test_reset_adoption_rejects_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
     real_dir = tmp_path / "real"
-    real_dir.mkdir()
+    _seed_state(real_dir)
     outside = tmp_path / "outside.json"
     outside.write_text("keep", encoding="utf-8")
 
@@ -161,6 +163,24 @@ def test_reset_adoption_rejects_symlinks(tmp_path: Path):
     with pytest.raises(ValueError, match="symlinked state_dir"):
         reset_adoption_state(link_dir)
 
+    # Configured YAML state_dir symlink is rejected before resolution.
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"state_dir": str(link_dir), "controller": {"host": "192.0.2.10"}}),
+        encoding="utf-8",
+    )
+    assert cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"]) == 1
+    assert "symlinked state_dir" in capsys.readouterr().err
+    assert (real_dir / "device-state.json").is_file()
+
+    # KEYSTONE_STATE_DIR env symlink is also rejected before resolution.
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(link_dir))
+    assert cli_main(["reset-adoption", "--yes"]) == 1
+    assert "symlinked state_dir" in capsys.readouterr().err
+    assert (real_dir / "device-state.json").is_file()
+    monkeypatch.delenv("KEYSTONE_STATE_DIR")
+
+    (real_dir / "device-state.json").unlink()
     (real_dir / "device-state.json").symlink_to(outside)
     with pytest.raises(ValueError, match="symlinked state file"):
         reset_adoption_state(real_dir)

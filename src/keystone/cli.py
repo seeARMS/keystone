@@ -298,6 +298,19 @@ def _default_config_path(config_arg: str | None) -> str | None:
     return config_arg
 
 
+def _unresolved_state_dir(config_path: str | None) -> Path:
+    """Return configured state_dir before symlink resolution (matching load_config precedence)."""
+    env_state = os.environ.get(env_var("STATE_DIR"))
+    if env_state:
+        return Path(env_state).expanduser()
+    path_str = config_path or os.environ.get(env_var("CONFIG"), "")
+    if path_str:
+        raw = yaml.safe_load(Path(path_str).expanduser().read_text(encoding="utf-8")) or {}
+        if isinstance(raw, dict) and raw.get("state_dir") is not None:
+            return Path(str(raw["state_dir"])).expanduser()
+    return Path("./state")
+
+
 def reset_adoption_state(
     state_dir: Path,
     *,
@@ -308,10 +321,11 @@ def reset_adoption_state(
     """Remove persisted adoption/identity files while preserving models, faces, and history."""
     if target not in _RESET_TARGETS:
         raise ValueError(f"Invalid reset target: {target!r} (expected one of {_RESET_TARGETS})")
-    if state_dir.is_symlink():
+    expanded = state_dir.expanduser()
+    if expanded.is_symlink():
         raise ValueError(f"Refusing to modify symlinked state_dir: {state_dir}")
 
-    resolved = state_dir.expanduser().resolve()
+    resolved = expanded.resolve()
     if clear_tls_pins is None:
         clear_tls_pins = target == "all"
 
@@ -351,11 +365,11 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
             print(f"reset-adoption: {exc}", file=sys.stderr)
             return 1
 
-    if args.state_dir:
-        raw_state = Path(args.state_dir).expanduser()
-    else:
-        assert cfg is not None
-        raw_state = cfg.state_dir
+    raw_state = (
+        Path(args.state_dir).expanduser()
+        if args.state_dir
+        else _unresolved_state_dir(config_path)
+    )
     clear_tls_pins = (args.target == "all") and not args.keep_tls_pins
     try:
         planned = reset_adoption_state(
@@ -420,7 +434,7 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
 
     try:
         removed = reset_adoption_state(
-            state_dir,
+            raw_state,
             target=args.target,
             clear_tls_pins=clear_tls_pins,
             dry_run=False,
