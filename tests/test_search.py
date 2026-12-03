@@ -179,6 +179,8 @@ def test_extract_query_chunks():
     assert extract_query_chunks("dog running out of the yard") == ["dog", "yard"]
     assert extract_query_chunks("person getting mail") == ["person getting mail"]
     assert extract_query_chunks("plumber and/or hawk") == ["plumber", "hawk"]
+    assert extract_query_chunks('person "wearing a hat"') == ["person", "hat"]
+    assert extract_query_chunks("raccoon (or hawk)") == ["raccoon", "hawk"]
 
 
 async def test_nl_parse_wire_and_embedding_input():

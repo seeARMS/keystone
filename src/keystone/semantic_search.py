@@ -154,12 +154,15 @@ class SemanticQueryAnalysis:
     used_semantic_index: bool
 
 
+_CHUNK_EDGE_PUNCT = " ,.!?;:()[]{}\"'“”‘’"
+
+
 def extract_query_chunks(query: str) -> list[str]:
     """Split a cleaned visual query into salient noun/concept chunks."""
     words = (query or "").split()
     if not words:
         return []
-    lows = [w.strip(" ,.!?").lower() for w in words]
+    lows = [w.strip(_CHUNK_EDGE_PUNCT).lower() for w in words]
     n = len(words)
 
     chunks: list[str] = []
@@ -170,7 +173,7 @@ def extract_query_chunks(query: str) -> list[str]:
             lo += 1
         if lo >= hi:
             return
-        cleaned = " ".join(words[lo:hi]).strip(" ,.!?")
+        cleaned = " ".join(words[lo:hi]).strip(_CHUNK_EDGE_PUNCT)
         norm = " ".join(tokenize_words(cleaned))
         if len(norm) >= 2 and norm not in seen:
             seen.add(norm)
