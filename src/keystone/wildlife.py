@@ -96,31 +96,63 @@ _CANONICAL_SPECIES_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
 )
 
+_OTHER_BIRD_SPECIES_RE = re.compile(
+    r"\b(?:"
+    r"geese|goose|swans?|herons?|egrets?|pelicans?|falcons?|ospreys?|vultures?|pigeons?|"
+    r"sparrows?|cardinals?|blue ?jays?|magpies?|woodpeckers?|hummingbirds?|seagulls?|"
+    r"gulls?|peacocks?|parrots?|finches?|starlings?|pheasants?|quails?|partridges?|"
+    r"storks?|ibis(?:es)?|roadrunners?|mockingbirds?|blackbirds?|grackles?"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Specific non-generic animal species outside CLIP's 28-class list so a VLM identifying e.g.
 # "mountain lion" or "goose" still suppresses contradicting CLIP guesses like "bobcat".
-_OTHER_SPECIES_RE = re.compile(
+_OTHER_NON_BIRD_SPECIES_RE = re.compile(
     r"\b(?:"
     r"elk|moose|antelope|cougars?|mountain lions?|lynx(?:es)?|badgers?|beavers?|otters?|"
     r"chipmunks?|groundhogs?|woodchucks?|gophers?|marmots?|porcupines?|armadillos?|"
     r"weasels?|ferrets?|minks?|hedgehogs?|javelinas?|boars?|pigs?|hogs?|cows?|cattle|"
     r"sheep|lambs?|donkeys?|llamas?|alpacas?|kangaroos?|wallab(?:y|ies)|monkeys?|"
-    r"geese|goose|swans?|herons?|egrets?|pelicans?|falcons?|ospreys?|vultures?|pigeons?|"
-    r"sparrows?|cardinals?|blue ?jays?|magpies?|woodpeckers?|hummingbirds?|seagulls?|"
-    r"gulls?|peacocks?|parrots?|finches?|starlings?|pheasants?|quails?|partridges?|"
-    r"storks?|ibis(?:es)?|roadrunners?|mockingbirds?|blackbirds?|grackles?|"
     r"lizards?|iguanas?|geckos?|turtles?|tortoises?|frogs?|toads?|alligators?|crocodiles?"
     r")\b",
     re.IGNORECASE,
 )
 
+# Superclass tags that should collapse when a more specific subtype is also extracted.
+_BIRD_SPECIES = frozenset(
+    {"chicken", "crow", "duck", "eagle", "hawk", "hen", "owl", "raven", "turkey"}
+)
+_SPECIES_SUPERCLASSES: dict[str, tuple[str, ...]] = {
+    **{species: ("bird",) for species in _BIRD_SPECIES},
+    "hen": ("chicken", "bird"),
+}
+# Category tags that VLMs commonly emit alongside a wild relative (e.g. tags=["bobcat", "cat"]);
+# only collapse these when the broader term did not appear in the description itself.
+_TAG_ONLY_SUPERCLASSES: dict[str, tuple[str, ...]] = {
+    "bobcat": ("cat",),
+    "coyote": ("dog",),
+    "wolf": ("dog",),
+    "fox": ("dog",),
+}
+
 _CLAUSE_SPLIT_RE = re.compile(r"[.;!\n]+")
 _NEGATION_RE = re.compile(r"\b(?:no|not|without|neither|nor)\b", re.IGNORECASE)
-_CONTRAST_RE = re.compile(r"\b(?:but|however|except|only|while|whereas)\b", re.IGNORECASE)
-_DENIES_ANIMALS_RE = re.compile(
-    r"\b(?:"
-    r"no\b[^.;!\n]*?\b(?:animals?|wildlife|pets?)|"
-    r"nothing visible|empty scene|no motion detected|no subjects? visible|no activity visible"
-    r")\b",
+_CONTRAST_RE = re.compile(
+    r"\b(?:but|however|except|only|while|whereas|instead|though|although)\b", re.IGNORECASE
+)
+_CLAUSE_PREDICATE_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|visible|detected|present|seen|found|shown|spotted|"
+    r"observed|identified|moving|walking|standing|running|sitting|parked|passing|"
+    r"crossing|entering|leaving|approaching)\b",
+    re.IGNORECASE,
+)
+_NEW_SUBJECT_AFTER_COMMA_RE = re.compile(
+    r"^\s*(?:and|a|an|the|one|two|three|several|multiple|some)\b", re.IGNORECASE
+)
+_GENERIC_ANIMAL_RE = re.compile(r"\b(?:animals?|wildlife|pets?)\b", re.IGNORECASE)
+_EMPTY_SCENE_RE = re.compile(
+    r"\b(?:nothing visible|empty scene|no motion detected|no subjects? visible|no activity visible)\b",
     re.IGNORECASE,
 )
 
@@ -165,20 +197,57 @@ def species_ram_tags(species: str, vocab: RamTagVocabulary) -> tuple[str, ...]:
 
 
 def _is_negated_in_clause(clause: str, match_start: int) -> bool:
-    """Return True when a match is governed by an earlier negation in the same clause."""
+    """Return True when a match is governed by an earlier negation in the same phrase."""
     prefix = clause[:match_start]
     neg_matches = list(_NEGATION_RE.finditer(prefix))
     if not neg_matches:
         return False
     after_neg = prefix[neg_matches[-1].end() :]
-    return _CONTRAST_RE.search(after_neg) is None
+    if _CONTRAST_RE.search(after_neg) is not None:
+        return False
+    # A completed predicate followed by "and" starts a new coordinated clause
+    # (e.g. "No people are visible and a deer crosses the driveway").
+    if re.search(rf"{_CLAUSE_PREDICATE_RE.pattern}.*\band\b", after_neg, re.IGNORECASE):
+        return False
+    if "," in after_neg:
+        before_last_comma, after_last_comma = after_neg.rsplit(",", 1)
+        if _CLAUSE_PREDICATE_RE.search(before_last_comma) is not None:
+            return False
+        if (
+            not re.match(r"^\s*(?:or|nor)\b", after_last_comma, re.IGNORECASE)
+            and _NEW_SUBJECT_AFTER_COMMA_RE.search(after_last_comma) is not None
+        ):
+            return False
+    return True
+
+
+def _collapse_superclass_species(
+    canonical: list[str],
+    desc_canonical: set[str],
+    *,
+    has_other_bird: bool,
+) -> list[str]:
+    """Drop redundant generic species when a more specific subtype is already present."""
+    present = set(canonical)
+    to_drop: set[str] = set()
+    if has_other_bird:
+        to_drop.add("bird")
+    for species in present:
+        for parent in _SPECIES_SUPERCLASSES.get(species, ()):
+            to_drop.add(parent)
+        for parent in _TAG_ONLY_SUPERCLASSES.get(species, ()):
+            if parent not in desc_canonical:
+                to_drop.add(parent)
+    return [species for species in canonical if species not in to_drop]
 
 
 def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimalExtraction:
     """Extract non-negated specific animal species named by the VLM."""
     text = (description or "").strip()
     canonical: list[str] = []
+    desc_canonical: set[str] = set()
     other: list[str] = []
+    has_other_bird = False
     negated_canonical: set[str] = set()
     negated_other: set[str] = set()
     denies_animals = False
@@ -187,20 +256,32 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
         clause = clause.strip()
         if not clause:
             continue
-        if _DENIES_ANIMALS_RE.search(clause):
+        if _EMPTY_SCENE_RE.search(clause):
             denies_animals = True
+        for m in _GENERIC_ANIMAL_RE.finditer(clause):
+            if _is_negated_in_clause(clause, m.start()):
+                denies_animals = True
         for species, pat in _CANONICAL_SPECIES_PATTERNS:
             for m in pat.finditer(clause):
                 if _is_negated_in_clause(clause, m.start()):
                     negated_canonical.add(species)
-                elif species not in canonical:
-                    canonical.append(species)
-        for m in _OTHER_SPECIES_RE.finditer(clause):
-            label = " ".join(m.group(0).lower().split())
-            if _is_negated_in_clause(clause, m.start()):
-                negated_other.add(label)
-            elif label not in other:
-                other.append(label)
+                else:
+                    desc_canonical.add(species)
+                    if species not in canonical:
+                        canonical.append(species)
+        for is_bird, other_re in (
+            (True, _OTHER_BIRD_SPECIES_RE),
+            (False, _OTHER_NON_BIRD_SPECIES_RE),
+        ):
+            for m in other_re.finditer(clause):
+                label = " ".join(m.group(0).lower().split())
+                if _is_negated_in_clause(clause, m.start()):
+                    negated_other.add(label)
+                else:
+                    if is_bird:
+                        has_other_bird = True
+                    if label not in other:
+                        other.append(label)
 
     # Also inspect VLM tags unless the description explicitly denied animals without naming one.
     if not (denies_animals and not canonical and not other):
@@ -211,10 +292,20 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
             for species, pat in _CANONICAL_SPECIES_PATTERNS:
                 if species not in canonical and species not in negated_canonical and pat.search(tag):
                     canonical.append(species)
-            for m in _OTHER_SPECIES_RE.finditer(tag):
-                label = " ".join(m.group(0).lower().split())
-                if label not in other and label not in negated_other:
-                    other.append(label)
+            for is_bird, other_re in (
+                (True, _OTHER_BIRD_SPECIES_RE),
+                (False, _OTHER_NON_BIRD_SPECIES_RE),
+            ):
+                for m in other_re.finditer(tag):
+                    label = " ".join(m.group(0).lower().split())
+                    if label not in other and label not in negated_other:
+                        if is_bird:
+                            has_other_bird = True
+                        other.append(label)
+
+    canonical = _collapse_superclass_species(
+        canonical, desc_canonical, has_other_bird=has_other_bird
+    )
 
     return VlmAnimalExtraction(
         canonical=tuple(canonical),

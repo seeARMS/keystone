@@ -111,6 +111,15 @@ def test_consolidate_wildlife_crops_votes_per_tracker():
         ("Empty scene with nothing visible.", [], (), (), True),
         ("No people or vehicles; deer stands on driveway.", [], ("deer",), (), False),
         ("No vehicles visible, only a coyote near the gate.", [], ("coyote",), (), False),
+        ("No people are visible, and a deer crosses the driveway.", ["deer"], ("deer",), (), False),
+        ("No people are visible and a deer crosses the driveway.", ["deer"], ("deer",), (), False),
+        ("No people are visible, and an animal crosses the driveway.", ["animal"], (), (), False),
+        ("No vehicles, people, or deer visible.", ["deer"], (), (), False),
+        ("A hawk flies over the yard.", ["hawk", "bird", "yard"], ("hawk",), (), False),
+        ("A hen pecks near the coop.", ["hen", "chicken", "bird"], ("hen",), (), False),
+        ("A goose stands on the lawn.", ["goose", "bird"], (), ("goose",), False),
+        ("A bobcat crosses the driveway.", ["bobcat", "cat"], ("bobcat",), (), False),
+        ("A bobcat chases a cat across the yard.", ["bobcat", "cat"], ("bobcat", "cat"), (), False),
     ],
 )
 def test_extract_vlm_animals(desc, tags, expected_canonical, expected_other, expected_denies):
@@ -118,6 +127,21 @@ def test_extract_vlm_animals(desc, tags, expected_canonical, expected_other, exp
     assert extracted.canonical == expected_canonical
     assert extracted.other == expected_other
     assert extracted.denies_animals is expected_denies
+
+
+def test_extract_vlm_animals_negation_scope():
+    # Coordinated negated list still negates every species in the list.
+    neg_list = extract_vlm_animals("No deer, coyotes, or foxes visible.", ["deer", "fox"])
+    assert neg_list.canonical == ()
+    assert neg_list.negated_canonical == ("coyote", "deer", "fox")
+
+    # Separate positive clause after a negative clause must not inherit negation.
+    split = extract_vlm_animals(
+        "No people are visible, and a deer crosses the driveway.", ["deer", "driveway"]
+    )
+    assert split.canonical == ("deer",)
+    assert split.negated_canonical == ()
+    assert split.denies_animals is False
 
 
 def test_reconcile_wildlife_vlm_overrides_contradicting_clip():
@@ -193,3 +217,39 @@ def test_reconcile_wildlife_discards_clip_when_vlm_negates_species():
     assert reconciled.by_crop == {}
     assert reconciled.append_species == ()
     assert reconciled.overridden_clip == ("deer",)
+
+
+def test_reconcile_wildlife_collapses_superclass_bird_tag():
+    vocab = RamTagVocabulary()
+    hawk = WildlifeResult("hawk", 0.35, True, species_ram_tags("hawk", vocab))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"hawk": hawk},
+        by_crop={(1, 3000): hawk},
+        description="A hawk flies over the yard.",
+        vlm_tags=["hawk", "bird", "yard"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert list(reconciled.species) == ["hawk"]
+    assert reconciled.species["hawk"] == hawk
+    assert reconciled.append_species == ()
+    assert reconciled.overridden_clip == ()
+
+
+def test_reconcile_wildlife_preserves_positive_animal_after_negative_clause():
+    vocab = RamTagVocabulary()
+    deer = WildlifeResult("deer", 0.32, False, ("deer",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"deer": deer},
+        by_crop={(1, 3000): deer},
+        description="No people are visible, and a deer crosses the driveway.",
+        vlm_tags=["deer", "driveway"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert list(reconciled.species) == ["deer"]
+    assert reconciled.species["deer"] == deer
+    assert reconciled.append_species == ()
+    assert reconciled.overridden_clip == ()
