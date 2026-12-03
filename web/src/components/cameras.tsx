@@ -160,9 +160,9 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
                         {cam.resolution}
                         {cam.fps ? <span className="text-muted-foreground"> · {cam.fps} fps</span> : null}
                       </span>
-                      {cam.vaapi && (
-                        <SoftBadge tone="info" title="Hardware video decode via VA-API">
-                          VA-API
+                      {cam.hwaccelLabel && (
+                        <SoftBadge tone="info" title={`Hardware video decode via ${cam.hwaccelLabel}`}>
+                          {cam.hwaccelLabel}
                         </SoftBadge>
                       )}
                     </div>

@@ -100,9 +100,9 @@ class VisionConfig:
 
 @dataclass
 class AccelerationConfig:
-    """Hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API)."""
+    """Hardware acceleration for ONNX inference and AI Port video decode."""
 
-    provider: str = "auto"  # "auto" | "cpu" | "openvino"
+    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml"
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
@@ -110,7 +110,10 @@ class AccelerationConfig:
     # buffers bypass Intel NEO's 16 MiB device USM pool, preventing xe CCS page-fault
     # CAT errors on Intel Xe2/Xe3 GPUs. Ignored on CPU/NPU-only configs.
     openvino_gpu_large_allocations: bool = True
-    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi"
+    coreml_compute_units: str = "CPUAndNeuralEngine"
+    coreml_model_format: str = "MLProgram"
+    coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
+    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = "/dev/dri/renderD128"
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
@@ -582,6 +585,8 @@ class Config:
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
         from .ort_runtime import (
+            COREML_COMPUTE_UNITS,
+            COREML_MODEL_FORMATS,
             normalize_accel_provider,
             normalize_ffmpeg_hwaccel,
             normalize_openvino_precision,
@@ -595,6 +600,19 @@ class Config:
             _as_bool(acc.openvino_gpu_large_allocations)
             if isinstance(acc.openvino_gpu_large_allocations, str)
             else bool(acc.openvino_gpu_large_allocations)
+        )
+        for field_name, choices in (
+            ("coreml_compute_units", COREML_COMPUTE_UNITS),
+            ("coreml_model_format", COREML_MODEL_FORMATS),
+        ):
+            value = str(getattr(acc, field_name) or choices[0]).strip()
+            normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
+            if normalized is None:
+                raise ValueError(f"acceleration.{field_name} must be one of {choices} (got {value!r})")
+            setattr(acc, field_name, normalized)
+        cache_dir = str(acc.coreml_cache_dir or "").strip()
+        acc.coreml_cache_dir = str(
+            Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / "coreml_cache"
         )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
@@ -787,6 +805,9 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
         ("ACCEL_OPENVINO_CACHE_DIR", cfg.acceleration, "openvino_cache_dir", str),
         ("ACCEL_PRECISION", cfg.acceleration, "openvino_precision", str),
+        ("ACCEL_COREML_COMPUTE_UNITS", cfg.acceleration, "coreml_compute_units", str),
+        ("ACCEL_COREML_MODEL_FORMAT", cfg.acceleration, "coreml_model_format", str),
+        ("ACCEL_COREML_CACHE_DIR", cfg.acceleration, "coreml_cache_dir", str),
         (
             "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
             cfg.acceleration,

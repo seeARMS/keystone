@@ -47,6 +47,44 @@ describe("formatters", () => {
 })
 
 describe("acceleration", () => {
+  it("shows active CoreML compute units and reflects CPU fallback", () => {
+    const acceleration = {
+      provider: "auto",
+      openvinoDevice: "AUTO:GPU,CPU",
+      coremlAvailable: true,
+      coremlComputeUnits: "CPUAndNeuralEngine",
+      coremlModelFormat: "MLProgram",
+      activeProviders: { faceDetector: "CoreMLExecutionProvider" },
+    }
+    expect(detectAcceleration({ acceleration })).toMatchObject({
+      label: "CoreML · ANE",
+      detail: "CoreML (CPUAndNeuralEngine)",
+      precision: "MLProgram",
+      hardware: true,
+      models: [{ key: "faceDetector", provider: "CoreML", hardware: true }],
+    })
+    expect(detectAcceleration({ acceleration: { ...acceleration, coremlComputeUnits: "CPUOnly" } }))
+      .toMatchObject({ label: "CoreML · CPU", hardware: false, models: [{ hardware: false }] })
+    expect(detectAcceleration({
+      acceleration: { ...acceleration, provider: "coreml", activeProviders: { faceDetector: "CPUExecutionProvider" } },
+    })).toMatchObject({ label: "CPU", hardware: false })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        precision: "FP16",
+        activeProviders: { embeddingsVision: "OpenVINOExecutionProvider(AUTO:GPU,CPU)" },
+      },
+    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO on AUTO:GPU,CPU", precision: "FP16", hardware: true })
+    expect(detectAcceleration({
+      acceleration: {
+        provider: "auto",
+        openvinoDevice: "AUTO:GPU,CPU",
+        activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+      },
+    })).toMatchObject({ label: "CPU", hardware: false })
+  })
+
   it("prefers the explicit label and lists per-model providers", () => {
     expect(detectAcceleration(status).label).toBe("OpenVINO · GPU")
     const live = detectAcceleration({
@@ -249,6 +287,21 @@ describe("services", () => {
 })
 
 describe("cameras", () => {
+  it("labels VideoToolbox and VA-API with support for older status payloads", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", hwaccelBackend: "videotoolbox", vaapiActive: false },
+          { deviceId: "b", hwaccelBackend: "vaapi" },
+          { deviceId: "c", vaapiActive: true },
+          { deviceId: "d", hwaccelBackend: null, vaapiActive: true },
+        ],
+      },
+    })
+    expect(cameras.map((cam) => cam.hwaccelLabel)).toEqual(["VideoToolbox", "VA-API", "VA-API", null])
+  })
+
   const cams = deriveCameras(status)
 
   it("derives streaming state, channels and detections", () => {

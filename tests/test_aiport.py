@@ -11,7 +11,7 @@ import sys
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -1010,6 +1010,7 @@ async def test_stderr_retains_only_last_4k():
     assert await aiport._stderr_tail(stream) == b"a" * 4093 + b"end"
 
 
+@pytest.mark.parametrize("backend", ["vaapi", "videotoolbox"])
 @pytest.mark.parametrize(
     ("diagnostics", "expected"),
     [
@@ -1032,12 +1033,18 @@ async def test_stderr_retains_only_last_4k():
         (["Device creation failed"], False),
         (["Impossible to convert between the formats"], False),
         (["Failed to initialise VAAPI"], False),
+        (["VTDecoder session failed to allocate CVPixelBuffer"], False),
+        (["Hardware accelerator failed to decode picture"], False),
         (["Invalid decoder"] * 2 + ["FRAME"] + ["Invalid decoder"] * 2, True),
         (["CLEAN_EOF"] * 3, True),
     ],
 )
-async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostics, expected):
+async def test_analyzer_hardware_reconnect_policy(tmp_path, monkeypatch, backend, diagnostics, expected):
     svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = backend
+    if backend == "videotoolbox":
+        monkeypatch.setattr(aiport.sys, "platform", "darwin")
+        monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
     launch = asyncio.create_subprocess_exec
     hw = []
     script = (
@@ -1047,7 +1054,7 @@ async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostic
     )
 
     async def fake_exec(*args, **kwargs):
-        hw.append("-hwaccel" in args)
+        hw.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
         if len(hw) > len(diagnostics):
             svc._cameras.clear()
             raise OSError("test finished")
@@ -1068,8 +1075,53 @@ async def test_analyzer_vaapi_reconnect_policy(tmp_path, monkeypatch, diagnostic
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setattr(asyncio, "sleep", AsyncMock())
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
-    assert hw == [True] * len(diagnostics) + [expected]
-    assert cam.vaapi_disabled is (not expected)
+    assert hw == [backend] * len(diagnostics) + [backend if expected else None]
+    assert cam.hwaccel_disabled is (not expected)
+
+
+async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "auto"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(aiport, "probe_videotoolbox", probe)
+    assert await svc._analyzer_hwaccel(cam) == "videotoolbox"
+    probe.assert_called_once_with(svc.config.ffmpeg_path)
+    probe.return_value = False
+    assert await svc._analyzer_hwaccel(cam) is None
+    cam.hwaccel_backend = "videotoolbox"
+    status = svc.status()["pairedCameras"][0]
+    assert status["hwaccelBackend"] == "videotoolbox"
+    assert status["vaapiActive"] is False
+    cam.hwaccel_backend = "vaapi"
+    status = svc.status()["pairedCameras"][0]
+    assert status["hwaccelBackend"] == "vaapi"
+    assert status["vaapiActive"] is True
+
+
+async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    monkeypatch.setattr(aiport.sys, "platform", "darwin")
+    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"VideoToolbox hardware accelerator failed to decode picture\n")
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=AsyncMock(side_effect=TimeoutError)),
+        stderr=stderr,
+        returncode=1,
+    )
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert launch.await_count == 2
+    assert "videotoolbox" in launch.await_args_list[0].args
+    assert "-hwaccel" not in launch.await_args_list[1].args
+    assert cam.hwaccel_disabled
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")

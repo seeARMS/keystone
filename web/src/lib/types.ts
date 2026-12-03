@@ -75,6 +75,10 @@ export interface AccelerationStatus {
   openvinoDevice?: string
   openvino?: boolean
   precision?: string
+  coremlAvailable?: boolean
+  coremlComputeUnits?: string
+  coremlModelFormat?: string
+  coremlCacheDir?: string
   activeProviders?: Record<string, string>
   gpuWatchdog?: {
     restartOnLoss?: boolean
@@ -181,6 +185,7 @@ export interface PairedCamera {
   platesRecognized?: number
   packagesDetected?: number
   vaapiActive?: boolean
+  hwaccelBackend?: "vaapi" | "videotoolbox" | null
 }
 
 export interface AiPortStatus {

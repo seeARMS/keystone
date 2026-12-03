@@ -863,8 +863,6 @@ class FaceAnalyzer:
         self.model_dir = Path(config.model_dir)
         self.detector: ScrfdDetector | None = None
         self.embedder: ArcFaceEmbedder | None = None
-        self.detector_provider: str = "unloaded"
-        self.recognizer_provider: str = "unloaded"
         self._load_lock = threading.Lock()
 
     @property
@@ -876,6 +874,14 @@ class FaceAnalyzer:
     @property
     def ready(self) -> bool:
         return self.detector is not None and self.embedder is not None
+
+    @property
+    def detector_provider(self) -> str:
+        return session_provider_label(self.detector.session) if self.detector else "unloaded"
+
+    @property
+    def recognizer_provider(self) -> str:
+        return session_provider_label(self.embedder.session) if self.embedder else "unloaded"
 
     def prepare_sync(self) -> None:
         with self._load_lock:
@@ -889,25 +895,26 @@ class FaceAnalyzer:
             )
             threads = max(1, int(self.config.threads))
             if _ort_session is _default_ort_session:
-                det_sess, self.detector_provider = create_onnx_session(
+                det_sess, _ = create_onnx_session(
                     det_path,
                     threads=threads,
                     acceleration=self.acceleration,
                     allow_openvino=True,
+                    # Both SCRFD exports benefited at Keystone's 640px input size.
+                    allow_coreml=self.config.det_size == 640,
                     label=f"face:{self.config.detector}",
                 )
-                rec_sess, self.recognizer_provider = create_onnx_session(
+                rec_sess, _ = create_onnx_session(
                     rec_path,
                     threads=threads,
                     acceleration=self.acceleration,
                     allow_openvino=True,
+                    allow_coreml=self.config.recognizer == "w600k_r50",
                     label=f"face:{self.config.recognizer}",
                 )
             else:
                 det_sess = _ort_session(det_path, threads)
                 rec_sess = _ort_session(rec_path, threads)
-                self.detector_provider = session_provider_label(det_sess)
-                self.recognizer_provider = session_provider_label(rec_sess)
             self.detector = ScrfdDetector(det_sess, input_size=self.config.det_size)
             self.embedder = ArcFaceEmbedder(rec_sess)
             LOG.info(

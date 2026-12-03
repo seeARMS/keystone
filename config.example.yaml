@@ -94,16 +94,19 @@ vision:
   cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)
   cross_camera_max_sightings: 3     # Max chronological other-camera sightings included in the prompt
 
-# Optional hardware acceleration for ONNX Runtime (OpenVINO) and AI Port FFmpeg decode (VA-API).
+# Hardware acceleration for ONNX Runtime and AI Port FFmpeg decode.
 # Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).
 acceleration:
-  provider: auto                    # auto (uses OpenVINO when available, else CPU) | cpu | openvino
+  provider: auto                    # auto | cpu | openvino | coreml (auto selects eligible models)
   openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (use GPU directly on Intel xe GPUs with OpenVINO 2025.4)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
   openvino_gpu_large_allocations: true  # Sets GPU_ENABLE_LARGE_ALLOCATIONS=YES to avoid Intel xe CCS CAT errors from NEO USM pooling
-  ffmpeg_hwaccel: none              # none | auto (probe device) | vaapi (AI Port analyzer decode; auto-falls back to CPU)
-  ffmpeg_device: /dev/dri/renderD128
+  coreml_compute_units: CPUAndNeuralEngine # CPUAndNeuralEngine | ALL | CPUAndGPU | CPUOnly
+  coreml_model_format: MLProgram    # MLProgram | NeuralNetwork
+  # coreml_cache_dir: /state/coreml_cache  # Persistent .mlmodelc cache, defaults to <state_dir>/coreml_cache
+  ffmpeg_hwaccel: none              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
+  ffmpeg_device: /dev/dri/renderD128 # VA-API only
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
   # Docker restart policy brings it back with a fresh GPU context.

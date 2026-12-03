@@ -19,7 +19,7 @@ from .face import FaceRecognizer
 from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
-from .ort_runtime import GPU_WATCHDOG, inference_health, openvino_available
+from .ort_runtime import GPU_WATCHDOG, coreml_available, inference_health, openvino_available
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -190,6 +190,10 @@ class KeystoneRuntime:
             "cacheDir": accel.openvino_cache_dir,
             "precision": accel.openvino_precision,
             "gpuLargeAllocations": accel.openvino_gpu_large_allocations,
+            "coremlAvailable": coreml_available(),
+            "coremlComputeUnits": accel.coreml_compute_units,
+            "coremlModelFormat": accel.coreml_model_format,
+            "coremlCacheDir": accel.coreml_cache_dir,
             "ffmpegHwaccel": accel.ffmpeg_hwaccel,
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,

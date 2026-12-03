@@ -16,6 +16,7 @@ import pytest
 from PIL import Image
 
 import keystone.aiport as aiport_mod
+import keystone.ort_runtime as ort_runtime
 from keystone.aiport import (
     AiPortService,
     PairedCameraState,
@@ -39,12 +40,15 @@ from keystone.enhancer import GFPGAN_SIZE, FaceEnhancer
 from keystone.face import DETECTOR_MODELS, RECOGNIZER_MODELS, FaceRecognizer
 from keystone.lpr import PLATE_DETECTORS, PLATE_OCR_MODELS, LicensePlateRecognizer
 from keystone.ort_runtime import (
+    COREML_EP,
     CPU_EP,
     OPENVINO_EP,
     build_openvino_provider_options,
+    coreml_available,
     create_onnx_session,
     extract_openvino_device,
     openvino_available,
+    probe_videotoolbox,
 )
 from keystone.stt import WhisperOnnxTranscriber, whisper_model_files
 
@@ -57,6 +61,7 @@ class _FakeOrtEnv:
         *,
         available_providers: list[str] | None = None,
         fail_openvino: bool = False,
+        fail_coreml: bool = False,
         silent_cpu_fallback: bool = False,
         session_factory: Any = None,
     ) -> None:
@@ -64,6 +69,7 @@ class _FakeOrtEnv:
             available_providers if available_providers is not None else [OPENVINO_EP, CPU_EP]
         )
         self.fail_openvino = fail_openvino
+        self.fail_coreml = fail_coreml
         self.silent_cpu_fallback = silent_cpu_fallback
         self.session_factory = session_factory
         self.calls: list[dict[str, Any]] = []
@@ -97,6 +103,8 @@ class _FakeOrtEnv:
                 )
                 if env.fail_openvino and providers and OPENVINO_EP in providers:
                     raise RuntimeError("OpenVINO GPU compile failed")
+                if env.fail_coreml and providers and COREML_EP in providers:
+                    raise RuntimeError("CoreML compile failed")
                 self.path = path
                 self._requested_providers = list(providers or [CPU_EP])
                 self._delegate = env.session_factory(path) if env.session_factory else None
@@ -111,6 +119,9 @@ class _FakeOrtEnv:
                     return self._delegate.get_inputs()
                 return [types.SimpleNamespace(name="input", shape=[1, 3, 224, 224])]
 
+            def disable_fallback(self) -> None:
+                env.calls[-1]["fallbackDisabled"] = True
+
             def get_outputs(self) -> list[Any]:
                 if self._delegate is not None:
                     return self._delegate.get_outputs()
@@ -122,6 +133,7 @@ class _FakeOrtEnv:
                 return [np.zeros((1, 10), dtype=np.float32)]
 
         self.module = types.SimpleNamespace(
+            __version__="test",
             GraphOptimizationLevel=GraphOptimizationLevel,
             SessionOptions=SessionOptions,
             InferenceSession=InferenceSession,
@@ -798,6 +810,10 @@ def test_runtime_status_includes_acceleration_report(
     assert acc["cacheDir"] == str(tmp_path.resolve() / "ov_cache")
     assert acc["precision"] == "FP16"
     assert acc["gpuLargeAllocations"] is True
+    assert acc["coremlAvailable"] is False
+    assert acc["coremlComputeUnits"] == "CPUAndNeuralEngine"
+    assert acc["coremlModelFormat"] == "MLProgram"
+    assert acc["coremlCacheDir"] == str(tmp_path.resolve() / "coreml_cache")
     assert acc["ffmpegHwaccel"] == "auto"
     assert acc["ffmpegDevice"] == "/dev/dri/renderD128"
     assert set(acc["activeProviders"]) >= {
@@ -859,6 +875,24 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     assert "scale_vaapi" not in sw_vf
     assert "scale=w='trunc(min(iw,960)/2)*2':h=-2" in sw_vf
 
+    vt = build_analyzer_ffmpeg_args(
+        ffmpeg_path="/usr/bin/ffmpeg",
+        stream_url="rtsp://127.0.0.1/stream",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        hwaccel_backend="videotoolbox",
+    )
+    vt_i = vt.index("-i")
+    assert vt[vt_i - 4 : vt_i] == [
+        "-hwaccel",
+        "videotoolbox",
+        "-hwaccel_output_format",
+        "videotoolbox_vld",
+    ]
+    assert vt[vt.index("-vf") + 1] == (
+        "fps=1.0,hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    )
+
 
 class _FakeDetector:
     active_provider = "CPUExecutionProvider"
@@ -918,6 +952,7 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     cfg.acceleration.ffmpeg_device = "/dev/dri/renderD128"
     cfg.resolve_defaults()
 
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
     monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda dev: dev == "/dev/dri/renderD128")
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_VAAPI", stream_url="rtsp://127.0.0.1/s1")
@@ -946,8 +981,8 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
     assert "-hwaccel" not in captured_cmds[1]
     assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
-    assert cam.vaapi_disabled is True
-    assert cam.vaapi_active is False
+    assert cam.hwaccel_disabled is True
+    assert cam.hwaccel_backend is None
     assert "disabling VA-API" in caplog.text
 
 
@@ -960,10 +995,11 @@ async def test_aiport_vaapi_stays_disabled_when_probe_false(
     cfg.acceleration.ffmpeg_hwaccel = "auto"
     cfg.resolve_defaults()
 
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
     monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda _dev: False)
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_NO_DRI", stream_url="rtsp://127.0.0.1/s1")
-    assert svc._should_use_vaapi(cam) is False
+    assert await svc._analyzer_hwaccel(cam) is None
 
 
 async def test_aiport_vaapi_preserved_after_successful_frames(
@@ -1000,7 +1036,7 @@ async def test_aiport_vaapi_preserved_after_successful_frames(
     assert len(captured_cmds) == 2
     assert "-hwaccel" in captured_cmds[0]
     assert "-hwaccel" in captured_cmds[1]
-    assert cam.vaapi_disabled is False
+    assert cam.hwaccel_disabled is False
     assert cam.frames_analyzed == 1
 
 
@@ -1035,12 +1071,13 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
     assert len(captured_cmds) == 2
     assert "-hwaccel" in captured_cmds[0]
     assert "-hwaccel" not in captured_cmds[1]
-    assert cam.vaapi_disabled is True
+    assert cam.hwaccel_disabled is True
     assert "disabling VA-API" in caplog.text
 
 
-def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("provider", [OPENVINO_EP, COREML_EP])
+def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, provider: str
 ) -> None:
     import numpy as np
 
@@ -1073,7 +1110,7 @@ def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
         calls.append((label, allow_openvino))
         in_name = "pixel_values" if "vision" in label else "input_ids"
         if allow_openvino:
-            return _FakeSess(in_name, finite=False), "OpenVINOExecutionProvider(GPU)"
+            return _FakeSess(in_name, finite=False), provider
         return _FakeSess(in_name, finite=True), "CPUExecutionProvider"
 
     class _FakeTokenizer:
@@ -1117,3 +1154,123 @@ def test_clip_embedder_falls_back_to_cpu_when_openvino_outputs_non_finite(
     assert emb.text_active_provider == "CPUExecutionProvider"
     assert emb._openvino_device is None
     assert "produced non-finite output" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("system", "machine", "mode", "allowed", "expected"),
+    [
+        ("darwin", "arm64", "auto", True, COREML_EP),
+        ("darwin", "x86_64", "auto", True, CPU_EP),
+        ("darwin", "arm64", "coreml", True, COREML_EP),
+        ("darwin", "arm64", "coreml", False, CPU_EP),
+        ("darwin", "arm64", "cpu", True, CPU_EP),
+        ("linux", "arm64", "coreml", True, CPU_EP),
+    ],
+)
+def test_coreml_provider_selection(monkeypatch, system, machine, mode, allowed, expected):
+    env = _FakeOrtEnv(available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", system)
+    monkeypatch.setattr(ort_runtime.platform, "machine", lambda: machine)
+    session, provider = create_onnx_session(
+        "model.onnx", acceleration=AccelerationConfig(provider=mode), allow_coreml=allowed
+    )
+    assert provider == expected
+    assert coreml_available() is (system == "darwin")
+    assert session.get_providers()[0] == expected
+    assert bool(env.calls[0].get("fallbackDisabled")) is (expected == COREML_EP)
+
+
+def test_coreml_cache_and_configuration(monkeypatch, tmp_path):
+    env = _FakeOrtEnv(available_providers=[COREML_EP, CPU_EP])
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_ACCEL_PROVIDER", "coreml")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_COMPUTE_UNITS", "cpuandgpu")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_MODEL_FORMAT", "neuralnetwork")
+    cfg = load_config()
+    acc = cfg.acceleration
+    assert acc.coreml_cache_dir == str(tmp_path.resolve() / "coreml_cache")
+    monkeypatch.setenv("KEYSTONE_ACCEL_COREML_CACHE_DIR", str(tmp_path / "override"))
+    cfg = load_config()
+    acc = cfg.acceleration
+
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"weights")
+    for _ in range(2):
+        create_onnx_session(model, acceleration=acc, allow_coreml=True)
+    first = env.calls[0]["provider_options"][0]
+    assert first == env.calls[1]["provider_options"][0]
+    assert first["MLComputeUnits"] == "CPUAndGPU"
+    assert first["ModelFormat"] == "NeuralNetwork"
+    cache = Path(first["ModelCacheDirectory"])
+    assert cache.parent == tmp_path.resolve() / "override"
+    assert cache.is_dir()
+    model.write_bytes(b"new weights")
+    create_onnx_session(model, acceleration=acc, allow_coreml=True)
+    assert env.calls[-1]["provider_options"][0]["ModelCacheDirectory"] != str(cache)
+
+
+@pytest.mark.parametrize("setting", ["COREML_COMPUTE_UNITS", "COREML_MODEL_FORMAT"])
+def test_invalid_coreml_configuration(monkeypatch, setting):
+    monkeypatch.setenv(f"KEYSTONE_ACCEL_{setting}", "bogus")
+    with pytest.raises(ValueError, match=setting.lower()):
+        load_config()
+
+
+@pytest.mark.parametrize("failure", ["missing", "init", "silent", "run", "nan"])
+def test_coreml_fallback(monkeypatch, failure):
+    def factory(_path):
+        accelerated = COREML_EP in env.calls[-1]["providers"]
+
+        def run(_outputs, _feeds):
+            if accelerated and failure == "run":
+                raise RuntimeError("CoreML prediction failed")
+            result = float("nan") if accelerated and failure == "nan" else 42.0
+            return [np.array([result], dtype=np.float32)]
+
+        return types.SimpleNamespace(run=run)
+
+    env = _FakeOrtEnv(
+        available_providers=[CPU_EP] if failure == "missing" else [COREML_EP, CPU_EP],
+        fail_coreml=failure == "init",
+        silent_cpu_fallback=failure == "silent",
+        session_factory=factory,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", env.module)
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    session, initial = create_onnx_session(
+        "fixture.onnx",
+        acceleration=AccelerationConfig(provider="coreml"),
+        allow_coreml=True,
+        label="test:coreml",
+    )
+    assert initial == (COREML_EP if failure in {"run", "nan"} else CPU_EP)
+    for _ in range(2):
+        assert session.run(None, {})[0].item() == 42.0
+    assert session.provider == CPU_EP
+    assert len(env.calls) == (1 if failure in {"missing", "silent"} else 2)
+    assert ort_runtime.inference_health()["test:coreml"]["provider"] == CPU_EP
+
+
+def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        assert kwargs["timeout"] == 5
+        return types.SimpleNamespace(stdout="Hardware acceleration methods:\nvideotoolbox\n")
+
+    probe_videotoolbox.cache_clear()
+    monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
+    monkeypatch.setattr(ort_runtime.subprocess, "run", run)
+    try:
+        assert probe_videotoolbox("/usr/bin/ffmpeg")
+        assert probe_videotoolbox("/usr/bin/ffmpeg")
+        assert calls == [["/usr/bin/ffmpeg", "-hide_banner", "-hwaccels"]]
+        monkeypatch.setattr(ort_runtime.sys, "platform", "linux")
+        assert not probe_videotoolbox("/opt/ffmpeg")
+        assert len(calls) == 1
+    finally:
+        probe_videotoolbox.cache_clear()

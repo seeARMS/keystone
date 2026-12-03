@@ -122,7 +122,7 @@ Then go to **Docker → Add Container** and choose **Keystone**. Set **Network T
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs directly on macOS, so Protect can discover it over UDP without a Docker VM. Once the tap has a release, run these commands as the Homebrew owner:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner:
 
 ```bash
 brew tap seearms/keystone
@@ -133,35 +133,31 @@ brew services start keystone
 keystone doctor
 ```
 
-Enter the Protect console's IPv4 address during setup. For unattended setup, run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` and uses a compatible cluster already serving the standard PostgreSQL socket on port 5432. Use the PostgreSQL formula printed by setup if it differs from `postgresql@18`. If it was already running, restart it through its service manager to apply the new listen address.
+During setup, enter your Protect console's IPv4 address and an optional Ollama URL (leave it blank to start with Find Anything search only). Open the dashboard at `http://127.0.0.1:8088`, allow Local Network access if macOS prompts, and adopt **AI Key** in **UniFi Protect → UniFi Devices**. On Apple Silicon, see [Apple Silicon acceleration & Mac mini sizing](#hardware-acceleration-apple-silicon) to enable CoreML, VideoToolbox decode, and local captions.
 
-Open the dashboard at `http://127.0.0.1:8088` and adopt **AI Key** in **UniFi Protect → UniFi Devices**. Allow incoming Local Network access if macOS prompts. Protect needs TCP 8080 for AI Key management, UDP 10001 for discovery and TCP 5432 for Find Anything over TLS. Setup restricts the Protect database login to the controller's IPv4 address, and Protect sets its password during adoption. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password rotation permissions, listeners, controller, and configured Ollama endpoint.
+<details>
+<summary>Headless Mac mini (LaunchDaemons), AI Port TCP 443, local Ollama, config paths & upgrades</summary>
 
-Configuration lives at `$(brew --prefix)/etc/keystone/config.yaml`. State and downloaded models live under `$(brew --prefix)/var/lib/keystone`, with service logs under `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone` and restart Keystone with the service method you use below. These paths persist across upgrades.
+- **Config, state & upgrades:** Config lives at `$(brew --prefix)/etc/keystone/config.yaml`, state and downloaded models at `$(brew --prefix)/var/lib/keystone`, and logs at `$(brew --prefix)/var/log/keystone`. Upgrade with `brew upgrade keystone`, then restart (`brew services restart keystone`, or rerun `install-daemons` with your original flags for system LaunchDaemons). These paths persist across upgrades.
+- **Unattended setup & existing PostgreSQL clusters:** Run `keystone macos setup --non-interactive --controller 192.0.2.10 --ollama disabled` with your console's address. Setup selects an initialized Homebrew cluster with `pgvector` (or a compatible cluster already serving port `5432`) and restricts Protect's PostgreSQL login to the controller's IPv4 address. Use the PostgreSQL formula printed by setup if it differs from `postgresql@18`, and restart PostgreSQL if it was already running so the new listen address applies. If the controller moves, rerun setup with the new address. `keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
+- **Headless Mac mini & AI Port TCP 443 (LaunchDaemons):** For startup before login or to bind the virtual AI Port on TCP `443`, set `aiport.enabled: true` in config (if wanted), then run:
 
-#### Headless Mac mini and AI Port TCP 443
+  ```bash
+  sudo "$(brew --prefix)/bin/keystone" macos install-daemons
+  ```
 
-Use system LaunchDaemons for startup before login or to enable the virtual AI Port on TCP 443. After setup, set `aiport.enabled: true` in the Keystone config if you want the AI Port, then run:
+  This switches Keystone and PostgreSQL from user-level `brew services` to system LaunchDaemons running as the non-root Homebrew owner, with `launchd` handing off TCP `443` when AI Port uses port `443`. Rerun with the same flags after changing AI Port port/enablement or upgrading Keystone; remove with `sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons`.
+- **Power & FileVault:** Keystone holds an idle-sleep assertion while running (`KEYSTONE_MACOS_PREVENT_SLEEP=false` opts out). Pass `--configure-power` to `install-daemons` for a dedicated headless Mac (`sudo pmset -a sleep 0 autorestart 1 womp 1`). If FileVault is enabled on Apple Silicon, confirm how your Mac handles cold-boot unlock before relying on pre-login startup.
+- **Interactive AI Port development with macOS PF:** Keep `aiport.mgmt_port: 8443` and add an active `rdr-anchor "keystone"` in your PF translation ruleset (substituting interface, Protect IP, and Mac IP):
 
-```bash
-sudo "$(brew --prefix)/bin/keystone" macos install-daemons
-```
+  ```pf
+  rdr pass on en0 inet proto tcp from 192.0.2.10 to 192.0.2.50 port 443 -> 192.0.2.50 port 8443
+  ```
 
-This switches the managed processes from their user-level Homebrew services to system jobs running as the non-root Homebrew owner. When the AI Port uses port 443, launchd binds the socket and hands it to Keystone. Rerun the install command after changing the AI Port port or enablement. To update a running system job after upgrading, rerun the install command with the same options. Remove the jobs with `sudo "$(brew --prefix)/bin/keystone" macos uninstall-daemons`.
+  Load with `sudo pfctl -a keystone -f /path/to/keystone.pf` (keeps the controller's source IP for peer checks) and run `keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"`.
+- **Optional local vision (Ollama or MLX-VLM):** Install Ollama with `brew install ollama`, start it with `brew services start ollama` (or pass `--with-ollama` to `keystone macos install-daemons` for headless startup), pull a model (for example `ollama pull qwen3.5:9b`, or `qwen3.5:4b-q4_K_M` on 16 GB Macs), set `vision.provider: ollama` and `vision.base_url: http://127.0.0.1:11434`, and restart Keystone. See [Mac mini sizing for local captions](#mac-mini-sizing-for-local-captions) for MLX-VLM setup, or [Event descriptions](#event-descriptions-ollama-lm-studio-omlx-openai-anthropic) for remote/cloud backends.
 
-Keystone holds an idle-sleep assertion while running. Set `KEYSTONE_MACOS_PREVENT_SLEEP=false` in its environment to opt out. For a dedicated headless Mac, add `--configure-power` to set system idle sleep off, start automatically after power loss, and enable Wake on LAN (`sudo pmset -a sleep 0 autorestart 1 womp 1`). If you use FileVault, confirm how your Mac handles the first unlock after a cold boot. Apple Silicon may require a login to unlock the startup volume before services can run.
-
-For interactive development, you can run the AI Port on an unprivileged port and redirect TCP 443 with macOS PF. Set `aiport.mgmt_port: 8443` and use an active PF `rdr-anchor "keystone"` in your PF configuration's translation section. Substitute your network interface, Protect address, and Mac address in this anchor rule.
-
-```pf
-rdr pass on en0 inet proto tcp from 192.0.2.10 to 192.0.2.50 port 443 -> 192.0.2.50 port 8443
-```
-
-Load the rule into that anchor with `sudo pfctl -a keystone -f /path/to/keystone.pf` after checking that PF is enabled and the parent ruleset calls the anchor. The redirect keeps the controller's source IP for Keystone's peer check. Run Keystone interactively with `keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"`.
-
-#### Optional local vision with Ollama
-
-Install Ollama with `brew install ollama`. On a desktop, start it with `brew services start ollama`. For headless startup, pass `--with-ollama` to `keystone macos install-daemons` instead. Pull your selected model (for example `ollama pull qwen3.5:9b`), then set `vision.provider: ollama` and `vision.base_url: http://127.0.0.1:11434` in Keystone's config and restart Keystone. A remote Ollama or a supported [vision backend](#vision-backends-ollama-omlx-lm-studio-llamacpp-vllm-apis) works with the same native installation.
+</details>
 
 <details>
 <summary>Manual install (Python 3.12+ / systemd without Docker)</summary>
@@ -199,7 +195,7 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 | **Third-party cameras (AI Port)** | Off | `aiport.enabled: true` | Adopt **AI Port** in **UniFi Devices**, pair ONVIF cameras, enable smart detections |
 | **Backfill older events** | Off | `embeddings.retroactive_processing: true` | Starts automatically once enabled |
 
-After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, or restart the Unraid container). Protect picks up newly enabled features automatically — no re-adoption needed.
+After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `brew services restart keystone`, or restart the Unraid container; for headless macOS LaunchDaemons, run `sudo launchctl kickstart -k system/com.seearms.keystone`, or rerun `install-daemons` with your original flags if AI Port settings changed). Protect picks up newly enabled features automatically — no re-adoption needed.
 
 > **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), or reporting an error. Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
 
@@ -333,8 +329,8 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
   - **4 GB RAM, 2–4 CPU cores** (typical): comfortable for Find Anything search and up to ~7 HD third-party cameras on CPU.
   - **8 GB RAM**: recommended if you turn on faces, license plates, speech transcripts, and Enhance Face all at once.
 - **Do I need a GPU?**
-  - **Not for search, third-party detections, faces, plates, or transcripts** — those all run well on CPU.
-  - **Helpful for local event descriptions:** A discrete GPU with 6–12 GB VRAM (e.g. RTX 3060/4060, Intel Arc, or an Apple Silicon Mac on your LAN) writes descriptions in **2–5 seconds** using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards). An integrated GPU works too, at about **20–25 seconds** per description. Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
+  - **Not for search, third-party detections, faces, plates, or transcripts** — those all run well on CPU (and supported models can use [Intel OpenVINO](#optional-intel-gpu--npu-acceleration-openvino--va-api) or [Apple Silicon CoreML](#hardware-acceleration-apple-silicon)).
+  - **Helpful for local event descriptions:** A discrete GPU with 6–12 GB VRAM (e.g. RTX 3060/4060, Intel Arc, or an Apple Silicon Mac with unified memory — see [Mac mini sizing](#mac-mini-sizing-for-local-captions)) writes descriptions in **2–5 seconds** using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards). An integrated GPU works too, at about **20–25 seconds** per description. Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
 - **Google Coral:** Not supported. Keystone uses ONNX models that don't fit in Coral's ~8 MB memory, and regular CPUs handle motion-gated detection easily (~6% CPU for seven 1080p cameras on an Intel Core Ultra 5).
 
 ### Memory & speed at a glance
@@ -368,7 +364,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 ### Optional Intel GPU / NPU acceleration (OpenVINO & VA-API)
 
-Keystone defaults to CPU and software video decode so it works everywhere with no drivers. On Intel Core Ultra, Arc, or N100 hosts, you can offload ONNX models to OpenVINO and AI Port video decode to VA-API:
+Keystone defaults to CPU and software video decode on Linux so it works everywhere with no drivers. On Intel Core Ultra, Arc, or N100 hosts, you can offload ONNX models to OpenVINO and AI Port video decode to VA-API:
 
 ```bash
 pip install -e ".[openvino]"
@@ -376,9 +372,9 @@ pip install -e ".[openvino]"
 
 ```yaml
 acceleration:
-  provider: auto                  # auto | cpu | openvino
+  provider: auto                  # auto | cpu | openvino | coreml
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
-  ffmpeg_hwaccel: auto            # none | auto | vaapi (AI Port decode only)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
 ```
 
 If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls back to CPU automatically. Active providers show up on the status dashboard and in `/api/status`.
@@ -391,6 +387,52 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 - **Automatic recovery:** If a GPU reset still drops the OpenCL context (`CL_OUT_OF_RESOURCES`), after 3 device-lost errors within 2 minutes Keystone logs the cause and exits with code `75` so systemd or Docker restarts it with a fresh context. If that happens 3 times within 30 minutes, Keystone starts on CPU instead to prevent a restart loop, and the dashboard flags the GPU as suspended. A manual restart (`systemctl restart keystone` / `docker compose restart`) clears that history and retries the GPU. Tune or disable with `acceleration.restart_on_gpu_loss`, `gpu_loss_max_restarts`, and `gpu_loss_window_minutes` (set `restart_on_gpu_loss: false` if running without a process supervisor).
 
 </details>
+
+### Hardware acceleration (Apple Silicon)
+
+Run Keystone and FFmpeg natively on macOS. The macOS arm64 `onnxruntime` wheel includes the CoreML execution provider. With a VideoToolbox-enabled FFmpeg build, enable Media Engine decode for the AI Port analyzer:
+
+```yaml
+acceleration:
+  provider: auto
+  coreml_compute_units: CPUAndNeuralEngine
+  coreml_model_format: MLProgram
+  ffmpeg_hwaccel: auto
+```
+
+With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600k_r50`. In local Apple Silicon tests with an already compiled cache, SCRFD 2.5G went from about 36 ms to 11 ms per image and ArcFace R50 from 28 ms to 16 ms, with about 180 MiB more resident memory for ArcFace. CoreML can schedule those models on CPU and the Neural Engine, leaving the GPU available for captions. Set `coreml_compute_units: ALL` to also allow CoreML on the tested AI Port YOLOX variants, plate detectors and GFPGAN v1.4. These models benefited most when CoreML could use the GPU, so evaluate `ALL` alongside your VLM workload. CLIP, plate OCR, Whisper, D-FINE and audio models use CPU on macOS.
+
+`provider: coreml` explicitly requests CoreML for eligible models, and `provider: cpu` opts out of ONNX acceleration. Keystone retries a CoreML initialization or inference failure on CPU, including non-finite inference results. The `MLProgram` format is the benchmarked default. CoreML keeps compiled `.mlmodelc` artifacts in `<state_dir>/coreml_cache` across restarts. The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_COREML_COMPUTE_UNITS`, `KEYSTONE_ACCEL_COREML_MODEL_FORMAT` and `KEYSTONE_ACCEL_COREML_CACHE_DIR`.
+
+On macOS, `keystone macos setup` starts with `ffmpeg_hwaccel: none` (software decode); set `ffmpeg_hwaccel: auto` to check for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox decodes the camera stream onto hardware surfaces and FFmpeg samples (`fps`), downloads (`hwdownload`), and scales the frames before JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active ONNX provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+
+#### Mac mini sizing for local captions
+
+Unified memory is shared by macOS, the VLM and the ONNX models. Use these as starting points for a Mac running both Keystone and its vision server.
+
+| Unified memory | Caption model | Keystone settings |
+| --- | --- | --- |
+| 16 GB | Start with `qwen3.5:4b-q4_K_M` on Ollama's Metal backend or a 4B 4-bit MLX model. | Start with `vision.num_ctx: 4096` and keep CLIP text loading lazy. Use `embeddings.quantization: int8` if memory pressure warrants it, then check Find Anything on your own queries. |
+| 24–32 GB or more | Start with `qwen3.5:9b` or its 4-bit MLX equivalent. Larger models need headroom for context, frames and concurrent jobs. | Keep CLIP at `fp32`. Budget additional memory for face recognition, plates and Whisper when enabling them together. |
+
+For [Ollama](https://ollama.com/library/qwen3.5), start `ollama serve`, pull the desired tag, and set `vision.provider: ollama`, `vision.base_url: http://127.0.0.1:11434`, and `vision.model` to that tag. Both the MLX-backed `qwen3.5:4b` and Metal-backed `qwen3.5:4b-q4_K_M` returned structured captions with Keystone. `vision.keep_alive: 10m` keeps a model resident between events. Use a shorter interval if you need to reclaim shared memory.
+
+For [MLX-VLM](https://github.com/Blaizzy/mlx-vlm), install `mlx-vlm` in a separate Python environment and run:
+
+```sh
+mlx_vlm.server --host 127.0.0.1 --port 8000 --model mlx-community/Qwen3.5-4B-MLX-4bit
+```
+
+```yaml
+vision:
+  provider: openai-compatible
+  base_url: http://127.0.0.1:8000/v1
+  model: mlx-community/Qwen3.5-4B-MLX-4bit
+  extra_body:
+    enable_thinking: false
+```
+
+Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
 
 ---
 

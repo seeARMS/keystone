@@ -1,17 +1,21 @@
-"""Shared ONNX Runtime / OpenVINO acceleration and FFmpeg VA-API probing helpers."""
+"""Shared ONNX Runtime acceleration and FFmpeg hardware decode probes."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import platform
 import re
+import subprocess
 import sys
 import threading
 import time
 import weakref
 from collections import deque
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,11 +24,14 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-ACCEL_PROVIDERS = ("auto", "cpu", "openvino")
+ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml")
 OPENVINO_PRECISIONS = ("FP16", "FP32", "ACCURACY")
-FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi")
+COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
+COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
+FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi", "videotoolbox")
 
 OPENVINO_EP = "OpenVINOExecutionProvider"
+COREML_EP = "CoreMLExecutionProvider"
 CPU_EP = "CPUExecutionProvider"
 
 
@@ -57,14 +64,39 @@ def normalize_ffmpeg_hwaccel(value: str) -> str:
     return key
 
 
-def openvino_available() -> bool:
-    """Return True if onnxruntime reports OpenVINOExecutionProvider as available."""
+def _provider_available(provider: str) -> bool:
     try:
         import onnxruntime as ort
 
-        return OPENVINO_EP in (ort.get_available_providers() or ())
+        return provider in (ort.get_available_providers() or ())
     except Exception:
         return False
+
+
+def openvino_available() -> bool:
+    return _provider_available(OPENVINO_EP)
+
+
+def coreml_available() -> bool:
+    return sys.platform == "darwin" and _provider_available(COREML_EP)
+
+
+@lru_cache(maxsize=8)
+def probe_videotoolbox(ffmpeg_path: str) -> bool:
+    """Check whether the configured macOS FFmpeg advertises VideoToolbox decode."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "videotoolbox" in result.stdout.splitlines()
 
 
 def probe_vaapi_device(device: str) -> bool:
@@ -85,6 +117,8 @@ def extract_openvino_device(provider_label: str) -> str | None:
 
 def session_provider_label(session: Any, *, openvino_device: str = "") -> str:
     """Return a clean human-readable provider label for an InferenceSession."""
+    if isinstance(session, GuardedSession) and session.provider:
+        return session.provider
     getter = getattr(session, "get_providers", None)
     providers = list(getter()) if callable(getter) else []
     if OPENVINO_EP in providers:
@@ -92,6 +126,16 @@ def session_provider_label(session: Any, *, openvino_device: str = "") -> str:
     if providers:
         return str(providers[0])
     return CPU_EP
+
+
+def outputs_are_finite(outputs: list[Any]) -> bool:
+    import numpy as np
+
+    return bool(outputs) and all(
+        np.isfinite(output).all()
+        for output in outputs
+        if np.issubdtype(np.asarray(output).dtype, np.inexact)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +162,15 @@ class GuardedSession:
     failed on every call still reported itself ready.
     """
 
-    def __init__(self, session: Any, *, label: str, provider: str = "") -> None:
-        self._session = session
+    def __init__(
+        self,
+        session: Any,
+        *,
+        label: str,
+        provider: str = "",
+        cpu_fallback: Callable[[], Any] | None = None,
+    ) -> None:
+        self._backend = (session, cpu_fallback)
         self.label = label
         self.provider = provider
         self.created_at = _now_ms()
@@ -135,7 +186,7 @@ class GuardedSession:
 
     def run(self, *args: Any, **kwargs: Any) -> Any:
         try:
-            out = self._session.run(*args, **kwargs)
+            out = self._run_with_fallback(*args, **kwargs)
         except Exception as exc:
             with self._lock:
                 self.runs += 1
@@ -153,17 +204,34 @@ class GuardedSession:
             GPU_WATCHDOG.report_success()
         return out
 
+    def _run_with_fallback(self, *args: Any, **kwargs: Any) -> Any:
+        session, cpu_fallback = self._backend
+        if cpu_fallback is None:
+            return session.run(*args, **kwargs)
+        try:
+            outputs = session.run(*args, **kwargs)
+            if not outputs_are_finite(outputs):
+                raise ValueError("non-finite inference output")
+            return outputs
+        except Exception as exc:
+            with self._lock:
+                if session is self.wrapped:
+                    LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, exc)
+                    self._backend = (cpu_fallback(), None)
+                    self.provider = CPU_EP
+            return self.wrapped.run(*args, **kwargs)
+
     @property
     def failing(self) -> bool:
         return self.consecutive_failures >= FAILING_AFTER
 
     @property
     def wrapped(self) -> Any:
-        return self._session
+        return self._backend[0]
 
     def __getattr__(self, name: str) -> Any:
         # Only called for attributes not found on the wrapper: delegate to the session.
-        return getattr(self._session, name)
+        return getattr(self.wrapped, name)
 
 
 def guard_session(session: Any, *, label: str, provider: str = "") -> GuardedSession:
@@ -492,19 +560,37 @@ def build_openvino_provider_options(
     return opts
 
 
+def _coreml_options(path: Path, acceleration: AccelerationConfig, ort_version: str) -> dict[str, str]:
+    options = {
+        "MLComputeUnits": acceleration.coreml_compute_units,
+        "ModelFormat": acceleration.coreml_model_format,
+    }
+    if acceleration.coreml_cache_dir:
+        try:
+            # ORT can fall back to hashing only the model filename. Isolate models
+            # and invalidate their compiled artifacts when weights or options change.
+            stat = path.stat()
+            key = hashlib.sha256(
+                repr((path.resolve(), stat.st_size, stat.st_mtime_ns, ort_version, options)).encode()
+            ).hexdigest()
+            cache = Path(acceleration.coreml_cache_dir) / key
+            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+            options["ModelCacheDirectory"] = str(cache)
+        except OSError as exc:
+            LOG.warning("Could not prepare CoreML cache for %s: %s", path.name, exc)
+    return options
+
+
 def create_onnx_session(
     model_path: str | Path,
     *,
     threads: int = 2,
     acceleration: AccelerationConfig | None = None,
     allow_openvino: bool = True,
+    allow_coreml: bool = False,
     label: str = "",
 ) -> tuple[Any, str]:
-    """Create an ``onnxruntime.InferenceSession`` with optional OpenVINO acceleration.
-
-    Returns ``(session, active_provider_label)``. Any OpenVINO initialization failure logs a
-    warning and transparently retries on ``CPUExecutionProvider`` so callers never crash.
-    """
+    """Return a guarded ONNX session and its initial provider label."""
     import onnxruntime as ort
 
     path_str = str(model_path)
@@ -536,6 +622,39 @@ def create_onnx_session(
     )
 
     available = list(ort.get_available_providers() or ())
+
+    def create_cpu() -> Any:
+        return ort.InferenceSession(
+            path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
+        )
+
+    want_coreml = allow_coreml and acceleration is not None and (
+        provider_mode == "coreml"
+        or (provider_mode == "auto" and sys.platform == "darwin" and platform.machine() == "arm64")
+    )
+    if want_coreml:
+        if sys.platform == "darwin" and COREML_EP in available:
+            try:
+                coreml_opts = _coreml_options(Path(model_path), acceleration, ort.__version__)
+                sess = ort.InferenceSession(
+                    path_str,
+                    _make_session_options(ort, n_threads),
+                    providers=[COREML_EP, CPU_EP],
+                    provider_options=[coreml_opts, {}],
+                )
+                active = session_provider_label(sess)
+                if active == COREML_EP:
+                    sess.disable_fallback()
+                    return GuardedSession(
+                        sess, label=tag, provider=active, cpu_fallback=create_cpu
+                    ), active
+                LOG.warning("CoreML session for %s initialized on %s", tag, active)
+                return guard_session(sess, label=tag, provider=active), active
+            except Exception as exc:
+                LOG.warning("CoreML session init failed for %s: %s; falling back to CPU", tag, exc)
+        elif provider_mode == "coreml":
+            LOG.warning("CoreMLExecutionProvider requested for %s but unavailable; using CPU", tag)
+
     want_ov = allow_openvino and provider_mode in {"auto", "openvino"} and not GPU_WATCHDOG.suspended
 
     if want_ov and OPENVINO_EP in available:
@@ -626,10 +745,6 @@ def create_onnx_session(
             CPU_EP,
         )
 
-    sess = ort.InferenceSession(
-        path_str,
-        _make_session_options(ort, n_threads),
-        providers=[CPU_EP],
-    )
+    sess = create_cpu()
     active = session_provider_label(sess)
     return guard_session(sess, label=tag, provider=active), active

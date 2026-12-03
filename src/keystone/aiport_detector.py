@@ -23,7 +23,7 @@ from .config import AccelerationConfig
 from .face import DetectedFace
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
-from .ort_runtime import create_onnx_session
+from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
 
@@ -192,13 +192,16 @@ class YoloxDetector:
 
         self._session: Any = None
         self._input_name: str = "images"
-        self.active_provider: str = "unloaded"
         self._grids, self._strides = _build_yolox_grids(self.input_size)
         self._lock = asyncio.Lock()
 
     @property
     def model_path(self) -> Path:
         return self.model_dir / f"{self.variant}.onnx"
+
+    @property
+    def active_provider(self) -> str:
+        return session_provider_label(self._session) if self._session is not None else "unloaded"
 
     async def prepare(self) -> None:
         async with self._lock:
@@ -214,11 +217,13 @@ class YoloxDetector:
             LOG.info("Downloading Apache-2.0 %s ONNX model -> %s", self.variant, self.model_path)
             _download_verified(self.url, self.model_path, YOLOX_SHA256[self.variant])
 
-        self._session, self.active_provider = create_onnx_session(
+        self._session, _ = create_onnx_session(
             self.model_path,
             threads=self.threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            # The CoreML speedup for YOLOX required the ALL compute-unit setting.
+            allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
             label=f"aiport:{self.variant}",
         )
         self._input_name = self._session.get_inputs()[0].name

@@ -563,8 +563,6 @@ class LicensePlateRecognizer:
         self._strides: np.ndarray | None = None
         self._prepare_lock = asyncio.Lock()
         self._infer_sem = asyncio.Semaphore(1)  # bound CPU: one LPR inference at a time
-        self.detector_provider: str = "unloaded"
-        self.ocr_provider: str = "unloaded"
         self.last_error: str | None = None
         self.frames_scanned = 0
         self.plates_detected = 0
@@ -578,20 +576,15 @@ class LicensePlateRecognizer:
     def ready(self) -> bool:
         return self._det_session is not None and self._ocr_session is not None
 
-    def _create_session(self, path: Path, *, label: str = "lpr") -> tuple[Any, str]:
-        threads = max(1, int(self.config.threads))
-        if self._session_factory is not None:
-            sess = self._session_factory(path, threads)
-            return sess, session_provider_label(sess)
-        return create_onnx_session(
-            path,
-            threads=threads,
-            acceleration=self.acceleration,
-            allow_openvino=True,
-            label=label,
-        )
+    @property
+    def detector_provider(self) -> str:
+        return session_provider_label(self._det_session) if self._det_session is not None else "unloaded"
 
-    def _load_verified(self, spec: LprModelSpec, *, label: str = "lpr") -> tuple[Any, str]:
+    @property
+    def ocr_provider(self) -> str:
+        return session_provider_label(self._ocr_session) if self._ocr_session is not None else "unloaded"
+
+    def _load_verified(self, spec: LprModelSpec, *, label: str, allow_coreml: bool = False) -> Any:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
         )
@@ -599,13 +592,26 @@ class LicensePlateRecognizer:
         digest = _sha256_file(path)
         if digest != spec.sha256:
             raise RuntimeError(f"SHA-256 mismatch for {path}: got {digest}, expected {spec.sha256}")
-        return self._create_session(path, label=label)
+        threads = max(1, int(self.config.threads))
+        if self._session_factory is not None:
+            return self._session_factory(path, threads)
+        sess, _ = create_onnx_session(
+            path,
+            threads=threads,
+            acceleration=self.acceleration,
+            allow_openvino=True,
+            allow_coreml=allow_coreml,
+            label=label,
+        )
+        return sess
 
     def _load_sync(self) -> None:
-        det, det_provider = self._load_verified(
-            self.detector_spec, label=f"lpr:det:{self.detector_spec.key}"
+        det = self._load_verified(
+            self.detector_spec,
+            label=f"lpr:det:{self.detector_spec.key}",
+            allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
         )
-        ocr, ocr_provider = self._load_verified(
+        ocr = self._load_verified(
             self.ocr_spec, label=f"lpr:ocr:{self.ocr_spec.key}"
         )
         det_inputs = det.get_inputs()
@@ -620,8 +626,6 @@ class LicensePlateRecognizer:
             self._grids, self._strides = _build_yolox_grids(self.detector_spec.input_size)
         self._det_session = det
         self._ocr_session = ocr
-        self.detector_provider = det_provider
-        self.ocr_provider = ocr_provider
 
     async def prepare(self) -> None:
         async with self._prepare_lock:

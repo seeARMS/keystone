@@ -19,7 +19,12 @@ from PIL import Image
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, EmbeddingsConfig
-from .ort_runtime import create_onnx_session, extract_openvino_device
+from .ort_runtime import (
+    CPU_EP,
+    create_onnx_session,
+    extract_openvino_device,
+    outputs_are_finite,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -274,63 +279,47 @@ class ClipOnnxEmbedder:
                 url = f"https://huggingface.co/{self.config.hf_repo}/resolve/{revision}/{rel}"
                 _download_file(url, target, expected_sha256=expected_sha256)
 
-    def _verify_vision_finite_sync(self, sess: Any) -> bool:
-        """Smoke-test a non-CPU vision session once so FP16/int8 NaN overflows fall back at load."""
+    def _load_clip_session(self, path: Path, *, encoder: str) -> tuple[Any, str]:
+        sess, provider = create_onnx_session(
+            path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            label=f"clip:{encoder}",
+        )
+        if provider == CPU_EP:
+            return sess, provider
         try:
-            in_name = sess.get_inputs()[0].name
-            sample = np.zeros((1, 3, _CLIP_SIZE, _CLIP_SIZE), dtype=np.float32)
-            out = sess.run(None, {in_name: sample})
-            return bool(out) and all(bool(np.all(np.isfinite(np.asarray(arr)))) for arr in out)
+            inputs = sess.get_inputs()
+            if encoder == "vision":
+                sample = np.zeros((1, 3, _CLIP_SIZE, _CLIP_SIZE), dtype=np.float32)
+                feed = {inputs[0].name: sample}
+            else:
+                ids = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
+                ids[0, :2] = (49406, 49407)
+                mask = np.zeros_like(ids)
+                mask[0, :2] = 1
+                feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
+            if outputs_are_finite(sess.run(None, feed)):
+                return sess, provider
+            LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
-            LOG.warning("CLIP vision sanity check failed on %s: %s", self.active_provider, exc)
-            return False
-
-    def _verify_text_finite_sync(self, sess: Any) -> bool:
-        """Smoke-test a non-CPU text session once so FP16/int8 NaN overflows fall back at load."""
-        try:
-            ids = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
-            ids[0, 0] = 49406
-            ids[0, 1] = 49407
-            mask = np.zeros((1, _CLIP_CONTEXT), dtype=np.int64)
-            mask[0, :2] = 1
-            feed: dict[str, Any] = {}
-            for inp in sess.get_inputs():
-                feed[inp.name] = mask if "mask" in inp.name.lower() else ids
-            out = sess.run(None, feed)
-            return bool(out) and all(bool(np.all(np.isfinite(np.asarray(arr)))) for arr in out)
-        except Exception as exc:
-            LOG.warning("CLIP text sanity check failed on %s: %s", self.text_active_provider, exc)
-            return False
+            LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
+        return create_onnx_session(
+            path,
+            threads=self.config.threads,
+            acceleration=self.acceleration,
+            allow_openvino=False,
+            label=f"clip:{encoder}",
+        )
 
     def _ensure_and_load_sync(self) -> None:
         self._ensure_files_sync()
 
         from tokenizers import Tokenizer
 
-        self._vision_sess, self.active_provider = create_onnx_session(
-            self._vision_path,
-            threads=self.config.threads,
-            acceleration=self.acceleration,
-            allow_openvino=True,
-            label="clip:vision",
+        self._vision_sess, self.active_provider = self._load_clip_session(
+            self._vision_path, encoder="vision"
         )
-        if (
-            extract_openvino_device(self.active_provider) is not None
-            and not self._verify_vision_finite_sync(self._vision_sess)
-        ):
-            LOG.warning(
-                "CLIP vision session on %s produced non-finite output (quantization=%s); "
-                "falling back to CPUExecutionProvider (use embeddings.quantization=fp32 for OpenVINO GPU)",
-                self.active_provider,
-                self.quantization,
-            )
-            self._vision_sess, self.active_provider = create_onnx_session(
-                self._vision_path,
-                threads=self.config.threads,
-                acceleration=self.acceleration,
-                allow_openvino=False,
-                label="clip:vision",
-            )
         self._openvino_device = extract_openvino_device(self.active_provider)
         self._tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         self._tokenizer.no_padding()
@@ -353,32 +342,8 @@ class ClipOnnxEmbedder:
             # Files are fetched in prepare(); re-check in case the cache was pruned since.
             self._ensure_files_sync()
         started = time.monotonic()
-        sess, provider = create_onnx_session(
-            self._text_path,
-            threads=self.config.threads,
-            acceleration=self.acceleration,
-            allow_openvino=True,
-            label="clip:text",
-        )
+        sess, provider = self._load_clip_session(self._text_path, encoder="text")
         self.text_active_provider = provider
-        if (
-            extract_openvino_device(provider) is not None
-            and not self._verify_text_finite_sync(sess)
-        ):
-            LOG.warning(
-                "CLIP text session on %s produced non-finite output (quantization=%s); "
-                "falling back to CPUExecutionProvider (use embeddings.quantization=fp32 for OpenVINO GPU)",
-                provider,
-                self.quantization,
-            )
-            sess, provider = create_onnx_session(
-                self._text_path,
-                threads=self.config.threads,
-                acceleration=self.acceleration,
-                allow_openvino=False,
-                label="clip:text",
-            )
-            self.text_active_provider = provider
         self.text_model_loads += 1
         LOG.info(
             "Loaded CLIP text encoder %s in %.2fs (provider=%s, load #%d)",

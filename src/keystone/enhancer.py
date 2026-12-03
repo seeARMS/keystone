@@ -368,7 +368,6 @@ class FaceEnhancer:
         self._last_used = 0.0
         self._unload_handle: asyncio.TimerHandle | None = None
 
-        self.active_provider: str = "pillow" if self.backend == "pillow" else "unloaded"
         self.enhanced = 0
         self.failed = 0
         self.fallbacks = 0
@@ -388,6 +387,13 @@ class FaceEnhancer:
     def loaded(self) -> bool:
         return self._session is not None or self._sr_session is not None
 
+    @property
+    def active_provider(self) -> str:
+        session = self._session
+        if session is not None:
+            return session_provider_label(session)
+        return "pillow" if self.backend == "pillow" else "unloaded"
+
     def _load_locked(self) -> Any:
         if self._session is not None:
             return self._session
@@ -401,6 +407,11 @@ class FaceEnhancer:
                 threads=self.config.threads,
                 acceleration=self.acceleration,
                 allow_openvino=True,
+                allow_coreml=(
+                    self.spec == GFPGAN_V14
+                    and self.acceleration is not None
+                    and self.acceleration.coreml_compute_units == "ALL"
+                ),
                 label="enhance:gfpgan",
             )
         else:
@@ -415,7 +426,6 @@ class FaceEnhancer:
             raise RuntimeError(f"Unexpected GFPGAN input shape {shape}")
         self._input_name = inputs[0].name
         self._session = session
-        self.active_provider = provider
         self._load_failed_at = None
         self.loads += 1
         LOG.info(
@@ -444,7 +454,6 @@ class FaceEnhancer:
     def _unload_locked(self) -> bool:
         count = int(self._session is not None) + int(self._sr_session is not None)
         self._session = self._sr_session = None
-        self.active_provider = "unloaded" if self.backend == "gfpgan" else "pillow"
         self.sr_provider = "unloaded"
         self.unloads += count
         return bool(count)

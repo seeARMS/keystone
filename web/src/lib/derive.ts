@@ -171,6 +171,13 @@ const MODEL_LABELS: Record<string, string> = {
   sttDecoder: "Whisper decoder",
 }
 
+const COREML_UNITS: Record<string, string> = {
+  CPUAndNeuralEngine: "ANE",
+  ALL: "ALL",
+  CPUAndGPU: "GPU",
+  CPUOnly: "CPU",
+}
+
 export function detectAcceleration(status: KeystoneStatus): AccelView {
   const view = detectAccelerationBase(status)
   const wd = obj<NonNullable<NonNullable<KeystoneStatus["acceleration"]>["gpuWatchdog"]>>(
@@ -207,36 +214,49 @@ export function detectAcceleration(status: KeystoneStatus): AccelView {
 function detectAccelerationBase(status: KeystoneStatus): AccelView {
   const accel = obj<NonNullable<KeystoneStatus["acceleration"]>>(status.acceleration)
   const emb = obj<NonNullable<KeystoneStatus["embeddings"]>>(status.embeddings)
-  const models = Object.entries(obj<Record<string, string>>(accel.activeProviders)).map(
-    ([key, provider]) => ({
+  const coremlCpuOnly = accel.coremlComputeUnits === "CPUOnly"
+  const models = Object.entries(obj<Record<string, string>>(accel.activeProviders)).map(([key, provider]) => {
+    const label = providerLabel(provider)
+    return {
       key,
       label: MODEL_LABELS[key] ?? key,
-      provider: providerLabel(provider),
-      hardware: providerIsHardware(provider),
+      provider: label,
+      hardware: providerIsHardware(provider) && !(label === "CoreML" && coremlCpuOnly),
       loaded: str(provider).toLowerCase() !== "unloaded",
-    }),
-  )
-  const precision = str(accel.precision) || undefined
+    }
+  })
+  const coremlActive = models.some((m) => m.provider === "CoreML")
+  const openvinoActive = models.some((m) => m.provider.startsWith("OpenVINO"))
+  const precision = str(coremlActive ? accel.coremlModelFormat : accel.precision) || undefined
   const base = { models, precision }
 
   if (Object.keys(accel).length) {
     const active = str(accel.label || accel.active)
     const backend = str(accel.backend || accel.provider || accel.executionProvider)
+    const lb = backend.toLowerCase()
     const device = str(accel.device || accel.openvinoDevice)
     if (active) {
       const pretty = /^openvino$/i.test(backend) ? "OpenVINO" : backend
       const where = device ? ` on ${device.toUpperCase()}` : ""
       return { ...base, label: active, detail: pretty ? `${pretty}${where}` : active, hardware: !active.toUpperCase().startsWith("CPU") }
     }
-    const lb = backend.toLowerCase()
-    if (lb.includes("openvino") || accel.openvino) {
+    if (coremlActive || (!accel.activeProviders && lb.includes("coreml"))) {
+      const units = str(accel.coremlComputeUnits)
+      const target = COREML_UNITS[units]
+      return {
+        ...base,
+        label: target ? `CoreML · ${target}` : "CoreML",
+        detail: units ? `CoreML (${units})` : "CoreML",
+        hardware: !coremlCpuOnly,
+      }
+    }
+    if (openvinoActive || lb.includes("openvino") || accel.openvino) {
       const d = (device || "AUTO").toUpperCase()
       return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: d !== "CPU" }
     }
     if (lb.includes("cuda")) return { ...base, label: "CUDA · GPU", detail: backend, hardware: true }
-    if (lb.includes("coreml")) return { ...base, label: "CoreML", detail: backend, hardware: true }
     if (lb.includes("tensorrt")) return { ...base, label: "TensorRT · GPU", detail: backend, hardware: true }
-    if (device && device.toUpperCase() !== "CPU") {
+    if (accel.device && device.toUpperCase() !== "CPU") {
       return { ...base, label: `${backend || "Accelerated"} · ${device.toUpperCase()}`, detail: `${backend} (${device})`, hardware: true }
     }
     return { ...base, label: "CPU", detail: backend || "CPUExecutionProvider", hardware: false }
@@ -939,7 +959,7 @@ export interface CameraView {
   state: "live" | "partial" | "idle"
   channels: { name: string; connected: boolean; bytes: number; stream: string }[]
   bytes: number
-  vaapi: boolean
+  hwaccelLabel: string | null
   detections: { key: DetectionKey; count: number }[]
   audio: string[]
   frames: number
@@ -1004,7 +1024,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
         channels,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
-        vaapi: Boolean(cam.vaapiActive),
+        hwaccelLabel: decodeLabel(cam),
         detections,
         audio,
         frames: num(cam.framesAnalyzed),
@@ -1012,6 +1032,14 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         audioEvents: num(cam.audioEventsEmitted),
       } satisfies CameraView
     })
+}
+
+function decodeLabel(cam: PairedCamera): string | null {
+  if (cam.hwaccelBackend === "videotoolbox") return "VideoToolbox"
+  if (cam.hwaccelBackend === "vaapi" || (cam.hwaccelBackend === undefined && cam.vaapiActive)) {
+    return "VA-API"
+  }
+  return null
 }
 
 export function cameraTotals(cameras: CameraView[]) {
