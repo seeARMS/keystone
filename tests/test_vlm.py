@@ -510,6 +510,55 @@ async def test_openai_does_not_retry_length_without_reasoning(openai_server):
     assert len(payloads) == 1
 
 
+async def test_openai_keeps_complete_answer_despite_reasoning_length(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(
+        _completion({"content": '{"description":"Dog crosses."}', "reasoning_content": "A dog"}, "length")
+    )
+
+    assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses."
+    assert len(payloads) == 1
+
+
+async def test_openai_rejected_reasoning_retry_keeps_original_budget(openai_server):
+    client, replies, payloads = openai_server
+    # The retry is rejected with and without response_format.
+    replies.extend([_REASONING_TRUNCATIONS["reasoning_content"], 400, 400])
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        await client.describe(images)
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048, 220]
+
+
+async def test_openai_raises_when_reasoning_retry_cuts_off_json(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend(
+        [
+            _REASONING_TRUNCATIONS["reasoning_content"],
+            _completion({"content": '{"description":"Dog cr', "reasoning_content": "The dog"}, "length"),
+        ]
+    )
+    images = [_jpeg((32, 32), (0, 0, 0))]
+
+    with pytest.raises(RuntimeError, match="spent its max_tokens=2048 budget on reasoning"):
+        await client.describe(images)
+    assert (await client.describe(images)).description == "Dog crosses the driveway."
+
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 220]
+
+
+async def test_openai_raises_when_answer_cuts_off_json_without_reasoning(openai_server):
+    client, replies, payloads = openai_server
+    replies.append(_completion({"content": '```json\n{"description":"Dog cr'}, "length"))
+
+    with pytest.raises(RuntimeError, match="max_tokens=220 budget before finishing its answer"):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
+    assert len(payloads) == 1
+
+
 async def test_openai_reads_text_parts_and_skips_thinking_parts(openai_server):
     client, replies, payloads = openai_server
     replies.append(

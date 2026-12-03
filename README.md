@@ -434,7 +434,7 @@ vision:
 
 Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
 
-Reasoning models count their thinking against `max_tokens`, so a short caption budget can run out before the model answers. On `openai` and `openai-compatible` providers Keystone detects this (a `length` finish after `reasoning_content`, `reasoning`, thinking content parts, `<think>` tags or reported reasoning tokens), retries once with `vision.reasoning_max_tokens` (default `2048`, `0` disables), and keeps that budget for later requests. Captions from reasoning models are slower and cost more; where the server allows it, turn reasoning off through `vision.extra_body` instead.
+Reasoning models count their thinking against `max_tokens`, so a short caption budget can run out before the model answers. On `openai` and `openai-compatible` providers Keystone detects this (a `length` finish with no usable answer after `reasoning_content`, `reasoning`, thinking content parts, `<think>` tags or reported reasoning tokens), retries once with `vision.reasoning_max_tokens` (default `2048`, `0` disables), and keeps that budget for later requests once the retry answers. An answer cut off partway through its JSON is reported as an error rather than used as a caption. Captions from reasoning models are slower and cost more; where the server allows it, turn reasoning off through `vision.extra_body` instead.
 
 ---
 
