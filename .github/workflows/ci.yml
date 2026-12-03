@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its superseded run; main pushes always run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   home-assistant-app:
     strategy:
@@ -142,6 +147,7 @@ jobs:
 
   lint-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -150,12 +156,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+
+      # Static FFmpeg from PyPI's CDN. apt pulled ~80 packages from a mirror that sometimes took 10+ minutes.
+      - name: Install FFmpeg
+        run: &install-ffmpeg |
+          python -m pip install imageio-ffmpeg==0.8.1
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$(python -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$RUNNER_TEMP/bin/ffmpeg"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/ffmpeg" -hide_banner -version
 
       - name: Install dependencies
         run: |
@@ -170,13 +182,14 @@ jobs:
 
   macos-test:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - name: Install FFmpeg
-        run: brew install ffmpeg
+        run: *install-ffmpeg
       - name: Install dependencies
         run: python -m pip install -e ".[dev]"
       - run: ruff check src tests
