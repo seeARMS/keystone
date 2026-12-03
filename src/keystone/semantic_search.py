@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,25 +26,58 @@ LOG = logging.getLogger(__name__)
 
 _CACHE_VERSION = "v1"
 
-# Split multi-concept queries on conjunctions, spatial prepositions, and motion verbs
+# Split multi-concept queries on conjunctions, spatial prepositions, and action verbs
 # while keeping phrases like "bird of prey" and "black leather jacket" intact.
-_CHUNK_SPLIT_RE = re.compile(
-    r"\b(?:"
-    r"and|or|near|by|next\s+to|in\s+front\s+of|behind|beside|around|with|without"
-    r"|wearing|carrying|holding|pushing|pulling"
-    r"|walking(?:\s+(?:up|down|to|toward|towards|past|by|across|on|in|into|out\s+of|through))?"
-    r"|running(?:\s+(?:up|down|to|toward|towards|past|by|across|on|in|into|out\s+of|through))?"
-    r"|driving(?:\s+(?:up|down|to|toward|towards|past|by|across|on|in|into|out\s+of|through))?"
-    r"|getting\s+(?:in|into|out\s+of)"
-    r"|entering|leaving|exiting|approaching|passing|visiting"
-    r"|parked(?:\s+(?:in|on|at|near|by))?"
-    r"|standing(?:\s+(?:in|on|at|near|by))?"
-    r"|sitting(?:\s+(?:in|on|at|near|by))?"
-    r"|in|on|at|from|to|into|onto|under|over"
-    r")\b",
-    re.I,
+_CONNECTOR_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("in", "front", "of"),
+    ("next", "to"),
+    ("getting", "out", "of"),
+    ("getting", "into"),
+    ("getting", "in"),
 )
-_LEADING_DETERMINER_RE = re.compile(r"^(?:a|an|the|some|any|my|our|their|his|her)\s+", re.I)
+_CONNECTOR_WORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "or",
+        "near",
+        "by",
+        "behind",
+        "beside",
+        "around",
+        "with",
+        "without",
+        "in",
+        "on",
+        "at",
+        "from",
+        "to",
+        "into",
+        "onto",
+        "under",
+        "over",
+        "wearing",
+        "carrying",
+        "holding",
+        "pushing",
+        "pulling",
+        "entering",
+        "leaving",
+        "exiting",
+        "approaching",
+        "passing",
+        "visiting",
+        "parked",
+        "standing",
+        "sitting",
+    }
+)
+_MOTION_VERBS: frozenset[str] = frozenset({"walking", "running", "driving"})
+_DIRECTIONAL_PARTICLES: frozenset[str] = frozenset(
+    {"up", "down", "toward", "towards", "past", "across", "through"}
+)
+_LEADING_DETERMINERS: frozenset[str] = frozenset(
+    {"a", "an", "the", "some", "any", "my", "our", "their", "his", "her"}
+)
 
 # Non-surveillance media/art/fantasy meta-tags excluded from *semantic* neighbor expansion
 # (explicit user typing still matches them via exact n-gram lookup).
@@ -123,24 +155,52 @@ class SemanticQueryAnalysis:
 
 def extract_query_chunks(query: str) -> list[str]:
     """Split a cleaned visual query into salient noun/concept chunks."""
-    text = " ".join((query or "").split()).strip(" ,.!?")
-    if not text:
+    words = (query or "").split()
+    if not words:
         return []
-    raw_parts = _CHUNK_SPLIT_RE.split(text)
+    lows = [w.strip(" ,.!?").lower() for w in words]
+    n = len(words)
+
     chunks: list[str] = []
     seen: set[str] = set()
-    for part in raw_parts:
-        cleaned = " ".join(part.split()).strip(" ,.!?")
-        while cleaned:
-            stripped = _LEADING_DETERMINER_RE.sub("", cleaned).strip()
-            if stripped == cleaned:
-                break
-            cleaned = stripped
+
+    def flush(lo: int, hi: int) -> None:
+        while lo < hi and lows[lo] in _LEADING_DETERMINERS:
+            lo += 1
+        if lo >= hi:
+            return
+        cleaned = " ".join(words[lo:hi]).strip(" ,.!?")
         norm = " ".join(tokenize_words(cleaned))
-        if not norm or len(norm) < 2 or norm in seen:
-            continue
-        seen.add(norm)
-        chunks.append(cleaned)
+        if len(norm) >= 2 and norm not in seen:
+            seen.add(norm)
+            chunks.append(cleaned)
+
+    chunk_start = 0
+    i = 0
+    while i < n:
+        step = 0
+        for phrase in _CONNECTOR_PHRASES:
+            end = i + len(phrase)
+            if end <= n and all(lows[i + j] == phrase[j] for j in range(len(phrase))):
+                step = len(phrase)
+                break
+        if not step:
+            low = lows[i]
+            if low in _MOTION_VERBS:
+                step = 1
+                if i + 2 < n and lows[i + 1] == "out" and lows[i + 2] == "of":
+                    step = 3
+                elif i + 1 < n and lows[i + 1] in _DIRECTIONAL_PARTICLES:
+                    step = 2
+            elif low in _CONNECTOR_WORDS:
+                step = 1
+        if step:
+            flush(chunk_start, i)
+            i += step
+            chunk_start = i
+        else:
+            i += 1
+    flush(chunk_start, n)
     return chunks
 
 

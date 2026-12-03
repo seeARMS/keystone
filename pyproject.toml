@@ -24,7 +24,6 @@ classifiers = [
 dependencies = [
     "aiohttp>=3.10,<4",
     "cryptography>=43,<51",
-    "dateparser>=1.2,<2",
     "pillow>=10,<14",
     "pyyaml>=6.0,<7",
     "numpy>=2,<3",
