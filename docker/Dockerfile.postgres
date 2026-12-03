@@ -2,3 +2,7 @@ FROM pgvector/pgvector:pg16
 
 RUN apt-get update && apt-get install -y --no-install-recommends openssl \
     && rm -rf /var/lib/apt/lists/*
+
+# Run once, when the entrypoint initializes an empty data directory.
+COPY docker/init-protect-db.sql /docker-entrypoint-initdb.d/01-protect.sql
+COPY --chmod=755 docker/init-protect-ssl.sh /docker-entrypoint-initdb.d/02-ssl.sh

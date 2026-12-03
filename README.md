@@ -56,8 +56,17 @@ Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup 
 Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From the repository directory, start Keystone and its local `pgvector` database.
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
+
+Compose pulls prebuilt images for amd64 and arm64 from GitHub Container Registry (`ghcr.io/seearms/keystone` and `ghcr.io/seearms/keystone-postgres`). To build them from your checkout instead, add `--build`. To update, run setup again in case a release adds settings, then pull:
+
+```bash
+git pull && python3 scripts/setup-compose.py
+docker compose pull && docker compose up -d
+```
+
+`latest` tracks the newest release. To pin a version, or to follow `main` with `edge`, set `KEYSTONE_IMAGE_TAG` in `.env` (for example `KEYSTONE_IMAGE_TAG=0.1.0`).
 
 Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials default to `ubnt` / `ubnt` and are rotated automatically by Protect on adoption (factory credentials are rejected once adopted).
 
