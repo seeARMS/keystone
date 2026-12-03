@@ -199,13 +199,28 @@ describe("services", () => {
     expect(ap.stats?.find((s) => s.label === "Packages")?.value).toBe("3")
   })
 
-  it("flags vision failures as failing or degraded", () => {
-    const failing = service("vision", { vision: { provider: "ollama", model: "m" }, worker: { completed: 0, failed: 9 } }, [])
-    expect(failing).toMatchObject({ tone: "error", state: "Failing" })
-    const degraded = service("vision", { vision: { provider: "ollama", model: "m" }, worker: { completed: 2, failed: 9 } }, [])
-    expect(degraded).toMatchObject({ tone: "warn", state: "Degraded" })
-    const off = service("vision", {}, [])
-    expect(off).toMatchObject({ tone: "off", state: "Disabled" })
+  it("flags captions as failing only after a streak of failed jobs", () => {
+    const vis = { provider: "ollama", model: "m" }
+    const media404 = "recognizeKeyFrames (camera=cam1): MediaFetchError: Protect media GET /internal/aiprocessors/video/export returned HTTP 404"
+
+    // One failed job right after a restart: shown, but not an alarm.
+    const one = service("vision", { vision: vis, worker: { completed: 0, failed: 1, consecutiveFailed: 1, lastError: media404 } }, [])
+    expect(one).toMatchObject({ tone: "ok", state: "Ready", error: media404, errorLabel: "Last job failed" })
+
+    const streak = service("vision", { vision: vis, worker: { completed: 4, failed: 7, consecutiveFailed: 3, lastError: media404 } }, [])
+    expect(streak).toMatchObject({ tone: "error", state: "Failing", errorLabel: "3 jobs failed in a row" })
+
+    // Old failures followed by a success: healthy, and the stale error is hidden.
+    const recovered = service("vision", { vision: vis, worker: { completed: 2, failed: 9, consecutiveFailed: 0, lastError: media404 } }, [])
+    expect(recovered).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(recovered.error).toBeUndefined()
+
+    // Older runtimes without a streak: lifetime totals with no success at all.
+    expect(service("vision", { vision: vis, worker: { completed: 0, failed: 9 } }, [])).toMatchObject({ state: "Failing" })
+    expect(service("vision", { vision: vis, worker: { completed: 0, failed: 1 } }, [])).toMatchObject({ state: "Ready" })
+    expect(service("vision", { vision: vis, worker: { completed: 2, failed: 9 } }, [])).toMatchObject({ state: "Ready" })
+
+    expect(service("vision", {}, [])).toMatchObject({ tone: "off", state: "Disabled" })
   })
 
   it("rolls subsystem tones up into one headline", () => {

@@ -28,6 +28,11 @@ export interface WorkerStatus {
   liveActive?: number
   completed?: number
   failed?: number
+  /** Jobs failed in a row since the last success (absent on older runtimes). */
+  consecutiveFailed?: number
+  lastError?: string | null
+  lastErrorAt?: number | null
+  lastSuccessAt?: number | null
   avgLatencyMs?: number
   lastLatencyMs?: number
   retroactiveQueued?: number

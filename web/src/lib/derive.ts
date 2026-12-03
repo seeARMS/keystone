@@ -510,6 +510,18 @@ function execLabel(provider: string, device: string): string {
   return provider || "Ready"
 }
 
+/** Consecutive failed jobs after which captions count as failing (matches model health). */
+export const JOB_FAILING_AFTER = 3
+
+/**
+ * Jobs failed in a row. Older runtimes only report lifetime totals, so fall back to
+ * "failures and no success at all" there.
+ */
+export function captionFailureStreak(worker: WorkerStatus): number {
+  if (worker.consecutiveFailed !== undefined) return Math.max(0, Math.trunc(num(worker.consecutiveFailed)))
+  return num(worker.completed) === 0 ? Math.trunc(num(worker.failed)) : 0
+}
+
 export function deriveServices(
   status: KeystoneStatus,
   events: FeedEvent[],
@@ -613,18 +625,26 @@ export function deriveServices(
   const wFailed = Math.trunc(num(wrk.failed))
   const lat = captionLatencies(wrk, events)
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
+  const streak = captionFailureStreak(wrk)
+  const visionFailing = streak >= JOB_FAILING_AFTER
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
     ...(!vOn
       ? { tone: "off" as const, state: "Disabled" }
-      : wActive > 0
-        ? { tone: "info" as const, state: "Running" }
-        : wFailed > 0 && wDone === 0
-          ? { tone: "error" as const, state: "Failing" }
-          : wFailed > wDone
-            ? { tone: "warn" as const, state: "Degraded" }
-            : { tone: "ok" as const, state: "Ready" }),
+      : visionFailing
+        ? { tone: "error" as const, state: "Failing" }
+        : wActive > 0
+          ? { tone: "info" as const, state: "Running" }
+          : { tone: "ok" as const, state: "Ready" }),
+    // Only while the most recent job failed: one bad job (e.g. Protect had no clip yet)
+    // is shown, not alarmed on; a streak turns the service Failing.
+    ...(vOn && streak > 0 && str(wrk.lastError)
+      ? {
+          error: str(wrk.lastError),
+          errorLabel: visionFailing ? `${streak} jobs failed in a row` : "Last job failed",
+        }
+      : {}),
     headline: vOn ? vModel : undefined,
     headlineMono: true,
     chips: vOn ? [{ label: vProvider, tone: "neutral" }, ...(layout ? [{ label: layout, tone: "info" as const }] : [])] : [],

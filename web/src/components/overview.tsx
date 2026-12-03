@@ -8,7 +8,7 @@ import { StatusBadge, toneText } from "@/components/status"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Sample } from "@/hooks/use-keystone-data"
 import type { AccelView, CameraView, HealthView, ServiceView } from "@/lib/derive"
-import { cameraTotals } from "@/lib/derive"
+import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER } from "@/lib/derive"
 import { fmtInt, fmtLatency, fmtRelative, fmtShortDateTime, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
 
@@ -230,7 +230,7 @@ function StatTiles({
         label="Captions"
         value={fmtInt(done)}
         unit="done"
-        tone={failed > 0 && failed >= done ? "error" : undefined}
+        tone={captionFailureStreak(wrk) >= JOB_FAILING_AFTER ? "error" : undefined}
         sub={`${fmtLatency(wrk.avgLatencyMs)} avg${failed ? ` · ${fmtInt(failed)} failed` : ""}`}
       />
       <Tile

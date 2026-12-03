@@ -1079,6 +1079,11 @@ class WorkerService:
         self.active = 0
         self.completed = 0
         self.failed = 0
+        # Streak and cause, so a status reader can tell one bad job from a broken pipeline.
+        self.consecutive_failed = 0
+        self.last_error: str | None = None
+        self.last_error_at: int | None = None
+        self.last_success_at: int | None = None
         self._op_counts: Counter[str] = Counter()  # queued + active jobs per operation
         self.enhance_completed = 0
         self.enhance_failed = 0
@@ -2354,7 +2359,17 @@ class WorkerService:
             return raw
         return urljoin(self.media_origin + "/", raw.lstrip("/"))
 
-    def status(self) -> dict[str, int]:
+    def _record_job_failure(self, operation: str, camera_id: str | None, cause: str) -> None:
+        self.consecutive_failed += 1
+        where = f" (camera={camera_id})" if camera_id else ""
+        self.last_error = f"{operation}{where}: {cause}"[:2000]
+        self.last_error_at = int(time.time() * 1000)
+
+    def _record_job_success(self) -> None:
+        self.consecutive_failed = 0
+        self.last_success_at = int(time.time() * 1000)
+
+    def status(self) -> dict[str, Any]:
         live_queued = self._queue.qsize()
         retro_queued = self._retro_queue.qsize()
         stt_queued = self._queued_by_category.get("stt", 0)
@@ -2364,6 +2379,10 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "consecutiveFailed": self.consecutive_failed,
+            "lastError": self.last_error,
+            "lastErrorAt": self.last_error_at,
+            "lastSuccessAt": self.last_success_at,
             "liveQueued": live_queued,
             "liveActive": self.live_active,
             "retroactiveQueued": retro_queued,
@@ -2614,10 +2633,12 @@ class WorkerService:
                     self.failed += 1
                     if category == "stt":
                         self.stt_failed += 1
+                    self._record_job_failure(job.operation, cam_id, "expired before it could run")
                     continue
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
                 self.completed += 1
+                self._record_job_success()
                 ok = True
             except asyncio.CancelledError:
                 raise
@@ -2626,6 +2647,7 @@ class WorkerService:
                 if category == "stt":
                     self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
+                self._record_job_failure(job.operation, cam_id, _format_exc(exc))
                 LOG.warning(
                     "Job %s failed (camera=%s event=%s): %s",
                     job.operation,
