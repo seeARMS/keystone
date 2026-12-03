@@ -2,7 +2,7 @@
 
 **A free, virtual AI Key and AI Port for UniFi Protect.**
 
-**[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start-docker-compose) · [FAQ](https://keystone.armstr.ng/#faq)
+**[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start-docker-compose) · [Hardware](#hardware--sizing) · [FAQ](https://keystone.armstr.ng/#faq)
 
 UniFi Protect's best AI features — searching footage in plain English, detailed event descriptions, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras) hardware. **Keystone** is software that takes their place: run it on a computer you already have, and open, local models do the same jobs on your own network.
 
@@ -12,7 +12,7 @@ Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and opti
 
 > Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74 and 7.4.112**.
 
-![UniFi Protect showing Keystone adopted as AI Key and AI Port with 7 paired ONVIF cameras](docs/images/protect-devices.png)
+![UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port](docs/images/protect-devices.png)
 
 ## What you get
 
@@ -57,7 +57,7 @@ python3 scripts/setup-compose.py
 
 Enter your UniFi Protect controller's IPv4 address for LAN discovery. The setup script generates a random PostgreSQL admin password in an owner-only `.env`. It lets the container read `config.yaml` through your user's group, so the file stays private and keeps working after you edit it. It uses `sudo` to give the container ownership of `state/`. You can rerun it after an update. It keeps your existing settings and password.
 
-Edit `config.yaml` and set `vision.base_url` to your Ollama server and `vision.model` to a vision model installed there. From the repository directory, start Keystone and its local `pgvector` database.
+Edit `config.yaml`. Use [Ollama, an OpenAI-compatible endpoint, or an Anthropic endpoint](#vision-backends-ollama-omlx-lm-studio-llamacpp-vllm-apis) for event descriptions. To start with Find Anything search and detections alone, set `vision.provider: disabled`. From the repository directory, start Keystone and its local `pgvector` database.
 
 ```bash
 docker compose up -d
@@ -76,6 +76,10 @@ Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key*
 
 > **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and connect directly on the ports it expects. PostgreSQL restricts `postgres` to `127.0.0.1` and `unifi-protect` (non-superuser, no password until first adoption sync) strictly to `KEYSTONE_CONTROLLER_IP` over TLS; the Keystone container runs as a non-root user with only `NET_BIND_SERVICE` granted to `python3` (so `ffmpeg` runs unprivileged with zero capabilities).
 
+**Shared Docker hosts.** Host networking can collide with services already using those ports, such as the OpenMediaVault web UI on `443`, PostgreSQL on `5432`, reverse proxies on `443` or `8080`, or UniFi Network on `10001/udp`. On OMV, TrueNAS, Synology, or a host managed by Portainer, run `ghcr.io/seearms/keystone-aio` on a dedicated LAN IP with Docker `macvlan`, like `br0` on Unraid. Set `KEYSTONE_CONTROLLER_HOST` to your Protect console's IP and mount persistent storage at `/data`. See [dedicated-IP deployments](#kubernetes--dedicated-ip-deployments).
+
+**Dashboard on a headless host.** The dashboard listens on `127.0.0.1:8088` by default. With host networking, tunnel it with `ssh -L 8088:127.0.0.1:8088 user@192.0.2.50`, then open `http://127.0.0.1:8088` in your browser. For direct access from a trusted LAN, set `web.bind_host: 0.0.0.0` and restart Keystone. The dashboard has no login.
+
 ## Quick start (Proxmox LXC, Debian or Ubuntu)
 
 On Proxmox, run this in the host's shell. It creates a Debian 13 LXC container (2 cores, 4 GiB of RAM, a 16 GiB disk) and installs Keystone in it:
@@ -92,7 +96,9 @@ To install into a container or VM you already have, run the install script as ro
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
 ```
 
-Either way, you're asked for your Protect controller's IPv4 address and your Ollama URL. The install script installs PostgreSQL with `pgvector` for Find Anything, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. Settings are in `/etc/keystone/config.yaml`; run `systemctl restart keystone` after you edit it. The first start downloads about 1.6 GB of models. To update, run the install script again inside the container. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
+Either way, enter your Protect controller's IPv4 address. Supply an Ollama URL or leave that prompt blank and configure an [OpenAI-compatible or Anthropic endpoint](#vision-backends-ollama-omlx-lm-studio-llamacpp-vllm-apis) in `/etc/keystone/config.yaml`. Set `vision.provider: disabled` there to use Find Anything search and detections without a vision server. Run `systemctl restart keystone` after editing.
+
+The installer sets up PostgreSQL with `pgvector`, Keystone in `/opt/keystone`, and a `keystone` systemd service that runs as its own user. The first start downloads about 1.6 GB of models. To update, run the install script again inside the container. It keeps your config, database and state. The script also works in a VM or on any machine running Debian 13 or Ubuntu 24.04 and newer.
 
 ## Quick start (Unraid)
 
@@ -103,7 +109,9 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
   https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
 ```
 
-Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP address, because Protect expects all of Keystone's ports, including 443 and 8080, at one address. Fill in your Protect controller's IP and your Ollama URL, apply, and adopt the AI Key in **UniFi Protect → UniFi Devices**. The template's fields override `config.yaml` in the appdata folder, which holds every other setting.
+Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP address, because Protect expects Keystone's ports at one address. Enter your Protect controller's IP, apply, and adopt the AI Key in **UniFi Protect → UniFi Devices**.
+
+For event descriptions, enter an Ollama URL or use the same URL and model fields for an [OpenAI-compatible or Anthropic endpoint](#vision-backends-ollama-omlx-lm-studio-llamacpp-vllm-apis) and set the matching `vision.provider` in the appdata folder's `config.yaml`. To start with Find Anything search and detections alone, set `vision.provider: disabled` in that file. The template's fields override the corresponding YAML settings. Restart the container after editing the file.
 
 ## Quick start (Python 3.12+ / LXC / systemd)
 
@@ -112,12 +120,28 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-keystone init --controller 192.168.1.1 --ollama http://192.0.2.20:11434 --model qwen3.5:9b
+keystone init --controller 192.0.2.10 --ollama http://192.0.2.20:11434 --model qwen3.5:9b
 keystone trust -c config.yaml --pin
 keystone run -c config.yaml
 ```
 
 If you run without Docker Compose and want Find Anything search on Protect 7.3+, install PostgreSQL 16+ with `pgvector`, enable TLS (`ssl = on`), run [docker/init-protect-db.sql](docker/init-protect-db.sql), and set `device.sync_postgres_password: true` in `config.yaml`.
+
+## Vision backends (Ollama, oMLX, LM Studio, llama.cpp, vLLM, APIs)
+
+For Ollama, use the default `vision.provider: ollama` and set `vision.base_url` and `vision.model`. For oMLX, LM Studio, llama.cpp server, or vLLM, point Keystone at the server's OpenAI-compatible API and use the model ID it serves. The endpoint must accept image inputs and JSON mode (`response_format: {"type": "json_object"}`) on `/v1/chat/completions`. If the model accepts only one image per request, set `vision.frame_layout: strip` to combine the frames.
+
+```yaml
+vision:
+  provider: openai-compatible
+  base_url: http://192.0.2.20:1234/v1
+  model: your-vision-model
+  # api_key: set-if-required
+```
+
+For hosted OpenAI or Anthropic, set `provider` to `openai` or `anthropic`, respectively. Set `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, then set `model` to a supported vision model and `api_key` to your key.
+
+Set `vision.provider: disabled` to skip generated event descriptions. CLIP Find Anything search and AI Port detections still work when configured, with no vision server required.
 
 ## Adding third-party cameras (virtual AI Port)
 
@@ -201,12 +225,20 @@ The `gfpgan` backend runs GFPGAN v1.4 (Apache-2.0) on onnxruntime. It takes abou
 
 ## Hardware & sizing
 
-- **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras (~6% steady-state CPU on an Intel Core Ultra 5 with motion gating at `1.0 fps`, `detector_threads: 2`).
+### Do I need a GPU? What about a Google Coral?
+
+- **Keystone itself** runs CLIP Find Anything, YOLOX detections, face and plate recognition, smart audio, and Whisper on CPU. An Intel iGPU or NPU can accelerate supported models through [OpenVINO](#hardware-acceleration-intel-openvino--va-api).
+- **Vision model (event descriptions).** A discrete GPU makes the biggest difference here. Budget 8–12 GB of VRAM for quantized `qwen3.5:9b` (e.g. RTX 3060 12 GB, RTX 4060, or Intel Arc B580 with a compatible backend). A 6–8 GB card is a good fit for `qwen3.5:4b`. An Apple Silicon Mac with enough unified memory can also serve the model over your LAN. With `qwen3.5:9b` and three 960 px frames, warm captions took ~2–5 s on a discrete GPU and ~24 s on the tested iGPU/NPU host.
+- **Google Coral** is unsupported. Keystone runs CLIP ViT-L/14, YOLOX, Whisper, SCRFD/ArcFace, and D-FINE through ONNX Runtime. The Edge TPU requires compiled TensorFlow Lite models and has about 8 MB of on-chip SRAM, shared by the executable and cached model parameters. Motion-gated `yolox_m` handled seven 1080p cameras at ~6% steady-state CPU on an Intel Core Ultra 5 (`1.0 fps`, `detector_threads: 2`).
+
+### Memory and latency
+
+- **Keystone host (CPU-only)**: ~3.5–4.5 GiB RAM for CLIP ViT-L/14 + `yolox_m` across 7x 1080p ONVIF cameras.
 - **Face recognition (optional)**: `scrfd_2.5g` + `w600k_r50` add ~0.3–0.5 GiB RAM and ~0.1–0.3s CPU per scanned frame; budget ~8 GiB for the container with CLIP + YOLOX + faces.
 - **Speech-to-text (optional)**: `whisper-base` int8 adds ~0.3 GiB RAM and transcribes a 30s clip in well under a second on a modern x86 core; `whisper-tiny` is lighter but less accurate, `whisper-small` more accurate (~1 GiB).
 - **License plate recognition (optional)**: `yolox_tiny` + `cct_s_v2` add ~0.15 GiB RAM and ~50 ms CPU per scanned frame (measured on Apple silicon, 2 threads) (one shared model set for the AI Key and AI Port). The AI Port reads plates at most every 1.5s per camera, only while a vehicle is moving and until a read ≥ 0.88 is locked.
 - **Package detection (virtual AI Port, lazy)**: Apache-2.0 D-FINE Small Objects365 (`int8`, ~11 MB on disk, ~60–100 ms per scan on 2 CPU threads) only downloads and loads once Protect enables *Package* detection on at least one paired camera. Scans are throttled per camera (`aiport.package_scan_interval_seconds: 2.0`), run only during motion/person/vehicle activity plus `+3s`/`+8s` courier-leave follow-ups, and optionally verify candidate crops against Keystone's already-loaded CLIP embedder (zero extra CLIP RAM).
-- **Vision model (Ollama or API)**: Can run on the same machine or on a separate GPU/iGPU box (`vision.base_url`). With `qwen3.5:9b` at 3 frames (`960px`), warm captions take ~24s on an iGPU/NPU host or ~2–5s on a discrete GPU. Set `vision.frame_layout: hybrid` (labeled motion strip + full-res keyframe) or `strip` (single labeled horizontal strip) to cut multi-frame VLM latency ~2x while keeping motion context, or lower `vision.max_image_side: 640`.
+- **Vision model tuning**: Set `vision.frame_layout: hybrid` (labeled motion strip + full-res keyframe) or `strip` (single labeled horizontal strip) to cut multi-frame VLM latency ~2x while keeping motion context, or lower `vision.max_image_side` to `640`.
 
 ### Hardware acceleration (Intel OpenVINO & VA-API)
 
@@ -299,6 +331,12 @@ Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveComplet
 | Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when AI Port enabled) |
 | Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |
 | Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (optional if adopted by IP) |
+
+#### Kubernetes & dedicated-IP deployments
+
+1. **Use one IP for adoption and search.** Protect expects TCP `8080` (AI Key), `5432` (PostgreSQL), and `443` (when AI Port is enabled) on the same IP. Give `ghcr.io/seearms/keystone-aio` a dedicated LAN IP with Docker `macvlan` or a Multus network attachment. On Kubernetes, you can also expose one Pod through a `LoadBalancer` Service, using the all-in-one image or separate Keystone and PostgreSQL containers in that Pod. With MetalLB or Cilium BGP, set `externalTrafficPolicy: Local` so PostgreSQL sees Protect's real source IP.
+2. **Advertise the IP Protect can reach.** Without `hostNetwork: true`, set `device.advertise_ip` (`KEYSTONE_DEVICE_ADVERTISE_IP`) to the external IP, such as the LoadBalancer IP or the dedicated LAN IP. This keeps Keystone from advertising an internal pod IP.
+3. **Give discovery a path to the LAN.** UDP `10001` broadcast discovery needs Layer 2 reachability to Protect. Use `hostNetwork`, Multus, or Docker `macvlan` on Protect's LAN for automatic discovery. If you only have routed access, adopt by IP and allow the required connections in the table above.
 
 ### Development
 
