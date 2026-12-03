@@ -68,6 +68,11 @@ NOW_3PM = ms("2026-12-02 15:00")
         ("on 1st of December", "12-01 00:00", "12-02 00:00"),
         ("during Nov 28", "11-28 00:00", "11-29 00:00"),
         ("on Sept. 5, 2026", "09-05 00:00", "09-06 00:00"),
+        ("on 28/11/2026", "11-28 00:00", "11-29 00:00"),
+        ("on 28/11", "11-28 00:00", "11-29 00:00"),
+        ("at 02:15:39 yesterday", "12-01 02:10", "12-01 02:20"),
+        ("yesterday from 11-2am", "12-01 23:00", "12-02 02:00"),
+        ("half a day ago", "12-02 05:30", "12-02 06:30"),
     ],
 )
 def test_visual_and_local_window(phrase, start, end):
@@ -116,6 +121,23 @@ def test_protected_visual_compounds_not_eaten_as_time():
     assert r6["visualQuery"] == "deer"
     assert (r6["startTime"], r6["endTime"]) == (ms("2026-02-28 12:00"), mar31)
 
+    # Possessive day/span names keep their time bounds and leave non-temporal possessives intact.
+    r7 = parse_time_window("yesterday's deliveries", NOW, TZ.key)
+    assert r7["visualQuery"] == "deliveries"
+    assert (r7["startTime"], r7["endTime"]) == (ms("2026-12-01 00:00"), ms("2026-12-02 00:00"))
+
+    r8 = parse_time_window("last night\u2019s delivery van", NOW, TZ.key)
+    assert r8["visualQuery"] == "delivery van"
+    assert r8["timeTag"] == "last_night"
+
+    r9 = parse_time_window("person in May's yard", NOW, TZ.key)
+    assert r9 == {"visualQuery": "person in May's yard"}
+
+    # Clause punctuation stops compound-noun protection from joining across clauses.
+    r10 = parse_time_window("person last night, lights off", NOW, TZ.key)
+    assert r10["timeTag"] == "last_night"
+    assert r10["visualQuery"] == "person lights off"
+
 
 def test_dst_day_and_elapsed_duration():
     now = ms("2026-03-09 00:00")
@@ -156,6 +178,7 @@ def test_extract_query_chunks():
     assert extract_query_chunks("car parked next to a white fence") == ["car", "white fence"]
     assert extract_query_chunks("dog running out of the yard") == ["dog", "yard"]
     assert extract_query_chunks("person getting mail") == ["person getting mail"]
+    assert extract_query_chunks("plumber and/or hawk") == ["plumber", "hawk"]
 
 
 async def test_nl_parse_wire_and_embedding_input():

@@ -38,6 +38,7 @@ _CONNECTOR_PHRASES: tuple[tuple[str, ...], ...] = (
 _CONNECTOR_WORDS: frozenset[str] = frozenset(
     {
         "and",
+        "and/or",
         "or",
         "near",
         "by",

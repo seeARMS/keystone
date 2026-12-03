@@ -141,6 +141,12 @@ _WEEKDAY_MODS: tuple[tuple[str, ...], ...] = (
 
 _LEAD_PUNCT = '([{"\''
 _TRAIL_PUNCT = ')]}"\',.!?;:'
+_CLAUSE_BREAK_TRAIL = (",", ";", ".", "!", "?", ":", ")", "]", "}")
+_CLAUSE_BREAK_LEAD = ("(", "[", "{", '"', "'")
+_POSSESSIVE_SUFFIXES = ("'s", "\u2019s")
+_POSSESSIVE_TEMPORAL_WORDS = frozenset(
+    {"today", "yesterday", "week", "weekend", *_WEEKDAYS, *_DAYPARTS}
+)
 
 
 @dataclass(frozen=True)
@@ -155,11 +161,17 @@ def _is_digits(text: str, min_len: int = 1, max_len: int | None = None) -> bool:
     return text.isascii() and text.isdigit()
 
 
+def _normalize_token(raw: str) -> str:
+    norm = raw.lstrip(_LEAD_PUNCT).rstrip(_TRAIL_PUNCT).lower()
+    if norm.endswith(_POSSESSIVE_SUFFIXES):
+        stem = norm[:-2]
+        if stem in _POSSESSIVE_TEMPORAL_WORDS:
+            return stem
+    return norm
+
+
 def _tokenize(query: str) -> list[_Token]:
-    return [
-        _Token(raw, raw.lstrip(_LEAD_PUNCT).rstrip(_TRAIL_PUNCT).lower())
-        for raw in (query or "").split()
-    ]
+    return [_Token(raw, _normalize_token(raw)) for raw in (query or "").split()]
 
 
 def _mark_protected(tokens: list[_Token]) -> list[bool]:
@@ -167,11 +179,17 @@ def _mark_protected(tokens: list[_Token]) -> list[bool]:
     n = len(tokens)
     for i, tok in enumerate(tokens):
         followers = _PROTECTED_COMPOUNDS.get(tok.norm)
-        if not followers:
+        if not followers or tok.raw.endswith(_CLAUSE_BREAK_TRAIL):
             continue
         for seq in followers:
             end = i + 1 + len(seq)
-            if end <= n and all(tokens[i + 1 + j].norm == seq[j] for j in range(len(seq))):
+            if end > n:
+                continue
+            if all(tokens[i + 1 + j].norm == seq[j] for j in range(len(seq))) and not any(
+                tokens[k].raw.endswith(_CLAUSE_BREAK_TRAIL) for k in range(i, end - 1)
+            ) and not any(
+                tokens[k].raw.startswith(_CLAUSE_BREAK_LEAD) for k in range(i + 1, end)
+            ):
                 for k in range(i, end):
                     protected[k] = True
                 break
@@ -198,10 +216,14 @@ def _canonical_unit(norm: str) -> str | None:
 
 def _parse_hm_parts(core: str, *, max_hour: int, min_hour: int) -> tuple[int, int] | None:
     if ":" in core:
-        h_s, sep, m_s = core.partition(":")
-        if not sep or ":" in m_s or not _is_digits(h_s, 1, 2) or not _is_digits(m_s, 2, 2):
+        parts = core.split(":")
+        if len(parts) not in (2, 3):
             return None
-        h, m = int(h_s), int(m_s)
+        if not _is_digits(parts[0], 1, 2) or not _is_digits(parts[1], 2, 2):
+            return None
+        if len(parts) == 3 and (not _is_digits(parts[2], 2, 2) or int(parts[2]) > 59):
+            return None
+        h, m = int(parts[0]), int(parts[1])
         return (h, m) if min_hour <= h <= max_hour and 0 <= m <= 59 else None
     if not _is_digits(core, 1, 2):
         return None
@@ -269,25 +291,25 @@ def _parse_clock_at(
 
 def _parse_qty_at(
     tokens: list[_Token], blocked: list[bool], idx: int
-) -> tuple[float, bool, int] | None:
-    """Parse an English or numeric quantity at ``idx`` -> ``(amount, is_half, end_idx)``."""
-    for phrase, val, is_half in (
-        (("a", "couple", "of"), 2.0, False),
-        (("a", "couple"), 2.0, False),
-        (("a", "few"), 3.0, False),
-        (("half", "an"), 0.5, True),
-        (("half", "a"), 0.5, True),
-        (("a", "half"), 0.5, True),
+) -> tuple[float, int] | None:
+    """Parse an English or numeric quantity at ``idx`` -> ``(amount, end_idx)``."""
+    for phrase, val in (
+        (("a", "couple", "of"), 2.0),
+        (("a", "couple"), 2.0),
+        (("a", "few"), 3.0),
+        (("half", "an"), 0.5),
+        (("half", "a"), 0.5),
+        (("a", "half"), 0.5),
     ):
         if _matches_seq(tokens, blocked, idx, phrase):
-            return val, is_half, idx + len(phrase)
+            return val, idx + len(phrase)
     if not _span_free(blocked, idx, idx + 1):
         return None
     norm = tokens[idx].norm
     if norm in _WORD_NUMBERS:
-        return float(_WORD_NUMBERS[norm]), False, idx + 1
+        return float(_WORD_NUMBERS[norm]), idx + 1
     if _is_digits(norm, 1, 6):
-        return float(max(1, int(norm))), False, idx + 1
+        return float(max(1, int(norm))), idx + 1
     return None
 
 
@@ -401,11 +423,13 @@ def _parse_day_at(
             except ValueError:
                 return None
 
-    # Slash date: M/D or M/D/YY or M/D/YYYY
+    # Slash date: M/D[/YY|YYYY] with unambiguous DMY fallback when first number > 12 (e.g. 28/11).
     if "/" in norm:
         parts = norm.split("/")
         if len(parts) in (2, 3) and _is_digits(parts[0], 1, 2) and _is_digits(parts[1], 1, 2):
             m_num, d_num = int(parts[0]), int(parts[1])
+            if m_num > 12 and 1 <= d_num <= 12:
+                m_num, d_num = d_num, m_num
             if len(parts) == 3 and (_is_digits(parts[2], 2, 2) or _is_digits(parts[2], 4, 4)):
                 raw_y = int(parts[2])
                 yr = (
@@ -466,7 +490,7 @@ def _match_calendar_span(
 
 def _match_rolling_duration(
     tokens: list[_Token], blocked: list[bool]
-) -> tuple[int, int, float, bool, bool, str] | None:
+) -> tuple[int, int, float, bool, str] | None:
     """Match ``[prep] [the] (last|past) [qty] <unit>``."""
     for i in range(len(tokens)):
         if blocked[i]:
@@ -479,17 +503,17 @@ def _match_rolling_duration(
         pos += 1
         parsed_qty = _parse_qty_at(tokens, blocked, pos)
         if parsed_qty is not None:
-            qty, is_half, qty_end = parsed_qty
-            unit = (
-                _canonical_unit(tokens[qty_end].norm)
-                if _span_free(blocked, qty_end, qty_end + 1)
-                else None
-            )
-            if unit is not None:
-                return i, qty_end + 1, qty, is_half, True, unit
-        unit = _canonical_unit(tokens[pos].norm) if _span_free(blocked, pos, pos + 1) else None
+            qty, unit_idx = parsed_qty
+            has_qty = True
+        else:
+            qty, unit_idx, has_qty = 1.0, pos, False
+        unit = (
+            _canonical_unit(tokens[unit_idx].norm)
+            if _span_free(blocked, unit_idx, unit_idx + 1)
+            else None
+        )
         if unit is not None:
-            return i, pos + 1, 1.0, False, False, unit
+            return i, unit_idx + 1, qty, has_qty, unit
     return None
 
 
@@ -524,9 +548,9 @@ def _resolve_clock_range_hours(
     if start_mer is None and end_mer is not None and 1 <= sh <= 12:
         raw_sh = sh
         sh = sh % 12 + (12 if end_mer == "pm" else 0)
-        # "between 11 and 2pm": meridiem-less 1..11 start > end flips to opposite meridiem.
-        if (sh, sm) > (eh, em) and end_mer == "pm" and raw_sh < 12:
-            sh = raw_sh % 12
+        # Meridiem-less 1..11 start > end crosses noon ("11-2pm") or midnight ("11-2am").
+        if (sh, sm) > (eh, em) and raw_sh < 12:
+            sh = raw_sh + (12 if end_mer == "am" else 0)
     return sh, sm, eh, em
 
 
@@ -583,7 +607,7 @@ def _match_clock_bound(
 
 def _match_ago(
     tokens: list[_Token], blocked: list[bool]
-) -> tuple[int, int, float, bool, str] | None:
+) -> tuple[int, int, float, str] | None:
     """Match ``[about|around] <qty> <unit> ago``."""
     for i in range(len(tokens)):
         if blocked[i]:
@@ -592,7 +616,7 @@ def _match_ago(
         parsed_qty = _parse_qty_at(tokens, blocked, pos)
         if parsed_qty is None:
             continue
-        qty, is_half, after_qty = parsed_qty
+        qty, after_qty = parsed_qty
         unit = (
             _canonical_unit(tokens[after_qty].norm)
             if _span_free(blocked, after_qty, after_qty + 1)
@@ -602,7 +626,7 @@ def _match_ago(
             continue
         ago_idx = after_qty + 1
         if _span_free(blocked, ago_idx, ago_idx + 1) and tokens[ago_idx].norm == "ago":
-            return i, ago_idx + 1, qty, is_half, unit
+            return i, ago_idx + 1, qty, unit
     return None
 
 
@@ -761,9 +785,9 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
 
     # 2. Rolling elapsed durations ("past 25 minutes", "last 48 hours", "last 2 weeks")
     elif rolling := _match_rolling_duration(tokens, blocked):
-        lo, hi, qty, is_half, has_qty, unit = rolling
+        lo, hi, qty, has_qty, unit = rolling
         utc_now = now.astimezone(UTC)
-        if is_half and unit == "hour":
+        if qty == 0.5 and unit == "hour":
             elapsed: timedelta | None = timedelta(minutes=30)
             tag = "last_30_minutes"
         elif unit == "month":
@@ -817,18 +841,24 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
 
         # 4b. Relative "N units ago" ("two days ago", "a couple hours ago", "30 minutes ago")
         if ago := _match_ago(tokens, blocked):
-            lo, hi, qty, is_half, unit = ago
-            if is_half and unit == "hour":
+            lo, hi, qty, unit = ago
+            if qty == 0.5 and unit == "hour":
                 target = now - timedelta(minutes=30)
                 start = target - timedelta(minutes=10)
                 end = min(now, target + timedelta(minutes=10))
                 tag = "30_minutes_ago"
                 clock_applied = True
+            elif qty == 0.5 and unit == "day":
+                target = now - timedelta(hours=12)
+                start = target - timedelta(minutes=30)
+                end = min(now, target + timedelta(minutes=30))
+                tag = "12_hours_ago"
+                clock_applied = True
             elif unit == "minute":
                 target = now - timedelta(minutes=qty)
                 start = target - timedelta(minutes=10)
                 end = min(now, target + timedelta(minutes=10))
-                tag = f"{int(qty)}_minutes_ago"
+                tag = "30_seconds_ago" if qty == 0.5 else f"{int(qty)}_minutes_ago"
                 clock_applied = True
             elif unit == "hour":
                 target = now - timedelta(hours=qty)
@@ -844,17 +874,26 @@ def parse_time_window(query: str, now_epoch_ms: int, tz_name: str = "UTC") -> di
                 has_day_anchor = True
                 day_tag = f"{days}_days_ago"
             elif unit == "week":
-                weeks = max(1, int(qty))
-                anchor_day = today - min(
-                    timedelta(weeks=weeks), today - datetime.min.replace(tzinfo=tz)
-                )
+                if qty == 0.5:
+                    target = now - timedelta(days=3, hours=12)
+                    anchor_day = target.replace(hour=0, minute=0, second=0, microsecond=0)
+                    day_tag = "3_days_ago"
+                else:
+                    weeks = max(1, int(qty))
+                    anchor_day = today - min(
+                        timedelta(weeks=weeks), today - datetime.min.replace(tzinfo=tz)
+                    )
+                    day_tag = f"{weeks}_weeks_ago"
                 has_day_anchor = True
-                day_tag = f"{weeks}_weeks_ago"
             elif unit == "month":
-                months = max(1, int(qty))
-                anchor_day = _shift_months(today, -months)
+                if qty == 0.5:
+                    anchor_day = today - timedelta(days=15)
+                    day_tag = "15_days_ago"
+                else:
+                    months = max(1, int(qty))
+                    anchor_day = _shift_months(today, -months)
+                    day_tag = f"{months}_months_ago"
                 has_day_anchor = True
-                day_tag = f"{months}_months_ago"
             mark_consumed(lo, hi)
 
         # 4c. Month-only anchor ("in November", "during Oct 2026")
