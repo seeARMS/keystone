@@ -24,7 +24,7 @@ from keystone.ort_runtime import (
 )
 
 GPU = "OpenVINOExecutionProvider(GPU)"
-# The two messages Keystone logged on CT153 after the xe engine reset on 2026-12-02.
+# The two messages Keystone logged after an Intel xe engine reset ("Engine memory CAT error").
 FIRST = (
     "RuntimeException: [ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running "
     "OpenVINO-EP-subgraph_2 node. Exception from src/plugins/intel_gpu/src/runtime/ocl/ocl_memory.cpp:584:\n"
@@ -236,3 +236,65 @@ def test_status_ages_restarts_out_of_the_window(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr(rt, "_now_ms", lambda: now_ms + 31 * 60_000)  # still running 31 min later
     assert wd.status()["recentRestarts"] == 0
+
+
+def test_successful_gpu_runs_reset_the_loss_count(watchdog: tuple[GpuWatchdog, list[int]]) -> None:
+    """Errors interleaved with GPU successes are not a lost context (e.g. one OOM'd input)."""
+    _, calls = watchdog
+    state = {"fail": True}
+
+    class _Flaky:
+        def run(self, *_: Any) -> list[int]:
+            if state["fail"]:
+                raise RuntimeError(LATER)
+            return [1]
+
+    sess = guard_session(_Flaky(), label="test:flaky-gpu", provider=GPU)
+    for _ in range(4):  # fail, fail, succeed — never three losses in a row
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                sess.run(None, {})
+        state["fail"] = False
+        sess.run(None, {})
+        state["fail"] = True
+    assert calls == []
+
+    for _ in range(3):  # a genuinely dead context never succeeds
+        with pytest.raises(RuntimeError):
+            sess.run(None, {})
+    assert calls == [GPU_LOSS_EXIT_CODE]
+
+
+def test_restart_limits_above_twenty_can_still_suspend(tmp_path: Path) -> None:
+    wd = GpuWatchdog()
+    wd.handler = lambda _code: None
+    for _ in range(23):  # 23 separate recovery exits (one process each)
+        wd.configure(tmp_path, max_restarts=21, window_minutes=30)
+        assert not wd.suspended or _ >= 21
+        for _ in range(3):
+            wd.report("aiport:yolox_m", GPU, LATER)
+    stored = json.loads((tmp_path / "gpu-device-loss.json").read_text())["restarts"]
+    assert len(stored) >= 21
+    wd.configure(tmp_path, max_restarts=21, window_minutes=30)
+    assert wd.suspended is True
+    assert wd.status()["suspendedAfterRestarts"] >= 21
+
+
+def test_quoted_false_disables_restarts(tmp_path: Path) -> None:
+    cfg = Config(state_dir=tmp_path)
+    cfg.acceleration.restart_on_gpu_loss = "false"  # type: ignore[assignment]  # as YAML yields '"false"'
+    cfg.resolve_defaults()
+    assert cfg.acceleration.restart_on_gpu_loss is False
+    cfg.acceleration.restart_on_gpu_loss = "yes"  # type: ignore[assignment]
+    cfg.resolve_defaults()
+    assert cfg.acceleration.restart_on_gpu_loss is True
+
+
+def test_a_deliberate_stop_disarms_the_watchdog(watchdog: tuple[GpuWatchdog, list[int]], tmp_path: Path) -> None:
+    wd, calls = watchdog
+    wd.report("aiport:yolox_m", GPU, LATER)
+    wd.report("aiport:yolox_m", GPU, LATER)
+    wd.clear_history()  # SIGTERM received; teardown begins
+    wd.report("aiport:yolox_m", GPU, LATER)  # an in-flight inference fails during teardown
+    assert calls == []
+    assert not (tmp_path / "gpu-device-loss.json").exists()

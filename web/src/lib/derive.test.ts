@@ -318,9 +318,12 @@ describe("GPU watchdog", () => {
   })
 
   it("warns and relabels when the GPU is suspended", () => {
-    const view = accel({ restartOnLoss: true, suspended: true, recentRestarts: 3, windowMinutes: 30 })
-    expect(view).toMatchObject({ label: "CPU · GPU suspended", hardware: false })
-    expect(view.warning).toContain("lost 3 times in 30 min")
+    const view = accel({ restartOnLoss: true, suspended: true, suspendedAfterRestarts: 3, recentRestarts: 3, windowMinutes: 30 })
+    expect(view).toMatchObject({ label: "CPU · GPU suspended", detail: "Running on CPU", hardware: false })
+    expect(view.warning).toContain("lost 3 times within 30 min")
+    // Still explains the suspension after those restarts age out of the rolling window.
+    const later = accel({ restartOnLoss: true, suspended: true, suspendedAfterRestarts: 3, recentRestarts: 0, windowMinutes: 30 })
+    expect(later.warning).toContain("lost 3 times within 30 min")
   })
 
   it("warns when the GPU was lost with automatic restart off", () => {

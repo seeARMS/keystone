@@ -561,7 +561,11 @@ class Config:
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
-        acc.restart_on_gpu_loss = bool(acc.restart_on_gpu_loss)
+        acc.restart_on_gpu_loss = (
+            _as_bool(acc.restart_on_gpu_loss)
+            if isinstance(acc.restart_on_gpu_loss, str)
+            else bool(acc.restart_on_gpu_loss)
+        )
         acc.gpu_loss_max_restarts = int(acc.gpu_loss_max_restarts)
         if acc.gpu_loss_max_restarts < 1:
             raise ValueError("acceleration.gpu_loss_max_restarts must be >= 1")

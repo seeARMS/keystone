@@ -179,11 +179,14 @@ export function detectAcceleration(status: KeystoneStatus): AccelView {
   const restarts = num(wd.recentRestarts)
   const window = num(wd.windowMinutes, 30)
   if (wd.suspended) {
+    // The suspension lasts for this process; the rolling recentRestarts count ages out.
+    const lost = num(wd.suspendedAfterRestarts) || restarts
     return {
       ...view,
       label: "CPU · GPU suspended",
+      detail: "Running on CPU",
       hardware: false,
-      warning: `The GPU was lost ${restarts} times in ${window} min, so every model is running on the CPU. Restart Keystone to try the GPU again.`,
+      warning: `The GPU was lost ${lost} times within ${window} min, so every model is running on the CPU. Restart Keystone to try the GPU again.`,
     }
   }
   if (num(wd.lossDetectedAt) > 0 && !wd.restartOnLoss) {

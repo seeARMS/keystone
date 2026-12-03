@@ -74,6 +74,7 @@ export interface AccelerationStatus {
   gpuWatchdog?: {
     restartOnLoss?: boolean
     suspended?: boolean
+    suspendedAfterRestarts?: number
     recentRestarts?: number
     maxRestarts?: number
     windowMinutes?: number

@@ -149,6 +149,8 @@ class GuardedSession:
             self.runs += 1
             self.consecutive_failures = 0
             self.last_success_at = _now_ms()
+        if provider_uses_gpu(self.provider):
+            GPU_WATCHDOG.report_success()
         return out
 
     @property
@@ -270,6 +272,8 @@ class GpuWatchdog:
         self.loss_label: str | None = None
         self.loss_error: str | None = None
         self.triggered = False
+        self.stopping = False
+        self.suspended_after = 0
         self.handler: Callable[[int], None] | None = None
 
     def configure(
@@ -292,6 +296,7 @@ class GpuWatchdog:
             self.restart_history = self._read_history()
             recent = self._recent(self.restart_history)
             self.suspended = self.enabled and len(recent) >= self.max_restarts
+            self.suspended_after = len(recent) if self.suspended else 0
         if self.suspended:
             LOG.error(
                 "GPU suspended: Keystone restarted %d times in %d min after losing the GPU, "
@@ -307,6 +312,9 @@ class GpuWatchdog:
         deliberate stop or restart (SIGTERM/SIGINT) re-enables the GPU on the next start.
         """
         with self._lock:
+            # Also disarm: an in-flight inference failing during teardown must not
+            # exit with the restart code and re-record the history just cleared.
+            self.stopping = True
             self.restart_history = []
             path = self.state_path
         if path is None:
@@ -332,7 +340,7 @@ class GpuWatchdog:
     def _record_restart(self) -> None:
         if self.state_path is None:
             return
-        history = sorted([*self._read_history(), _now_ms()])[-20:]
+        history = sorted([*self._read_history(), _now_ms()])[-max(20, self.max_restarts) :]
         self.restart_history = history
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -342,9 +350,14 @@ class GpuWatchdog:
         except OSError as exc:
             LOG.warning("Could not record GPU restart in %s: %s", self.state_path, exc)
 
+    def report_success(self) -> None:
+        """A GPU run succeeded, so the context is alive: earlier errors were not a loss."""
+        with self._lock:
+            self._losses.clear()
+
     def report(self, label: str, provider: str, error: str) -> None:
         """Called by GuardedSession on every failed run."""
-        if not provider_uses_gpu(provider) or not is_device_lost_error(error):
+        if self.stopping or not provider_uses_gpu(provider) or not is_device_lost_error(error):
             return
         now = time.monotonic()
         with self._lock:
@@ -384,6 +397,7 @@ class GpuWatchdog:
         return {
             "restartOnLoss": self.enabled,
             "suspended": self.suspended,
+            "suspendedAfterRestarts": self.suspended_after,
             # Recomputed on every read so restarts age out of the window while running.
             "recentRestarts": len(self._recent(self.restart_history)),
             "maxRestarts": self.max_restarts,

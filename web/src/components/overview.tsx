@@ -131,6 +131,12 @@ export function Overview({
             <Cpu className="size-3.5" strokeWidth={1.75} />
             {accel.label}
           </span>
+          {accel.warning && (
+            // The header popover that explains this is hidden on small screens.
+            <p className="w-full rounded-md bg-warning-soft px-2.5 py-2 text-xs leading-relaxed text-warning md:hidden">
+              {accel.warning}
+            </p>
+          )}
         </div>
       )}
 
