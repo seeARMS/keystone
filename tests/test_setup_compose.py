@@ -32,6 +32,7 @@ def _clean_setup_env(monkeypatch: pytest.MonkeyPatch):
         "KEYSTONE_ENHANCE_ENABLED",
         "KEYSTONE_FACES_ENABLED",
         "KEYSTONE_AIPORT_ENABLED",
+        "KEYSTONE_WEB_BIND_HOST",
         "KEYSTONE_REF",
         "KEYSTONE_RAW_BASE_URL",
     ):
@@ -135,8 +136,8 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
         return io.BytesIO(EXAMPLE_YAML.encode("utf-8"))
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", fake_urlopen)
-    # Controller IP, skip vision (5), then accept defaults for the 5 optional features.
-    answers = iter(["192.0.2.10", "5", "", "", "", "", ""])
+    # Controller IP, skip vision (5), defaults for the 5 optional features + LAN dashboard (N).
+    answers = iter(["192.0.2.10", "5", "", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda _prompt: next(answers))
 
     mod.main(target=tmp_path)
@@ -158,6 +159,7 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     assert parsed["enhance"]["enabled"] is True
     assert parsed["faces"]["enabled"] is False
     assert parsed["aiport"]["enabled"] is False
+    assert parsed["web"]["bind_host"] == "127.0.0.1"
     assert (tmp_path / "state").is_dir()
     assert len(calls) == 3
 
@@ -254,3 +256,46 @@ def test_setup_error_and_safety_checks(tmp_path: Path, monkeypatch: pytest.Monke
     (tmp_path / "docker-compose.yml").symlink_to(tmp_path / "nonexistent")
     with pytest.raises(SystemExit, match="regular local path for docker-compose.yml"):
         mod.main(target=tmp_path)
+
+
+def test_docker_compose_cmd_detects_inaccessible_docker_sock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mod = _load_setup_module()
+    sock = tmp_path / "docker.sock"
+    sock.write_text("", encoding="utf-8")
+    monkeypatch.setattr(Path, "is_socket", lambda self: self == sock)
+    monkeypatch.setattr(os, "access", lambda path, _mode: path != sock)
+
+    assert mod.docker_compose_cmd({}, euid=1000, docker_sock=sock) == "sudo docker compose"
+    assert mod.docker_compose_cmd({}, euid=0, docker_sock=sock) == "docker compose"
+    assert (
+        mod.docker_compose_cmd({"DOCKER_HOST": "tcp://127.0.0.1:2375"}, euid=1000, docker_sock=sock)
+        == "docker compose"
+    )
+
+    monkeypatch.setattr(os, "access", lambda _path, _mode: True)
+    assert mod.docker_compose_cmd({}, euid=1000, docker_sock=sock) == "docker compose"
+
+
+def test_tcp_port_in_use_parses_proc_net_tcp(tmp_path: Path):
+    mod = _load_setup_module()
+    tcp = tmp_path / "tcp"
+    tcp6 = tmp_path / "tcp6"
+    # 01BB = 443, state 0A = LISTEN, state 01 = ESTABLISHED
+    tcp.write_text(
+        "  sl  local_address rem_address   st\n"
+        "   0: 00000000:1F90 00000000:0000 0A\n"
+        "   1: 0100007F:01BB 0100007F:C000 01\n",
+        encoding="ascii",
+    )
+    tcp6.write_text(
+        "  sl  local_address rem_address   st\n"
+        "   0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A\n",
+        encoding="ascii",
+    )
+
+    assert mod.tcp_port_in_use(443, proc_files=(tcp,)) is False
+    assert mod.tcp_port_in_use(8080, proc_files=(tcp,)) is True
+    assert mod.tcp_port_in_use(443, proc_files=(tcp, tcp6)) is True
+    assert mod.tcp_port_in_use(443, proc_files=(tmp_path / "missing",)) is False

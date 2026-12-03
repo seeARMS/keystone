@@ -50,6 +50,7 @@ def setup_env(monkeypatch):
         "KEYSTONE_ENHANCE_ENABLED",
         "KEYSTONE_FACES_ENABLED",
         "KEYSTONE_AIPORT_ENABLED",
+        "KEYSTONE_WEB_BIND_HOST",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -71,8 +72,8 @@ def setup_compose(tmp_path, monkeypatch):
 
 
 def test_compose_setup_interactive_ollama_and_defaults(setup_compose, tmp_path, monkeypatch, capsys):
-    # Controller, provider=1 (Ollama), URL, default model, Enter x5 for feature defaults.
-    prompt = Mock(side_effect=[CONTROLLER, "1", VISION_URL, "", "", "", "", "", ""])
+    # Controller, provider=1 (Ollama), URL, default model, Enter x5 for feature defaults + Enter for LAN dashboard (N).
+    prompt = Mock(side_effect=[CONTROLLER, "1", VISION_URL, "", "", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", prompt)
 
     setup_compose.main()
@@ -87,6 +88,7 @@ def test_compose_setup_interactive_ollama_and_defaults(setup_compose, tmp_path, 
     assert config.enhance.enabled is True
     assert config.faces.enabled is False
     assert config.aiport.enabled is False
+    assert config.web.bind_host == "127.0.0.1"
 
     output = capsys.readouterr().out
     assert "✓ Find Anything search" in output
@@ -99,13 +101,14 @@ def test_compose_setup_interactive_ollama_and_defaults(setup_compose, tmp_path, 
     assert "Basic Object Recognition, AI Summary, Speech-to-Text" in output
     assert "Legacy Camera Enhancement → License Plate Recognition" in output
     assert "docker compose up -d" in output
+    assert "http://127.0.0.1:8088" in output
 
 
 def test_compose_setup_interactive_openai_compatible_and_opt_ins(
     setup_compose, tmp_path, monkeypatch, capsys
 ):
     # Controller, provider=2 (openai-compatible), URL, model, API key,
-    # features: stt=n, lpr=n, enhance=y, faces=y, aiport=y.
+    # features: stt=n, lpr=n, enhance=y, faces=y, aiport=y, expose dashboard=y.
     answers = [
         CONTROLLER,
         "2",
@@ -117,8 +120,11 @@ def test_compose_setup_interactive_openai_compatible_and_opt_ins(
         "y",
         "y",
         "y",
+        "y",
     ]
     monkeypatch.setattr("builtins.input", Mock(side_effect=answers))
+    monkeypatch.setattr(setup_compose, "tcp_port_in_use", lambda port: port == 443)
+    monkeypatch.setattr(setup_compose, "docker_compose_cmd", lambda _env: "sudo docker compose")
 
     setup_compose.main()
 
@@ -132,13 +138,17 @@ def test_compose_setup_interactive_openai_compatible_and_opt_ins(
     assert config.enhance.enabled is True
     assert config.faces.enabled is True
     assert config.aiport.enabled is True
+    assert config.web.bind_host == "0.0.0.0"
 
     output = capsys.readouterr().out
     assert "✓ Face recognition" in output
     assert "✓ Virtual AI Port" in output
     assert "✗ Speech-to-Text transcripts" in output
+    assert "Warning: TCP port 443 is already in use" in output
+    assert "sudo docker compose up -d" in output
     assert "adopt the AI Port" in output
     assert "Legacy Camera Enhancement → Face Recognition" in output
+    assert "http://<host-ip>:8088 (exposed on LAN without login)" in output
 
 
 @pytest.mark.parametrize(
@@ -151,7 +161,7 @@ def test_compose_setup_interactive_openai_compatible_and_opt_ins(
 def test_compose_setup_interactive_cloud_providers(
     setup_compose, tmp_path, monkeypatch, choice, provider, expected_url, expected_model
 ):
-    answers = [CONTROLLER, choice, "test-api-key", "", "", "", "", "", ""]
+    answers = [CONTROLLER, choice, "test-api-key", "", "", "", "", "", "", ""]
     monkeypatch.setattr("builtins.input", Mock(side_effect=answers))
 
     setup_compose.main()
@@ -166,8 +176,8 @@ def test_compose_setup_interactive_cloud_providers(
 @pytest.mark.parametrize(
     "answers",
     [
-        [CONTROLLER, "5", "", "", "", "", ""],
-        [CONTROLLER, "1", "", "", "", "", "", ""],
+        [CONTROLLER, "5", "", "", "", "", "", ""],
+        [CONTROLLER, "1", "", "", "", "", "", "", ""],
         [CONTROLLER, EOFError],
     ],
     ids=["menu-skip", "ollama-enter", "eof"],
@@ -249,6 +259,7 @@ def test_compose_setup_from_env_with_features_and_cloud_provider(
         setup_vars.setenv("KEYSTONE_ENHANCE_ENABLED", "true")
         setup_vars.setenv("KEYSTONE_FACES_ENABLED", "true")
         setup_vars.setenv("KEYSTONE_AIPORT_ENABLED", "true")
+        setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "0.0.0.0")
         setup_compose.main()
 
     config = load_config(tmp_path / "config.yaml")
@@ -261,6 +272,24 @@ def test_compose_setup_from_env_with_features_and_cloud_provider(
     assert config.enhance.enabled is True
     assert config.faces.enabled is True
     assert config.aiport.enabled is True
+    assert config.web.bind_host == "0.0.0.0"
+
+
+def test_compose_setup_web_bind_host_ipv6_and_validation(setup_compose, tmp_path, monkeypatch):
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
+        setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "::")
+        setup_compose.main()
+    assert load_config(tmp_path / "config.yaml").web.bind_host == "::"
+
+    (tmp_path / "config.yaml").unlink()
+    with monkeypatch.context() as setup_vars:
+        setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
+        setup_vars.setenv("KEYSTONE_VISION_PROVIDER", "disabled")
+        setup_vars.setenv("KEYSTONE_WEB_BIND_HOST", "not-an-ip")
+        with pytest.raises(SystemExit, match="Invalid KEYSTONE_WEB_BIND_HOST"):
+            setup_compose.main()
 
 
 def test_compose_setup_cloud_ignores_legacy_ollama_url_and_requires_api_key(
@@ -398,6 +427,7 @@ def test_install_config_generation_with_feature_env_and_api_key(tmp_path):
             "KEYSTONE_ENHANCE_ENABLED": "true",
             "KEYSTONE_FACES_ENABLED": "true",
             "KEYSTONE_AIPORT_ENABLED": "true",
+            "KEYSTONE_WEB_BIND_HOST": "0.0.0.0",
         },
         check=True,
     )
@@ -413,6 +443,7 @@ def test_install_config_generation_with_feature_env_and_api_key(tmp_path):
     assert config.enhance.enabled is True
     assert config.faces.enabled is True
     assert config.aiport.enabled is True
+    assert config.web.bind_host == "0.0.0.0"
 
 
 def test_install_config_generation_cloud_guards_and_missing_api_key_line(tmp_path):
@@ -475,7 +506,7 @@ def test_install_config_generation_interactive_defaults(tmp_path):
     config_path = tmp_path / "etc" / "keystone" / "config.yaml"
     answers_file = tmp_path / "answers.txt"
     answers_file.write_text(
-        f"{CONTROLLER}\n1\nhttp://192.0.2.30:11434\n\n\n\n\n\n\n",
+        f"{CONTROLLER}\n1\nhttp://192.0.2.30:11434\n\n\n\n\n\n\n\n",
         encoding="utf-8",
     )
     harness = (
@@ -512,6 +543,39 @@ def test_install_config_generation_interactive_defaults(tmp_path):
     assert config.enhance.enabled is True
     assert config.faces.enabled is False
     assert config.aiport.enabled is False
+    assert config.web.bind_host == "127.0.0.1"
+
+
+def test_install_config_generation_interactive_lan_dashboard(tmp_path):
+    config_path = tmp_path / "etc" / "keystone" / "config.yaml"
+    answers_file = tmp_path / "answers.txt"
+    answers_file.write_text(
+        f"{CONTROLLER}\n5\n\n\n\n\n\ny\n",
+        encoding="utf-8",
+    )
+    harness = (
+        f"{_source_install_lib()}"
+        'exec 3<"$ANSWERS_FILE"\n'
+        'ask() { local line=""; IFS= read -r line <&3 || true; printf "%s" "$line"; }\n'
+        'ask_secret() { ask "$1"; }\n'
+        'write_if_changed() { cat > "$1"; }\n'
+        "write_config\n"
+    )
+    fake_venv = _make_fake_venv(tmp_path)
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", harness],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "SRC_DIR": str(REPO),
+            "CONFIG": str(config_path),
+            "ANSWERS_FILE": str(answers_file),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert load_config(config_path).web.bind_host == "0.0.0.0"
 
 
 def test_install_status_readback_ignores_shell_vision_env(tmp_path):
@@ -589,8 +653,9 @@ def test_install_post_start_summary_reflects_config(tmp_path):
     assert "✗ Virtual AI Port" in result.stdout
     assert "Basic Object Recognition, Speech-to-Text" in result.stdout
     assert "Legacy Camera Enhancement → License Plate Recognition" in result.stdout
+    assert "ssh -L 8088:127.0.0.1:8088 root@192.0.2.50" in result.stdout
 
-    # C6: existing install with embeddings disabled and native_protect disabled.
+    # C6: existing install with embeddings disabled, native_protect disabled, and LAN dashboard.
     config_path.write_text(
         f"state_dir: {tmp_path / 'state'}\n"
         f'controller:\n  host: "{CONTROLLER}"\n'
@@ -598,7 +663,8 @@ def test_install_post_start_summary_reflects_config(tmp_path):
         "embeddings:\n  enabled: false\n"
         "vision:\n  provider: disabled\n"
         "lpr:\n  enabled: true\n  native_protect: false\n"
-        "faces:\n  enabled: true\n  native_protect: false\n",
+        "faces:\n  enabled: true\n  native_protect: false\n"
+        "web:\n  bind_host: 0.0.0.0\n",
         encoding="utf-8",
     )
     result_custom = subprocess.run(
@@ -618,6 +684,7 @@ def test_install_post_start_summary_reflects_config(tmp_path):
     assert "captions only — native_protect is off" in result_custom.stdout
     assert "Legacy Camera Enhancement" not in result_custom.stdout
     assert "Basic Object Recognition" not in result_custom.stdout
+    assert "http://192.0.2.50:8088 (exposed on LAN without login)" in result_custom.stdout
 
 
 @pytest.mark.parametrize(

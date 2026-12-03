@@ -20,6 +20,7 @@
 #   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
+#   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
@@ -57,7 +58,7 @@ write_if_changed() {
 
 # Shared by install.sh and proxmox-lxc.sh (sourced with KEYSTONE_INSTALL_LIB_ONLY=1).
 # Populates controller, vision_provider, vision_url, vision_model, vision_api_key,
-# stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, and aiport_enabled.
+# stt_enabled, lpr_enabled, enhance_enabled, faces_enabled, aiport_enabled, and web_bind_host.
 keystone_collect_setup() {
   local py=${1:-python3}
   local env_controller=0 env_vision=0 interactive=1 choice
@@ -72,6 +73,7 @@ keystone_collect_setup() {
   enhance_enabled=""
   faces_enabled=""
   aiport_enabled=""
+  web_bind_host=""
 
   _parse_bool() {
     case "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" in
@@ -244,11 +246,24 @@ keystone_collect_setup() {
   enhance_enabled=$(_resolve_feature KEYSTONE_ENHANCE_ENABLED true "Enhance Face (GFPGAN; loads only when you click Enhance in Protect)")
   faces_enabled=$(_resolve_feature KEYSTONE_FACES_ENABLED false "Face recognition (InsightFace weights — non-commercial research license; ~0.4 GB RAM; check local biometric laws)")
   aiport_enabled=$(_resolve_feature KEYSTONE_AIPORT_ENABLED false "Virtual AI Port for third-party ONVIF / Scrypted / legacy UniFi cameras (binds port 443)")
+
+  if [ -n "${KEYSTONE_WEB_BIND_HOST:-}" ] && [ -n "${KEYSTONE_WEB_BIND_HOST//[[:space:]]/}" ]; then
+    web_bind_host=$("$py" -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1].strip()))' "$KEYSTONE_WEB_BIND_HOST" 2>/dev/null) ||
+      die "Invalid KEYSTONE_WEB_BIND_HOST: '$KEYSTONE_WEB_BIND_HOST' (expected an IP address such as 127.0.0.1 or 0.0.0.0)."
+  elif [ "$interactive" = 1 ]; then
+    if [ "$(_ask_yn "Expose status dashboard on LAN (0.0.0.0:8088; no login, shows recent events)" false)" = true ]; then
+      web_bind_host="0.0.0.0"
+    else
+      web_bind_host="127.0.0.1"
+    fi
+  else
+    web_bind_host="127.0.0.1"
+  fi
 }
 
 write_config() {
   local controller vision_provider vision_url vision_model vision_api_key
-  local stt_enabled lpr_enabled enhance_enabled faces_enabled aiport_enabled contents
+  local stt_enabled lpr_enabled enhance_enabled faces_enabled aiport_enabled web_bind_host contents
 
   keystone_collect_setup "$VENV/bin/python"
 
@@ -264,6 +279,7 @@ write_config() {
     _KS_ENHANCE="$enhance_enabled" \
     _KS_FACES="$faces_enabled" \
     _KS_AIPORT="$aiport_enabled" \
+    _KS_WEB_BIND_HOST="$web_bind_host" \
     "$VENV/bin/python" - "$SRC_DIR/config.example.yaml" <<'PY'
 import os
 import re
@@ -325,6 +341,14 @@ for section, env_key in (
     contents = set_field(
         contents, section, "enabled", "true" if os.environ[env_key] == "true" else "false"
     )
+bind_host = os.environ["_KS_WEB_BIND_HOST"]
+contents = set_field(
+    contents,
+    "web",
+    "bind_host",
+    quote(bind_host) if ":" in bind_host else bind_host,
+    insert_if_missing=True,
+)
 
 print(contents, end="")
 PY
@@ -588,9 +612,18 @@ if c.lpr.enabled and c.lpr.native_protect:
 if legacy:
     print(f"  {step}. On G4/G5 cameras, enable Legacy Camera Enhancement → {' and '.join(legacy)}.")
 
+bind_host = (c.web.bind_host or "127.0.0.1").strip()
+dash_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+if bind_host in {"127.0.0.1", "::1"}:
+    dash_line = f"ssh -L {c.web.port}:{dash_host}:{c.web.port} root@{ip}, then open http://{dash_host}:{c.web.port}"
+elif bind_host in {"0.0.0.0", "::"}:
+    dash_line = f"http://{ip}:{c.web.port} (exposed on LAN without login)"
+else:
+    dash_line = f"http://{dash_host}:{c.web.port} (no login)"
+
 print(f"""
 Apply config changes: systemctl restart keystone
-Dashboard: ssh -L 8088:127.0.0.1:8088 root@{ip}, then open http://127.0.0.1:8088
+Dashboard: {dash_line}
 Logs:      journalctl -u keystone -f
 Update:    run this script again.""")
 PY

@@ -81,6 +81,11 @@ During setup, enter your UniFi Protect controller's IP address. If you want even
 - **Pinning versions or building locally:** `latest` tracks the newest release. Set `KEYSTONE_IMAGE_TAG` in `.env` to pin a version (for example `KEYSTONE_IMAGE_TAG=0.1.1`) or follow `main` with `edge`. To build from a cloned checkout instead of pulling from GHCR, run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 - **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and reach the exact ports it expects. PostgreSQL restricts its admin account to `127.0.0.1` and Protect's account strictly to your controller's IP over TLS; Keystone runs as a non-root user with only `NET_BIND_SERVICE` on `python3`.
 - **Shared Docker hosts (OMV, TrueNAS, Synology, Portainer):** Host networking can collide with existing services on ports `443`, `5432`, `8080`, or `10001/udp`. Run the all-in-one image (`ghcr.io/seearms/keystone-aio`) on its own LAN IP with Docker `macvlan`, set `KEYSTONE_CONTROLLER_HOST` to Protect's IP, and mount persistent storage at `/data`. See [dedicated-IP deployments](#kubernetes--dedicated-ip-deployments).
+- **TrueNAS SCALE (24.10+ / HexOS):**
+  - **`sudo` for Docker:** `truenas_admin` does not have direct access to `/var/run/docker.sock`, so prefix `docker compose` / `docker exec` commands with `sudo`.
+  - **Port `443` conflict with Virtual AI Port:** With `network_mode: host`, the TrueNAS web GUI already binds TCP `443`, and UniFi Protect hardcodes port `443` for AI Port adoption (changing `aiport.mgmt_port` alone will fail adoption). Either move TrueNAS's Web Interface HTTPS port off `443` (for example to `9443`, leaving HTTP-to-HTTPS HSTS redirect **disabled** if you run HTTP apps like Plex on the same host), or run `ghcr.io/seearms/keystone-aio` on its own dedicated LAN IP via Docker `macvlan` on a spare NIC.
+  - **TrueNAS Ollama catalog app:** The official TrueNAS Ollama app exposes port `30068` on the host instead of `11434` — pass `http://192.0.2.50:30068` (using your NAS IP) at the Ollama URL prompt.
+  - **Headless LAN dashboard:** Answer `y` at the setup prompt (or set `web.bind_host: 0.0.0.0` / `KEYSTONE_WEB_BIND_HOST=0.0.0.0`) on a trusted LAN to open `http://<NAS-IP>:8088` without an SSH tunnel.
 
 </details>
 

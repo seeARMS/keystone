@@ -28,6 +28,7 @@
 #   KEYSTONE_ENHANCE_ENABLED  true/false — Enhance Face with GFPGAN (interactive default: Y)
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
+#   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
 #   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
 #   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
 #   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
@@ -131,6 +132,7 @@ setup_env=$(umask 077 && mktemp)
   printf 'export KEYSTONE_ENHANCE_ENABLED=%q\n' "$enhance_enabled"
   printf 'export KEYSTONE_FACES_ENABLED=%q\n' "$faces_enabled"
   printf 'export KEYSTONE_AIPORT_ENABLED=%q\n' "$aiport_enabled"
+  printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"
   if [ -n "${KEYSTONE_REF:-}" ]; then
     printf 'export KEYSTONE_REF=%q\n' "$KEYSTONE_REF"
   fi
