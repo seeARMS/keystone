@@ -1689,16 +1689,25 @@ class AiPortService:
             stream_ms = int((now_mono - self._started_at) * 1000)
         return wall_ms, stream_ms, int(now_mono * 1000)
 
-    async def _emit_audio_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
+    async def _emit_audio_event(
+        self,
+        cam: PairedCameraState,
+        payload: dict[str, Any],
+        *,
+        detail: str = "",
+        alarm_scores: dict[str, float] | None = None,
+    ) -> None:
         if not await self._send_msg("EventSmartAudio", payload):
             return
         activities = []
         cam.audio_events_emitted += 1
         self.total_audio_events += 1
         transitions: list[str] = []
+        entered: list[str] = []
         for audio_type in ALL_PROTECT_AUDIO_TYPES:
             state = payload.get(audio_type)
             if state == "enter":
+                entered.append(audio_type)
                 cam.audio_events_by_type[audio_type] = cam.audio_events_by_type.get(audio_type, 0) + 1
                 self.total_audio_events_by_type[audio_type] = (
                     self.total_audio_events_by_type.get(audio_type, 0) + 1
@@ -1706,18 +1715,21 @@ class AiPortService:
             if state in {"enter", "leave"}:
                 transitions.append(f"{audio_type}={state}")
         if transitions:
+            score_parts = [
+                f"{audio_type}={alarm_scores[audio_type]:.2f}"
+                for audio_type in entered
+                if alarm_scores and audio_type in alarm_scores
+            ]
+            diag_parts = [p for p in (" ".join(score_parts), detail if entered else "") if p]
+            diag_suffix = f" ({' '.join(diag_parts)})" if diag_parts else ""
             LOG.info(
-                "AI Port EventSmartAudio %s cam=%s eventId=%s level=%.1fdB",
+                "AI Port EventSmartAudio %s cam=%s eventId=%s level=%.1fdB%s",
                 " ".join(transitions),
                 cam.device_id,
                 payload.get("eventId"),
                 payload.get("leveldB", 0.0),
+                diag_suffix,
             )
-            entered = [
-                audio_type
-                for audio_type in ALL_PROTECT_AUDIO_TYPES
-                if payload.get(audio_type) == "enter"
-            ]
             if entered:
                 cam_name = self._camera_name(cam.device_id) or cam.device_id
                 level_db = payload.get("leveldB")
@@ -1882,10 +1894,12 @@ class AiPortService:
                         yamnet_types = effective - {SPEAK_TYPE}
                         if run_yamnet and yamnet_types:
                             results = await self.audio_classifier.process(yamnet_stream, samples)
-                            for alarm_scores, win_rms, trailing_ms in results:
+                            diags = yamnet_stream.last_diagnostics
+                            for idx, (alarm_scores, win_rms, trailing_ms) in enumerate(results):
                                 filtered = {
                                     k: alarm_scores[k] for k in yamnet_types if k in alarm_scores
                                 }
+                                diag = diags[idx] if idx < len(diags) else ""
                                 for payload in tracker.update_alarms(
                                     filtered,
                                     win_rms,
@@ -1894,7 +1908,9 @@ class AiPortService:
                                     mono_ms=mono_ms - trailing_ms,
                                     hop_ms=self.config.aiport.audio_alarms_hop_ms,
                                 ):
-                                    await self._emit_audio_event(cam, payload)
+                                    await self._emit_audio_event(
+                                        cam, payload, detail=diag, alarm_scores=filtered
+                                    )
                         else:
                             yamnet_stream.reset()
                     if eof:

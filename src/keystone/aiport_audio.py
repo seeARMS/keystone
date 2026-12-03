@@ -85,23 +85,83 @@ YAMNET_WINDOW_MS = 975
 YAMNET_HOP_MS = 480
 
 # AudioSet class indices (verified against yamnet_class_map.csv, 521 classes)
+AUDIOSET_SPEECH = 0  # Speech
+AUDIOSET_LAUGHTER = 13  # Laughter
 AUDIOSET_BABY_CRY = 20  # Baby cry, infant cry
+AUDIOSET_SINGING = 24  # Singing
+AUDIOSET_COUGH = 42  # Cough
+AUDIOSET_THROAT_CLEARING = 43  # Throat clearing
+AUDIOSET_SNEEZE = 44  # Sneeze
 AUDIOSET_DOG = 69  # Dog
 AUDIOSET_BARK = 70  # Bark
+AUDIOSET_MUSIC = 132  # Music
 AUDIOSET_VEHICLE_HORN = 302  # Vehicle horn, car horn, honking
 AUDIOSET_CAR_ALARM = 304  # Car alarm
 AUDIOSET_AIR_HORN = 312  # Air horn, truck horn
 AUDIOSET_POLICE_SIREN = 317  # Police car (siren)
 AUDIOSET_AMBULANCE_SIREN = 318  # Ambulance (siren)
 AUDIOSET_FIRE_ENGINE_SIREN = 319  # Fire engine, fire truck (siren)
+AUDIOSET_DOOR = 348  # Door
+AUDIOSET_KNOCK = 353  # Knock
+AUDIOSET_DISHES = 358  # Dishes, pots, and pans
+AUDIOSET_CUTLERY = 359  # Cutlery, silverware
+AUDIOSET_MICROWAVE = 362  # Microwave oven
+AUDIOSET_BLENDER = 363  # Blender
+AUDIOSET_WATER_TAP = 364  # Water tap, faucet
+AUDIOSET_SINK = 365  # Sink (filling or washing)
+AUDIOSET_VACUUM = 371  # Vacuum cleaner
 AUDIOSET_ALARM = 382  # Alarm
 AUDIOSET_SIREN = 390  # Siren
 AUDIOSET_CIVIL_SIREN = 391  # Civil defense siren
 AUDIOSET_SMOKE_ALARM = 393  # Smoke detector, smoke alarm
 AUDIOSET_FIRE_ALARM = 394  # Fire alarm
 AUDIOSET_GLASS = 435  # Glass
+AUDIOSET_CHINK_CLINK = 436  # Chink, clink
 AUDIOSET_SHATTER = 437  # Shatter
+AUDIOSET_THUMP = 454  # Thump, thud
+AUDIOSET_SMASH_CRASH = 463  # Smash, crash
+AUDIOSET_BREAKING = 464  # Breaking
 AUDIOSET_BEEP = 475  # Beep, bleep
+
+_AUDIOSET_CLASS_LABELS: dict[int, str] = {
+    AUDIOSET_SPEECH: "Speech",
+    AUDIOSET_LAUGHTER: "Laughter",
+    AUDIOSET_BABY_CRY: "BabyCry",
+    AUDIOSET_SINGING: "Singing",
+    AUDIOSET_COUGH: "Cough",
+    AUDIOSET_THROAT_CLEARING: "ThroatClear",
+    AUDIOSET_SNEEZE: "Sneeze",
+    AUDIOSET_DOG: "Dog",
+    AUDIOSET_BARK: "Bark",
+    AUDIOSET_MUSIC: "Music",
+    AUDIOSET_VEHICLE_HORN: "CarHorn",
+    AUDIOSET_CAR_ALARM: "CarAlarm",
+    AUDIOSET_AIR_HORN: "AirHorn",
+    AUDIOSET_POLICE_SIREN: "PoliceSiren",
+    AUDIOSET_AMBULANCE_SIREN: "AmbulanceSiren",
+    AUDIOSET_FIRE_ENGINE_SIREN: "FireSiren",
+    AUDIOSET_DOOR: "Door",
+    AUDIOSET_KNOCK: "Knock",
+    AUDIOSET_DISHES: "Dishes",
+    AUDIOSET_CUTLERY: "Cutlery",
+    AUDIOSET_MICROWAVE: "Microwave",
+    AUDIOSET_BLENDER: "Blender",
+    AUDIOSET_WATER_TAP: "WaterTap",
+    AUDIOSET_SINK: "Sink",
+    AUDIOSET_VACUUM: "Vacuum",
+    AUDIOSET_ALARM: "Alarm",
+    AUDIOSET_SIREN: "Siren",
+    AUDIOSET_CIVIL_SIREN: "CivilSiren",
+    AUDIOSET_SMOKE_ALARM: "SmokeAlarm",
+    AUDIOSET_FIRE_ALARM: "FireAlarm",
+    AUDIOSET_GLASS: "Glass",
+    AUDIOSET_CHINK_CLINK: "Clink",
+    AUDIOSET_SHATTER: "Shatter",
+    AUDIOSET_THUMP: "Thump",
+    AUDIOSET_SMASH_CRASH: "Smash",
+    AUDIOSET_BREAKING: "Breaking",
+    AUDIOSET_BEEP: "Beep",
+}
 
 # Protect 7.3.74 / 7.4.112 AUDIO_TYPES. onAudioAlarm only closes an audio event when *every*
 # one of these keys is present and set to "leave" or "none", so each EventSmartAudio carries all 9.
@@ -248,6 +308,38 @@ def build_smart_audio_payload(
 # --------------------------------------------------------------------------------------------
 
 
+def format_yamnet_diagnostics(scores: np.ndarray, *, peak: float, top_k: int = 3) -> str:
+    """Format peak amplitude and top YAMNet AudioSet classes for alarm enter diagnostics."""
+    arr = np.asarray(scores, dtype=np.float32).reshape(-1)
+    if len(arr) == 0 or top_k <= 0:
+        return f"peak={max(0.0, float(peak)):.2f}"
+    k = min(int(top_k), len(arr))
+    top_idx = np.argpartition(arr, -k)[-k:]
+    top_idx = top_idx[np.argsort(arr[top_idx])[::-1]]
+    parts = [
+        f"{_AUDIOSET_CLASS_LABELS.get(int(i), f'c{int(i)}')}:{float(arr[i]):.2f}"
+        for i in top_idx
+        if float(arr[i]) >= 0.05
+    ]
+    base = f"peak={max(0.0, float(peak)):.2f}"
+    return f"{base} top={','.join(parts)}" if parts else base
+
+
+def _suppress_if_dominated(
+    score: float,
+    confounder: float,
+    *,
+    min_confounder: float,
+    max_suppressed: float,
+    evidence: float | None = None,
+) -> float:
+    """Zero a moderate alarm score when a competing domestic/vocal class dominates it."""
+    check = score if evidence is None else evidence
+    if confounder >= min_confounder and confounder > check and check < max_suppressed:
+        return 0.0
+    return score
+
+
 def score_yamnet_alarms(
     scores: np.ndarray,
     *,
@@ -256,38 +348,82 @@ def score_yamnet_alarms(
 ) -> dict[str, float]:
     """Map a 521-element YAMNet AudioSet probability vector into the 8 Protect alarm scores.
 
-    Waveform ``rms`` and ``peak`` (float in ``[0, 1]``) gate ``alrmGlassBreak`` so gentle dish
-    clinks without a shatter score or sharp acoustic impulse do not false-trigger.
+    Waveform ``rms`` and ``peak`` (float in ``[0, 1]``) together with competing domestic/vocal
+    AudioSet classes gate ``alrmGlassBreak`` and other indoor-prone alarms so routine kitchen
+    dishes/silverware, coughs, speech, and appliances do not false-trigger.
     """
     arr = np.asarray(scores, dtype=np.float32).reshape(-1)
     if len(arr) < YAMNET_NUM_CLASSES:
         raise ValueError(f"Expected {YAMNET_NUM_CLASSES} YAMNet class scores, got {len(arr)}")
 
+    s_speech = float(arr[AUDIOSET_SPEECH])
+    s_laughter = float(arr[AUDIOSET_LAUGHTER])
     s_baby = float(arr[AUDIOSET_BABY_CRY])
+    s_singing = float(arr[AUDIOSET_SINGING])
+    s_cough = float(arr[AUDIOSET_COUGH])
+    s_throat = float(arr[AUDIOSET_THROAT_CLEARING])
+    s_sneeze = float(arr[AUDIOSET_SNEEZE])
     s_dog = float(arr[AUDIOSET_DOG])
     s_bark = float(arr[AUDIOSET_BARK])
+    s_music = float(arr[AUDIOSET_MUSIC])
     s_horn = float(arr[AUDIOSET_VEHICLE_HORN])
     s_car_alarm = float(arr[AUDIOSET_CAR_ALARM])
     s_air_horn = float(arr[AUDIOSET_AIR_HORN])
-    s_siren = max(
+    s_siren_raw = max(
         float(arr[AUDIOSET_POLICE_SIREN]),
         float(arr[AUDIOSET_AMBULANCE_SIREN]),
         float(arr[AUDIOSET_FIRE_ENGINE_SIREN]),
         float(arr[AUDIOSET_SIREN]),
         float(arr[AUDIOSET_CIVIL_SIREN]),
     )
+    s_door = float(arr[AUDIOSET_DOOR])
+    s_knock = float(arr[AUDIOSET_KNOCK])
+    s_dishes = float(arr[AUDIOSET_DISHES])
+    s_cutlery = float(arr[AUDIOSET_CUTLERY])
+    s_microwave = float(arr[AUDIOSET_MICROWAVE])
+    s_blender = float(arr[AUDIOSET_BLENDER])
+    s_water_tap = float(arr[AUDIOSET_WATER_TAP])
+    s_sink = float(arr[AUDIOSET_SINK])
+    s_vacuum = float(arr[AUDIOSET_VACUUM])
     s_alarm = float(arr[AUDIOSET_ALARM])
     s_smoke_det = float(arr[AUDIOSET_SMOKE_ALARM])
     s_fire_alarm = float(arr[AUDIOSET_FIRE_ALARM])
     s_glass = float(arr[AUDIOSET_GLASS])
+    s_chink_clink = float(arr[AUDIOSET_CHINK_CLINK])
     s_shatter = float(arr[AUDIOSET_SHATTER])
+    s_thump = float(arr[AUDIOSET_THUMP])
+    s_smash = float(arr[AUDIOSET_SMASH_CRASH])
+    s_breaking = float(arr[AUDIOSET_BREAKING])
     s_beep = float(arr[AUDIOSET_BEEP])
 
-    # alrmBark: Bark (70) with light corroboration from Dog (69) only when bark itself is present.
-    bark = min(1.0, s_bark + 0.20 * s_dog) if s_bark >= 0.15 else s_bark
+    # alrmBark: Bark (70) with light Dog (69) corroboration; suppress when human coughs,
+    # speech, laughter, or household knocks/thuds dominate a moderate bark score.
+    bark_raw = min(1.0, s_bark + 0.15 * s_dog) if s_bark >= 0.25 else s_bark
+    bark_confounder = max(
+        s_speech, s_laughter, s_cough, s_throat, s_sneeze, s_dishes, s_door, s_knock, s_thump
+    )
+    bark = _suppress_if_dominated(
+        bark_raw, bark_confounder, min_confounder=0.35, max_suppressed=0.60, evidence=s_bark
+    )
 
-    # alrmSmoke: Smoke detector / Fire alarm (393, 394).
-    smoke = max(s_smoke_det, s_fire_alarm)
+    # alrmBabyCry: Baby cry (20), suppressed when adult speech/laughter/music dominates.
+    cry_confounder = max(s_speech, s_laughter, s_singing, s_music)
+    baby_cry = _suppress_if_dominated(
+        s_baby, cry_confounder, min_confounder=0.45, max_suppressed=0.65
+    )
+
+    # alrmSmoke: Smoke detector / Fire alarm (393, 394), suppressed when microwave/speech/music dominates.
+    smoke_raw = max(s_smoke_det, s_fire_alarm)
+    smoke_confounder = max(s_microwave, s_speech, s_music)
+    smoke = _suppress_if_dominated(
+        smoke_raw, smoke_confounder, min_confounder=0.40, max_suppressed=0.65
+    )
+
+    # alrmSiren: all 5 siren classes, suppressed when appliances/music/voice dominate.
+    siren_confounder = max(s_speech, s_singing, s_music, s_blender, s_vacuum, s_water_tap)
+    siren = _suppress_if_dominated(
+        s_siren_raw, siren_confounder, min_confounder=0.40, max_suppressed=0.65
+    )
 
     # alrmCmonx: conservative high-confidence smoke/alarm/beep (393, 394, 475). Prefer alrmSmoke
     # when smoke/fire is stronger on the same window unless beep itself is very high-confidence.
@@ -299,40 +435,68 @@ def score_yamnet_alarms(
     if smoke > s_beep and smoke >= 0.30 and s_beep < 0.65:
         cmonx = 0.0
     else:
-        cmonx = cmonx_raw
+        cmonx = _suppress_if_dominated(
+            cmonx_raw, s_microwave, min_confounder=0.40, max_suppressed=0.70, evidence=s_beep
+        )
 
-    # alrmBurglar: Car alarm (304) and generic Alarm (382) when not dominated by smoke/fire/siren.
-    dominant_alarm = max(smoke, s_siren)
-    if dominant_alarm >= 0.30 and dominant_alarm >= s_alarm:
+    # alrmBurglar: Car alarm (304) and generic Alarm (382) when not dominated by smoke/fire/siren
+    # or domestic appliances/speech.
+    effective_alarm = _suppress_if_dominated(
+        s_alarm, smoke_confounder, min_confounder=0.40, max_suppressed=0.65
+    )
+    dominant_alarm = max(smoke, siren)
+    if dominant_alarm >= 0.30 and dominant_alarm >= effective_alarm:
         burglar = s_car_alarm if s_car_alarm > dominant_alarm else 0.0
     else:
-        burglar = max(s_car_alarm, s_alarm)
+        burglar = max(s_car_alarm, effective_alarm)
 
     # alrmCarHorn: Vehicle horn / Air horn (302, 312).
     car_horn = max(s_horn, s_air_horn)
 
-    # alrmGlassBreak: require real acoustic energy even when YAMNet reports Shatter (437) so
-    # quiet ambient clicks/hiss cannot false-trigger, and require strong impact energy for
-    # Glass (435) so routine kitchen dish/silverware clinks do not trigger.
+    # alrmGlassBreak: Glass (435) alone covers everyday cups/dishes/clinks in AudioSet, so require
+    # explicit breaking evidence (Shatter 437, or Glass + Breaking 464 / Smash, crash 463),
+    # real acoustic impact energy, and suppression when kitchenware/water/speech classes dominate.
     rms_val = max(0.0, float(rms))
     peak_val = max(0.0, float(peak))
-    crest = (peak_val / rms_val) if rms_val > 1e-6 else 0.0
-    has_shatter_energy = rms_val >= 0.02 and peak_val >= 0.10
-    has_glass_impact = (peak_val >= 0.35 and rms_val >= 0.045) or (
-        peak_val >= 0.25 and rms_val >= 0.03 and crest >= 4.0 and s_shatter >= 0.10
-    )
-    glass_break = 0.0
-    if s_shatter >= 0.20 and has_shatter_energy:
-        glass_break = max(glass_break, min(1.0, max(s_shatter, 0.70 * s_shatter + 0.35 * s_glass)))
-    if has_glass_impact:
-        glass_break = max(glass_break, min(1.0, 0.85 * s_glass + 0.50 * s_shatter))
+    s_break_support = max(s_breaking, s_smash)
+    s_break_evidence = max(s_shatter, s_break_support)
+    kitchen_confounder = max(s_dishes, s_cutlery, s_chink_clink, s_water_tap, s_sink)
+    has_shatter_energy = rms_val >= 0.03 and peak_val >= 0.18
+    has_strong_impact = rms_val >= 0.05 and peak_val >= 0.35
+    glass_raw = 0.0
+    if has_shatter_energy and s_shatter >= 0.35:
+        glass_raw = max(
+            glass_raw,
+            min(1.0, max(s_shatter, 0.70 * s_shatter + 0.25 * s_break_support + 0.15 * s_glass)),
+        )
+    if has_strong_impact and s_shatter >= 0.20 and s_break_support >= 0.25:
+        glass_raw = max(
+            glass_raw,
+            min(1.0, 0.50 * s_shatter + 0.35 * s_break_support + 0.25 * s_glass),
+        )
+    if has_strong_impact and s_glass >= 0.50 and s_break_support >= 0.45:
+        glass_raw = max(
+            glass_raw,
+            min(1.0, 0.45 * s_break_support + 0.35 * s_glass + 0.30 * s_shatter),
+        )
+    if glass_raw > 0.0:
+        if kitchen_confounder >= 0.25 and kitchen_confounder >= s_break_evidence:
+            glass_break = 0.0
+        elif s_speech >= 0.50 and s_speech > s_break_evidence and s_shatter < 0.55:
+            glass_break = 0.0
+        elif kitchen_confounder >= 0.25:
+            glass_break = max(0.0, glass_raw - 0.50 * kitchen_confounder)
+        else:
+            glass_break = glass_raw
+    else:
+        glass_break = 0.0
 
     return {
         "alrmBark": bark,
-        "alrmBabyCry": s_baby,
+        "alrmBabyCry": baby_cry,
         "alrmSmoke": smoke,
         "alrmCmonx": cmonx,
-        "alrmSiren": s_siren,
+        "alrmSiren": siren,
         "alrmBurglar": burglar,
         "alrmCarHorn": car_horn,
         "alrmGlassBreak": glass_break,
@@ -420,17 +584,20 @@ def default_alarm_rules(
             backdate_ms=speak_min,
             min_rms=dbfs_to_rms(speak_min_dbfs),
         ),
-        "alrmBark": _yamnet_rule(0.00, min_windows=2),
-        "alrmBabyCry": _yamnet_rule(0.00, min_windows=2),
-        "alrmSmoke": _yamnet_rule(0.00, min_windows=2, hangover_ms=max(hang, 4000)),
-        # Conservative high threshold + 4 consecutive windows (~2s) to avoid appliance beeps.
+        # Because YAMNet uses 975 ms windows with a 480 ms hop (~50% overlap), a single brief
+        # <0.5 s cough/thud/beep spans two consecutive windows; sustained alarms require >= 3-4
+        # windows so only genuine multi-second events trigger.
+        "alrmBark": _yamnet_rule(0.15, min_windows=3),
+        "alrmBabyCry": _yamnet_rule(0.15, min_windows=3),
+        "alrmSmoke": _yamnet_rule(0.15, min_windows=4, hangover_ms=max(hang, 4000)),
+        # Conservative high threshold + 4 consecutive windows (~2.4 s) to avoid appliance beeps.
         "alrmCmonx": _yamnet_rule(
             0.30, min_windows=4, hangover_ms=max(hang, 4000), cooldown_ms=max(cool, 8000)
         ),
-        "alrmSiren": _yamnet_rule(0.00, min_windows=2),
-        "alrmBurglar": _yamnet_rule(0.05, min_windows=3),
-        "alrmCarHorn": _yamnet_rule(0.10, min_windows=1),
-        "alrmGlassBreak": _yamnet_rule(0.15, min_windows=1, hangover_ms=min(hang, 2500)),
+        "alrmSiren": _yamnet_rule(0.15, min_windows=4),
+        "alrmBurglar": _yamnet_rule(0.15, min_windows=4),
+        "alrmCarHorn": _yamnet_rule(0.20, min_windows=2),
+        "alrmGlassBreak": _yamnet_rule(0.20, min_windows=1, hangover_ms=min(hang, 2500)),
     }
 
 
@@ -1072,6 +1239,7 @@ class YamnetStreamState:
     window_samples: int = YAMNET_WINDOW_SAMPLES
     hop_samples: int = YAMNET_HOP_SAMPLES
     buf: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    last_diagnostics: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.window_samples = max(1, int(self.window_samples))
@@ -1099,6 +1267,7 @@ class YamnetStreamState:
 
     def reset(self) -> None:
         self.buf = np.zeros(0, dtype=np.float32)
+        self.last_diagnostics = []
 
 
 def ensure_yamnet_model(
@@ -1262,18 +1431,21 @@ class YamnetAudioClassifier:
         self,
         windows: list[tuple[np.ndarray, int]],
         rms_list: list[float],
-    ) -> list[tuple[dict[str, float], float, int]]:
+    ) -> tuple[list[tuple[dict[str, float], float, int]], list[str]]:
         min_rms = self._min_rms
         results: list[tuple[dict[str, float], float, int]] = []
+        diagnostics: list[str] = []
         for (win, trailing_ms), rms in zip(windows, rms_list, strict=True):
             if min_rms > 0.0 and rms < min_rms:
                 results.append((dict(_ZERO_ALARM_SCORES), rms, trailing_ms))
+                diagnostics.append("")
                 continue
             peak = float(np.max(np.abs(win))) if len(win) else 0.0
             raw_scores = self.infer_window_sync(win)
             alarm_scores = score_yamnet_alarms(raw_scores, rms=rms, peak=peak)
             results.append((alarm_scores, rms, trailing_ms))
-        return results
+            diagnostics.append(format_yamnet_diagnostics(raw_scores, peak=peak))
+        return results, diagnostics
 
     async def process(
         self, stream: YamnetStreamState, samples: np.ndarray
@@ -1283,13 +1455,17 @@ class YamnetAudioClassifier:
             raise RuntimeError("YAMNet audio classifier is not prepared")
         windows = stream.push(samples)
         if not windows:
+            stream.last_diagnostics = []
             return []
         rms_list = [
             float(np.sqrt(np.mean(np.square(win, dtype=np.float32)))) for win, _ in windows
         ]
         if self._min_rms > 0.0 and all(r < self._min_rms for r in rms_list):
-            return self._infer_batch_sync(windows, rms_list)
-        return await asyncio.to_thread(self._infer_batch_sync, windows, rms_list)
+            results, diagnostics = self._infer_batch_sync(windows, rms_list)
+        else:
+            results, diagnostics = await asyncio.to_thread(self._infer_batch_sync, windows, rms_list)
+        stream.last_diagnostics = diagnostics
+        return results
 
     def status(self) -> dict[str, Any]:
         return {
