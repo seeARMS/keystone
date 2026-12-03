@@ -208,3 +208,31 @@ sys.exit(0)
     assert "still running" not in proc.stdout
     assert "GPU context lost" in proc.stderr
     assert len(json.loads((tmp_path / "gpu-device-loss.json").read_text())["restarts"]) == 1
+
+
+def test_a_deliberate_restart_clears_the_suspension(tmp_path: Path) -> None:
+    now_ms = int(time.time() * 1000)
+    state = tmp_path / "gpu-device-loss.json"
+    state.write_text(json.dumps({"restarts": [now_ms - 90_000, now_ms - 60_000, now_ms - 30_000]}))
+    wd = GpuWatchdog()
+    wd.configure(tmp_path)
+    assert wd.suspended is True
+
+    wd.clear_history()  # what the daemon does on SIGTERM/SIGINT
+    assert not state.exists()
+    assert wd.status()["recentRestarts"] == 0
+    wd.configure(tmp_path)  # the next start
+    assert wd.suspended is False
+
+
+def test_status_ages_restarts_out_of_the_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import keystone.ort_runtime as rt
+
+    now_ms = int(time.time() * 1000)
+    (tmp_path / "gpu-device-loss.json").write_text(json.dumps({"restarts": [now_ms - 60_000]}))
+    wd = GpuWatchdog()
+    wd.configure(tmp_path, window_minutes=30)
+    assert wd.status()["recentRestarts"] == 1
+
+    monkeypatch.setattr(rt, "_now_ms", lambda: now_ms + 31 * 60_000)  # still running 31 min later
+    assert wd.status()["recentRestarts"] == 0

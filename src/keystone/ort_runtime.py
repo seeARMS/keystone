@@ -264,7 +264,7 @@ class GpuWatchdog:
         self.max_restarts = 3
         self.window_minutes = 30
         self.suspended = False
-        self.recent_restarts: list[int] = []
+        self.restart_history: list[int] = []
         self._losses: deque[float] = deque()
         self.loss_detected_at: int | None = None
         self.loss_label: str | None = None
@@ -289,15 +289,32 @@ class GpuWatchdog:
             self.max_restarts = max(1, int(max_restarts))
             self.window_minutes = max(1, int(window_minutes))
             self.state_path = Path(state_dir) / _STATE_FILE
-            self.recent_restarts = self._recent(self._read_history())
-            self.suspended = self.enabled and len(self.recent_restarts) >= self.max_restarts
+            self.restart_history = self._read_history()
+            recent = self._recent(self.restart_history)
+            self.suspended = self.enabled and len(recent) >= self.max_restarts
         if self.suspended:
             LOG.error(
                 "GPU suspended: Keystone restarted %d times in %d min after losing the GPU, "
                 "so all models run on the CPU this time. Restart Keystone to try the GPU again.",
-                len(self.recent_restarts),
+                len(recent),
                 self.window_minutes,
             )
+
+    def clear_history(self) -> None:
+        """Forget past GPU-loss restarts (an operator stopped Keystone on purpose).
+
+        Automatic recovery exits via ``os._exit`` and never reaches this, so only a
+        deliberate stop or restart (SIGTERM/SIGINT) re-enables the GPU on the next start.
+        """
+        with self._lock:
+            self.restart_history = []
+            path = self.state_path
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            LOG.warning("Could not clear GPU restart history %s: %s", path, exc)
 
     def _read_history(self) -> list[int]:
         if self.state_path is None:
@@ -316,6 +333,7 @@ class GpuWatchdog:
         if self.state_path is None:
             return
         history = sorted([*self._read_history(), _now_ms()])[-20:]
+        self.restart_history = history
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_suffix(".tmp")
@@ -366,7 +384,8 @@ class GpuWatchdog:
         return {
             "restartOnLoss": self.enabled,
             "suspended": self.suspended,
-            "recentRestarts": len(self.recent_restarts),
+            # Recomputed on every read so restarts age out of the window while running.
+            "recentRestarts": len(self._recent(self.restart_history)),
             "maxRestarts": self.max_restarts,
             "windowMinutes": self.window_minutes,
             "lossDetectedAt": self.loss_detected_at,

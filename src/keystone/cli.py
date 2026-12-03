@@ -48,6 +48,9 @@ async def _run_daemon(config: Config) -> None:
     await runtime.start()
     try:
         await stop_event.wait()
+        # A deliberate stop/restart (SIGTERM/SIGINT) means "try the GPU again" next time;
+        # automatic GPU-loss restarts exit via os._exit and keep their history.
+        GPU_WATCHDOG.clear_history()
     finally:
         await runtime.stop()
 
