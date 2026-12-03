@@ -4,7 +4,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from keystone.ram_tags import RamTagVocabulary
-from keystone.wildlife import SPECIES, WildlifeClassifier
+from keystone.wildlife import (
+    MIN_SPECIES_MARGIN,
+    SPECIES,
+    WildlifeClassifier,
+    WildlifeResult,
+    consolidate_wildlife_crops,
+    extract_vlm_animals,
+    reconcile_wildlife_with_vlm,
+    species_ram_tags,
+)
 
 
 def vector(i):
@@ -31,6 +40,8 @@ async def test_classification_and_prompt_cache(name, tag, predator):
     a, b = await asyncio.gather(classifier.classify(crop), classifier.classify(crop))
     assert a == b
     assert (a.species, a.ram_tags, a.is_predator, a.confidence) == (name, (tag,), predator, 1)
+    assert a.margin == pytest.approx(1.0)
+    assert a.runner_up in SPECIES
     assert await classifier.classify(vector(767)) is None  # weak similarity
     ambiguous = crop.copy()
     ambiguous[(SPECIES.index(name) + 1) % len(SPECIES)] = 1.0
@@ -38,3 +49,147 @@ async def test_classification_and_prompt_cache(name, tag, predator):
     crop[len(SPECIES)] = 1.0  # equally similar to an empty yard
     assert await classifier.classify(crop) is None
     assert embed.embed_text.await_count == len(SPECIES) + 3
+
+
+async def test_classifier_abstains_on_narrow_species_margin():
+    embed = AsyncMock()
+    embed.embed_text.side_effect = [vector(i) for i in range(len(SPECIES) + 3)]
+    classifier = WildlifeClassifier(embed, RamTagVocabulary())
+    bobcat_idx = SPECIES.index("bobcat")
+    deer_idx = SPECIES.index("deer")
+
+    # Near-tie (~0.014 margin < MIN_SPECIES_MARGIN=0.02): must abstain
+    narrow = [0.0] * 768
+    narrow[bobcat_idx] = 0.30
+    narrow[deer_idx] = 0.286
+    narrow[700] = (1.0 - 0.30**2 - 0.286**2) ** 0.5
+    assert MIN_SPECIES_MARGIN == 0.02
+    assert await classifier.classify(narrow) is None
+
+    # Clear lead (0.04 margin > MIN_SPECIES_MARGIN): accepted with runner-up metadata
+    clear = [0.0] * 768
+    clear[deer_idx] = 0.30
+    clear[bobcat_idx] = 0.26
+    clear[700] = (1.0 - 0.30**2 - 0.26**2) ** 0.5
+    result = await classifier.classify(clear)
+    assert result is not None
+    assert result.species == "deer"
+    assert result.runner_up == "bobcat"
+    assert result.margin == pytest.approx(0.04, abs=1e-4)
+
+
+def test_consolidate_wildlife_crops_votes_per_tracker():
+    deer_1 = WildlifeResult("deer", 0.31, False, ("deer",))
+    deer_2 = WildlifeResult("deer", 0.29, False, ("deer",))
+    bobcat_blurry = WildlifeResult("bobcat", 0.27, True, ("animal",))
+
+    crops, species = consolidate_wildlife_crops(
+        {(7, 1000): deer_1, (7, 2000): deer_2, (7, 3000): bobcat_blurry}
+    )
+    assert list(species) == ["deer"]
+    assert species["deer"] == deer_1
+    assert all(m.species == "deer" for m in crops.values())
+
+
+@pytest.mark.parametrize(
+    ("desc", "tags", "expected_canonical", "expected_other", "expected_denies"),
+    [
+        ("Deer stands still on right side of driveway.", ["deer", "driveway"], ("deer",), (), False),
+        ("Two dogs walk past the gate.", ["dog"], ("dog",), (), False),
+        ("Golden retriever crosses the lawn.", [], ("dog",), (), False),
+        ("A fawn grazes near the bushes.", [], ("deer",), (), False),
+        ("Two foxes run across the driveway.", [], ("fox",), (), False),
+        ("Chickens peck near the coop.", [], ("chicken",), (), False),
+        ("A possum walks along the fence.", [], ("opossum",), (), False),
+        ("Mountain lion walks across the driveway.", [], (), ("mountain lion",), False),
+        ("A goose stands on the lawn.", [], (), ("goose",), False),
+        ("An animal moves near the driveway.", ["animal"], (), (), False),
+        ("Motion in the yard.", ["yard"], (), (), False),
+        ("Person ducks under the gate wearing boxer shorts.", [], (), (), False),
+        ("Driver does not stop a Ram pickup.", [], (), (), False),
+        ("No vehicles, people, or animals detected in frames.", ["animal"], (), (), True),
+        ("Empty scene with nothing visible.", [], (), (), True),
+        ("No people or vehicles; deer stands on driveway.", [], ("deer",), (), False),
+        ("No vehicles visible, only a coyote near the gate.", [], ("coyote",), (), False),
+    ],
+)
+def test_extract_vlm_animals(desc, tags, expected_canonical, expected_other, expected_denies):
+    extracted = extract_vlm_animals(desc, tags)
+    assert extracted.canonical == expected_canonical
+    assert extracted.other == expected_other
+    assert extracted.denies_animals is expected_denies
+
+
+def test_reconcile_wildlife_vlm_overrides_contradicting_clip():
+    vocab = RamTagVocabulary()
+    bobcat = WildlifeResult("bobcat", 0.29, True, ("animal",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="Deer stands still on right side of driveway.",
+        vlm_tags=["deer", "driveway", "stand"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert list(reconciled.species) == ["deer"]
+    assert reconciled.species["deer"].is_predator is False
+    assert reconciled.species["deer"].ram_tags == ("deer",)
+    assert reconciled.species["deer"].source == "vlm"
+    assert reconciled.by_crop[(1, 3000)].species == "deer"
+    assert reconciled.append_species == ()
+    assert reconciled.overridden_clip == ("bobcat",)
+
+
+def test_reconcile_wildlife_vlm_other_species_suppresses_clip():
+    vocab = RamTagVocabulary()
+    bobcat = WildlifeResult("bobcat", 0.29, True, ("animal",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"bobcat": bobcat},
+        by_crop={(1, 3000): bobcat},
+        description="Mountain lion crosses the driveway at night.",
+        vlm_tags=["driveway"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert reconciled.species == {}
+    assert reconciled.by_crop == {}
+    assert reconciled.append_species == ()
+    assert reconciled.overridden_clip == ("bobcat",)
+    assert reconciled.vlm_species == ("mountain lion",)
+
+
+def test_reconcile_wildlife_keeps_clip_when_vlm_generic_or_silent():
+    vocab = RamTagVocabulary()
+    hawk = WildlifeResult("hawk", 0.35, True, species_ram_tags("hawk", vocab))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"hawk": hawk},
+        by_crop={(1, 3000): hawk},
+        description="An animal moves across the yard.",
+        vlm_tags=["animal", "yard"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert reconciled.species == {"hawk": hawk}
+    assert reconciled.append_species == ("hawk",)
+    assert reconciled.overridden_clip == ()
+
+
+def test_reconcile_wildlife_discards_clip_when_vlm_negates_species():
+    vocab = RamTagVocabulary()
+    deer = WildlifeResult("deer", 0.30, False, ("deer",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"deer": deer},
+        by_crop={(1, 3000): deer},
+        description="No deer visible near the gate.",
+        vlm_tags=["deer", "gate"],
+        vision_enabled=True,
+        has_animal_detection=True,
+        vocab=vocab,
+    )
+    assert reconciled.species == {}
+    assert reconciled.by_crop == {}
+    assert reconciled.append_species == ()
+    assert reconciled.overridden_clip == ("deer",)

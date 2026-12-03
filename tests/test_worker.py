@@ -166,3 +166,228 @@ async def test_animal_without_indexed_animal_thumbnail(worker, use_roi):
     assert "deer" in payload["description"]
     assert "deer" not in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
     assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+
+
+async def test_vlm_species_overrides_contradicting_clip_wildlife(worker):
+    """Regression: CLIP guessing bobcat must not override a VLM caption identifying a deer."""
+    worker.wildlife.classify = AsyncMock(
+        return_value=WildlifeResult("bobcat", 0.29, True, ("animal",), runner_up="deer", margin=0.025)
+    )
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="Deer stands still on right side of driveway.",
+            tags=["deer", "driveway", "stand"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-deer",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [620, 220, 120, 160], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+    assert "verify visually" in worker.vision.describe.await_args.kwargs["hint"]
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "Deer stands still on right side of driveway."
+    assert "bobcat" not in payload["description"].lower()
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    thumb_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert "deer" in scene_tags
+    assert "deer" in thumb_tags
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+
+
+async def test_vlm_species_prevents_conflicting_clip_ram_tags(worker):
+    """CLIP misclassifying a deer as coyote must not leak a coyote tag into scene or thumbnail tags."""
+    worker.wildlife.classify = AsyncMock(
+        return_value=WildlifeResult("coyote", 0.30, True, ("coyote",))
+    )
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="Person watches a deer on the driveway.",
+            tags=["person", "deer", "driveway"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-mixed",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": [
+                        {"trackerId": 0, "coord": [0, 0, 300, 400], "objectType": "person"},
+                        {"trackerId": 1, "coord": [500, 0, 300, 400], "objectType": "animal"},
+                    ],
+                }
+            ],
+        },
+    )
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "Person watches a deer on the driveway."
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    person, animal = payload["thumbnailTags"]
+    assert "coyote" not in scene_tags
+    assert "coyote" not in {t["tag"] for t in animal["tags"]}
+    assert "deer" in {t["tag"] for t in animal["tags"]}
+    assert "deer" not in {t["tag"] for t in person["tags"]}
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+
+
+async def test_plural_vlm_species_does_not_append_redundant_detected_animal(worker):
+    worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("dog", 0.34, False, ("dog",)))
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="Two dogs walk past the driveway.",
+            tags=["dog", "driveway"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-dogs",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [500, 0, 300, 300], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "Two dogs walk past the driveway."
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "dog", "isPredator": False}]
+
+
+async def test_empty_vlm_scene_discards_clip_wildlife_false_positive(worker):
+    worker.wildlife.classify = AsyncMock(
+        return_value=WildlifeResult("raccoon", 0.30, True, ("raccoon",))
+    )
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="No vehicles, people, or animals detected in frames.",
+            tags=["driveway", "animal"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-empty",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [500, 0, 300, 300], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "No vehicles, people, or animals detected in frames."
+    assert "raccoon" not in {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    assert "wildlife" not in worker.recent_activity[0]
+
+
+async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
+    worker.wildlife.classify = AsyncMock(
+        return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-tiny",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [500, 200, 20, 20], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+    worker.wildlife.classify.assert_not_awaited()
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert "bobcat" not in payload["description"].lower()
+
+
+async def test_multi_frame_same_tracker_consolidates_before_vlm_hint(worker):
+    worker.wildlife.classify = AsyncMock(
+        side_effect=[
+            WildlifeResult("deer", 0.31, False, ("deer",)),
+            WildlifeResult("deer", 0.29, False, ("deer",)),
+            WildlifeResult("bobcat", 0.27, True, ("animal",)),
+        ]
+    )
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(description="An animal stands on the driveway.", tags=["animal"])
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": "/export",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-track",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": ts,
+                    "roi": {"trackerId": 9, "coord": [500, 100, 200, 200], "objectType": "animal"},
+                }
+                for ts in (1500, 2500, 3500)
+            ],
+        },
+    )
+    hint = worker.vision.describe.await_args.kwargs["hint"]
+    assert "deer (non-predator)" in hint
+    assert "bobcat" not in hint
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == "An animal stands on the driveway. Detected animal: deer."
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]

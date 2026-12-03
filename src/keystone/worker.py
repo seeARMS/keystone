@@ -45,7 +45,12 @@ from .reid import REID_MODEL, project_to_reid_1024
 from .stt import Transcriber, build_stt_payload, clean_segments, extract_audio
 from .tls import PinnedTCPConnector
 from .vlm import VisionClient, VisionResult
-from .wildlife import WildlifeClassifier, WildlifeResult
+from .wildlife import (
+    WildlifeClassifier,
+    WildlifeResult,
+    consolidate_wildlife_crops,
+    reconcile_wildlife_with_vlm,
+)
 
 if TYPE_CHECKING:
     from .aiport_detector import YoloxDetector
@@ -99,8 +104,12 @@ _CLASS_MENTION_PATTERNS: dict[str, re.Pattern[str]] = {
         re.IGNORECASE,
     ),
     "animal": re.compile(
-        r"\b(?:animal|animals|dog|cat|bird|deer|coyote|fox|squirrel|raccoon|rabbit|bear|"
-        r"pet|wildlife|horse|chicken|chickens|duck|hawk|owl|crow)\b",
+        r"\b(?:animal|animals|dog|dogs|puppy|puppies|cat|cats|kitten|kittens|bird|birds|"
+        r"deer|fawn|fawns|coyote|coyotes|fox|foxes|squirrel|squirrels|raccoon|raccoons|"
+        r"rabbit|rabbits|bear|bears|pet|pets|wildlife|horse|horses|chicken|chickens|hen|hens|"
+        r"rooster|roosters|duck|ducks|hawk|hawks|owl|owls|crow|crows|raven|ravens|eagle|eagles|"
+        r"turkey|turkeys|goat|goats|wolf|wolves|snake|snakes|bobcat|bobcats|skunk|skunks|"
+        r"opossum|opossums|possum|possums|mouse|mice|rat|rats)\b",
         re.IGNORECASE,
     ),
     "package": re.compile(
@@ -3204,10 +3213,11 @@ class WorkerService:
                     vectors = await self.embedder.embed_image_crops(frame_cache[ts], [o[1] for o in objs])
                     clip_vectors_by_ts[ts] = vectors
                     for (tracker, region, kind, _mode, _conf), vec in zip(objs, vectors, strict=True):
-                        if (kind or "").lower() == "animal" and len(vec) == CLIP_DIM:
+                        usable_region = _is_usable_context_region(region)
+                        if (kind or "").lower() == "animal" and len(vec) == CLIP_DIM and usable_region:
                             if match := await self._classify_animal(vec):
                                 wildlife_by_crop[tracker, ts] = match
-                        if _is_usable_context_region(region):
+                        if usable_region:
                             timestamped_queries.append((ts, kind, vec))
                             if kind:
                                 k = kind.lower()
@@ -3242,10 +3252,12 @@ class WorkerService:
                     )
                     if animal_roi:
                         _, ts, coord, _, _ = animal_roi
-                        if ts not in frame_cache:
-                            frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
-                        [vec] = await self.embedder.embed_image_crops(frame_cache[ts], [_pad_xywh_1000(coord)])
-                        scene_wildlife = await self._classify_animal(vec)
+                        region = _pad_xywh_1000(coord)
+                        if _is_usable_context_region(region):
+                            if ts not in frame_cache:
+                                frame_cache[ts] = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
+                            [vec] = await self.embedder.embed_image_crops(frame_cache[ts], [region])
+                            scene_wildlife = await self._classify_animal(vec)
                     else:
                         fallback_animal = "animal" in (body.get("smartDetectTypes") or [])
                 needs_context = (
@@ -3316,12 +3328,21 @@ class WorkerService:
         # events across cameras immediately see each other's completed descriptions.
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
-        wildlife_species = {w.species: w for w in wildlife_by_crop.values()}
+        wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
         trigger_objects = extract_trigger_objects(body)
-        if scene_wildlife:
-            wildlife_species[scene_wildlife.species] = scene_wildlife
+        if clip_wildlife:
             if "animal" not in trigger_objects:
                 trigger_objects.append("animal")
+            LOG.info(
+                "Wildlife CLIP event=%s cam=%s matches=%s",
+                event_id,
+                camera_id,
+                [
+                    f"{w.species}:{w.confidence:.3f}"
+                    + (f"(+{w.margin:.3f}>{w.runner_up})" if w.runner_up else "")
+                    for w in clip_wildlife.values()
+                ],
+            )
         if self.vision.enabled:
             async with self._vlm_sem:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
@@ -3331,10 +3352,15 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
-                if wildlife_species:
-                    labels = [w.species + (" (predator)" if w.is_predator else " (non-predator)")
-                              for w in wildlife_species.values()]
-                    hint = f"{hint} Animal crop classifier suggests {', '.join(labels)}.".strip()
+                if clip_wildlife:
+                    labels = [
+                        w.species + (" (predator)" if w.is_predator else " (non-predator)")
+                        for w in clip_wildlife.values()
+                    ]
+                    hint = (
+                        f"{hint} Animal crop classifier suggests {', '.join(labels)} "
+                        "(verify visually and ignore if a different species is visible)."
+                    ).strip()
                 propagated_person: Identity | None = None
                 prop_person_origin: tuple[int, float] | None = None
                 propagated_vehicle: Identity | None = None
@@ -3522,6 +3548,32 @@ class WorkerService:
         self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
+        has_animal_detection = bool(
+            clip_wildlife
+            or wildlife_by_crop
+            or "animal" in trigger_objects
+            or any((t[3] or "").lower() == "animal" for t in targets)
+        )
+        reconciled_wildlife = reconcile_wildlife_with_vlm(
+            clip_species=clip_wildlife,
+            by_crop=wildlife_by_crop,
+            description=vlm_result.description,
+            vlm_tags=vlm_result.tags,
+            vision_enabled=self.vision.enabled,
+            has_animal_detection=has_animal_detection,
+            vocab=self.vocab,
+        )
+        if reconciled_wildlife.overridden_clip:
+            LOG.info(
+                "Wildlife reconciled event=%s cam=%s: discarded CLIP %s in favor of VLM %s",
+                event_id,
+                camera_id,
+                list(reconciled_wildlife.overridden_clip),
+                list(reconciled_wildlife.vlm_species) or ["(none)"],
+            )
+        wildlife_species = reconciled_wildlife.species
+        wildlife_by_crop = reconciled_wildlife.by_crop
+
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
         scene_ram_tags = self.vocab.map_event_tags(
             candidate_tags=vlm_result.tags,
@@ -3572,6 +3624,12 @@ class WorkerService:
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
+                    elif (
+                        (kind or "").lower() == "animal"
+                        and len(wildlife_species) == 1
+                        and not single_class_scene
+                    ):
+                        _add_wildlife_tags(obj_tags, next(iter(wildlife_species.values())))
                     if mode == "existing":
                         thumbnail_tags.append(
                             {
@@ -3621,9 +3679,8 @@ class WorkerService:
         infer_tag_ms = clip_embed_ms + round((time.monotonic() - t_tag_start) * 1000)
         total_ms = round((time.monotonic() - started) * 1000)
 
-        for match in wildlife_species.values():
-            if not re.search(rf"\b{match.species}\b", vlm_result.description, re.I):
-                vlm_result.description = f"{vlm_result.description} Detected animal: {match.species}.".strip()
+        for species in reconciled_wildlife.append_species:
+            vlm_result.description = f"{vlm_result.description} Detected animal: {species}.".strip()
 
         ram_payload: dict[str, Any] = {
             "cameraId": camera_id,
