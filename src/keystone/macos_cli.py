@@ -189,7 +189,7 @@ def _plists(
                 "SockFamily": "IPv4",
                 "SockType": "stream",
                 "SockProtocol": "TCP",
-                "SockNodeName": cfg.device.bind_host or "0.0.0.0",
+                "SockNodeName": cfg.effective_aiport_bind_host or "0.0.0.0",
                 "SockServiceName": "443",
             }
         }

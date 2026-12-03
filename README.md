@@ -284,6 +284,17 @@ Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi 
 
 **Nest and other cloud cameras:** Protect only adds third-party cameras that speak ONVIF. Use [Scrypted](https://scrypted.app) (with its Google Device Access and ONVIF plugins) to expose each Nest camera to Protect as an ONVIF camera, then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
 
+<details>
+<summary>Scaling beyond one AI Port (multiple LAN IPs / avoiding host port 443)</summary>
+
+UniFi Protect caps how many cameras can pair with one AI Port based on resolution (up to 10× 1080p, or fewer for 2K/4K streams) and requires TCP `443` per AI Port. To add more virtual AI Ports — or keep the AI Port off a NAS web UI's port `443` — run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
+
+- **No extra PostgreSQL, AI Key, or CLIP RAM:** Setting `KEYSTONE_DEVICE_ENABLED=false` disables the virtual AI Key, search database sync, CLIP embeddings, and VLM worker on the extra container so it only runs the virtual AI Port (`~0.5 GB RAM` plus optional `KEYSTONE_FACES_ENABLED` / `KEYSTONE_LPR_ENABLED`). Your primary Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console.
+- **Docker `macvlan` (recommended):** Use [docker-compose.aiport.yml](docker-compose.aiport.yml) to give each extra AI Port its own LAN IP on a physical NIC (`KEYSTONE_AIPORT_PARENT_IFACE`, `KEYSTONE_AIPORT_SUBNET`, `KEYSTONE_AIPORT_GATEWAY`, `KEYSTONE_AIPORT_IP`). Each container gets its own `:443` and automatic UDP `10001` LAN discovery. *(Linux `macvlan` containers cannot talk directly to the Docker host IP without a macvlan shim, which is fine for AI-Port-only containers because they only connect to Protect and your cameras.)*
+- **Dedicated IP on an existing host (IP alias / spare NIC):** On a host with a secondary LAN IP (for example `192.0.2.51`), set `aiport.bind_host: 192.0.2.51` and `aiport.advertise_ip: 192.0.2.51` (or `KEYSTONE_AIPORT_BIND_HOST` / `KEYSTONE_AIPORT_ADVERTISE_IP`) to bind `:443` only on that address. When running multiple Keystone processes in the same host network namespace, set `device.discovery_enabled: false` on the extra instances and adopt them by IP in Protect so they do not contend for UDP `10001`.
+
+</details>
+
 ### Speech-to-Text (event transcripts)
 
 Off by default. Turn it on in `config.yaml`:

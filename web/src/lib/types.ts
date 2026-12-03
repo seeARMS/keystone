@@ -5,6 +5,7 @@
 export type Dict = Record<string, unknown>
 
 export interface ControlStatus {
+  enabled?: boolean
   adopted?: boolean
   connected?: boolean
   connections?: number

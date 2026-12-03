@@ -9,6 +9,7 @@ import ssl
 import struct
 import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
@@ -146,6 +147,27 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     return tls, role, extensions
 
 
+def _linux_tcp_port_in_use(
+    port: int,
+    *,
+    proc_files: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6")),
+) -> bool:
+    target_hex = f"{port:04X}"
+    for proc_file in proc_files:
+        try:
+            lines = proc_file.read_text(encoding="ascii").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4 or parts[3].upper() != "0A":
+                continue
+            _, _, hex_port = parts[1].rpartition(":")
+            if hex_port.upper() == target_hex:
+                return True
+    return False
+
+
 def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, kind) as sock:
@@ -153,7 +175,12 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None
             sock.bind((host or "0.0.0.0", port))
             status = "available"
         except PermissionError:
-            status = "requires a privileged listener (use launchd for AI Port on macOS)"
+            if kind == socket.SOCK_STREAM and sys.platform.startswith("linux") and _linux_tcp_port_in_use(port):
+                status = "already in use on this host"
+            elif sys.platform == "darwin":
+                status = "requires a privileged listener (use launchd for AI Port on macOS)"
+            else:
+                status = "requires CAP_NET_BIND_SERVICE or root"
         except OSError as exc:
             status = f"unavailable ({exc.strerror})"
     print(f"INFO  {label} on port {port}: {status}")
@@ -173,31 +200,40 @@ def command(path: str | None) -> int:
         results.append(ok)
 
     check("FFmpeg executable", _probe_process([cfg.ffmpeg_path, "-version"]) is not None)
-    if cfg.device.sync_postgres_password:
-        psql = cfg.device.psql_path or resolve_tool("psql") or "psql"
-        if _probe_process([psql, "--version"]) is not None:
-            check("psql executable", True)
-            try:
-                tls, role, extensions = _postgres_checks(cfg, psql)
-            except ValueError:
-                tls, role, extensions = False, False, False
-            check("PostgreSQL supports TLS 1.2 or newer", tls)
-            check("PostgreSQL can rotate the Protect login (rolled back)", role)
-            check("PostgreSQL database has vector, pg_trgm and intarray", extensions)
+    if cfg.device.enabled:
+        if cfg.device.sync_postgres_password:
+            psql = cfg.device.psql_path or resolve_tool("psql") or "psql"
+            if _probe_process([psql, "--version"]) is not None:
+                check("psql executable", True)
+                try:
+                    tls, role, extensions = _postgres_checks(cfg, psql)
+                except ValueError:
+                    tls, role, extensions = False, False, False
+                check("PostgreSQL supports TLS 1.2 or newer", tls)
+                check("PostgreSQL can rotate the Protect login (rolled back)", role)
+                check("PostgreSQL database has vector, pg_trgm and intarray", extensions)
+            else:
+                check("psql executable", False)
         else:
-            check("psql executable", False)
+            print("INFO  PostgreSQL password sync disabled")
     else:
-        print("INFO  PostgreSQL password sync disabled")
+        print("INFO  AI Key disabled (AI-Port-only mode)")
     ports = [cfg.controller.control_port, cfg.controller.media_port]
-    if cfg.embeddings.enabled:
+    if cfg.device.enabled and cfg.embeddings.enabled:
         ports.insert(1, cfg.controller.search_port)
     for port in dict.fromkeys(ports):
         check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
-    if cfg.vision.provider.lower() == "ollama":
+    if cfg.device.enabled and cfg.vision.provider.lower() == "ollama":
         check("Ollama API", ollama_reachable(cfg.vision.base_url))
-    _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
+    if cfg.device.enabled:
+        _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
     if cfg.aiport.enabled:
-        _listener("AI Port TCP", cfg.device.bind_host, cfg.aiport.mgmt_port, socket.SOCK_STREAM)
+        _listener("AI Port TCP", cfg.effective_aiport_bind_host, cfg.aiport.mgmt_port, socket.SOCK_STREAM)
+        if cfg.aiport.mgmt_port != 443:
+            print(
+                f"WARN  AI Port mgmt_port is {cfg.aiport.mgmt_port} "
+                "(UniFi Protect hardcodes TCP 443 for adoption unless redirected)"
+            )
     if cfg.device.discovery_enabled:
         _listener("Discovery UDP", "0.0.0.0", cfg.device.discovery_port, socket.SOCK_DGRAM)
     if cfg.web.enabled:

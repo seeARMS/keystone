@@ -584,6 +584,7 @@ export function deriveServices(
   const enh = obj<NonNullable<KeystoneStatus["enhance"]>>(status.enhance)
 
   // Protect control channel (:7442)
+  const ctrlEnabled = ctrl.enabled !== false
   const commands = obj<Record<string, number>>(ctrl.commands)
   const cmdTotal = Object.values(commands).reduce((a, b) => a + num(b), 0)
   const cmdTip = Object.entries(commands)
@@ -595,21 +596,26 @@ export function deriveServices(
     id: "control",
     title: "Protect control",
     port: ":7442",
-    ...(ctrl.connected
-      ? { tone: "ok" as const, state: "Online" }
-      : ctrl.lastError
-        ? { tone: "error" as const, state: "Error" }
-        : { tone: "warn" as const, state: "Waiting" }),
-    headline: str(ctrl.consoleName) || str(status.controllerHost) || "Pending adoption",
-    headlineSub: ctrl.adopted ? "Adopted" : undefined,
+    ...(!ctrlEnabled
+      ? { tone: "off" as const, state: "Off" }
+      : ctrl.connected
+        ? { tone: "ok" as const, state: "Online" }
+        : ctrl.lastError
+          ? { tone: "error" as const, state: "Error" }
+          : { tone: "warn" as const, state: "Waiting" }),
+    headline: ctrlEnabled ? str(ctrl.consoleName) || str(status.controllerHost) || "Pending adoption" : undefined,
+    headlineSub: ctrlEnabled && ctrl.adopted ? "Adopted" : undefined,
     chips: [],
-    rows: [
-      { label: "Port", value: "7442", title: "UCP4 control channel (WSS)" },
-      { label: "Protect", value: str(ctrl.protectVersion) || "pending" },
-      { label: "UCP4 commands", value: fmtInt(cmdTotal), title: cmdTip },
-      { label: "Controller", value: str(status.controllerHost) || "—" },
-    ],
-    error: errorText(ctrl.lastError),
+    rows: ctrlEnabled
+      ? [
+          { label: "Port", value: "7442", title: "UCP4 control channel (WSS)" },
+          { label: "Protect", value: str(ctrl.protectVersion) || "pending" },
+          { label: "UCP4 commands", value: fmtInt(cmdTotal), title: cmdTip },
+          { label: "Controller", value: str(status.controllerHost) || "—" },
+        ]
+      : [],
+    disabledHint: ctrlEnabled ? undefined : "device.enabled: true",
+    error: ctrlEnabled ? errorText(ctrl.lastError) : undefined,
     raw: status.control ?? {},
   }
 

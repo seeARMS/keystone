@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 from typing import Any
 
@@ -49,10 +50,15 @@ class KeystoneRuntime:
         lpr: LicensePlateRecognizer | None = None,
     ) -> None:
         self.config = config.resolve_defaults()
-        self.store = DeviceStateStore(self.config.state_dir, self.config.device.mac)
+        ai_key = self.config.device.enabled
+        self.store: DeviceStateStore | None = (
+            DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
+        )
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
         self.vocab = RamTagVocabulary()
-        self.vision = vision or VisionClient(self.config.vision)
+        self.vision: VisionClient | None = (
+            vision if vision is not None else (VisionClient(self.config.vision) if ai_key else None)
+        )
         accel = self.config.acceleration
         # Before any model loads: may put every model on the CPU after repeated GPU losses.
         GPU_WATCHDOG.configure(
@@ -61,7 +67,11 @@ class KeystoneRuntime:
             max_restarts=accel.gpu_loss_max_restarts,
             window_minutes=accel.gpu_loss_window_minutes,
         )
-        self.embedder = embedder or create_embedder(self.config.embeddings, acceleration=accel)
+        self.embedder: Embedder | None = (
+            embedder
+            if embedder is not None
+            else (create_embedder(self.config.embeddings, acceleration=accel) if ai_key else None)
+        )
         self.notifier = EventNotifier(self.config.notifier)
         self.faces: FaceRecognizer | None = (
             FaceRecognizer(self.config.faces, acceleration=accel)
@@ -70,12 +80,12 @@ class KeystoneRuntime:
         )
         self.enhancer: FaceEnhancer | None = (
             FaceEnhancer(self.config.enhance, acceleration=accel)
-            if self.config.enhance.enabled
+            if ai_key and self.config.enhance.enabled
             else None
         )
         self.stt: Transcriber | None = (
             (stt or create_transcriber(self.config.stt, acceleration=accel))
-            if self.config.stt.enabled
+            if ai_key and self.config.stt.enabled
             else None
         )
         # One shared recognizer (one copy of the weights) for the AI Key worker and the AI Port.
@@ -94,15 +104,20 @@ class KeystoneRuntime:
         self._web_runner: web.AppRunner | None = None
 
     def get_status(self) -> dict[str, Any]:
-        console_info = self.store.state.get("console_info") or {}
+        ai_key = self.config.device.enabled
+        console_info = (self.store.state.get("console_info") or {}) if self.store else {}
+        emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
-            "mac": self.store.mac,
-            "advertiseIp": self.config.device.advertise_ip,
+            "mac": self.store.mac if self.store else (self.aiport.mac if self.aiport else ""),
+            "advertiseIp": (
+                self.config.device.advertise_ip if ai_key else self.config.effective_aiport_advertise_ip
+            ),
             "controllerHost": self.config.controller.host,
             "control": {
-                "adopted": self.store.adopted,
+                "enabled": ai_key,
+                "adopted": self.store.adopted if self.store else False,
                 "connected": self.control.connected if self.control else False,
                 "connections": self.control.connections if self.control else 0,
                 "lastError": self.control.last_error if self.control else None,
@@ -123,13 +138,23 @@ class KeystoneRuntime:
             },
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
-            "vision": {
-                "provider": self.config.vision.provider,
-                "model": self.config.vision.model,
-                "baseUrl": self.config.vision.base_url,
-                "frameLayout": self.config.vision.frame_layout,
-                "maxFrames": self.config.vision.max_frames,
-            },
+            "vision": (
+                {
+                    "provider": self.config.vision.provider,
+                    "model": self.config.vision.model,
+                    "baseUrl": self.config.vision.base_url,
+                    "frameLayout": self.config.vision.frame_layout,
+                    "maxFrames": self.config.vision.max_frames,
+                }
+                if ai_key
+                else {
+                    "provider": "disabled",
+                    "model": "",
+                    "baseUrl": "",
+                    "frameLayout": self.config.vision.frame_layout,
+                    "maxFrames": self.config.vision.max_frames,
+                }
+            ),
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
@@ -139,23 +164,27 @@ class KeystoneRuntime:
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(),
             "lpr": self._lpr_status(),
-            "embeddings": {
-                "enabled": self.config.embeddings.enabled,
-                "backend": self.config.embeddings.backend,
-                "provider": getattr(self.embedder, "active_provider", "ready"),
-                "retroactiveProcessing": bool(
-                    self.control.retroactive_enabled if self.control else False
-                ),
-                "retroactiveMaxQueued": self.config.embeddings.retroactive_max_queued,
-                "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
-                **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
-            },
+            "embeddings": (
+                {
+                    "enabled": True,
+                    "backend": self.config.embeddings.backend,
+                    "provider": getattr(self.embedder, "active_provider", "ready"),
+                    "retroactiveProcessing": bool(
+                        self.control.retroactive_enabled if self.control else False
+                    ),
+                    "retroactiveMaxQueued": self.config.embeddings.retroactive_max_queued,
+                    "retroactiveBatchDelayMs": self.config.embeddings.retroactive_batch_delay_ms,
+                    **(self.embedder.status() if hasattr(self.embedder, "status") else {}),
+                }
+                if emb_enabled
+                else {"enabled": False}
+            ),
         }
 
     def _acceleration_status(self) -> dict[str, Any]:
         accel = self.config.acceleration
         active: dict[str, str] = {}
-        if self.config.embeddings.enabled:
+        if self.config.device.enabled and self.config.embeddings.enabled and self.embedder is not None:
             active["embeddingsVision"] = str(getattr(self.embedder, "active_provider", "unloaded"))
             text_prov = getattr(self.embedder, "text_active_provider", None)
             if text_prov is not None:
@@ -243,15 +272,7 @@ class KeystoneRuntime:
                 "Behind a shared NAT gateway, any host on that network arrives with the same IP.",
                 ", ".join(self.config.controller.trusted_peers),
             )
-        cert_path, key_path = ensure_device_certificate(
-            self.config.state_dir, self.store.mac, self.config.device.advertise_ip
-        )
-        client_ssl = build_client_ssl_context(cert_path, key_path)
-        server_ssl = (
-            build_server_ssl_context(cert_path, key_path)
-            if self.config.device.mgmt_use_tls
-            else None
-        )
+        ai_key = self.config.device.enabled
 
         # Pin controller TLS fingerprints (control/media share :7442/:7444; search :7443 may differ)
         control_fp, _ = await asyncio.to_thread(
@@ -263,28 +284,40 @@ class KeystoneRuntime:
             configured_fingerprint=self.config.controller.control_fingerprint,
             auto_pin=self.config.controller.auto_pin_tls,
         )
-        search_fp: str | None = None
-        if self.config.embeddings.enabled:
-            try:
-                search_fp, _ = await asyncio.to_thread(
-                    load_or_pin_fingerprint,
-                    self.config.state_dir,
-                    "search",
-                    self.config.controller.host,
-                    self.config.controller.search_port,
-                    configured_fingerprint=self.config.controller.search_fingerprint,
-                    auto_pin=self.config.controller.auto_pin_tls,
-                )
-            except Exception as exc:
-                LOG.warning(
-                    "Could not fetch search port :%d cert at startup (%s); will retry pinning when connecting",
-                    self.config.controller.search_port,
-                    exc,
-                )
 
-        # Warm up CLIP embedder in background or upfront so Find Anything answers immediately
-        if self.config.embeddings.enabled:
-            await self.embedder.prepare()
+        search_fp: str | None = None
+        client_ssl = None
+        server_ssl = None
+        if ai_key:
+            assert self.store is not None
+            cert_path, key_path = ensure_device_certificate(
+                self.config.state_dir, self.store.mac, self.config.device.advertise_ip
+            )
+            client_ssl = build_client_ssl_context(cert_path, key_path)
+            server_ssl = (
+                build_server_ssl_context(cert_path, key_path)
+                if self.config.device.mgmt_use_tls
+                else None
+            )
+            if self.config.embeddings.enabled and self.embedder is not None:
+                try:
+                    search_fp, _ = await asyncio.to_thread(
+                        load_or_pin_fingerprint,
+                        self.config.state_dir,
+                        "search",
+                        self.config.controller.host,
+                        self.config.controller.search_port,
+                        configured_fingerprint=self.config.controller.search_fingerprint,
+                        auto_pin=self.config.controller.auto_pin_tls,
+                    )
+                except Exception as exc:
+                    LOG.warning(
+                        "Could not fetch search port :%d cert at startup (%s); will retry pinning when connecting",
+                        self.config.controller.search_port,
+                        exc,
+                    )
+                # Warm up CLIP embedder in background or upfront so Find Anything answers immediately
+                await self.embedder.prepare()
 
         # Face models + gallery. Failures degrade to "no identities" instead of blocking captions.
         if self.faces is not None:
@@ -318,62 +351,81 @@ class KeystoneRuntime:
             except Exception as exc:
                 LOG.error("License plate recognition not ready: %s", exc)
 
-        self.worker = WorkerService(
-            self.config,
-            self.store,
-            self.vision,
-            self.embedder,
-            self.vocab,
-            self.notifier,
-            client_ssl_context=client_ssl,
-            media_fingerprint=control_fp,
-            faces=self.faces,
-            enhancer=self.enhancer,
-            stt=self.stt,
-            lpr=self.lpr,
-            history=self.history,
-        )
-        self.search = SearchService(
-            self.config,
-            self.store,
-            self.embedder,
-            self.vocab,
-            client_ssl_context=client_ssl,
-            search_fingerprint=search_fp,
-            media_fingerprint=control_fp,
-        )
+        if ai_key:
+            assert self.store is not None
+            assert self.vision is not None
+            assert self.embedder is not None
+            assert client_ssl is not None
+            self.worker = WorkerService(
+                self.config,
+                self.store,
+                self.vision,
+                self.embedder,
+                self.vocab,
+                self.notifier,
+                client_ssl_context=client_ssl,
+                media_fingerprint=control_fp,
+                faces=self.faces,
+                enhancer=self.enhancer,
+                stt=self.stt,
+                lpr=self.lpr,
+                history=self.history,
+            )
+            self.search = SearchService(
+                self.config,
+                self.store,
+                self.embedder,
+                self.vocab,
+                client_ssl_context=client_ssl,
+                search_fingerprint=search_fp,
+                media_fingerprint=control_fp,
+            )
 
-        async def _on_adopted() -> None:
-            if self.search is not None:
-                await self.search.start()
+            async def _on_adopted() -> None:
+                if self.search is not None:
+                    await self.search.start()
 
-        self.control = ControlService(
-            self.config,
-            self.store,
-            client_ssl_context=client_ssl,
-            expected_fingerprint=control_fp,
-            job_handler=self.worker.submit,
-            queue_status=self.worker.status,
-            on_adopted=_on_adopted,
-        )
+            self.control = ControlService(
+                self.config,
+                self.store,
+                client_ssl_context=client_ssl,
+                expected_fingerprint=control_fp,
+                job_handler=self.worker.submit,
+                queue_status=self.worker.status,
+                on_adopted=_on_adopted,
+            )
 
-        # 1. Start HTTPS management API (/api/info, /api/adopt)
-        mgmt_app = self.control.create_mgmt_app()
-        self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
-        await self._mgmt_runner.setup()
-        mgmt_site = web.TCPSite(
-            self._mgmt_runner,
-            host=self.config.device.bind_host,
-            port=self.config.device.mgmt_port,
-            ssl_context=server_ssl,
-        )
-        await mgmt_site.start()
-        LOG.info(
-            "Management %s listening on %s:%d",
-            "HTTPS" if server_ssl else "HTTP",
-            self.config.device.bind_host,
-            self.config.device.mgmt_port,
-        )
+            # 1. Start HTTPS management API (/api/info, /api/adopt)
+            mgmt_app = self.control.create_mgmt_app()
+            self._mgmt_runner = web.AppRunner(mgmt_app, access_log=None)
+            await self._mgmt_runner.setup()
+            mgmt_site = web.TCPSite(
+                self._mgmt_runner,
+                host=self.config.device.bind_host,
+                port=self.config.device.mgmt_port,
+                ssl_context=server_ssl,
+            )
+            try:
+                await mgmt_site.start()
+            except OSError as exc:
+                await self._mgmt_runner.cleanup()
+                self._mgmt_runner = None
+                if exc.errno == errno.EADDRINUSE:
+                    msg = (
+                        f"AI Key management listener failed to bind "
+                        f"{self.config.device.bind_host}:{self.config.device.mgmt_port} "
+                        "(address already in use). Free that port, set device.bind_host to a dedicated "
+                        "LAN IP, or run Keystone on a dedicated IP (Docker macvlan)."
+                    )
+                    LOG.error("%s", msg)
+                    raise OSError(exc.errno, msg) from exc
+                raise
+            LOG.info(
+                "Management %s listening on %s:%d",
+                "HTTPS" if server_ssl else "HTTP",
+                self.config.device.bind_host,
+                self.config.device.mgmt_port,
+            )
 
         # 2. Start optional status web UI
         if self.config.web.enabled:
@@ -390,7 +442,19 @@ class KeystoneRuntime:
                 host=self.config.web.bind_host,
                 port=self.config.web.port,
             )
-            await ui_site.start()
+            try:
+                await ui_site.start()
+            except OSError as exc:
+                await self._web_runner.cleanup()
+                self._web_runner = None
+                if exc.errno == errno.EADDRINUSE:
+                    msg = (
+                        f"Status UI failed to bind {self.config.web.bind_host}:{self.config.web.port} "
+                        "(address already in use). Change web.port or set web.enabled: false."
+                    )
+                    LOG.error("%s", msg)
+                    raise OSError(exc.errno, msg) from exc
+                raise
             LOG.info(
                 "Status UI listening on http://%s:%d",
                 self.config.web.bind_host,
@@ -398,7 +462,8 @@ class KeystoneRuntime:
             )
 
         # 3. Start worker, optional AI Port X, UDP discovery, control WSS, and search WSS
-        await self.worker.start()
+        if self.worker is not None:
+            await self.worker.start()
 
         if self.config.aiport.enabled:
             self.aiport = AiPortService(
@@ -407,53 +472,73 @@ class KeystoneRuntime:
                 history=self.history,
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
-                embedder=self.embedder if self.config.embeddings.enabled else None,
+                embedder=(
+                    self.embedder
+                    if self.embedder is not None and self.config.embeddings.enabled
+                    else None
+                ),
             )
-            self.worker.detector = getattr(self.aiport, "detector", None)
-            self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
+            if self.worker is not None:
+                self.worker.detector = getattr(self.aiport, "detector", None)
+                self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
             await self.aiport.start()
 
         if self.config.device.discovery_enabled:
-            targets = [
-                DiscoveryTarget(
-                    mac=self.store.mac,
-                    advertise_ip=self.config.device.advertise_ip,
-                    hostname=self.config.device.hostname,
-                    info_provider=self.control.get_info,
-                    adopted_provider=lambda: self.store.adopted,
+            targets: list[DiscoveryTarget] = []
+            if self.control is not None and self.store is not None:
+                store = self.store
+                targets.append(
+                    DiscoveryTarget(
+                        mac=store.mac,
+                        advertise_ip=self.config.device.advertise_ip,
+                        hostname=self.config.device.hostname,
+                        info_provider=self.control.get_info,
+                        adopted_provider=lambda: store.adopted,
+                    )
                 )
-            ]
             if self.aiport is not None:
                 aiport = self.aiport
                 targets.append(
                     DiscoveryTarget(
                         mac=aiport.mac,
-                        advertise_ip=self.config.device.advertise_ip,
+                        advertise_ip=aiport.advertise_ip,
                         hostname=self.config.aiport.hostname,
                         info_provider=aiport.get_discovery_info,
                         adopted_provider=lambda: aiport.adopted,
                     )
                 )
-            self.discovery = DiscoveryService(
-                port=self.config.device.discovery_port,
-                targets=targets,
-            )
-            await self.discovery.start()
+            if targets:
+                self.discovery = DiscoveryService(
+                    port=self.config.device.discovery_port,
+                    targets=targets,
+                )
+                await self.discovery.start()
 
-        await self.control.start()
-        if self.config.embeddings.enabled:
+        if self.control is not None:
+            await self.control.start()
+        if self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
-        LOG.info(
-            "%s v%s ready (MAC=%s, IP=%s, controller=%s, adopted=%s, aiport=%s)",
-            APP_NAME,
-            APP_VERSION,
-            self.store.mac,
-            self.config.device.advertise_ip,
-            self.config.controller.host,
-            self.store.adopted,
-            self.aiport.mac if self.aiport else "disabled",
-        )
+        if self.store is not None:
+            LOG.info(
+                "%s v%s ready (MAC=%s, IP=%s, controller=%s, adopted=%s, aiport=%s)",
+                APP_NAME,
+                APP_VERSION,
+                self.store.mac,
+                self.config.device.advertise_ip,
+                self.config.controller.host,
+                self.store.adopted,
+                self.aiport.mac if self.aiport else "disabled",
+            )
+        else:
+            LOG.info(
+                "%s v%s ready (AI-Port-only mode, IP=%s, controller=%s, aiport=%s)",
+                APP_NAME,
+                APP_VERSION,
+                self.config.effective_aiport_advertise_ip,
+                self.config.controller.host,
+                self.aiport.mac if self.aiport else "disabled",
+            )
 
     async def stop(self) -> None:
         if self.discovery is not None:
@@ -476,8 +561,10 @@ class KeystoneRuntime:
             self._web_runner = None
         if self.enhancer is not None:
             await self.enhancer.close()
-        await self.vision.close()
-        await self.embedder.close()
+        if self.vision is not None:
+            await self.vision.close()
+        if self.embedder is not None:
+            await self.embedder.close()
         if self.stt is not None:
             await self.stt.close()
         await self.notifier.close()

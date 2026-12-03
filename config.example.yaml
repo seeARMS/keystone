@@ -14,6 +14,7 @@ controller:
   auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
 
 device:
+  # enabled: true                   # Set false for a standalone AI-Port-only instance (no AI Key or PostgreSQL)
   hostname: keystone
   mgmt_port: 8080
   discovery_enabled: true
@@ -25,7 +26,9 @@ device:
 aiport:
   enabled: false                    # Enable built-in virtual UP AI PORT X (0xa5f5) for ONVIF cameras
   hostname: keystone-aiport
-  mgmt_port: 443
+  mgmt_port: 443                    # Protect hardcodes TCP 443 for AI Port adoption; move conflicting host services off 443 or use a dedicated LAN IP
+  # bind_host: ""                   # Optional dedicated IP to bind :443 (defaults to device.bind_host)
+  # advertise_ip: ""                # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
   detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
   detector_threads: 2
   detect_fps: 1.0

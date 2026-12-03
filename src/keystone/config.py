@@ -60,6 +60,7 @@ class ControllerConfig:
 
 @dataclass
 class DeviceConfig:
+    enabled: bool = True  # Set false for standalone AI-Port-only instances (no AI Key or PostgreSQL)
     hostname: str = DEFAULT_HOSTNAME
     model: str = "UP-AI-KEY"
     sysid: str = "0xa5f0"
@@ -279,6 +280,8 @@ class AiPortConfig:
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
+    bind_host: str = ""  # Optional dedicated bind IP for :443 (defaults to device.bind_host)
+    advertise_ip: str = ""  # Optional dedicated LAN IP advertised to Protect (defaults to device.advertise_ip)
     mgmt_port: int = 443
     mgmt_use_tls: bool = True
     username: str = "ubnt"
@@ -355,7 +358,23 @@ class Config:
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
 
+    @property
+    def effective_aiport_bind_host(self) -> str:
+        """Bind address for the AI Port HTTPS listener (falls back to device.bind_host)."""
+        return (self.aiport.bind_host or self.device.bind_host).strip()
+
+    @property
+    def effective_aiport_advertise_ip(self) -> str:
+        """LAN IP advertised to Protect for the AI Port (falls back to device.advertise_ip)."""
+        return (self.aiport.advertise_ip or self.device.advertise_ip).strip()
+
     def resolve_defaults(self) -> Config:
+        if isinstance(self.device.enabled, str):
+            self.device.enabled = _as_bool(self.device.enabled)
+        if isinstance(self.aiport.enabled, str):
+            self.aiport.enabled = _as_bool(self.aiport.enabled)
+        if not self.device.enabled and not self.aiport.enabled:
+            raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
             self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
@@ -757,6 +776,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
         ("CONTROLLER_AUTO_PIN_TLS", cfg.controller, "auto_pin_tls", _as_bool),
+        ("DEVICE_ENABLED", cfg.device, "enabled", _as_bool),
         ("DEVICE_HOSTNAME", cfg.device, "hostname", str),
         ("DEVICE_MAC", cfg.device, "mac", str),
         ("DEVICE_ADVERTISE_IP", cfg.device, "advertise_ip", str),
@@ -771,6 +791,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_ENABLED", cfg.aiport, "enabled", _as_bool),
         ("AIPORT_HOSTNAME", cfg.aiport, "hostname", str),
         ("AIPORT_MAC", cfg.aiport, "mac", str),
+        ("AIPORT_BIND_HOST", cfg.aiport, "bind_host", str),
+        ("AIPORT_ADVERTISE_IP", cfg.aiport, "advertise_ip", str),
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),

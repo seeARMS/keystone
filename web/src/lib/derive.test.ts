@@ -307,6 +307,29 @@ describe("services", () => {
     expect(services.find((s) => s.id === "aiport")).toMatchObject({ state: "Off" })
     expect(overallHealth(services).tone).not.toBe("ok")
   })
+
+  it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
+    const services = deriveServices(
+      {
+        control: { enabled: false, connected: false },
+        embeddings: { enabled: false },
+        vision: { provider: "disabled", model: "" },
+        aiport: { enabled: true, connected: true, adopted: true, model: "UP AI PORT X", pairedCameras: [] },
+      },
+      [],
+      [],
+    )
+    expect(services.find((s) => s.id === "control")).toMatchObject({
+      tone: "off",
+      state: "Off",
+      disabledHint: "device.enabled: true",
+    })
+    expect(overallHealth(services)).toMatchObject({
+      tone: "ok",
+      title: "All systems operational",
+      detail: "1 of 1 services healthy",
+    })
+  })
 })
 
 describe("cameras", () => {

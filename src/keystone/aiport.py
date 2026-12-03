@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hmac
 import json
 import logging
@@ -416,6 +417,14 @@ class AiPortService:
             and self.config.faces.native_protect
         )
     @property
+    def bind_host(self) -> str:
+        return self.config.effective_aiport_bind_host or "0.0.0.0"
+
+    @property
+    def advertise_ip(self) -> str:
+        return self.config.effective_aiport_advertise_ip
+
+    @property
     def mac(self) -> str:
         return self.store.mac
 
@@ -821,7 +830,7 @@ class AiPortService:
         if self._task is not None:
             return
         cert_path, key_path = ensure_device_certificate(
-            self.state_dir, self.mac, self.config.device.advertise_ip
+            self.state_dir, self.mac, self.advertise_ip
         )
         self._client_ssl = build_client_ssl_context(cert_path, key_path)
         self._server_ssl = (
@@ -844,6 +853,13 @@ class AiPortService:
         await self._mgmt_runner.setup()
         sockets = []
         port = self.config.aiport.mgmt_port
+        if port not in (0, 443):
+            LOG.warning(
+                "AI Port mgmt_port is %d, but UniFi Protect hardcodes TCP 443 for AI Port adoption; "
+                "adoption will fail unless port 443 is redirected to %d.",
+                port,
+                port,
+            )
         try:
             if port == 443:
                 sockets = activated_sockets(AIPORT_SOCKET)
@@ -853,7 +869,7 @@ class AiPortService:
             else:
                 await web.TCPSite(
                     self._mgmt_runner,
-                    host=self.config.device.bind_host,
+                    host=self.bind_host,
                     port=port,
                     ssl_context=self._server_ssl,
                 ).start()
@@ -866,13 +882,28 @@ class AiPortService:
                     "AI Port TCP 443 requires launchd socket activation. Run "
                     "'sudo keystone macos install-daemons', or use the README's pf redirect."
                 ) from exc
+            if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+                if port == 443:
+                    msg = (
+                        f"AI Port failed to bind {self.bind_host}:443 (address already in use). "
+                        "Another service on this host (such as a NAS web UI or reverse proxy) owns TCP 443. "
+                        "UniFi Protect hardcodes port 443 for AI Port adoption, so changing aiport.mgmt_port "
+                        "alone will fail adoption. Move the conflicting service off port 443, give the AI Port "
+                        "its own LAN IP (aiport.bind_host + aiport.advertise_ip or Docker macvlan), or set "
+                        "aiport.enabled: false."
+                    )
+                else:
+                    msg = f"AI Port failed to bind {self.bind_host}:{port} (address already in use)."
+                LOG.error("%s", msg)
+                raise OSError(exc.errno, msg) from exc
             raise
         LOG.info(
-            "AI Port management %s listening on %s:%d (MAC=%s, model=%s)",
+            "AI Port management %s listening on %s:%d (MAC=%s, IP=%s, model=%s)",
             "HTTPS" if self._server_ssl else "HTTP",
-            self.config.device.bind_host,
+            self.bind_host,
             self.config.aiport.mgmt_port,
             self.mac,
+            self.advertise_ip,
             self.config.aiport.model,
         )
 
@@ -928,7 +959,7 @@ class AiPortService:
         headers = {
             "camera-mac": self.mac,
             "camera-model": self.config.aiport.sysid,
-            "camera-ip": self.config.device.advertise_ip,
+            "camera-ip": self.advertise_ip,
             "camera-firmware": self.config.aiport.firmware_version,
             "adopted": "true" if self.adopted else "false",
             "device-id": self.device_id,
@@ -1029,7 +1060,7 @@ class AiPortService:
                     "fwVersion": self.config.aiport.firmware_version,
                     "hwrev": 1,
                     "idleTime": 0,
-                    "ip": self.config.device.advertise_ip,
+                    "ip": self.advertise_ip,
                     "mac": self.mac,
                     "model": self.config.aiport.model,
                     "name": self.config.aiport.hostname,
