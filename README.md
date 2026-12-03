@@ -72,6 +72,17 @@ Then open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key*
 
 > **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and connect directly on the ports it expects. PostgreSQL restricts `postgres` to `127.0.0.1` and `unifi-protect` (non-superuser, no password until first adoption sync) strictly to `KEYSTONE_CONTROLLER_IP` over TLS; the Keystone container runs as a non-root user with only `NET_BIND_SERVICE` granted to `python3` (so `ffmpeg` runs unprivileged with zero capabilities).
 
+## Quick start (Unraid)
+
+The Unraid template runs Keystone and its PostgreSQL search database in one container, `ghcr.io/seearms/keystone-aio`, with everything stored in `/mnt/user/appdata/keystone`. Until it's listed in Community Applications, add the template from the Unraid terminal:
+
+```bash
+wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
+  https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
+```
+
+Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP address, because Protect expects all of Keystone's ports, including 443 and 8080, at one address. Fill in your Protect controller's IP and your Ollama URL, apply, and adopt the AI Key in **UniFi Protect → UniFi Devices**. The template's fields override `config.yaml` in the appdata folder, which holds every other setting.
+
 ## Quick start (Python 3.12+ / LXC / systemd)
 
 ```bash

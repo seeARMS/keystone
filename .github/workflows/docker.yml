@@ -1,8 +1,8 @@
 name: Docker
 
-# Publishes ghcr.io/seearms/keystone and ghcr.io/seearms/keystone-postgres for
-# amd64 and arm64. main pushes :edge; a vX.Y.Z tag pushes :X.Y.Z, :X.Y and
-# :latest. Pull requests build both images without pushing.
+# Publishes ghcr.io/seearms/keystone, keystone-postgres and keystone-aio (both in
+# one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
+# pushes :X.Y.Z, :X.Y and :latest. Pull requests build the images without pushing.
 
 on:
   push:
@@ -31,6 +31,8 @@ jobs:
             dockerfile: Dockerfile
           - image: ghcr.io/seearms/keystone-postgres
             dockerfile: docker/Dockerfile.postgres
+          - image: ghcr.io/seearms/keystone-aio
+            dockerfile: docker/Dockerfile.aio
 
     steps:
       - uses: actions/checkout@v4

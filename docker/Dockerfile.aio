@@ -1,0 +1,38 @@
+# Keystone and its Find Anything database in one container, for hosts such as Unraid
+# where Keystone gets its own LAN IP. Protect expects both at that address.
+FROM python:3.12-slim-trixie
+
+# The entrypoint creates the database cluster in /data, not the package at build time.
+RUN mkdir -p /etc/postgresql-common/createcluster.d \
+    && echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.d/keystone.conf \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        ca-certificates \
+        libcap2-bin \
+        openssl \
+        tini \
+        postgresql-17 \
+        postgresql-17-pgvector \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 keystone \
+    && useradd --system --uid 10001 --gid keystone --home-dir /data/state --no-create-home --shell /usr/sbin/nologin keystone \
+    && setcap 'cap_net_bind_service=+ep' "$(readlink -f "$(command -v python3)")"
+
+WORKDIR /app
+COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
+COPY src/ ./src/
+COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
+
+RUN pip install --no-cache-dir ".[mqtt]"
+
+ENV PATH=/usr/lib/postgresql/17/bin:$PATH \
+    PGDATA=/data/postgres \
+    KEYSTONE_CONFIG=/data/config.yaml \
+    KEYSTONE_STATE_DIR=/data/state \
+    KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true \
+    KEYSTONE_DEVICE_POSTGRES_ADMIN_URL="postgresql:///postgres?host=/run/postgresql"
+
+VOLUME ["/data"]
+EXPOSE 443 5432 8080 8088 10001/udp
+
+ENTRYPOINT ["tini", "--", "/app/docker/aio-entrypoint.sh"]

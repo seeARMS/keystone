@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Keystone</Name>
+  <Repository>ghcr.io/seearms/keystone-aio:latest</Repository>
+  <Registry>https://github.com/seeARMS/keystone/pkgs/container/keystone-aio</Registry>
+  <Network>br0</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/seeARMS/keystone/issues</Support>
+  <Project>https://github.com/seeARMS/keystone</Project>
+  <Overview>A free, virtual AI Key and AI Port for UniFi Protect. Protect adopts Keystone like Ubiquiti's hardware and sends it the same work: plain-English Find Anything search, event descriptions, and smart detections for third-party ONVIF cameras, done by open models on your own network.&#xD;
+&#xD;
+Give the container its own IP address on your LAN (Network Type br0 with a fixed IP), since Protect expects Keystone's ports, including 443 and 8080, at one address. Set your Protect controller's IP below, plus an Ollama server for descriptions. Then adopt the AI Key in UniFi Protect, under UniFi Devices.&#xD;
+&#xD;
+This image includes the PostgreSQL search database Protect uses for Find Anything. Everything is stored under the appdata path. Other settings are in config.yaml there; the fields below override it.</Overview>
+  <Category>HomeAutomation: Security: Tools:Utilities</Category>
+  <WebUI/>
+  <TemplateURL>https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/seeARMS/keystone/main/docs/images/icon.png</Icon>
+  <ExtraParams/>
+  <PostArgs/>
+  <Requires>A UniFi Protect 7.3+ controller on your network, and an Ollama server with a vision model for event descriptions.</Requires>
+  <Config Name="Appdata" Target="/data" Default="/mnt/user/appdata/keystone" Mode="rw" Description="Config, models, Keystone's state and the PostgreSQL search database." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/keystone</Config>
+  <Config Name="Protect controller IP" Target="KEYSTONE_CONTROLLER_HOST" Default="" Mode="" Description="IP address of your UniFi Protect console. Only this address may log in to the search database." Type="Variable" Display="always" Required="true" Mask="false"/>
+  <Config Name="Ollama URL" Target="KEYSTONE_VISION_BASE_URL" Default="" Mode="" Description="Ollama server for event descriptions, for example http://192.0.2.20:11434" Type="Variable" Display="always" Required="false" Mask="false"/>
+  <Config Name="Vision model" Target="KEYSTONE_VISION_MODEL" Default="qwen3.5:9b" Mode="" Description="A vision model installed in Ollama." Type="Variable" Display="always" Required="false" Mask="false">qwen3.5:9b</Config>
+  <Config Name="AI Port" Target="KEYSTONE_AIPORT_ENABLED" Default="false|true" Mode="" Description="true adds a virtual AI Port, so third-party ONVIF cameras in Protect get smart detections." Type="Variable" Display="always" Required="false" Mask="false">false</Config>
+  <Config Name="Dashboard listen address" Target="KEYSTONE_WEB_BIND_HOST" Default="127.0.0.1|0.0.0.0" Mode="" Description="0.0.0.0 opens the status dashboard on port 8088 to your LAN. It has no login and shows recent events." Type="Variable" Display="advanced" Required="false" Mask="false">127.0.0.1</Config>
+</Container>
