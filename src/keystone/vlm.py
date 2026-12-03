@@ -6,7 +6,7 @@ import base64
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
@@ -349,14 +349,20 @@ def _answer_cut_off(text: str) -> bool:
         return True
 
 
+def _cut_off_kind(text: str, hit_limit: bool, reasoned: bool) -> str | None:
+    """Classify an answer the token limit stopped: ``None`` when it is still usable,
+    ``"reasoning"`` when the model was reasoning, otherwise ``"length"``."""
+    if not hit_limit or not _answer_cut_off(text):
+        return None
+    return "reasoning" if reasoned or _THINK_RE.search(text) else "length"
+
+
 def _openai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
-    """Return a chat completion's answer text and how ``max_tokens`` cut it off:
-    ``None`` when the answer is usable, ``"reasoning"`` when the model was reasoning,
-    otherwise ``"length"``.
+    """Return an OpenAI-style chat completion's answer text and its cut-off kind.
 
     Reasoning models report their thoughts in ``reasoning_content``/``reasoning``,
-    as ``thinking`` content parts (e.g. Mistral Magistral), or inline ``<think>`` tags,
-    and their reasoning tokens count against ``max_tokens``.
+    as ``thinking`` content parts (e.g. Mistral Magistral), inline ``<think>`` tags,
+    or as ``reasoning_tokens`` usage, all of which count against the token limit.
     """
     choices = data.get("choices") or []
     if not choices:
@@ -370,16 +376,64 @@ def _openai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     else:
         parts = []
         text = str(content or "")
-    if choice.get("finish_reason") != "length" or not _answer_cut_off(text):
-        return text, None
     usage_details = (data.get("usage") or {}).get("completion_tokens_details") or {}
     reasoned = (
         any(part.get("type") in {"thinking", "reasoning"} for part in parts)
         or bool(message.get("reasoning_content") or message.get("reasoning"))
         or bool(usage_details.get("reasoning_tokens"))
-        or _THINK_RE.search(text) is not None
     )
-    return text, "reasoning" if reasoned else "length"
+    return text, _cut_off_kind(text, choice.get("finish_reason") == "length", reasoned)
+
+
+def _ollama_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return an Ollama chat response's answer text and its cut-off kind."""
+    message = data.get("message") or {}
+    text = str(message.get("content") or "")
+    return text, _cut_off_kind(text, data.get("done_reason") == "length", bool(message.get("thinking")))
+
+
+def _anthropic_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return an Anthropic Messages response's answer text and its cut-off kind."""
+    blocks = [block for block in data.get("content") or [] if isinstance(block, dict)]
+    text = "\n".join(str(block.get("text") or "") for block in blocks if block.get("type") == "text")
+    reasoned = any(block.get("type") in {"thinking", "redacted_thinking"} for block in blocks)
+    return text, _cut_off_kind(text, data.get("stop_reason") == "max_tokens", reasoned)
+
+
+def _use_max_completion_tokens(payload: dict[str, Any]) -> None:
+    if "max_tokens" in payload:
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+
+
+# Request changes an OpenAI-compatible server can ask for with a 400/422, as
+# (log text, change). Each change is safe to apply again to a payload it already changed. OpenAI reasoning models (o-series, GPT-5) reject ``max_tokens``
+# in favour of ``max_completion_tokens`` and only accept the default ``temperature``;
+# other servers may reject ``response_format`` without naming it.
+_OPENAI_FIXES: dict[str, tuple[str, Callable[[dict[str, Any]], None]]] = {
+    "max_completion_tokens": ("with max_completion_tokens", _use_max_completion_tokens),
+    "default_temperature": ("with the default temperature", lambda payload: payload.pop("temperature", None)),
+    "no_response_format": ("without response_format", lambda payload: payload.pop("response_format", None)),
+}
+
+
+def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
+    """Pick the request change from ``_OPENAI_FIXES`` that a rejection body asks for."""
+    try:
+        error = json.loads(body).get("error")
+    except (ValueError, AttributeError):
+        error = None
+    if not isinstance(error, dict):
+        error = {}
+    param = error.get("param")
+    if "max_tokens" in payload and (
+        param == "max_tokens" or "max_completion_tokens" in str(error.get("message") or "")
+    ):
+        return "max_completion_tokens"
+    if param == "temperature" and "temperature" in payload:
+        return "default_temperature"
+    if "response_format" in payload:
+        return "no_response_format"
+    return None
 
 
 class VisionClient:
@@ -388,10 +442,11 @@ class VisionClient:
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
         self._session: aiohttp.ClientSession | None = None
-        self._openai_use_response_format = True
+        # Request changes each model's OpenAI-compatible server asked for (see _OPENAI_FIXES).
+        self._openai_fixes: dict[str, set[str]] = {}
         # The model whose reasoning retry last produced an answer; its later calls start
         # with vision.reasoning_max_tokens instead of truncating again.
-        self._openai_reasoning_model: str | None = None
+        self._reasoning_model: str | None = None
 
     @property
     def enabled(self) -> bool:
@@ -561,17 +616,14 @@ class VisionClient:
             "keep_alive": self.config.keep_alive,
             "options": {
                 "temperature": 0,
-                "num_predict": max_tokens or self.config.max_tokens,
                 "num_ctx": self.config.num_ctx,
             },
         }
-        session = await self._get_session()
-        async with session.post(url, json=payload) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:300]
-                raise RuntimeError(f"Ollama HTTP {resp.status}: {body}")
-            data = await resp.json()
-        return str((data.get("message") or {}).get("content") or "")
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["options"]["num_predict"] = budget
+            return _ollama_answer(await self._post_json("Ollama", url, payload))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)
 
     async def _call_openai(
         self,
@@ -600,58 +652,81 @@ class VisionClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
             ],
-            "max_tokens": max_tokens or self.config.max_tokens,
         }
-        reasoning_budget = self.config.reasoning_max_tokens
-        if self._openai_reasoning_model == self.config.model:
-            payload["max_tokens"] = max(payload["max_tokens"], reasoning_budget)
         payload.pop("stream", None)
-        if not self._openai_use_response_format or payload["response_format"] is None:
+        if payload["response_format"] is None:
             payload.pop("response_format")
 
-        text, cut_off = _openai_answer(await self._post_openai(url, payload, headers))
-        if cut_off == "reasoning" and payload["max_tokens"] < reasoning_budget:
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["max_tokens"] = budget
+            for fix in self._openai_fixes.get(self.config.model, ()):
+                _OPENAI_FIXES[fix][1](payload)
+            return _openai_answer(await self._post_openai(url, payload, headers))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)
+
+    async def _complete(
+        self, send: Callable[[int], Awaitable[tuple[str, str | None]]], max_tokens: int
+    ) -> str:
+        """Send with ``max_tokens`` and return the answer, retrying once with
+        vision.reasoning_max_tokens when the model spent the budget on reasoning."""
+        reasoning_budget = self.config.reasoning_max_tokens
+        if self._reasoning_model == self.config.model:
+            max_tokens = max(max_tokens, reasoning_budget)
+        text, cut_off = await send(max_tokens)
+        if cut_off == "reasoning" and max_tokens < reasoning_budget:
             LOG.warning(
-                "OpenAI-compatible model %s spent max_tokens=%d on reasoning; retrying with %d",
+                "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
                 self.config.model,
-                payload["max_tokens"],
+                max_tokens,
                 reasoning_budget,
             )
-            payload["max_tokens"] = reasoning_budget
-            text, cut_off = _openai_answer(await self._post_openai(url, payload, headers))
+            max_tokens = reasoning_budget
+            text, cut_off = await send(max_tokens)
             if cut_off is None:
-                self._openai_reasoning_model = self.config.model
+                self._reasoning_model = self.config.model
         if cut_off == "reasoning":
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={payload['max_tokens']} "
-                "budget on reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
-                "disable reasoning via vision.extra_body, or use a non-reasoning model"
+                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
+                "reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
+                "turn reasoning off for the model, or use a non-reasoning model"
             )
         if cut_off:
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={payload['max_tokens']} "
-                "budget before finishing its answer; raise vision.max_tokens"
+                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
+                "before finishing its answer; raise vision.max_tokens"
             )
         return text
+
+    async def _post_json(
+        self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+    ) -> dict[str, Any]:
+        session = await self._get_session()
+        async with session.post(url, json=payload, headers=headers) as resp:
+            if resp.status != 200:
+                body = (await resp.text())[:300]
+                raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
+            return await resp.json()
 
     async def _post_openai(
         self, url: str, payload: dict[str, Any], headers: dict[str, str]
     ) -> dict[str, Any]:
         session = await self._get_session()
-        retried_without_response_format = False
+        fixes: list[str] = []
         while True:
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status == 200:
-                    if retried_without_response_format:
-                        self._openai_use_response_format = False
+                    self._openai_fixes.setdefault(self.config.model, set()).update(fixes)
                     return await resp.json()
-                if resp.status not in {400, 422} or "response_format" not in payload:
-                    body = (await resp.text())[:300]
-                    raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body}")
+                body = await resp.text()
+                fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
+                if fix is None:
+                    raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")
 
-                payload.pop("response_format")
-                retried_without_response_format = True
-                LOG.warning("OpenAI-compatible HTTP %d; retrying without response_format", resp.status)
+                log_text, apply_fix = _OPENAI_FIXES[fix]
+                apply_fix(payload)
+                fixes.append(fix)
+                LOG.warning("OpenAI-compatible HTTP %d; retrying %s", resp.status, log_text)
 
     async def _call_anthropic(
         self,
@@ -679,18 +754,11 @@ class VisionClient:
         payload = {
             "model": self.config.model,
             "system": system_prompt,
-            "max_tokens": max_tokens or self.config.max_tokens,
             "messages": [{"role": "user", "content": content}],
         }
-        session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
-            if resp.status != 200:
-                body = (await resp.text())[:300]
-                raise RuntimeError(f"Anthropic HTTP {resp.status}: {body}")
-            data = await resp.json()
-        parts = [
-            block.get("text", "")
-            for block in data.get("content") or []
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        return "\n".join(parts)
+
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["max_tokens"] = budget
+            return _anthropic_answer(await self._post_json("Anthropic", url, payload, headers))
+
+        return await self._complete(send, max_tokens or self.config.max_tokens)

@@ -88,7 +88,7 @@ class VisionConfig:
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
-    reasoning_max_tokens: int = 2048  # Retry budget for OpenAI-compatible reasoning models (0 disables)
+    reasoning_max_tokens: int = 2048  # Retry budget when reasoning uses up max_tokens (0 disables)
     num_ctx: int = 4096
     max_image_side: int = 960
     max_frames: int = 3

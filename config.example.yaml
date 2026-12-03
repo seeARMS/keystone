@@ -88,7 +88,7 @@ vision:
   keep_alive: 30m
   timeout_seconds: 75
   max_tokens: 220
-  reasoning_max_tokens: 2048        # openai/openai-compatible: retry budget when reasoning uses up max_tokens (0 disables)
+  reasoning_max_tokens: 2048        # Retry budget when reasoning uses up max_tokens (0 disables)
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
