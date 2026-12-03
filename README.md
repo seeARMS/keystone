@@ -74,12 +74,17 @@ docker compose up -d
 
 During setup, enter your UniFi Protect controller's IP address. If you want event descriptions, enter your Ollama or AI server URL; **press Enter to skip descriptions for now** (Find Anything search still works right away).
 
+> **Docker Desktop on macOS/Windows and OrbStack on macOS:** Prefer [native Homebrew on macOS](#macos--apple-silicon-homebrew) or a Linux VM bridged to Protect's LAN. These Docker runtimes can rewrite inbound LAN source addresses, so adoption and PostgreSQL's `pg_hba.conf` see a VM gateway (for example, Docker Desktop's `192.168.65.1`) or `127.0.0.1` (OrbStack host mode) in place of Protect's IP. LAN UDP `10001` broadcasts do not reach the VM through published ports.
+>
+> If NAT is unavoidable, keep the controller setting pointed at Protect. Set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to the observed gateway IP or a comma-separated list of source IPs/CIDRs and `KEYSTONE_DEVICE_ADVERTISE_IP` to the address Protect can reach. Set both in Compose's `.env` or in the `keystone-aio` container environment. Every host behind the same gateway can pass the source-IP check, so restrict access to the published ports to Protect before NAT. Protect can discover AI Key through Keystone's outbound TCP `7442` announcement. AI Port still needs UDP `10001` discovery or adoption by IP.
+
 <details>
 <summary>Updating, shared Docker hosts (OMV / TrueNAS / Synology), and why host networking?</summary>
 
 - **Updating:** Run `docker compose pull && docker compose up -d`. If a release updates `docker-compose.yml` or setup options, re-download `docker-compose.yml` and `setup-compose.py` and rerun `python3 setup-compose.py` first — it keeps your existing settings and database password.
+- **Changing trusted peers:** `keystone-aio` regenerates PostgreSQL rules on every start. The separate Compose PostgreSQL image applies its rules at first initialization. For existing Compose databases, add or remove the relevant `hostssl unifi-protect unifi-protect <cidr> scram-sha-256` lines in `pgdata/pg_hba.conf` before the final `reject` rules, then reload PostgreSQL. Use `/32` for a single IPv4 address or `/128` for a single IPv6 address.
 - **Pinning versions or building locally:** `latest` tracks the newest release. Set `KEYSTONE_IMAGE_TAG` in `.env` to pin a version (for example `KEYSTONE_IMAGE_TAG=0.1.1`) or follow `main` with `edge`. To build from a cloned checkout instead of pulling from GHCR, run `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
-- **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and reach the exact ports it expects. PostgreSQL restricts its admin account to `127.0.0.1` and Protect's account strictly to your controller's IP over TLS; Keystone runs as a non-root user with only `NET_BIND_SERVICE` on `python3`.
+- **Why host networking?** Both containers use `network_mode: host` so Protect can discover Keystone on your LAN and reach the exact ports it expects. By default PostgreSQL restricts its admin account to loopback and Protect's account to your controller's IP over TLS. Keystone runs as a non-root user with only `NET_BIND_SERVICE` on `python3`.
 - **Shared Docker hosts (OMV, TrueNAS, Synology, Portainer):** Host networking can collide with existing services on ports `443`, `5432`, `8080`, or `10001/udp`. Run the all-in-one image (`ghcr.io/seearms/keystone-aio`) on its own LAN IP with Docker `macvlan`, set `KEYSTONE_CONTROLLER_HOST` to Protect's IP, and mount persistent storage at `/data`. See [dedicated-IP deployments](#kubernetes--dedicated-ip-deployments).
 
 </details>
@@ -455,7 +460,8 @@ Keystone sends JPEG images inline and requests a JSON object. This setup returne
 
 - **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
-- **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Once adopted, Protect rotates credentials automatically, factory credentials are rejected permanently, adoption/management endpoints accept requests only from `controller.host`, and password verification runs off the event loop with per-IP backoff.
+- **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Protect rotates credentials on adoption, after which Keystone rejects factory credentials. Password verification runs off the event loop with per-IP backoff.
+- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. For PostgreSQL outside Docker, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
 
 ### Required network ports (for segmented VLANs)
 
@@ -479,6 +485,8 @@ Keystone sends JPEG images inline and requests a JSON object. This setup returne
 1. **Use one IP for adoption and search.** Protect expects TCP `8080` (AI Key), `5432` (PostgreSQL), and `443` (when AI Port is enabled) on the same IP. Give `ghcr.io/seearms/keystone-aio` a dedicated LAN IP with Docker `macvlan` or a Multus network attachment. On Kubernetes, you can also expose one Pod through a `LoadBalancer` Service, using the all-in-one image or separate Keystone and PostgreSQL containers in that Pod. With MetalLB or Cilium BGP, set `externalTrafficPolicy: Local` so PostgreSQL sees Protect's real source IP.
 2. **Advertise the IP Protect can reach.** Without `hostNetwork: true`, set `device.advertise_ip` (`KEYSTONE_DEVICE_ADVERTISE_IP`) to the external IP, such as the LoadBalancer IP or the dedicated LAN IP. This keeps Keystone from advertising an internal pod IP.
 3. **Give discovery a path to the LAN.** UDP `10001` broadcast discovery needs Layer 2 reachability to Protect. Use `hostNetwork`, Multus, or Docker `macvlan` on Protect's LAN for automatic discovery. If you only have routed access, adopt by IP and allow the required connections in the table above.
+
+> If your LoadBalancer or container network rewrites the source IP and preserving it is unavailable, follow the [Docker Compose NAT guidance](#docker-compose) for `KEYSTONE_CONTROLLER_TRUSTED_PEERS` and `KEYSTONE_DEVICE_ADVERTISE_IP`.
 
 </details>
 

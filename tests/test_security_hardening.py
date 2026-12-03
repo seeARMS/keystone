@@ -55,20 +55,18 @@ def test_controller_peer_normalization():
     assert is_controller_peer(None, "192.168.1.1") is False
 
 
-def test_matches_controller_hosts_normalization_and_validation():
+def test_matches_controller_hosts_normalization_and_validation(monkeypatch):
+    monkeypatch.setattr(
+        "keystone.auth.socket.getaddrinfo",
+        lambda *_args, **_kwargs: [(None, None, None, "", ("192.0.2.1", 0))],
+    )
     assert matches_controller_hosts(["192.0.2.1:7442"], "192.0.2.1", 7442) is True
     assert matches_controller_hosts(["wss://192.0.2.1:7442"], "192.0.2.1", 7442) is True
     assert matches_controller_hosts(["192.0.2.1"], "192.0.2.1", 7442) is True
     assert matches_controller_hosts(["[fd00::1]:7442"], "fd00:0::1", 7442) is True
     assert matches_controller_hosts(["fd00::1"], "[fd00:0::1]", 7442) is True
-    assert (
-        matches_controller_hosts(
-            ["192.0.2.1:7442"], "protect.example.invalid", 7442, peer_ip="192.0.2.1"
-        )
-        is True
-    )
-    # IP-configured controller never widens allowed hosts via peer_ip
-    assert matches_controller_hosts(["192.0.2.99:7442"], "192.0.2.1", 7442, peer_ip="192.0.2.99") is False
+    assert matches_controller_hosts(["192.0.2.1:7442"], "protect.example.invalid", 7442) is True
+    assert matches_controller_hosts(["192.0.2.99:7442"], "192.0.2.1", 7442) is False
     # Malformed ports, wrong schemes, paths, credentials, and wrong ports are rejected safely
     assert matches_controller_hosts(["192.0.2.1:badport"], "192.0.2.1", 7442) is False
     assert matches_controller_hosts(["http://192.0.2.1:7442"], "192.0.2.1", 7442) is False

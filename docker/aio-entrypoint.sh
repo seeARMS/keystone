@@ -5,6 +5,7 @@
 set -euo pipefail
 
 : "${KEYSTONE_CONTROLLER_HOST:?Set KEYSTONE_CONTROLLER_HOST to your UniFi Protect controller IP address.}"
+trusted_peer_rules=$(python3 -I -m keystone.peer_networks)
 SOCKET_DIR=/run/postgresql
 
 as_postgres() { setpriv --reuid=postgres --regid=postgres --init-groups -- "$@"; }
@@ -35,17 +36,20 @@ ssl_min_protocol_version = 'TLSv1.2'
 EOF
 fi
 
-# Rewritten on every start, so a new KEYSTONE_CONTROLLER_HOST takes effect.
+# Rewritten on every start to pick up changes to the controller and trusted peers.
 case "$KEYSTONE_CONTROLLER_HOST" in
   */*) cidr=$KEYSTONE_CONTROLLER_HOST ;;
   *:*) cidr=$KEYSTONE_CONTROLLER_HOST/128 ;;
   *) cidr=$KEYSTONE_CONTROLLER_HOST/32 ;;
 esac
-cat >"$PGDATA/pg_hba.conf" <<EOF
+{
+  cat <<EOF
 local   all             postgres                                peer
 local   all             keystone                                peer
 hostssl unifi-protect   unifi-protect   $cidr   scram-sha-256
 EOF
+  [ -z "$trusted_peer_rules" ] || printf '%s\n' "$trusted_peer_rules"
+} >"$PGDATA/pg_hba.conf"
 chown postgres:postgres "$PGDATA/pg_hba.conf"
 
 as_postgres postgres -D "$PGDATA" &

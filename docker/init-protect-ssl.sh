@@ -3,10 +3,14 @@ set -eu
 
 # Generate a self-signed TLS certificate for PostgreSQL so UniFi Protect 7.3+
 # can connect over TLS (hostssl) on TCP 5432, while restricting the postgres
-# admin role to localhost and unifi-protect strictly to KEYSTONE_CONTROLLER_IP.
+# admin role to localhost and unifi-protect to the controller and any trusted peers.
 if [ -z "${KEYSTONE_CONTROLLER_IP:-}" ]; then
   echo "ERROR: KEYSTONE_CONTROLLER_IP must be set (e.g. 192.168.1.1 or 192.168.1.1/32)." >&2
   exit 1
+fi
+trusted_peer_rules=
+if [ -n "${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}" ]; then
+  trusted_peer_rules=$(python3 -I -m keystone.peer_networks)
 fi
 
 if ! command -v openssl >/dev/null 2>&1; then
@@ -61,6 +65,8 @@ if [ "$count" -eq 0 ]; then
   echo "ERROR: KEYSTONE_CONTROLLER_IP contained no valid entries." >&2
   exit 1
 fi
+
+[ -z "$trusted_peer_rules" ] || printf '%s\n' "$trusted_peer_rules" >> "$PGDATA/pg_hba.conf"
 
 cat >> "$PGDATA/pg_hba.conf" <<'EOF'
 host    all             all             0.0.0.0/0               reject

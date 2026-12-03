@@ -5,6 +5,7 @@
 !docker/Dockerfile.postgres
 !docker/init-protect-db.sql
 !docker/init-protect-ssl.sh
+!docker/postgres-entrypoint.sh
 !docker/Dockerfile.aio
 !docker/aio-entrypoint.sh
 !config.example.yaml

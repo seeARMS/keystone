@@ -13,6 +13,7 @@ import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
+from .peer_networks import normalize_trusted_peers
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -54,6 +55,7 @@ class ControllerConfig:
     control_fingerprint: str = ""
     search_fingerprint: str = ""
     auto_pin_tls: bool = True  # Trust-on-first-use if fingerprint not pinned yet
+    trusted_peers: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -398,6 +400,10 @@ class Config:
                 f"(got {self.controller.control_profile!r})"
             )
         self.controller.control_profile = profile
+        try:
+            self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
+        except ValueError as exc:
+            raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -725,6 +731,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("FFMPEG_PATH", cfg, "ffmpeg_path", str),
         ("LOG_LEVEL", cfg, "log_level", str),
         ("CONTROLLER_HOST", cfg.controller, "host", str),
+        ("CONTROLLER_TRUSTED_PEERS", cfg.controller, "trusted_peers", str),
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),

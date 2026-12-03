@@ -66,6 +66,9 @@ def test_compose_files_separate_prebuilt_and_build_override():
         svc = compose["services"][name]
         assert "image" in svc
         assert "build" not in svc
+        assert svc["environment"]["KEYSTONE_CONTROLLER_TRUSTED_PEERS"] == (
+            "${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}"
+        )
 
     override = yaml.safe_load((REPO_ROOT / "docker-compose.build.yml").read_text(encoding="utf-8"))
     assert override["services"]["postgres"]["build"] == {

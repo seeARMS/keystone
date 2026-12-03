@@ -237,6 +237,12 @@ class KeystoneRuntime:
         }
 
     async def start(self) -> None:
+        if self.config.controller.trusted_peers:
+            LOG.warning(
+                "controller.trusted_peers allows these additional Protect adoption sources: %s. "
+                "Behind a shared NAT gateway, any host on that network arrives with the same IP.",
+                ", ".join(self.config.controller.trusted_peers),
+            )
         cert_path, key_path = ensure_device_certificate(
             self.config.state_dir, self.store.mac, self.config.device.advertise_ip
         )

@@ -61,6 +61,7 @@ from .auth import (
     hash_password_sync,
     is_controller_peer,
     matches_controller_hosts,
+    resolve_controller_ips,
     verify_credential_sync,
 )
 from .config import Config
@@ -720,12 +721,17 @@ class AiPortService:
         )
 
     async def _http_manage(self, request: web.Request) -> web.Response:
-        if not is_controller_peer(request.remote, self.config.controller.host):
+        controller = self.config.controller
+        controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
+        if not is_controller_peer(
+            request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
+        ):
             LOG.warning(
-                "Rejected AI Port %s from non-controller peer %s (expected %s)",
+                "Rejected AI Port %s from unauthorized peer %s (controller %s, trusted peers %s)",
                 request.path,
                 request.remote,
-                self.config.controller.host,
+                controller.host,
+                controller.trusted_peers,
             )
             return web.json_response({"error": "Controller host not allowed"}, status=403)
 
@@ -779,9 +785,9 @@ class AiPortService:
 
             if not matches_controller_hosts(
                 hosts,
-                self.config.controller.host,
-                self.config.controller.control_port,
-                peer_ip=request.remote,
+                controller.host,
+                controller.control_port,
+                controller_ips=controller_ips,
             ):
                 LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)

@@ -12,6 +12,7 @@ services:
       POSTGRES_PASSWORD: ${KEYSTONE_PG_ADMIN_PASSWORD:?Set KEYSTONE_PG_ADMIN_PASSWORD in .env}
       POSTGRES_DB: postgres
       KEYSTONE_CONTROLLER_IP: ${KEYSTONE_CONTROLLER_IP:?Set KEYSTONE_CONTROLLER_IP in .env}
+      KEYSTONE_CONTROLLER_TRUSTED_PEERS: ${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}
     volumes:
       - ./pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -41,6 +42,8 @@ services:
     environment:
       KEYSTONE_CONFIG: /config/config.yaml
       KEYSTONE_STATE_DIR: /state
+      KEYSTONE_CONTROLLER_TRUSTED_PEERS: ${KEYSTONE_CONTROLLER_TRUSTED_PEERS:-}
+      KEYSTONE_DEVICE_ADVERTISE_IP: ${KEYSTONE_DEVICE_ADVERTISE_IP:-}
       KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD: "true"
       # psql reads PGPASSWORD, so the password never has to be URL-encoded.
       KEYSTONE_DEVICE_POSTGRES_ADMIN_URL: postgresql://postgres@127.0.0.1:5432/postgres

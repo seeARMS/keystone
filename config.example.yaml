@@ -6,6 +6,7 @@ log_level: INFO
 
 controller:
   host: 192.168.1.1
+  trusted_peers: []                  # Extra adoption source IPs/CIDRs for NAT. Use KEYSTONE_CONTROLLER_TRUSTED_PEERS in Docker.
   control_port: 7442
   search_port: 7443
   media_port: 7444
