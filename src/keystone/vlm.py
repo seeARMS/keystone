@@ -232,28 +232,41 @@ def make_frame_strip(
 
 def parse_vision_output(raw_text: str) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text."""
-    text = _THINK_RE.sub("", raw_text or "").strip()
-    cleaned = _FENCE_RE.sub("", text).strip()
-    if not cleaned:
+    raw = (raw_text or "").strip()
+    if not raw:
         raise ValueError("Vision model returned empty output")
 
-    candidate = cleaned
-    if not candidate.startswith("{"):
-        start = candidate.find("{")
-        end = candidate.rfind("}")
-        if 0 <= start < end:
-            candidate = candidate[start : end + 1]
-
+    cleaned = _FENCE_RE.sub("", raw).strip()
     try:
-        parsed = json.loads(candidate)
+        direct = json.loads(cleaned)
     except ValueError:
-        # Graceful plain-text fallback
-        summary = " ".join(cleaned.split())[:240]
-        return VisionResult(description=summary)
+        direct = None
 
-    if not isinstance(parsed, dict):
-        summary = " ".join(cleaned.split())[:240]
-        return VisionResult(description=summary)
+    if isinstance(direct, dict):
+        parsed: Any = direct
+    else:
+        text = _THINK_RE.sub("", raw).strip()
+        cleaned = _FENCE_RE.sub("", text).strip()
+        if not cleaned:
+            raise ValueError("Vision model returned empty output")
+
+        candidate = cleaned
+        if not candidate.startswith("{"):
+            start = candidate.find("{")
+            end = candidate.rfind("}")
+            if 0 <= start < end:
+                candidate = candidate[start : end + 1]
+
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            # Graceful plain-text fallback
+            summary = " ".join(cleaned.split())[:240]
+            return VisionResult(description=summary)
+
+        if not isinstance(parsed, dict):
+            summary = " ".join(cleaned.split())[:240]
+            return VisionResult(description=summary)
 
     desc = str(parsed.get("description") or "").strip()
     desc = " ".join(desc.split())[:300]
@@ -525,7 +538,6 @@ class VisionClient:
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         payload: dict[str, Any] = {
-            "max_tokens": max_tokens or self.config.max_tokens,
             "temperature": 0,
             "response_format": {"type": "json_object"},
             **self.config.extra_body,
@@ -534,13 +546,18 @@ class VisionClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
             ],
+            "max_tokens": max_tokens or self.config.max_tokens,
         }
+        payload.pop("stream", None)
         if not self._openai_use_response_format or payload["response_format"] is None:
             payload.pop("response_format")
         session = await self._get_session()
+        retried_without_response_format = False
         while True:
             async with session.post(url, json=payload, headers=headers) as resp:
                 if resp.status == 200:
+                    if retried_without_response_format:
+                        self._openai_use_response_format = False
                     data = await resp.json()
                     break
                 if resp.status not in {400, 422} or "response_format" not in payload:
@@ -548,9 +565,8 @@ class VisionClient:
                     raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body}")
 
                 payload.pop("response_format")
-                if self._openai_use_response_format:
-                    self._openai_use_response_format = False
-                    LOG.warning("OpenAI-compatible HTTP %d; retrying without response_format", resp.status)
+                retried_without_response_format = True
+                LOG.warning("OpenAI-compatible HTTP %d; retrying without response_format", resp.status)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("OpenAI-compatible provider returned no choices")

@@ -195,6 +195,12 @@ def test_parse_vision_output_plain_text_after_thinking():
     assert result.tags == []
 
 
+def test_parse_vision_output_preserves_literal_think_in_valid_json():
+    result = parse_vision_output('{"description":"A sign reads <think>.","tags":["sign"]}')
+    assert result.description == "A sign reads <think>."
+    assert result.tags == ["sign"]
+
+
 @pytest.mark.parametrize(
     "output",
     [
@@ -374,13 +380,16 @@ async def test_openai_does_not_retry_other_statuses(openai_server, status):
 
 async def test_openai_raises_if_response_format_retry_is_rejected(openai_server):
     client, statuses, payloads = openai_server
-    statuses.extend([400, 422])
+    statuses.extend([400, 422, 200])
 
     with pytest.raises(RuntimeError, match="OpenAI-compatible HTTP 422: Request rejected"):
         await client._call_openai("System", "User", ["aW1hZ2U="])
-    first, retry = payloads
+    # A failed retry must not permanently disable response_format for later jobs.
+    await client._call_openai("System", "User", ["aW1hZ2U="])
+    first, retry, next_request = payloads
     assert "response_format" in first
     assert "response_format" not in retry
+    assert next_request["response_format"] == {"type": "json_object"}
 
 
 async def test_openai_merges_extra_body_and_protects_model_and_messages(openai_server):
@@ -392,10 +401,12 @@ async def test_openai_merges_extra_body_and_protects_model_and_messages(openai_s
         "temperature": 0.25,
         "model": "other-model",
         "messages": [],
+        "max_tokens": 999,
+        "stream": True,
         "response_format": {"type": "text"},
     }
 
-    await client._call_openai("System", "User", ["aW1hZ2U="])
+    await client._call_openai("System", "User", ["aW1hZ2U="], max_tokens=100)
 
     (request,) = payloads
     assert request["chat_template_kwargs"] == {"enable_thinking": False}
@@ -403,6 +414,8 @@ async def test_openai_merges_extra_body_and_protects_model_and_messages(openai_s
     assert request["temperature"] == 0.25
     assert request["response_format"] == {"type": "text"}
     assert request["model"] == "vision-model"
+    assert request["max_tokens"] == 100
+    assert "stream" not in request
     assert request["messages"] == [
         {"role": "system", "content": "System"},
         {
