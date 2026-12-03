@@ -1476,3 +1476,73 @@ async def test_flv_relay_start_ignored_while_stop_in_progress():
     await asyncio.wait_for(stop_task, timeout=2.0)
     assert relay._task is None
     assert relay._stopping is False
+
+
+async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
+    tmp_path: Path, monkeypatch
+):
+    """Non-AI UniFi cameras pair via UiStreamControl, which carries ip/port/uri, not a URL."""
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+
+    pair = {
+        "streaming": True,
+        "ip": "192.0.2.1",
+        "port": "7447",
+        "uri": "streamtoken",
+        "deviceID": "aabbccddeeff",
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+    }
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply == {"status": "started", "usedPoints": 3}
+    cam = svc._cameras["AABBCCDDEEFF"]
+    assert cam.stream_url == "rtsp://192.0.2.1:7447/streamtoken"
+    assert (cam.width, cam.height, cam.fps) == (1920, 1080, 30)
+
+    listed = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert listed == [
+        {
+            "deviceID": "AABBCCDDEEFF",
+            "points": 3,
+            "streamUrl": "rtsp://192.0.2.1:7447/streamtoken",
+            "type": "ui",
+            "ip": "192.0.2.1",
+            "port": "7447",
+            "uri": "streamtoken",
+        }
+    ]
+
+    # ONVIF cameras paired alongside keep their own type
+    await svc._dispatch_rpc(
+        "OnvifStreamControl",
+        {"deviceID": "112233445566", "streaming": True, "streamUrl": "rtsp://192.0.2.2/live"},
+    )
+    types = {e["deviceID"]: e["type"] for e in (await svc._dispatch_rpc("GetStreamList", {}))["list"]}
+    assert types == {"AABBCCDDEEFF": "ui", "112233445566": "onvif"}
+
+    # IPv6 restream addresses are bracketed
+    await svc._dispatch_rpc(
+        "UiStreamControl", {**pair, "deviceID": "AABBCCDDEE00", "ip": "2001:db8::1"}
+    )
+    assert svc._cameras["AABBCCDDEE00"].stream_url == "rtsp://[2001:db8::1]:7447/streamtoken"
+
+    # Unpairing stops it like an ONVIF camera
+    reply = await svc._dispatch_rpc(
+        "UiStreamControl", {"streaming": False, "deviceID": "AABBCCDDEEFF"}
+    )
+    assert reply == {"status": "stopped", "usedPoints": 6}
+    assert "AABBCCDDEEFF" not in svc._cameras
+
+    # Without a restream address there is nothing to pull, so it errors instead of pairing
+    reply = await svc._dispatch_rpc(
+        "UiStreamControl", {"streaming": True, "deviceID": "AABBCCDDEE11"}
+    )
+    assert reply == {"status": "error", "description": "missing streamUrl"}
+    assert "AABBCCDDEE11" not in svc._cameras

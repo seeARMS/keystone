@@ -8,7 +8,7 @@ UniFi Protect's best AI features — searching footage in plain English, detaile
 
 Protect adopts it in **UniFi Protect → Devices** as a virtual AI Key, and optionally a virtual AI Port, just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
 
-**It works with your UniFi cameras and third-party ones.** UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4 and G5 cameras also get face and license plate recognition. Third-party ONVIF cameras in Protect, such as Reolink, Amcrest, or Nest through Scrypted, pair with the virtual AI Port and get all of that plus Protect's smart detections.
+**It works with your UniFi cameras and third-party ones.** UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4 and G5 cameras also get face and license plate recognition. Third-party ONVIF cameras in Protect, such as Reolink, Amcrest, or Nest through Scrypted, and UniFi cameras without smart detections of their own, pair with the virtual AI Port and get all of that plus Protect's smart detections.
 
 > Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74 and 7.4.112**.
 
@@ -157,7 +157,7 @@ aiport:
   confidence_threshold: 0.45
 ```
 
-Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras to it, and enable **Basic Object Recognition** + **AI Summary** under **Protect → Settings → Intelligence**.
+Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or UniFi cameras without smart detections) to it, and enable **Basic Object Recognition** + **AI Summary** under **Protect → Settings → Intelligence**.
 
 ### Nest and other cloud cameras
 
@@ -327,6 +327,7 @@ Progress shows in `/api/status` (`worker.retroactiveQueued`, `retroactiveComplet
 | Keystone → Protect | `TCP 7443` | Find Anything NL Search WebSocket |
 | Keystone → Protect | `TCP 7444` | Media export downloads & RAM callbacks |
 | Keystone → Protect | `TCP 7550` / `7551` | AI Port `extendedFlv` video ingest (`ms`, when AI Port enabled) |
+| Keystone → Protect | `TCP 7447` | RTSP restream of UniFi cameras paired with the AI Port |
 | Protect → Keystone | `TCP 8080` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
 | Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when AI Port enabled) |
 | Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |

@@ -117,6 +117,8 @@ class PairedCameraState:
     vaapi_active: bool = False
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
+    # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
+    ui_source: dict[str, Any] | None = None
 
 
 # Native Protect face scans run at most this often per camera while a person is visible.
@@ -1095,7 +1097,8 @@ class AiPortService:
                         "deviceID": cam.device_id,
                         "points": 3,
                         "streamUrl": cam.stream_url,
-                        "type": "onvif",
+                        "type": "ui" if cam.ui_source else "onvif",
+                        **(cam.ui_source or {}),
                     }
                     for cam in self._cameras.values()
                 ]
@@ -1113,6 +1116,10 @@ class AiPortService:
         if fn == "OnvifStreamControl":
             async with self._cameras_lock:
                 return await self._handle_onvif_stream_control(payload)
+
+        if fn == "UiStreamControl":
+            async with self._cameras_lock:
+                return await self._handle_ui_stream_control(payload)
 
         if fn == "ChangeVideoSettings":
             async with self._cameras_lock:
@@ -1203,6 +1210,25 @@ class AiPortService:
         LOG.debug("AI Port acknowledging unhandled RPC %s", fn)
         return payload
 
+    async def _handle_ui_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Pair a UniFi camera without on-camera AI (Protect's ``UiStreamControl``).
+
+        Instead of a ``streamUrl``, Protect sends its own RTSP restream of the camera as
+        ``ip``, ``port`` (7447) and ``uri`` (the stream token); otherwise it is the ONVIF path.
+        """
+        keys = ("ip", "port", "uri")
+        source = {k: payload[k] for k in keys} if all(payload.get(k) for k in keys) else None
+        if source and not payload.get("streamUrl"):
+            host = str(source["ip"])
+            if ":" in host:
+                host = f"[{host}]"
+            payload = {**payload, "streamUrl": f"rtsp://{host}:{source['port']}/{source['uri']}"}
+        reply = await self._handle_onvif_stream_control(payload)
+        cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
+        if cam is not None and source:
+            cam.ui_source = source
+        return reply
+
     async def _handle_onvif_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         streaming = bool(payload.get("streaming", False))
@@ -1266,7 +1292,7 @@ class AiPortService:
         await self._sync_audio_vad(cam)
         used_points = len(self._cameras) * 3
         LOG.info(
-            "AI Port paired ONVIF camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
+            "AI Port paired camera %s (%dx%d@%dfps, audio=%s, usedPoints=%d)",
             dev_id,
             cam.width,
             cam.height,
