@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hmac
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -14,8 +16,9 @@ import yaml
 
 from . import doctor, macos_cli
 from .app import KeystoneRuntime
-from .brand import APP_NAME, APP_SLUG, APP_VERSION
+from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
 from .config import Config, load_config
+from .homebrew import installed_prefix
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
@@ -274,6 +277,181 @@ def _cmd_faces(args: argparse.Namespace) -> int:
     return 0
 
 
+_ADOPTION_FILES = ("device-state.json", "device-state.tmp", "device.crt", "device.key")
+_CONTROLLER_PIN_FILES = (
+    "controller-control.sha256",
+    "controller-control.pem",
+    "controller-search.sha256",
+    "controller-search.pem",
+)
+_RESET_TARGETS = ("all", "aikey", "aiport")
+
+
+def _default_config_path(config_arg: str | None) -> str | None:
+    if config_arg is None and sys.platform == "darwin" and not os.environ.get(env_var("CONFIG")):
+        try:
+            default = macos_cli.config_path(installed_prefix())
+            if default.is_file():
+                return str(default)
+        except RuntimeError:
+            pass
+    return config_arg
+
+
+def reset_adoption_state(
+    state_dir: Path,
+    *,
+    target: str = "all",
+    clear_tls_pins: bool | None = None,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Remove persisted adoption/identity files while preserving models, faces, and history."""
+    if target not in _RESET_TARGETS:
+        raise ValueError(f"Invalid reset target: {target!r} (expected one of {_RESET_TARGETS})")
+    if state_dir.is_symlink():
+        raise ValueError(f"Refusing to modify symlinked state_dir: {state_dir}")
+
+    resolved = state_dir.expanduser().resolve()
+    if clear_tls_pins is None:
+        clear_tls_pins = target == "all"
+
+    candidates: list[Path] = []
+    if target in ("all", "aikey"):
+        candidates.extend(resolved / name for name in _ADOPTION_FILES)
+    aiport_dir = resolved / "aiport"
+    if target in ("all", "aiport"):
+        if aiport_dir.is_symlink():
+            raise ValueError(f"Refusing to modify symlinked aiport state directory: {aiport_dir}")
+        candidates.extend(aiport_dir / name for name in _ADOPTION_FILES)
+    if clear_tls_pins:
+        candidates.extend(resolved / name for name in _CONTROLLER_PIN_FILES)
+
+    removed: list[Path] = []
+    for path in candidates:
+        if path.is_symlink():
+            raise ValueError(f"Refusing to unlink symlinked state file: {path}")
+        if path.is_file():
+            removed.append(path)
+    if not dry_run:
+        for path in removed:
+            path.unlink()
+        if target in ("all", "aiport") and aiport_dir.is_dir() and not aiport_dir.is_symlink():
+            with contextlib.suppress(OSError):
+                aiport_dir.rmdir()
+    return removed
+
+
+def _cmd_reset_adoption(args: argparse.Namespace) -> int:
+    cfg: Config | None = None
+    config_path = _default_config_path(args.config)
+    if config_path or not args.state_dir:
+        try:
+            cfg = load_config(config_path)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            print(f"reset-adoption: {exc}", file=sys.stderr)
+            return 1
+
+    if args.state_dir:
+        raw_state = Path(args.state_dir).expanduser()
+    else:
+        assert cfg is not None
+        raw_state = cfg.state_dir
+    clear_tls_pins = (args.target == "all") and not args.keep_tls_pins
+    try:
+        planned = reset_adoption_state(
+            raw_state,
+            target=args.target,
+            clear_tls_pins=clear_tls_pins,
+            dry_run=True,
+        )
+    except ValueError as exc:
+        print(f"reset-adoption: {exc}", file=sys.stderr)
+        return 1
+    state_dir = raw_state.resolve()
+
+    def _warn_static_macs() -> None:
+        if cfg is None:
+            return
+        if args.target in ("all", "aikey") and cfg.device.mac:
+            print(
+                f"Warning: device.mac is pinned to {cfg.device.mac} in config; "
+                "clear or change it if you need a fresh AI Key MAC.",
+                file=sys.stderr,
+            )
+        if args.target in ("all", "aiport") and cfg.aiport.mac:
+            print(
+                f"Warning: aiport.mac is pinned to {cfg.aiport.mac} in config; "
+                "clear or change it if you need a fresh AI Port MAC.",
+                file=sys.stderr,
+            )
+
+    if not planned:
+        print(f"No adoption state found in {state_dir} (already clean).")
+        _warn_static_macs()
+        return 0
+
+    rel_paths = [str(p.relative_to(state_dir)) for p in planned]
+    if args.dry_run:
+        print(f"Would remove from {state_dir}:")
+        for rel in rel_paths:
+            print(f"  - {rel}")
+        print("Models, face gallery, and activity history would be preserved.")
+        _warn_static_macs()
+        return 0
+
+    if not args.yes:
+        print(f"Will remove adoption state from {state_dir}:")
+        for rel in rel_paths:
+            print(f"  - {rel}")
+        print("Make sure Keystone is stopped before resetting adoption state.")
+        if not sys.stdin.isatty():
+            print(
+                "reset-adoption: pass --yes to confirm non-interactively (or --dry-run to preview).",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            answer = input("Proceed? [y/N]: ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 1
+
+    try:
+        removed = reset_adoption_state(
+            state_dir,
+            target=args.target,
+            clear_tls_pins=clear_tls_pins,
+            dry_run=False,
+        )
+    except ValueError as exc:
+        print(f"reset-adoption: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Reset adoption state in {state_dir} ({len(removed)} file(s) removed):")
+    for path in removed:
+        print(f"  - {path.relative_to(state_dir)}")
+    print("Preserved models, face gallery, and activity history.")
+    _warn_static_macs()
+    if (
+        cfg is not None
+        and clear_tls_pins
+        and not cfg.controller.auto_pin_tls
+        and not cfg.controller.control_fingerprint
+    ):
+        print(
+            "Note: controller.auto_pin_tls is false; run `keystone trust --pin` before starting Keystone."
+        )
+    print("\nNext steps:")
+    print("  1. Start Keystone (if it was still running, stop and restart it now) to generate fresh MAC(s) and cert(s).")
+    print("  2. Re-adopt the virtual device(s) in UniFi Protect -> UniFi Devices (ubnt / ubnt).")
+    print(
+        "  3. If Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect."
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_SLUG,
@@ -320,11 +498,42 @@ def main(argv: list[str] | None = None) -> int:
     p_doctor = sub.add_parser("doctor", help="Check Keystone dependencies and network readiness")
     p_doctor.add_argument("-c", "--config", default=None, help="Path to YAML config file")
 
+    p_reset = sub.add_parser(
+        "reset-adoption",
+        help="Clear adoption state, MACs, and device certs while keeping models and history",
+    )
+    p_reset.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    p_reset.add_argument("--state-dir", default=None, help="Override state directory path")
+    p_reset.add_argument(
+        "--target",
+        choices=_RESET_TARGETS,
+        default="all",
+        help="Which virtual device(s) to reset (default: all)",
+    )
+    p_reset.add_argument(
+        "--keep-tls-pins",
+        action="store_true",
+        help="Keep pinned Protect controller TLS fingerprints (always kept for single-device resets)",
+    )
+    p_reset.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List files that would be removed without modifying anything",
+    )
+    p_reset.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt",
+    )
+
     args = parser.parse_args(argv)
     if args.subcommand == "macos":
         return macos_cli.command(args)
     if args.subcommand == "doctor":
         return doctor.command(args.config)
+    if args.subcommand == "reset-adoption":
+        return _cmd_reset_adoption(args)
     if args.subcommand == "init":
         return _cmd_init(args)
     if args.subcommand == "trust":

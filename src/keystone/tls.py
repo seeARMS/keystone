@@ -35,12 +35,30 @@ def cert_fingerprint_sha256(der_bytes: bytes) -> str:
     return hashlib.sha256(der_bytes).hexdigest()
 
 
+def _cert_matches_mac(cert_path: Path, mac: str) -> bool:
+    try:
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        cns = [attr.value for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    except (OSError, ValueError) as exc:
+        LOG.warning("Could not read existing device certificate %s (%s); regenerating", cert_path, exc)
+        return False
+    expected = mac.upper()
+    if cns != [expected]:
+        LOG.warning(
+            "Existing device certificate CN %r does not match MAC %s; regenerating",
+            cns,
+            expected,
+        )
+        return False
+    return True
+
+
 def ensure_device_certificate(state_dir: Path, mac: str, advertise_ip: str) -> tuple[Path, Path]:
     """Generate (or reuse) a self-signed RSA-2048 device cert + private key."""
     state_dir.mkdir(parents=True, exist_ok=True)
     cert_path = state_dir / "device.crt"
     key_path = state_dir / "device.key"
-    if cert_path.is_file() and key_path.is_file():
+    if cert_path.is_file() and key_path.is_file() and _cert_matches_mac(cert_path, mac):
         return cert_path, key_path
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)

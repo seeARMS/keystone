@@ -1,0 +1,195 @@
+"""Tests for `keystone reset-adoption` and stale device certificate regeneration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import yaml
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+
+from keystone.cli import main as cli_main
+from keystone.cli import reset_adoption_state
+from keystone.tls import ensure_device_certificate
+
+
+def _seed_state(state_dir: Path) -> None:
+    (state_dir / "aiport").mkdir(parents=True, exist_ok=True)
+    (state_dir / "models" / "clip-vit-l-14").mkdir(parents=True, exist_ok=True)
+    (state_dir / "faces" / "Alex").mkdir(parents=True, exist_ok=True)
+    (state_dir / "ov_cache").mkdir(parents=True, exist_ok=True)
+
+    # Adoption/identity files
+    for name in ("device-state.json", "device-state.tmp", "device.crt", "device.key"):
+        (state_dir / name).write_text("aikey", encoding="utf-8")
+        (state_dir / "aiport" / name).write_text("aiport", encoding="utf-8")
+    for name in (
+        "controller-control.sha256",
+        "controller-control.pem",
+        "controller-search.sha256",
+        "controller-search.pem",
+    ):
+        (state_dir / name).write_text("pin", encoding="utf-8")
+
+    # Data that must always be preserved
+    (state_dir / "models" / "clip-vit-l-14" / "vision_model.onnx").write_bytes(b"weights")
+    (state_dir / "faces" / "Alex" / "ref.jpg").write_bytes(b"jpg")
+    (state_dir / "activity.sqlite3").write_bytes(b"sqlite")
+    (state_dir / "ov_cache" / "blob.bin").write_bytes(b"blob")
+
+
+def _assert_preserved(state_dir: Path) -> None:
+    assert (state_dir / "models" / "clip-vit-l-14" / "vision_model.onnx").read_bytes() == b"weights"
+    assert (state_dir / "faces" / "Alex" / "ref.jpg").read_bytes() == b"jpg"
+    assert (state_dir / "activity.sqlite3").read_bytes() == b"sqlite"
+    assert (state_dir / "ov_cache" / "blob.bin").read_bytes() == b"blob"
+
+
+def test_reset_adoption_all_clears_identity_and_preserves_models_and_history(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    _seed_state(state_dir)
+
+    preview = reset_adoption_state(state_dir, dry_run=True)
+    assert len(preview) == 12
+    assert (state_dir / "device-state.json").is_file()
+
+    removed = reset_adoption_state(state_dir, dry_run=False)
+    assert len(removed) == 12
+    assert not (state_dir / "device-state.json").exists()
+    assert not (state_dir / "device.crt").exists()
+    assert not (state_dir / "device.key").exists()
+    assert not (state_dir / "controller-control.sha256").exists()
+    assert not (state_dir / "aiport").exists()
+    _assert_preserved(state_dir)
+
+
+def test_reset_adoption_targets_single_device_and_keeps_pins(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    _seed_state(state_dir)
+
+    removed_aiport = reset_adoption_state(state_dir, target="aiport")
+    assert len(removed_aiport) == 4
+    assert not (state_dir / "aiport").exists()
+    assert (state_dir / "device-state.json").is_file()
+    assert (state_dir / "device.crt").is_file()
+    assert (state_dir / "controller-control.sha256").is_file()
+    _assert_preserved(state_dir)
+
+    removed_aikey = reset_adoption_state(state_dir, target="aikey")
+    assert len(removed_aikey) == 4
+    assert not (state_dir / "device-state.json").exists()
+    assert not (state_dir / "device.crt").exists()
+    assert (state_dir / "controller-control.sha256").is_file()
+    _assert_preserved(state_dir)
+
+
+def test_reset_adoption_cli_confirm_dry_run_and_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    state_dir = tmp_path / "state"
+    _seed_state(state_dir)
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "state_dir": str(state_dir),
+                "controller": {"host": "192.0.2.10", "auto_pin_tls": False},
+                "device": {"advertise_ip": "192.0.2.50", "mac": "021122334455"},
+                "aiport": {"mac": "0266778899AA"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Dry run lists files without deleting anything.
+    rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Would remove" in out.out
+    assert "device-state.json" in out.out
+    assert "device.mac is pinned to 021122334455" in out.err
+    assert "aiport.mac is pinned to 0266778899AA" in out.err
+    assert (state_dir / "device-state.json").is_file()
+
+    # Non-interactive without --yes refuses cleanly.
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    rc = cli_main(["reset-adoption", "-c", str(cfg_path)])
+    assert rc == 1
+    assert "pass --yes" in capsys.readouterr().err
+    assert (state_dir / "device-state.json").is_file()
+
+    # --yes executes reset and prints auto_pin_tls warning + Protect cache note.
+    rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
+    assert rc == 0
+    out = capsys.readouterr()
+    assert "Reset adoption state" in out.out
+    assert "keystone trust --pin" in out.out
+    assert "hard-refresh your browser and restart UniFi Protect" in out.out
+    assert not (state_dir / "device-state.json").exists()
+    _assert_preserved(state_dir)
+
+    # Second run is a clean no-op.
+    rc = cli_main(["reset-adoption", "-c", str(cfg_path), "--yes"])
+    assert rc == 0
+    assert "already clean" in capsys.readouterr().out
+
+
+def test_reset_adoption_cli_state_dir_override_and_keep_pins(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    state_dir = tmp_path / "state"
+    _seed_state(state_dir)
+
+    rc = cli_main(["reset-adoption", "--state-dir", str(state_dir), "--keep-tls-pins", "--yes"])
+    assert rc == 0
+    assert "8 file(s) removed" in capsys.readouterr().out
+    assert not (state_dir / "device-state.json").exists()
+    assert not (state_dir / "aiport").exists()
+    assert (state_dir / "controller-control.sha256").is_file()
+    _assert_preserved(state_dir)
+
+
+def test_reset_adoption_rejects_symlinks(tmp_path: Path):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep", encoding="utf-8")
+
+    link_dir = tmp_path / "link_state"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlinked state_dir"):
+        reset_adoption_state(link_dir)
+
+    (real_dir / "device-state.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlinked state file"):
+        reset_adoption_state(real_dir)
+    assert outside.is_file()
+
+
+def test_ensure_device_certificate_regenerates_on_mac_change_or_corruption(tmp_path: Path):
+    state_dir = tmp_path / "state"
+    cert_path, key_path = ensure_device_certificate(state_dir, "021122334455", "192.0.2.50")
+    first_cert = cert_path.read_bytes()
+    first_key = key_path.read_bytes()
+
+    # Same MAC reuses existing cert and key verbatim.
+    ensure_device_certificate(state_dir, "021122334455", "192.0.2.50")
+    assert cert_path.read_bytes() == first_cert
+    assert key_path.read_bytes() == first_key
+
+    # Different MAC (e.g. after manually wiping device-state.json) regenerates both cert and key.
+    ensure_device_certificate(state_dir, "02AABBCCDDEE", "192.0.2.50")
+    assert cert_path.read_bytes() != first_cert
+    assert key_path.read_bytes() != first_key
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    cns = [attr.value for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)]
+    assert cns == ["02AABBCCDDEE"]
+
+    # Corrupt cert file is also regenerated cleanly.
+    cert_path.write_text("not-a-pem-cert", encoding="utf-8")
+    ensure_device_certificate(state_dir, "02AABBCCDDEE", "192.0.2.50")
+    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    assert [attr.value for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)] == [
+        "02AABBCCDDEE"
+    ]

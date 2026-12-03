@@ -199,6 +199,25 @@ After editing `config.yaml`, restart Keystone (`docker compose restart`, `system
 
 > **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), or reporting an error. Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
 
+<details>
+<summary>Resetting adoption ("Connected to another console" / "Reassign this device")</summary>
+
+If UniFi Protect flags a virtual device as *"Connected to another console"* or *"Reassign this device"* with no Forget/Remove button (for example after recreating a container or migrating consoles), stop Keystone and run `keystone reset-adoption` to wipe only its MAC identity, device certificates, and controller TLS pins while keeping downloaded models, your face gallery, and activity history:
+
+```bash
+# Docker Compose (prefix with sudo on TrueNAS SCALE)
+docker compose stop keystone
+docker compose run --rm keystone reset-adoption --yes
+docker compose up -d
+
+# Linux / systemd or macOS Homebrew (stop the service first)
+keystone reset-adoption -c /path/to/config.yaml --yes
+```
+
+Pass `--target aikey` or `--target aiport` to reset only one virtual device, or `--dry-run` to preview which files will be removed. Restarting generates fresh MAC(s) and certificates; if Protect still shows the old cached MAC card, hard-refresh your browser and restart UniFi Protect to clear its stale discovery entry.
+
+</details>
+
 ## Setting up optional features
 
 ### Event descriptions (Ollama, LM Studio, oMLX, OpenAI, Anthropic)
