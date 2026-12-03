@@ -82,7 +82,10 @@ _GENERIC_ANIMAL_WORDS = frozenset(
         "predators",
     }
 )
-_EMPTY_ANIMAL_VALUES = frozenset({"none", "no", "n", "a", "na", "unknown", "unspecified"})
+_EMPTY_ANIMAL_VALUES = frozenset(
+    {"none", "no", "n", "a", "na", "null", "empty", "nothing", "unknown", "unspecified"}
+)
+_NEGATIVE_LABEL_STARTERS = frozenset({"no", "not", "none", "nothing", "without", "neither"})
 _NON_SPECIFIC_ANIMAL_TOKENS = (
     _GENERIC_ANIMAL_WORDS
     | _EMPTY_ANIMAL_VALUES
@@ -104,6 +107,14 @@ _NON_SPECIFIC_ANIMAL_TOKENS = (
             "other",
             "misc",
             "generic",
+            "detected",
+            "visible",
+            "present",
+            "seen",
+            "found",
+            "observed",
+            "shown",
+            "identified",
             "small",
             "medium",
             "large",
@@ -485,10 +496,14 @@ def _extract_structured_animals(
     canonical: list[str] = []
     other: list[str] = []
     has_other_bird = False
+    explicit_negative = False
 
     for raw in animals:
         tokens = tokenize_words(str(raw or ""))
         if not tokens:
+            continue
+        if tokens[0] in _NEGATIVE_LABEL_STARTERS:
+            explicit_negative = True
             continue
         if all(t in _NON_SPECIFIC_ANIMAL_TOKENS for t in tokens):
             continue
@@ -509,8 +524,7 @@ def _extract_structured_animals(
     denies_animals = (
         not canonical
         and not other
-        and subjects is not None
-        and "animal" not in subjects
+        and (explicit_negative or (subjects is not None and "animal" not in subjects))
     )
     return VlmAnimalExtraction(
         canonical=tuple(canonical),

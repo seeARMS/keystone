@@ -493,3 +493,33 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     )
     assert "deer" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
     assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+    # Cross-camera sighting also carries the reconciled species for downstream cameras.
+    assert "Detected animal: deer." in worker._recent_sightings[-1].description
+
+    # describeImage path also consumes structured animals into description, tags, and sightings.
+    worker.vision.describe = AsyncMock(
+        return_value=VisionResult(
+            description="An animal crosses the driveway.",
+            tags=["driveway"],
+            subjects=["animal"],
+            animals=["deer"],
+        )
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "image",
+            "reqUrl": "/snapshot.jpg",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt-desc-img",
+            "start": 6000,
+            "end": 6000,
+            "keyMoment": 6000,
+        },
+    )
+    desc_payload = worker._post_ram_callback.await_args.args[1]
+    assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
+    assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
+    assert "Detected animal: deer." in worker._recent_sightings[-1].description

@@ -306,6 +306,24 @@ def test_reconcile_wildlife_uses_structured_vlm_animals_and_subjects():
     assert vulture.species == {}
     assert vulture.vlm_species == ("vulture",)
 
+    # Negative structured animal labels ("none detected", "no animals detected") deny animals
+    # instead of being treated as unlisted species names.
+    for neg_label in ("none detected", "no animals detected", "not visible"):
+        neg = reconcile_wildlife_with_vlm(
+            clip_species={"bobcat": bobcat},
+            by_crop={(1, 3000): bobcat},
+            description="Empty driveway at night.",
+            vlm_tags=["driveway"],
+            vision_enabled=True,
+            has_animal_detection=True,
+            vocab=vocab,
+            vlm_animals=[neg_label],
+            vlm_subjects=None,
+        )
+        assert neg.species == {}
+        assert neg.append_species == ()
+        assert neg.overridden_clip == ("bobcat",)
+
     # Placeholder/generic values ("unknown species", "small animal", "N/A") fall back cleanly.
     deer = WildlifeResult("deer", 0.34, False, ("deer",))
     for placeholder in ("unknown species", "small animal", "N/A"):

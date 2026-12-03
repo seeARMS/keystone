@@ -3462,6 +3462,12 @@ class WorkerService:
                     for w in clip_wildlife.values()
                 ],
             )
+        has_animal_detection = bool(
+            clip_wildlife
+            or wildlife_by_crop
+            or "animal" in trigger_objects
+            or any((t[3] or "").lower() == "animal" for t in targets)
+        )
         if self.vision.enabled:
             async with self._vlm_sem:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
@@ -3646,6 +3652,22 @@ class WorkerService:
                 ]
                 face_in_veh = _face_inside_vehicle_boxes(face_result, body, clip_start, clip_end)
 
+                reconciled_wildlife = reconcile_wildlife_with_vlm(
+                    clip_species=clip_wildlife,
+                    by_crop=wildlife_by_crop,
+                    description=vlm_result.description,
+                    vlm_tags=vlm_result.tags,
+                    vision_enabled=True,
+                    has_animal_detection=has_animal_detection,
+                    vocab=self.vocab,
+                    vlm_animals=vlm_result.animals,
+                    vlm_subjects=vlm_result.subjects,
+                )
+                for species in reconciled_wildlife.append_species:
+                    vlm_result.description = (
+                        f"{vlm_result.description} Detected animal: {species}."
+                    ).strip()
+
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -3666,26 +3688,23 @@ class WorkerService:
                     subjects=vlm_result.subjects,
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
+        else:
+            reconciled_wildlife = reconcile_wildlife_with_vlm(
+                clip_species=clip_wildlife,
+                by_crop=wildlife_by_crop,
+                description=vlm_result.description,
+                vlm_tags=vlm_result.tags,
+                vision_enabled=False,
+                has_animal_detection=has_animal_detection,
+                vocab=self.vocab,
+            )
+            for species in reconciled_wildlife.append_species:
+                vlm_result.description = (
+                    f"{vlm_result.description} Detected animal: {species}."
+                ).strip()
         self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
-        has_animal_detection = bool(
-            clip_wildlife
-            or wildlife_by_crop
-            or "animal" in trigger_objects
-            or any((t[3] or "").lower() == "animal" for t in targets)
-        )
-        reconciled_wildlife = reconcile_wildlife_with_vlm(
-            clip_species=clip_wildlife,
-            by_crop=wildlife_by_crop,
-            description=vlm_result.description,
-            vlm_tags=vlm_result.tags,
-            vision_enabled=self.vision.enabled,
-            has_animal_detection=has_animal_detection,
-            vocab=self.vocab,
-            vlm_animals=vlm_result.animals,
-            vlm_subjects=vlm_result.subjects,
-        )
         if reconciled_wildlife.overridden_clip:
             LOG.info(
                 "Wildlife reconciled event=%s cam=%s: discarded CLIP %s in favor of VLM %s",
@@ -3797,9 +3816,6 @@ class WorkerService:
 
         infer_tag_ms = clip_embed_ms + round((time.monotonic() - t_tag_start) * 1000)
         total_ms = round((time.monotonic() - started) * 1000)
-
-        for species in reconciled_wildlife.append_species:
-            vlm_result.description = f"{vlm_result.description} Detected animal: {species}.".strip()
 
         ram_payload: dict[str, Any] = {
             "cameraId": camera_id,
@@ -3943,6 +3959,7 @@ class WorkerService:
         )
         self._remember_event_identities(event_id, identities)
         vlm_result = VisionResult(description="", tags=[], attributes={})
+        describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
         if self.vision.enabled:
             has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
@@ -4012,6 +4029,26 @@ class WorkerService:
                     for val in (v.name, v.plate)
                     if val
                 ]
+                describe_wildlife = (
+                    reconcile_wildlife_with_vlm(
+                        clip_species={},
+                        by_crop={},
+                        description=vlm_result.description,
+                        vlm_tags=vlm_result.tags,
+                        vision_enabled=True,
+                        has_animal_detection=True,
+                        vocab=self.vocab,
+                        vlm_animals=vlm_result.animals,
+                        vlm_subjects=vlm_result.subjects,
+                    )
+                    if vlm_result.animals
+                    else None
+                )
+                if describe_wildlife is not None:
+                    for species in describe_wildlife.append_species:
+                        vlm_result.description = (
+                            f"{vlm_result.description} Detected animal: {species}."
+                        ).strip()
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
@@ -4034,6 +4071,9 @@ class WorkerService:
             attributes=vlm_result.attributes,
             description=vlm_result.description,
         )
+        if self.vision.enabled and describe_wildlife is not None:
+            for match in describe_wildlife.species.values():
+                _add_wildlife_tags(ram_tags, match)
         elapsed_ms = round((time.monotonic() - started) * 1000)
         payload = {
             "cameraId": camera_id,
