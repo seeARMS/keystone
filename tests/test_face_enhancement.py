@@ -596,19 +596,27 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         return web.Response(body=source_jpeg, content_type="image/jpeg")
 
     async def post_enhanced(request: web.Request) -> web.Response:
-        # Mirrors Protect service.js multipartParser({keys: [camera, type, smartDetectObject, file]})
+        # Mirrors Protect service.js multipartParser({keys: [camera, type, smartDetectObject, file]}).
+        # Protect matches text parts strictly on Content-Type == "text/plain"; parts carrying
+        # "; charset=utf-8" (aiohttp's default for str fields) are dropped, yielding an empty 400.
         reader = await request.multipart()
         parts: dict[str, Any] = {}
         while (part := await reader.next()) is not None:
+            content_type = part.headers.get("Content-Type")
+            data = await part.read()
+            if part.name in ("camera", "type", "smartDetectObject") and (
+                content_type != "text/plain" or part.filename is not None
+            ):
+                continue
             parts[part.name] = {
-                "data": await part.read(),
+                "data": data,
                 "filename": part.filename,
-                "content_type": part.headers.get("Content-Type"),
+                "content_type": content_type,
             }
         if parts.get("type", {}).get("data") != b"face":
-            return web.json_response({"error": "type must be face"}, status=400)
+            return web.Response(status=400)
         if not parts.get("smartDetectObject", {}).get("data") or "file" not in parts:
-            return web.json_response({"error": "bad request"}, status=400)
+            return web.Response(status=400)
         stored.append(parts)
         stored_event.set()
         return web.json_response({"success": True})
@@ -700,9 +708,14 @@ async def test_e2e_enhance_image_loopback(tmp_path: Path):
         ]
         (parts,) = stored
         assert set(parts) == {"camera", "type", "smartDetectObject", "file"}
-        assert parts["camera"]["data"] == b"cam1"
-        assert parts["type"]["data"] == b"face"
-        assert parts["smartDetectObject"]["data"] == b"obj7"
+        for field_name, expected in (
+            ("camera", b"cam1"),
+            ("type", b"face"),
+            ("smartDetectObject", b"obj7"),
+        ):
+            assert parts[field_name]["data"] == expected
+            assert parts[field_name]["content_type"] == "text/plain"
+            assert parts[field_name]["filename"] is None
         assert parts["file"]["filename"] == "enhanced.jpg"
         assert parts["file"]["content_type"] == "image/jpeg"
         out = _decode(parts["file"]["data"])
