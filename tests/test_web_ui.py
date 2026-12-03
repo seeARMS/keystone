@@ -177,15 +177,30 @@ def test_content_security_policy_hashes_every_inline_script() -> None:
     csp = web_ui._content_security_policy()
     assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
     assert "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
-    inline = [
-        m.group("body")
-        for m in web_ui._INLINE_SCRIPT_RE.finditer(template)
-        if "src=" not in m.group("attrs")
-    ]
+    inline = web_ui._extract_inline_scripts(template)
     assert len(inline) >= 2  # theme bootstrap + app bundle
     for body in inline:
         digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode()
         assert f"'sha256-{digest}'" in csp
+
+
+def test_extract_inline_scripts_handles_html_edge_cases() -> None:
+    doc = (
+        "<!-- <script>commentedOut()</script> -->"
+        '<script src="external.js">ignoredExternal()</script>'
+        '<script type="application/json">{"seed":true}</script>'
+        '<script type="application/ld+json; charset=utf-8">{"@type":"Thing"}</script>'
+        '<script type="text/plain">notExecutable()</script>'
+        '<script data-src="x" data-expr="a>b">const s = "a &amp; b &#39;c&#39;";</script>'
+        '<script type="module">export const n = 1;</script>'
+        '<script type="text/javascript" type="application/json">firstAttrWins();</script>'
+        "<script></script>"
+    )
+    assert web_ui._extract_inline_scripts(doc) == [
+        'const s = "a &amp; b &#39;c&#39;";',
+        "export const n = 1;",
+        "firstAttrWins();",
+    ]
 
 
 # ---------------------------------------------------------------------------

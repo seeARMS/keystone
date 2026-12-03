@@ -20,11 +20,12 @@ import numpy as np
 
 from .embedder import Embedder, l2_normalize
 from .ram_tags import RamTagVocabulary
+from .taxonomy import CARRIER_BRAND_ONLY_TOKENS
+from .text_utils import tokenize_words
 
 LOG = logging.getLogger(__name__)
 
 _CACHE_VERSION = "v1"
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 # Split multi-concept queries on conjunctions, spatial prepositions, and motion verbs
 # while keeping phrases like "bird of prey" and "black leather jacket" intact.
@@ -79,12 +80,6 @@ _COLOR_PREFIXES = frozenset({
     "navy", "teal", "cyan", "cream", "ivory",
 })
 _SHADE_TERMS = _COLOR_PREFIXES | frozenset({"dark", "light", "bright", "pale", "neon"})
-
-# Bare carrier/delivery brand queries intentionally omit objectTypes so Protect matches
-# delivery vans, drivers, and packages alike (explicit nouns like "USPS truck" still match).
-_CARRIER_BRAND_ONLY_TOKENS = frozenset({
-    "ups", "usps", "fedex", "dhl", "amazon", "delivery", "deliveries", "mail", "postal",
-})
 
 # Balanced, same-register noun-phrase prototypes for Protect's 4 objectTypes + generic scene.
 _OBJECT_PROTOTYPES: dict[str, tuple[str, ...]] = {
@@ -141,7 +136,7 @@ def extract_query_chunks(query: str) -> list[str]:
             if stripped == cleaned:
                 break
             cleaned = stripped
-        norm = " ".join(_TOKEN_RE.findall(cleaned.lower()))
+        norm = " ".join(tokenize_words(cleaned))
         if not norm or len(norm) < 2 or norm in seen:
             continue
         seen.add(norm)
@@ -152,7 +147,7 @@ def extract_query_chunks(query: str) -> list[str]:
 def _is_physical_tag(tag: str) -> bool:
     if any(sub in tag for sub in _NON_PHYSICAL_SUBSTRINGS):
         return False
-    tokens = set(_TOKEN_RE.findall(tag))
+    tokens = set(tokenize_words(tag))
     return tokens.isdisjoint(_NON_PHYSICAL_META_TOKENS)
 
 
@@ -165,8 +160,8 @@ def _is_redundant_color_variant(tag: str, matched_tags: set[str], query_has_colo
 
 
 def _is_carrier_brand_only(query: str) -> bool:
-    tokens = _TOKEN_RE.findall((query or "").lower())
-    return bool(tokens) and all(tok in _CARRIER_BRAND_ONLY_TOKENS for tok in tokens)
+    tokens = tokenize_words(query or "")
+    return bool(tokens) and all(tok in CARRIER_BRAND_ONLY_TOKENS for tok in tokens)
 
 
 class SemanticTagIndex:
@@ -377,7 +372,7 @@ class SemanticTagIndex:
         min_z = 3.6 if exact_hit else 3.0
         max_out = 2 if exact_hit else top_k
 
-        query_tokens = set(_TOKEN_RE.findall(phrase.lower()))
+        query_tokens = set(tokenize_words(phrase))
         query_has_color = not query_tokens.isdisjoint(_SHADE_TERMS)
 
         picked: list[str] = []
@@ -541,7 +536,7 @@ class SemanticTagIndex:
         for chunk in eval_chunks:
             if len(entries) >= max_entries:
                 break
-            chunk_low = " ".join(_TOKEN_RE.findall(chunk.lower()))
+            chunk_low = " ".join(tokenize_words(chunk))
             if not chunk_low:
                 continue
             chunk_vec = vecs[chunk_index.get(chunk, fallback_vec_idx)]

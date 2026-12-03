@@ -10,41 +10,25 @@ from dataclasses import dataclass
 import numpy as np
 
 from .embedder import Embedder, l2_normalize
-from .ram_tags import RamTagVocabulary, _singular_variants
+from .ram_tags import RamTagVocabulary
+from .taxonomy import (
+    BIGRAM_SPECIES_ALIASES,
+    OTHER_BIRD_BIGRAMS,
+    OTHER_BIRD_SINGULARS,
+    OTHER_NON_BIRD_BIGRAMS,
+    OTHER_NON_BIRD_SINGULARS,
+    SINGLE_SPECIES_ALIASES,
+    SPECIES_SUPERCLASSES,
+    TAG_ONLY_SUPERCLASSES,
+    WILDLIFE_PREDATORS,
+    WILDLIFE_SPECIES,
+    singular_candidates,
+)
+from .text_utils import contains_token_sequence, tokenize_words
 
-SPECIES = (
-    "bear",
-    "bird",
-    "cat",
-    "chicken",
-    "coyote",
-    "crow",
-    "deer",
-    "dog",
-    "duck",
-    "eagle",
-    "fox",
-    "goat",
-    "hen",
-    "horse",
-    "mouse",
-    "owl",
-    "rabbit",
-    "raccoon",
-    "rat",
-    "raven",
-    "snake",
-    "squirrel",
-    "turkey",
-    "wolf",
-    "hawk",
-    "bobcat",
-    "skunk",
-    "opossum",
-)
-PREDATORS = frozenset(
-    {"hawk", "owl", "eagle", "coyote", "fox", "raccoon", "bobcat", "snake", "bear", "wolf"}
-)
+SPECIES = WILDLIFE_SPECIES
+PREDATORS = WILDLIFE_PREDATORS
+
 _BACKGROUND = ("an empty yard outdoors", "a person outdoors", "a vehicle outdoors")
 
 # Conservative cosine gates for CLIP zero-shot crop classification.
@@ -53,19 +37,6 @@ MIN_SCORE = 0.25
 MIN_BG_MARGIN = 0.04
 MIN_SPECIES_MARGIN = 0.02
 _VLM_SPECIES_CONFIDENCE = 0.9
-
-_IRREGULAR_SINGULARS: dict[str, str] = {
-    "bunnies": "bunny",
-    "foxes": "fox",
-    "geese": "goose",
-    "huskies": "husky",
-    "mice": "mouse",
-    "ponies": "pony",
-    "puppies": "puppy",
-    "tabbies": "tabby",
-    "wallabies": "wallaby",
-    "wolves": "wolf",
-}
 
 _GENERIC_ANIMAL_WORDS = frozenset(
     {
@@ -142,151 +113,6 @@ _NON_SPECIFIC_ANIMAL_TOKENS = (
         }
     )
 )
-
-_SINGLE_SPECIES_ALIASES: dict[str, str] = {
-    **{species: species for species in SPECIES},
-    "kitten": "cat",
-    "tabby": "cat",
-    "feline": "cat",
-    "rooster": "chicken",
-    "chick": "chicken",
-    "fawn": "deer",
-    "stag": "deer",
-    "puppy": "dog",
-    "hound": "dog",
-    "canine": "dog",
-    "retriever": "dog",
-    "labrador": "dog",
-    "poodle": "dog",
-    "terrier": "dog",
-    "bulldog": "dog",
-    "beagle": "dog",
-    "husky": "dog",
-    "corgi": "dog",
-    "dachshund": "dog",
-    "spaniel": "dog",
-    "collie": "dog",
-    "chihuahua": "dog",
-    "rottweiler": "dog",
-    "doberman": "dog",
-    "mastiff": "dog",
-    "greyhound": "dog",
-    "pitbull": "dog",
-    "pug": "dog",
-    "shiba": "dog",
-    "maltese": "dog",
-    "duckling": "duck",
-    "pony": "horse",
-    "foal": "horse",
-    "mare": "horse",
-    "stallion": "horse",
-    "possum": "opossum",
-    "bunny": "rabbit",
-    "hare": "rabbit",
-}
-_BIGRAM_SPECIES_ALIASES: dict[tuple[str, str], str] = {
-    ("german", "shepherd"): "dog",
-    ("australian", "shepherd"): "dog",
-    ("pit", "bull"): "dog",
-}
-
-_OTHER_BIRD_SINGULARS = frozenset(
-    {
-        "blackbird",
-        "bluejay",
-        "cardinal",
-        "egret",
-        "falcon",
-        "finch",
-        "goose",
-        "grackle",
-        "gull",
-        "heron",
-        "hummingbird",
-        "ibis",
-        "magpie",
-        "mockingbird",
-        "osprey",
-        "parrot",
-        "partridge",
-        "peacock",
-        "pelican",
-        "pheasant",
-        "pigeon",
-        "quail",
-        "roadrunner",
-        "seagull",
-        "sparrow",
-        "starling",
-        "stork",
-        "swan",
-        "vulture",
-        "woodpecker",
-    }
-)
-_OTHER_BIRD_BIGRAMS = frozenset({("blue", "jay")})
-
-_OTHER_NON_BIRD_SINGULARS = frozenset(
-    {
-        "alligator",
-        "alpaca",
-        "antelope",
-        "armadillo",
-        "badger",
-        "beaver",
-        "boar",
-        "cattle",
-        "chipmunk",
-        "cougar",
-        "cow",
-        "crocodile",
-        "donkey",
-        "elk",
-        "ferret",
-        "frog",
-        "gecko",
-        "gopher",
-        "groundhog",
-        "hedgehog",
-        "hog",
-        "iguana",
-        "javelina",
-        "kangaroo",
-        "lamb",
-        "lizard",
-        "llama",
-        "lynx",
-        "marmot",
-        "mink",
-        "monkey",
-        "moose",
-        "otter",
-        "pig",
-        "porcupine",
-        "sheep",
-        "toad",
-        "tortoise",
-        "turtle",
-        "wallaby",
-        "weasel",
-        "woodchuck",
-    }
-)
-_OTHER_NON_BIRD_BIGRAMS = frozenset({("mountain", "lion")})
-
-_BIRD_SPECIES = frozenset(
-    {"chicken", "crow", "duck", "eagle", "hawk", "hen", "owl", "raven", "turkey"}
-)
-_SPECIES_SUPERCLASSES: dict[str, tuple[str, ...]] = {
-    **{species: ("bird",) for species in _BIRD_SPECIES},
-    "hen": ("chicken", "bird"),
-}
-_TAG_ONLY_SUPERCLASSES: dict[str, tuple[str, ...]] = {
-    "bobcat": ("cat",),
-    "coyote": ("dog",),
-    "wolf": ("dog",),
-    "fox": ("dog",),
-}
 
 _DUCK_VERB_FOLLOWERS = frozenset({"under", "down", "behind", "into", "away", "out", "through"})
 _NEGATION_WORDS = frozenset({"no", "not", "without", "neither", "nor"})
@@ -376,36 +202,13 @@ def species_ram_tags(species: str, vocab: RamTagVocabulary) -> tuple[str, ...]:
     return (tag,) if tag else ()
 
 
-def tokenize_words(text: str) -> list[str]:
-    """Split text into lowercase ASCII alphanumeric words."""
-    return "".join(ch if ch.isascii() and ch.isalnum() else " " for ch in text.lower()).split()
-
-
-def singular_candidates(word: str) -> list[str]:
-    out = [word]
-    if word in _IRREGULAR_SINGULARS:
-        out.append(_IRREGULAR_SINGULARS[word])
-    for variant in _singular_variants(word):
-        if variant not in out:
-            out.append(variant)
-    return out
-
-
-def contains_token_sequence(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
-    """Return True when ``phrase`` appears as contiguous whole tokens in ``tokens``."""
-    n = len(phrase)
-    if n == 0 or len(tokens) < n:
-        return False
-    return any(tuple(tokens[i : i + n]) == tuple(phrase) for i in range(len(tokens) - n + 1))
-
-
 def _match_single_token_species(tok: str) -> tuple[str | None, str | None, bool]:
     for cand in singular_candidates(tok):
-        if cand in _SINGLE_SPECIES_ALIASES:
-            return _SINGLE_SPECIES_ALIASES[cand], None, False
-        if cand in _OTHER_BIRD_SINGULARS:
+        if cand in SINGLE_SPECIES_ALIASES:
+            return SINGLE_SPECIES_ALIASES[cand], None, False
+        if cand in OTHER_BIRD_SINGULARS:
             return None, cand, True
-        if cand in _OTHER_NON_BIRD_SINGULARS:
+        if cand in OTHER_NON_BIRD_SINGULARS:
             return None, cand, False
     return None, None, False
 
@@ -422,11 +225,11 @@ def _match_token_species(
         nxt_cands = singular_candidates(tokens[idx + 1])
         for nxt in nxt_cands:
             bg = (tok, nxt)
-            if bg in _BIGRAM_SPECIES_ALIASES:
-                return _BIGRAM_SPECIES_ALIASES[bg], None, False, 2
-            if bg in _OTHER_BIRD_BIGRAMS:
+            if bg in BIGRAM_SPECIES_ALIASES:
+                return BIGRAM_SPECIES_ALIASES[bg], None, False, 2
+            if bg in OTHER_BIRD_BIGRAMS:
                 return None, f"{tok} {nxt}", True, 2
-            if bg in _OTHER_NON_BIRD_BIGRAMS:
+            if bg in OTHER_NON_BIRD_BIGRAMS:
                 return None, f"{tok} {nxt}", False, 2
         # Compound animal names like "fox squirrel" or "turkey vulture" use the first species
         # word as a modifier for the head noun at idx + 1; skip the modifier so only the head
@@ -456,9 +259,9 @@ def _collapse_superclass_species(
     if has_other_bird:
         to_drop.add("bird")
     for species in present:
-        for parent in _SPECIES_SUPERCLASSES.get(species, ()):
+        for parent in SPECIES_SUPERCLASSES.get(species, ()):
             to_drop.add(parent)
-        for parent in _TAG_ONLY_SUPERCLASSES.get(species, ()):
+        for parent in TAG_ONLY_SUPERCLASSES.get(species, ()):
             if parent not in desc_canonical:
                 to_drop.add(parent)
     return [species for species in canonical if species not in to_drop]
@@ -475,11 +278,11 @@ def _resolve_single_animal_label(
     for i in range(len(tokens) - 2, -1, -1):
         for nxt in singular_candidates(tokens[i + 1]):
             bg = (tokens[i], nxt)
-            if bg in _BIGRAM_SPECIES_ALIASES:
-                return _BIGRAM_SPECIES_ALIASES[bg], None, False
-            if bg in _OTHER_BIRD_BIGRAMS:
+            if bg in BIGRAM_SPECIES_ALIASES:
+                return BIGRAM_SPECIES_ALIASES[bg], None, False
+            if bg in OTHER_BIRD_BIGRAMS:
                 return None, f"{tokens[i]} {nxt}", True
-            if bg in _OTHER_NON_BIRD_BIGRAMS:
+            if bg in OTHER_NON_BIRD_BIGRAMS:
                 return None, f"{tokens[i]} {nxt}", False
     for tok in reversed(tokens):
         can, oth, is_bird = _match_single_token_species(tok)

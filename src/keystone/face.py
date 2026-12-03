@@ -40,6 +40,7 @@ from PIL import Image, ImageOps
 from .brand import USER_AGENT
 from .config import AccelerationConfig, FacesConfig
 from .ort_runtime import create_onnx_session, session_provider_label
+from .text_utils import compile_names_pattern, find_mentioned_names, redact_names
 
 LOG = logging.getLogger(__name__)
 
@@ -1193,12 +1194,7 @@ class FaceGallery:
             centroid = centroid / norm if norm > 0 else centroid
             people[name] = GalleryPerson(name, templates, centroid, [r for r, _ in items])
         self.people = people
-        names = sorted(people, key=len, reverse=True)
-        self._names_pattern = (
-            re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")(?:'s)?\b", re.IGNORECASE)
-            if names
-            else None
-        )
+        self._names_pattern = compile_names_pattern(people)
 
     # -- matching --------------------------------------------------------------------
 
@@ -1245,22 +1241,13 @@ class FaceGallery:
         pat = self._names_pattern
         if not text or pat is None:
             return text
-        return pat.sub(replacement, text)
+        return redact_names(text, replacement=replacement, pattern=pat)
 
     def mentioned_names(self, text: str) -> set[str]:
         pat = self._names_pattern
         if not text or pat is None:
             return set()
-        lowered = {n.lower(): n for n in self.people}
-        found: set[str] = set()
-        for m in pat.finditer(text):
-            token = m.group(0)
-            if token.lower().endswith("'s"):
-                token = token[:-2]
-            canon = lowered.get(token.lower())
-            if canon:
-                found.add(canon)
-        return found
+        return find_mentioned_names(text, self.people, pattern=pat)
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

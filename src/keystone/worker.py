@@ -40,9 +40,11 @@ from .lpr import (
 )
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
-from .ram_tags import _OBJECT_FILTER_WORDS, RamTagVocabulary
+from .ram_tags import RamTagVocabulary
 from .reid import REID_MODEL, project_to_reid_1024
 from .stt import Transcriber, build_stt_payload, event_stt_segments, extract_audio
+from .taxonomy import DELIVERY_TOKENS, OBJECT_FILTER_WORDS, singular_candidates
+from .text_utils import contains_token_sequence, name_mentioned, redact_names, tokenize_words
 from .tls import PinnedTCPConnector
 from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
@@ -50,10 +52,7 @@ from .wildlife import (
     WildlifeClassifier,
     WildlifeResult,
     consolidate_wildlife_crops,
-    contains_token_sequence,
     reconcile_wildlife_with_vlm,
-    singular_candidates,
-    tokenize_words,
 )
 
 if TYPE_CHECKING:
@@ -71,22 +70,6 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
 _MAX_SIGHTING_EMBEDDINGS = 4
-_DELIVERY_TOKENS = frozenset(
-    {
-        "ups",
-        "fedex",
-        "amazon",
-        "usps",
-        "dhl",
-        "ontrac",
-        "lasership",
-        "delivery",
-        "courier",
-        "postal",
-        "postman",
-        "mailman",
-    }
-)
 _PASSING_VERBS = frozenset(
     {
         "walk",
@@ -157,7 +140,7 @@ _EMPTY_SCENE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
     )
 )
 _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
-    "vehicle": _OBJECT_FILTER_WORDS["vehicle"]
+    "vehicle": OBJECT_FILTER_WORDS["vehicle"]
     | frozenset(
         {
             "coupe",
@@ -174,7 +157,7 @@ _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
             "dodge",
         }
     ),
-    "person": _OBJECT_FILTER_WORDS["person"]
+    "person": OBJECT_FILTER_WORDS["person"]
     | frozenset(
         {
             "someone",
@@ -196,8 +179,8 @@ _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
             "backpack",
         }
     ),
-    "animal": _OBJECT_FILTER_WORDS["animal"] | frozenset({"fawn", "possum"}),
-    "package": _OBJECT_FILTER_WORDS["package"] | frozenset({"cardboard", "mailer"}),
+    "animal": OBJECT_FILTER_WORDS["animal"] | frozenset({"fawn", "possum"}),
+    "package": OBJECT_FILTER_WORDS["package"] | frozenset({"cardboard", "mailer"}),
 }
 
 
@@ -567,7 +550,7 @@ def _sighting_is_delivery(
         return True
     haystack = f"{description} {' '.join(tags)}" if tags else description
     tokens = tokenize_words(haystack)
-    if any(tok in _DELIVERY_TOKENS for tok in tokens):
+    if any(tok in DELIVERY_TOKENS for tok in tokens):
         return True
     return contains_token_sequence(tokens, ("mail", "truck"))
 
@@ -619,24 +602,6 @@ def _face_inside_vehicle_boxes(
                 if (vx1 - 0.02) <= cx <= (vx2 + 0.02) and (vy1 - 0.02) <= cy <= (vy2 + 0.02):
                     return True
     return False
-
-
-def _name_mentioned(text: str, name: str) -> bool:
-    cleaned = name.strip()
-    if not text or not cleaned:
-        return False
-    return bool(re.search(rf"\b{re.escape(cleaned)}(?:'s)?\b", text, re.IGNORECASE))
-
-
-def _redact_extra_names(text: str, names: Sequence[str], replacement: str = "a person") -> str:
-    unique = sorted({n.strip() for n in names if n and n.strip()}, key=len, reverse=True)
-    if not text or not unique:
-        return text
-    pat = re.compile(
-        r"\b(?:" + "|".join(re.escape(n) for n in unique) + r")(?:'s)?\b",
-        re.IGNORECASE,
-    )
-    return pat.sub(replacement, text)
 
 
 def _format_rel_time(delta_s: int) -> str:
@@ -1638,8 +1603,8 @@ class WorkerService:
         ]
         # Redact full vehicle nicknames first (e.g. "Alice's white sedan" -> "a vehicle") before
         # person-name redaction so possessive vehicle nicknames don't become "a person white sedan".
-        desc = _redact_extra_names(raw_desc, vehicle_names, replacement="a vehicle")
-        desc = _redact_extra_names(self._redact_names(desc), person_names, replacement="a person")
+        desc = redact_names(raw_desc, vehicle_names, replacement="a vehicle")
+        desc = redact_names(self._redact_names(desc), person_names, replacement="a person")
         if (
             not desc
             or _is_empty_description(desc, subjects=subjects)
@@ -1859,11 +1824,7 @@ class WorkerService:
         stray = gallery.mentioned_names(result.description) - allowed
         if stray:
             LOG.warning("VLM used unverified name(s) %s; redacting", sorted(stray))
-            pattern = re.compile(
-                r"\b(?:" + "|".join(re.escape(n) for n in sorted(stray, key=len, reverse=True)) + r")(?:'s)?\b",
-                re.IGNORECASE,
-            )
-            result.description = pattern.sub("a person", result.description)
+            result.description = redact_names(result.description, stray, replacement="a person")
         known_lower = {n.lower() for n in gallery.names} | {n.lower() for n in allowed}
         result.tags = [t for t in result.tags if t.lower() not in known_lower]
         return result
@@ -3568,7 +3529,7 @@ class WorkerService:
                 identities = [
                     i
                     for i in identities
-                    if not i.tentative or _name_mentioned(vlm_result.description, i.name)
+                    if not i.tentative or name_mentioned(vlm_result.description, i.name)
                 ]
 
                 cam_label = self._camera_label(camera_id)

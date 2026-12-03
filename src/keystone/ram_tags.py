@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import re
 from importlib import resources
 from typing import Any
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+from .taxonomy import CARRIER_SEARCH_WORDS, OBJECT_FILTER_WORDS, singular_candidates
+from .text_utils import tokenize_words
 
 # Minimal spelling/canonical normalizations — EVERY target tag MUST exist in Protect's ram_tags.txt.
 _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
@@ -56,9 +56,8 @@ _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
 # Domain-specific security search expansions for ambiguous/non-visual concepts (e.g. carrier
 # brands or "predator" which in general English collides with the sci-fi movie). Kept strictly
 # out of observed event tags, and every target is validated against Protect's ram_tags.txt.
-_CARRIERS = ("ups", "usps", "fedex", "amazon", "mail truck", "delivery")
 _DOMAIN_SEARCH_EXPANSIONS: dict[str, list[str]] = {
-    **{word: ["truck", "van", "deliver", "box", "package"] for word in _CARRIERS},
+    **{word: ["truck", "van", "deliver", "box", "package"] for word in CARRIER_SEARCH_WORDS},
     "predator": ["coyote", "fox", "owl", "eagle", "raccoon", "wolf", "bear", "snake"],
     **{word: ["chicken", "hen", "bird"] for word in ("chicken", "chickens", "rooster")},
     "hawk": ["eagle", "falcon", "bird"],
@@ -83,44 +82,6 @@ _STOPWORDS = frozenset({
     "hour", "hours", "night", "morning", "afternoon", "evening", "tonight", "minute",
 })
 
-# Lexical fallback for environments without the CLIP semantic object-type classifier.
-_OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
-    "person": frozenset({
-        "person", "people", "man", "men", "woman", "women", "child", "children",
-        "kid", "kids", "boy", "girl", "pedestrian", "runner", "jogger", "walker",
-        "driver", "worker", "visitor", "guest", "postman", "courier", "plumber",
-        "electrician", "gardener", "technician", "contractor",
-    }),
-    "vehicle": frozenset({
-        "vehicle", "vehicles", "car", "cars", "truck", "trucks", "suv", "suvs",
-        "sedan", "van", "vans", "minivan", "pickup", "tesla", "toyota", "honda",
-        "ford", "bmw", "mercedes", "audi", "rivian", "subaru", "chevrolet", "jeep",
-        "porsche", "nissan", "hyundai", "kia", "volkswagen", "lexus", "mazda",
-        "motorcycle", "motorbike", "scooter", "bike", "bicycle", "bus", "trailer", "ev", "semi",
-    }),
-    "animal": frozenset({
-        "animal", "animals", "dog", "dogs", "cat", "cats", "pet", "pets", "bird",
-        "birds", "deer", "bear", "coyote", "fox", "raccoon", "squirrel", "rabbit",
-        "chicken", "chickens", "hen", "rooster", "puppy", "kitten", "wildlife", "predator",
-        "owl", "eagle", "falcon", "wolf", "snake", "hawk", "bobcat", "opossum", "skunk",
-        "goat", "crow", "duck", "horse", "mouse", "rat", "raven", "turkey", "retriever",
-    }),
-    "package": frozenset({
-        "package", "packages", "parcel", "parcels", "box", "boxes", "envelope",
-    }),
-}
-
-
-def _singular_variants(word: str) -> list[str]:
-    out = [word]
-    if len(word) > 4 and word.endswith("ies"):
-        out.append(word[:-3] + "y")
-    if len(word) > 4 and word.endswith("es"):
-        out.append(word[:-2])
-    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
-        out.append(word[:-1])
-    return out
-
 
 class RamTagVocabulary:
     """Canonical Protect ramTags matcher (5,375 enabled tags)."""
@@ -139,7 +100,7 @@ class RamTagVocabulary:
 
     def resolve_single(self, raw: str) -> list[str]:
         """Map one candidate tag/phrase to 0..N canonical Protect ramTag names."""
-        cleaned = " ".join(_TOKEN_RE.findall(raw.lower())).strip()
+        cleaned = " ".join(tokenize_words(raw))
         if not cleaned or cleaned in _STOPWORDS:
             return []
 
@@ -152,7 +113,7 @@ class RamTagVocabulary:
         if found:
             return found
 
-        for variant in _singular_variants(cleaned):
+        for variant in singular_candidates(cleaned):
             if variant in self.tags and variant not in found:
                 found.append(variant)
         if found:
@@ -170,7 +131,7 @@ class RamTagVocabulary:
             for tok in tokens:
                 if tok in _STOPWORDS or len(tok) < 2:
                     continue
-                for variant in _singular_variants(tok):
+                for variant in singular_candidates(tok):
                     if variant in self.tags and variant not in found:
                         found.append(variant)
                         break
@@ -218,7 +179,7 @@ class RamTagVocabulary:
                     add(resolved, 0.92)
 
         if description:
-            tokens = [t for t in _TOKEN_RE.findall(description.lower()) if t]
+            tokens = tokenize_words(description)
             max_n = min(self.max_ngram, len(tokens))
             for n in range(max_n, 1, -1):
                 for i in range(len(tokens) - n + 1):
@@ -228,7 +189,7 @@ class RamTagVocabulary:
             for tok in tokens:
                 if tok in _STOPWORDS or len(tok) < 3:
                     continue
-                for variant in _singular_variants(tok):
+                for variant in singular_candidates(tok):
                     if variant in self.tags:
                         add(variant, 0.82)
                         break
@@ -239,24 +200,24 @@ class RamTagVocabulary:
     def vehicle_tags(self, nickname: str) -> list[str]:
         """Extract vehicle descriptors from a household name such as Smith's Truck."""
         tags = self.resolve_single("vehicle")
-        for token in _TOKEN_RE.findall(nickname.lower()):
-            if token in _OBJECT_FILTER_WORDS["vehicle"]:
+        for token in tokenize_words(nickname):
+            if token in OBJECT_FILTER_WORDS["vehicle"]:
                 tags.extend(self._query_tags(token))
         return list(dict.fromkeys(tags))
 
     def _query_tags(self, word: str) -> list[str]:
         tags = self.resolve_single(word)
-        for variant in _singular_variants(word):
+        for variant in singular_candidates(word):
             tags.extend(tag for tag in _DOMAIN_SEARCH_EXPANSIONS.get(variant, []) if tag in self.tags)
         return list(dict.fromkeys(tags))
 
     def domain_expansion(self, phrase: str) -> list[str]:
         """Return validated domain-specific tags for ambiguous home-security terms."""
-        cleaned = " ".join(_TOKEN_RE.findall(phrase.lower())).strip()
+        cleaned = " ".join(tokenize_words(phrase))
         if not cleaned:
             return []
         tags: list[str] = []
-        for variant in _singular_variants(cleaned):
+        for variant in singular_candidates(cleaned):
             for tag in _DOMAIN_SEARCH_EXPANSIONS.get(variant, []):
                 if tag in self.tags and tag not in tags:
                     tags.append(tag)
@@ -264,7 +225,7 @@ class RamTagVocabulary:
 
     def match_exact_ngrams(self, query: str, *, max_entries: int = 8) -> list[dict[str, Any]]:
         """Greedy longest-match (4->1 word) lookup strictly against Protect's 5,375 ramTags."""
-        tokens = _TOKEN_RE.findall((query or "").lower())
+        tokens = tokenize_words(query or "")
         results: list[dict[str, Any]] = []
         seen_words: set[str] = set()
         i = 0
@@ -291,7 +252,7 @@ class RamTagVocabulary:
 
             tok = tokens[i]
             if tok not in _STOPWORDS and tok not in seen_words and len(tok) >= 2:
-                matched = [v for v in _singular_variants(tok) if v in self.tags]
+                matched = [v for v in singular_candidates(tok) if v in self.tags]
                 if not matched:
                     matched = [
                         s
@@ -306,7 +267,7 @@ class RamTagVocabulary:
 
     def match_query_tags(self, query: str, *, max_entries: int = 8) -> list[dict[str, Any]]:
         """Lexical fallback ``keyTags`` extraction (longest-match n-grams + domain expansions)."""
-        tokens = _TOKEN_RE.findall((query or "").lower())
+        tokens = tokenize_words(query or "")
         results: list[dict[str, Any]] = []
         seen_words: set[str] = set()
 
@@ -350,9 +311,9 @@ class RamTagVocabulary:
     @staticmethod
     def infer_object_types(query: str) -> list[str]:
         """Lexical fallback for Protect objectTypes (person/vehicle/animal/package)."""
-        words = {v for w in _TOKEN_RE.findall((query or "").lower()) for v in _singular_variants(w)}
+        words = {v for w in tokenize_words(query or "") for v in singular_candidates(w)}
         return [
             kind
-            for kind, vocab in _OBJECT_FILTER_WORDS.items()
+            for kind, vocab in OBJECT_FILTER_WORDS.items()
             if not words.isdisjoint(vocab)
         ]

@@ -18,6 +18,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from functools import lru_cache
+from html.parser import HTMLParser
 from importlib import resources
 from typing import Any
 
@@ -32,7 +33,74 @@ _MAX_RENDER_THUMB_CHARS = 20_000
 _MAX_SEED_ITEMS = 60
 
 _SEED_PLACEHOLDER = "<!--keystone:initial-data-->"
-_INLINE_SCRIPT_RE = re.compile(r"<script(?P<attrs>[^>]*)>(?P<body>.*?)</script>", re.DOTALL | re.IGNORECASE)
+
+
+_SCRIPT_TYPE_KEYWORDS = frozenset({"", "module", "importmap", "speculationrules"})
+_JS_MIME_TYPES = frozenset(
+    {
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
+
+
+class _InlineScriptExtractor(HTMLParser):
+    """Extract executable inline ``<script>`` bodies using an HTML parser (not regex)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.bodies: list[str] = []
+        self._capturing = False
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "script":
+            return
+        # HTML5 first-attribute-wins semantics when an attribute name is repeated.
+        attr_map: dict[str, str] = {}
+        for k, v in attrs:
+            attr_map.setdefault(k.lower(), (v or "").strip().lower())
+        if "src" in attr_map:
+            return
+        raw_type = attr_map.get("type", "")
+        media_type = raw_type.split(";", 1)[0].strip()
+        if raw_type not in _SCRIPT_TYPE_KEYWORDS and media_type not in _JS_MIME_TYPES:
+            return
+        self._capturing = True
+        self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._capturing:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._capturing and tag.lower() == "script":
+            body = "".join(self._chunks)
+            if body:
+                self.bodies.append(body)
+            self._capturing = False
+            self._chunks = []
+
+
+def _extract_inline_scripts(document: str) -> list[str]:
+    parser = _InlineScriptExtractor()
+    parser.feed(document)
+    parser.close()
+    return parser.bodies
 
 
 def _safe_thumb_uri(raw: Any) -> str | None:
@@ -105,13 +173,10 @@ def _load_template() -> str | None:
 def _content_security_policy() -> str:
     """CSP that allows exactly the bundle's inline scripts (by hash) and nothing remote."""
     template = _load_template() or ""
-    hashes: list[str] = []
-    for match in _INLINE_SCRIPT_RE.finditer(template):
-        attrs = match.group("attrs").lower()
-        if "src=" in attrs or "application/json" in attrs:
-            continue
-        digest = hashlib.sha256(match.group("body").encode("utf-8")).digest()
-        hashes.append(f"'sha256-{base64.b64encode(digest).decode('ascii')}'")
+    hashes = [
+        f"'sha256-{base64.b64encode(hashlib.sha256(body.encode('utf-8')).digest()).decode('ascii')}'"
+        for body in _extract_inline_scripts(template)
+    ]
     script_src = " ".join(hashes) if hashes else "'none'"
     return (
         "default-src 'none'; "
