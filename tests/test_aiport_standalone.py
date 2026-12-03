@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import errno
+import ipaddress
 import logging
 import socket
+import struct
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -16,7 +19,7 @@ from cryptography import x509
 
 from keystone import aiport as aiport_mod
 from keystone import app as app_mod
-from keystone import doctor
+from keystone import doctor, macos_cli
 from keystone.aiport import AiPortService
 from keystone.app import KeystoneRuntime
 from keystone.config import Config, load_config
@@ -231,8 +234,28 @@ def test_doctor_aiport_only_and_linux_port_443_diagnostics(
 
 
 def test_doctor_listener_linux_permission_error_and_proc_check(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
+    # Encode 192.0.2.50 in host-endian /proc/net/tcp format.
+    packed_50 = struct.unpack("=I", ipaddress.IPv4Address("192.0.2.50").packed)[0]
+    tcp_specific = tmp_path / "tcp_specific"
+    tcp_specific.write_text(
+        f"  sl  local_address rem_address   st\n   0: {packed_50:08X}:01BB 00000000:0000 0A\n",
+        encoding="ascii",
+    )
+    tcp_wildcard = tmp_path / "tcp_wildcard"
+    tcp_wildcard.write_text(
+        "  sl  local_address rem_address   st\n   0: 00000000:01BB 00000000:0000 0A\n",
+        encoding="ascii",
+    )
+
+    # Listener bound to 192.0.2.50:443 conflicts with 192.0.2.50 and 0.0.0.0, NOT 192.0.2.51.
+    assert doctor._linux_tcp_port_in_use("192.0.2.50", 443, proc_files=(tcp_specific,)) is True
+    assert doctor._linux_tcp_port_in_use("0.0.0.0", 443, proc_files=(tcp_specific,)) is True
+    assert doctor._linux_tcp_port_in_use("192.0.2.51", 443, proc_files=(tcp_specific,)) is False
+    # Listener bound to 0.0.0.0:443 conflicts with any specific IP too.
+    assert doctor._linux_tcp_port_in_use("192.0.2.51", 443, proc_files=(tcp_wildcard,)) is True
+
     # On Linux, PermissionError checks /proc/net/tcp* and reports platform-accurate status.
     class _DeniedSocket:
         def __enter__(self):
@@ -246,15 +269,34 @@ def test_doctor_listener_linux_permission_error_and_proc_check(
 
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(socket, "socket", lambda *_a, **_kw: _DeniedSocket())
-    monkeypatch.setattr(doctor, "_linux_tcp_port_in_use", lambda port: port == 443)
-    doctor._listener("AI Port TCP", "0.0.0.0", 443, socket.SOCK_STREAM)
+    monkeypatch.setattr(
+        doctor, "_linux_tcp_port_in_use", lambda host, port: (host, port) == ("192.0.2.50", 443)
+    )
+    doctor._listener("AI Port TCP", "192.0.2.50", 443, socket.SOCK_STREAM)
     assert "already in use on this host" in capsys.readouterr().out
 
-    monkeypatch.setattr(doctor, "_linux_tcp_port_in_use", lambda _port: False)
-    doctor._listener("AI Port TCP", "0.0.0.0", 443, socket.SOCK_STREAM)
+    doctor._listener("AI Port TCP", "192.0.2.51", 443, socket.SOCK_STREAM)
     out = capsys.readouterr().out
     assert "CAP_NET_BIND_SERVICE" in out
     assert "launchd" not in out
+
+
+def test_macos_install_daemons_rejects_standalone_aiport_config(tmp_path: Path):
+    cfg_path = tmp_path / "aiport.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "state_dir": str(tmp_path / "state"),
+                "controller": {"host": "192.0.2.10"},
+                "device": {"enabled": False},
+                "aiport": {"enabled": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = argparse.Namespace(config=cfg_path, with_ollama=False, configure_power=False)
+    with pytest.raises(RuntimeError, match="standalone AI Port"):
+        macos_cli._install(args, tmp_path)
 
 
 def test_compose_aiport_template_is_valid_standalone_macvlan_config():

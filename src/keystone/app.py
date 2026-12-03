@@ -290,6 +290,7 @@ class KeystoneRuntime:
         server_ssl = None
         if ai_key:
             assert self.store is not None
+            assert self.embedder is not None
             cert_path, key_path = ensure_device_certificate(
                 self.config.state_dir, self.store.mac, self.config.device.advertise_ip
             )
@@ -299,7 +300,7 @@ class KeystoneRuntime:
                 if self.config.device.mgmt_use_tls
                 else None
             )
-            if self.config.embeddings.enabled and self.embedder is not None:
+            if self.config.embeddings.enabled:
                 try:
                     search_fp, _ = await asyncio.to_thread(
                         load_or_pin_fingerprint,
@@ -472,11 +473,7 @@ class KeystoneRuntime:
                 history=self.history,
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
-                embedder=(
-                    self.embedder
-                    if self.embedder is not None and self.config.embeddings.enabled
-                    else None
-                ),
+                embedder=self.embedder if self.config.embeddings.enabled else None,
             )
             if self.worker is not None:
                 self.worker.detector = getattr(self.aiport, "detector", None)
@@ -507,12 +504,11 @@ class KeystoneRuntime:
                         adopted_provider=lambda: aiport.adopted,
                     )
                 )
-            if targets:
-                self.discovery = DiscoveryService(
-                    port=self.config.device.discovery_port,
-                    targets=targets,
-                )
-                await self.discovery.start()
+            self.discovery = DiscoveryService(
+                port=self.config.device.discovery_port,
+                targets=targets,
+            )
+            await self.discovery.start()
 
         if self.control is not None:
             await self.control.start()

@@ -12,6 +12,7 @@ import {
   matchesSearch,
   mergeFeed,
   overallHealth,
+  overviewSummary,
   providerLabel,
   resolveCameraName,
   safeThumb,
@@ -309,16 +310,13 @@ describe("services", () => {
   })
 
   it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
-    const services = deriveServices(
-      {
-        control: { enabled: false, connected: false },
-        embeddings: { enabled: false },
-        vision: { provider: "disabled", model: "" },
-        aiport: { enabled: true, connected: true, adopted: true, model: "UP AI PORT X", pairedCameras: [] },
-      },
-      [],
-      [],
-    )
+    const standalone: KeystoneStatus = {
+      control: { enabled: false, adopted: false, connected: false },
+      embeddings: { enabled: false },
+      vision: { provider: "disabled", model: "" },
+      aiport: { enabled: true, connected: true, adopted: true, model: "UP AI PORT X", pairedCameras: [] },
+    }
+    const services = deriveServices(standalone, [], [])
     expect(services.find((s) => s.id === "control")).toMatchObject({
       tone: "off",
       state: "Off",
@@ -328,6 +326,14 @@ describe("services", () => {
       tone: "ok",
       title: "All systems operational",
       detail: "1 of 1 services healthy",
+    })
+    expect(overviewSummary(standalone)).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "AI Port adopted",
+    })
+    expect(overviewSummary({ ...standalone, aiport: { ...standalone.aiport, adopted: false } })).toEqual({
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: "Waiting for AI Port adoption in UniFi Protect",
     })
   })
 })

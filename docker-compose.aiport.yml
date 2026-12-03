@@ -7,6 +7,8 @@
 # No PostgreSQL container or duplicate AI Key is started: your primary Keystone AI Key still handles
 # Find Anything search and event descriptions for every camera on the console.
 #
+# Requires Keystone v0.1.5+ (or set KEYSTONE_IMAGE_TAG=edge in .env until that release is tagged).
+#
 # Before running:
 #   1. Create a host state directory owned by UID/GID 10001:
 #        sudo install -d -m 0700 -o 10001 -g 10001 ./state-aiport-2

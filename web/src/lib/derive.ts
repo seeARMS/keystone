@@ -941,6 +941,25 @@ export interface HealthView {
   attention: ServiceView[]
 }
 
+export function overviewSummary(status: KeystoneStatus): { subtitle: string; adoption: string } {
+  const ctrl = status.control ?? {}
+  if (ctrl.enabled === false) {
+    return {
+      subtitle: "Standalone Virtual AI Port for UniFi Protect",
+      adoption: status.aiport?.adopted ? "AI Port adopted" : "Waiting for AI Port adoption in UniFi Protect",
+    }
+  }
+  const consoleName = str(ctrl.consoleName)
+  return {
+    subtitle: "Local AI Key for UniFi Protect",
+    adoption: ctrl.adopted
+      ? consoleName
+        ? `Adopted by ${consoleName}`
+        : "Adopted"
+      : "Waiting for adoption in UniFi Protect",
+  }
+}
+
 export function overallHealth(services: ServiceView[]): HealthView {
   const active = services.filter((s) => s.tone !== "off")
   const failing = active.filter((s) => s.tone === "error")

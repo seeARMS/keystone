@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shlex
 import socket
@@ -147,11 +148,31 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     return tls, role, extensions
 
 
+def _decode_proc_ip(hex_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        if len(hex_ip) == 8:
+            return ipaddress.IPv4Address(struct.pack("=I", int(hex_ip, 16)))
+        if len(hex_ip) == 32:
+            raw = b"".join(struct.pack("=I", int(hex_ip[i : i + 8], 16)) for i in range(0, 32, 8))
+            addr = ipaddress.IPv6Address(raw)
+            return addr.ipv4_mapped or addr
+    except ValueError:
+        return None
+    return None
+
+
 def _linux_tcp_port_in_use(
+    host: str,
     port: int,
     *,
     proc_files: tuple[Path, ...] = (Path("/proc/net/tcp"), Path("/proc/net/tcp6")),
 ) -> bool:
+    try:
+        target = ipaddress.ip_address((host or "0.0.0.0").strip())
+        if isinstance(target, ipaddress.IPv6Address) and target.ipv4_mapped is not None:
+            target = target.ipv4_mapped
+    except ValueError:
+        target = ipaddress.IPv4Address("0.0.0.0")
     target_hex = f"{port:04X}"
     for proc_file in proc_files:
         try:
@@ -162,8 +183,13 @@ def _linux_tcp_port_in_use(
             parts = line.split()
             if len(parts) < 4 or parts[3].upper() != "0A":
                 continue
-            _, _, hex_port = parts[1].rpartition(":")
-            if hex_port.upper() == target_hex:
+            hex_ip, sep, hex_port = parts[1].rpartition(":")
+            if not sep or hex_port.upper() != target_hex:
+                continue
+            listener = _decode_proc_ip(hex_ip)
+            if listener is None:
+                continue
+            if target.is_unspecified or listener.is_unspecified or listener == target:
                 return True
     return False
 
@@ -175,7 +201,11 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None
             sock.bind((host or "0.0.0.0", port))
             status = "available"
         except PermissionError:
-            if kind == socket.SOCK_STREAM and sys.platform.startswith("linux") and _linux_tcp_port_in_use(port):
+            if (
+                kind == socket.SOCK_STREAM
+                and sys.platform.startswith("linux")
+                and _linux_tcp_port_in_use(host, port)
+            ):
                 status = "already in use on this host"
             elif sys.platform == "darwin":
                 status = "requires a privileged listener (use launchd for AI Port on macOS)"

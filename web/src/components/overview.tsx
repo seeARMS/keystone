@@ -8,7 +8,7 @@ import { StatusBadge, toneText } from "@/components/status"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { Sample } from "@/hooks/use-keystone-data"
 import type { AccelView, CameraView, HealthView, ServiceView } from "@/lib/derive"
-import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER } from "@/lib/derive"
+import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER, overviewSummary } from "@/lib/derive"
 import { fmtInt, fmtLatency, fmtRelative, fmtShortDateTime, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
 
@@ -71,13 +71,11 @@ export function Overview({
   onOpenService: (s: ServiceView) => void
 }) {
   const ctrl = status.control ?? {}
-  const consoleName = (ctrl.consoleName ?? "").trim()
   const protect = (ctrl.protectVersion ?? "").trim()
   const HealthIcon = HEALTH_ICON[health.tone]
+  const overview = overviewSummary(status)
 
-  const summary: string[] = []
-  if (ctrl.adopted) summary.push(consoleName ? `Adopted by ${consoleName}` : "Adopted")
-  else summary.push("Waiting for adoption in UniFi Protect")
+  const summary: string[] = [overview.adoption]
   if (protect) summary.push(`Protect ${protect}`)
   summary.push(health.detail)
   if (demo) summary.push("sample data")
@@ -91,7 +89,7 @@ export function Overview({
 
   return (
     <section id="top" className="scroll-mt-20 pt-10 pb-2 sm:pt-14">
-      <p className="text-[13px] font-medium text-muted-foreground">Local AI Key for UniFi Protect</p>
+      <p className="text-[13px] font-medium text-muted-foreground">{overview.subtitle}</p>
       <h1 className="mt-2 flex items-center gap-3 text-3xl font-semibold tracking-[-0.045em] text-balance sm:text-[40px] sm:leading-[1.1]">
         <HealthIcon className={cn("size-7 shrink-0 sm:size-8", toneText[health.tone])} strokeWidth={2} />
         {health.title}
