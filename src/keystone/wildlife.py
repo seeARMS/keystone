@@ -82,7 +82,55 @@ _GENERIC_ANIMAL_WORDS = frozenset(
         "predators",
     }
 )
-_EMPTY_ANIMAL_VALUES = frozenset({"none", "no", "n", "na", "unknown", "unspecified"})
+_EMPTY_ANIMAL_VALUES = frozenset({"none", "no", "n", "a", "na", "unknown", "unspecified"})
+_NON_SPECIFIC_ANIMAL_TOKENS = (
+    _GENERIC_ANIMAL_WORDS
+    | _EMPTY_ANIMAL_VALUES
+    | frozenset(
+        {
+            "species",
+            "mammal",
+            "mammals",
+            "beast",
+            "vermin",
+            "rodent",
+            "rodents",
+            "silhouette",
+            "figure",
+            "object",
+            "subject",
+            "unidentified",
+            "unclear",
+            "other",
+            "misc",
+            "generic",
+            "small",
+            "medium",
+            "large",
+            "big",
+            "tiny",
+            "dark",
+            "light",
+            "black",
+            "white",
+            "brown",
+            "gray",
+            "grey",
+            "tan",
+            "spotted",
+            "striped",
+            "wild",
+            "stray",
+            "domestic",
+            "four",
+            "legged",
+            "furry",
+            "fluffy",
+            "blurry",
+            "distant",
+        }
+    )
+)
 
 _SINGLE_SPECIES_ALIASES: dict[str, str] = {
     **{species: species for species in SPECIES},
@@ -322,7 +370,7 @@ def tokenize_words(text: str) -> list[str]:
     return "".join(ch if ch.isascii() and ch.isalnum() else " " for ch in text.lower()).split()
 
 
-def _singular_candidates(word: str) -> list[str]:
+def singular_candidates(word: str) -> list[str]:
     out = [word]
     if word in _IRREGULAR_SINGULARS:
         out.append(_IRREGULAR_SINGULARS[word])
@@ -330,6 +378,25 @@ def _singular_candidates(word: str) -> list[str]:
         if variant not in out:
             out.append(variant)
     return out
+
+
+def contains_token_sequence(tokens: Sequence[str], phrase: Sequence[str]) -> bool:
+    """Return True when ``phrase`` appears as contiguous whole tokens in ``tokens``."""
+    n = len(phrase)
+    if n == 0 or len(tokens) < n:
+        return False
+    return any(tuple(tokens[i : i + n]) == tuple(phrase) for i in range(len(tokens) - n + 1))
+
+
+def _match_single_token_species(tok: str) -> tuple[str | None, str | None, bool]:
+    for cand in singular_candidates(tok):
+        if cand in _SINGLE_SPECIES_ALIASES:
+            return _SINGLE_SPECIES_ALIASES[cand], None, False
+        if cand in _OTHER_BIRD_SINGULARS:
+            return None, cand, True
+        if cand in _OTHER_NON_BIRD_SINGULARS:
+            return None, cand, False
+    return None, None, False
 
 
 def _match_token_species(
@@ -341,7 +408,7 @@ def _match_token_species(
     """
     tok = tokens[idx]
     if idx + 1 < len(tokens):
-        nxt_cands = _singular_candidates(tokens[idx + 1])
+        nxt_cands = singular_candidates(tokens[idx + 1])
         for nxt in nxt_cands:
             bg = (tok, nxt)
             if bg in _BIGRAM_SPECIES_ALIASES:
@@ -350,18 +417,20 @@ def _match_token_species(
                 return None, f"{tok} {nxt}", True, 2
             if bg in _OTHER_NON_BIRD_BIGRAMS:
                 return None, f"{tok} {nxt}", False, 2
+        # Compound animal names like "fox squirrel" or "turkey vulture" use the first species
+        # word as a modifier for the head noun at idx + 1; skip the modifier so only the head
+        # species is emitted.
+        nxt_can, nxt_oth, _ = _match_single_token_species(tokens[idx + 1])
+        if nxt_can is not None or nxt_oth is not None:
+            cur_can, cur_oth, _ = _match_single_token_species(tok)
+            if cur_can is not None or cur_oth is not None:
+                return None, None, False, 1
 
     if tok == "ducks" and idx + 1 < len(tokens) and tokens[idx + 1] in _DUCK_VERB_FOLLOWERS:
         return None, None, False, 1
 
-    for cand in _singular_candidates(tok):
-        if cand in _SINGLE_SPECIES_ALIASES:
-            return _SINGLE_SPECIES_ALIASES[cand], None, False, 1
-        if cand in _OTHER_BIRD_SINGULARS:
-            return None, cand, True, 1
-        if cand in _OTHER_NON_BIRD_SINGULARS:
-            return None, cand, False, 1
-    return None, None, False, 1
+    can, oth, is_bird = _match_single_token_species(tok)
+    return can, oth, is_bird, 1
 
 
 def _collapse_superclass_species(
@@ -384,6 +453,30 @@ def _collapse_superclass_species(
     return [species for species in canonical if species not in to_drop]
 
 
+def _resolve_single_animal_label(
+    tokens: list[str],
+) -> tuple[str | None, str | None, bool]:
+    """Resolve one structured ``VisionResult.animals`` entry to at most one species.
+
+    Prefers trailing bigrams and the grammatical head noun (right-to-left) so compound names
+    like "fox squirrel" or "turkey vulture" resolve to "squirrel" / "vulture" instead of both.
+    """
+    for i in range(len(tokens) - 2, -1, -1):
+        for nxt in singular_candidates(tokens[i + 1]):
+            bg = (tokens[i], nxt)
+            if bg in _BIGRAM_SPECIES_ALIASES:
+                return _BIGRAM_SPECIES_ALIASES[bg], None, False
+            if bg in _OTHER_BIRD_BIGRAMS:
+                return None, f"{tokens[i]} {nxt}", True
+            if bg in _OTHER_NON_BIRD_BIGRAMS:
+                return None, f"{tokens[i]} {nxt}", False
+    for tok in reversed(tokens):
+        can, oth, is_bird = _match_single_token_species(tok)
+        if can is not None or oth is not None:
+            return can, oth, is_bird
+    return None, " ".join(tokens), False
+
+
 def _extract_structured_animals(
     animals: Sequence[str],
     subjects: Sequence[str] | None,
@@ -397,27 +490,17 @@ def _extract_structured_animals(
         tokens = tokenize_words(str(raw or ""))
         if not tokens:
             continue
-        if all(t in _GENERIC_ANIMAL_WORDS or t in _EMPTY_ANIMAL_VALUES for t in tokens):
+        if all(t in _NON_SPECIFIC_ANIMAL_TOKENS for t in tokens):
             continue
-        matched_any = False
-        i = 0
-        while i < len(tokens):
-            can, oth, is_bird, step = _match_token_species(tokens, i)
-            if can is not None:
-                matched_any = True
-                if can not in canonical:
-                    canonical.append(can)
-            elif oth is not None:
-                matched_any = True
-                if is_bird:
-                    has_other_bird = True
-                if oth not in other:
-                    other.append(oth)
-            i += step
-        if not matched_any:
-            label = " ".join(tokens)
-            if label not in other:
-                other.append(label)
+        can, oth, is_bird = _resolve_single_animal_label(tokens)
+        if can is not None:
+            if can not in canonical:
+                canonical.append(can)
+        elif oth is not None:
+            if is_bird:
+                has_other_bird = True
+            if oth not in other:
+                other.append(oth)
 
     # Collapse hierarchical pairs (e.g. ["hawk", "bird"] -> ["hawk"], ["hen", "chicken"] -> ["hen"]).
     canonical = _collapse_superclass_species(
@@ -448,10 +531,13 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
     denies_animals = False
 
     for sentence in text.translate(_SENTENCE_BREAKS).splitlines():
-        low = " ".join(tokenize_words(sentence))
-        if not low:
+        sentence_tokens = tokenize_words(sentence)
+        if not sentence_tokens:
             continue
-        if any(phrase in low for phrase in EMPTY_SCENE_PHRASES):
+        if any(
+            contains_token_sequence(sentence_tokens, phrase.split())
+            for phrase in EMPTY_SCENE_PHRASES
+        ):
             denies_animals = True
 
         negated = False
@@ -641,12 +727,29 @@ def reconcile_wildlife_with_vlm(
                 resolved_crops[key] = resolved[match.species]
             elif single_vlm is not None:
                 resolved_crops[key] = single_vlm
+        vlm_species = (*extracted.canonical, *extracted.other)
+        # If the VLM only named the species in structured fields while keeping the prose caption
+        # generic (e.g. "An animal crosses the driveway." + animals=["bobcat"]), append the
+        # confirmed VLM species so Protect captions and notifications do not lose it.
+        desc_animals = extract_vlm_animals(description, ())
+        if (has_animal_detection or clip_species) and not desc_animals.has_specific_animal:
+            desc_tokens = tokenize_words(description)
+            desc_singulars = {c for tok in desc_tokens for c in singular_candidates(tok)}
+            missing = tuple(
+                sp
+                for sp in vlm_species
+                if not contains_token_sequence(desc_tokens, tokenize_words(sp))
+                and not (len(sp.split()) == 1 and sp in desc_singulars)
+            )
+            append_species = missing
+        else:
+            append_species = ()
         return ReconciledWildlife(
             species=resolved,
             by_crop=resolved_crops,
-            append_species=(),
+            append_species=append_species,
             overridden_clip=overridden,
-            vlm_species=(*extracted.canonical, *extracted.other),
+            vlm_species=vlm_species,
         )
 
     if extracted.denies_animals:

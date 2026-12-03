@@ -50,7 +50,9 @@ from .wildlife import (
     WildlifeClassifier,
     WildlifeResult,
     consolidate_wildlife_crops,
+    contains_token_sequence,
     reconcile_wildlife_with_vlm,
+    singular_candidates,
     tokenize_words,
 )
 
@@ -131,29 +133,47 @@ _OCCUPANCY_TOKENS = frozenset(
         "inside",
     }
 )
-_OCCUPANCY_PHRASES = (
-    "get in",
-    "gets in",
-    "getting in",
-    "get into",
-    "gets into",
-    "getting into",
-    "step in",
-    "steps in",
-    "stepping in",
-    "step into",
-    "steps into",
-    "stepping into",
-    "behind the wheel",
+_OCCUPANCY_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("get", "in"),
+    ("gets", "in"),
+    ("getting", "in"),
+    ("get", "into"),
+    ("gets", "into"),
+    ("getting", "into"),
+    ("step", "in"),
+    ("steps", "in"),
+    ("stepping", "in"),
+    ("step", "into"),
+    ("steps", "into"),
+    ("stepping", "into"),
+    ("behind", "the", "wheel"),
 )
-_EMPTY_SCENE_PHRASES = (
-    "no people or vehicles",
-    "no person or vehicle",
-    *EMPTY_SCENE_PHRASES,
+_EMPTY_SCENE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
+    tuple(phrase.split())
+    for phrase in (
+        "no people or vehicles",
+        "no person or vehicle",
+        *EMPTY_SCENE_PHRASES,
+    )
 )
 _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
     "vehicle": _OBJECT_FILTER_WORDS["vehicle"]
-    | frozenset({"wagon", "crossover", "camper", "rv", "chevy", "vw", "volvo", "gmc", "ram", "dodge"}),
+    | frozenset(
+        {
+            "coupe",
+            "hatchback",
+            "wagon",
+            "crossover",
+            "camper",
+            "rv",
+            "chevy",
+            "vw",
+            "volvo",
+            "gmc",
+            "ram",
+            "dodge",
+        }
+    ),
     "person": _OBJECT_FILTER_WORDS["person"]
     | frozenset(
         {
@@ -176,7 +196,7 @@ _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
             "backpack",
         }
     ),
-    "animal": _OBJECT_FILTER_WORDS["animal"] | frozenset({"fawn", "fawns", "possum", "possums"}),
+    "animal": _OBJECT_FILTER_WORDS["animal"] | frozenset({"fawn", "possum"}),
     "package": _OBJECT_FILTER_WORDS["package"] | frozenset({"cardboard", "mailer"}),
 }
 
@@ -198,8 +218,8 @@ def _is_usable_context_region(region: tuple[float, float, float, float]) -> bool
 def _is_empty_description(description: str, *, subjects: Sequence[str] | None = None) -> bool:
     if subjects is not None:
         return len(subjects) == 0
-    low = " ".join(tokenize_words(description))
-    return any(phrase in low for phrase in _EMPTY_SCENE_PHRASES)
+    tokens = tokenize_words(description)
+    return any(contains_token_sequence(tokens, phrase) for phrase in _EMPTY_SCENE_PHRASES)
 
 
 def _description_mentions_class(
@@ -212,7 +232,10 @@ def _description_mentions_class(
 ) -> bool:
     cls = object_class.lower()
     if subjects is not None:
-        return cls in subjects
+        if cls not in subjects:
+            return False
+        if len(subjects) == 1:
+            return True
     if attributes:
         if cls == "vehicle" and any(
             attributes.get(k) for k in ("vehicle_color", "vehicle_make", "vehicle_type")
@@ -224,7 +247,11 @@ def _description_mentions_class(
     if vocab_words is None:
         return True
     haystack = f"{description} {' '.join(tags)}" if tags else description
-    return any(tok in vocab_words for tok in tokenize_words(haystack))
+    return any(
+        cand in vocab_words
+        for tok in tokenize_words(haystack)
+        for cand in singular_candidates(tok)
+    )
 
 
 def _filter_attributes_for_object(
@@ -542,7 +569,7 @@ def _sighting_is_delivery(
     tokens = tokenize_words(haystack)
     if any(tok in _DELIVERY_TOKENS for tok in tokens):
         return True
-    return "mail truck" in " ".join(tokens)
+    return contains_token_sequence(tokens, ("mail", "truck"))
 
 
 def _is_plausible_vehicle_person_link(
@@ -564,8 +591,7 @@ def _is_plausible_vehicle_person_link(
             return False
     if any(tok in _OCCUPANCY_TOKENS for tok in tokens):
         return True
-    joined = " ".join(tokens)
-    return any(phrase in joined for phrase in _OCCUPANCY_PHRASES)
+    return any(contains_token_sequence(tokens, phrase) for phrase in _OCCUPANCY_PHRASES)
 
 
 def _face_inside_vehicle_boxes(
@@ -3721,11 +3747,7 @@ class WorkerService:
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
-                    elif (
-                        (kind or "").lower() == "animal"
-                        and len(wildlife_species) == 1
-                        and not single_class_scene
-                    ):
+                    elif (kind or "").lower() == "animal" and len(wildlife_species) == 1:
                         _add_wildlife_tags(obj_tags, next(iter(wildlife_species.values())))
                     if mode == "existing":
                         thumbnail_tags.append(

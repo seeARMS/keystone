@@ -394,13 +394,44 @@ async def test_multi_frame_same_tracker_consolidates_before_vlm_hint(worker):
 
 
 async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logic(worker):
-    from keystone.worker import _is_empty_description, _is_plausible_vehicle_person_link
+    from keystone.worker import (
+        _description_mentions_class,
+        _is_empty_description,
+        _is_plausible_vehicle_person_link,
+    )
 
     # Structured subjects=[] marks quiet non-standard captions empty without regex matching.
     assert _is_empty_description("Quiet driveway at night.", subjects=[]) is True
     assert _is_empty_description("Quiet driveway at night.", subjects=["animal"]) is False
 
-    # Structured vehicle_interaction overrides prose verb matching in both directions.
+    # Multi-subject scenes still require the caption/tags to mention a class before storing it.
+    assert (
+        _description_mentions_class(
+            "White Tesla sedan exits the driveway.",
+            ["white", "tesla", "sedan"],
+            None,
+            "person",
+            subjects=["vehicle", "person"],
+        )
+        is False
+    )
+    assert (
+        _description_mentions_class(
+            "White Tesla sedan exits the driveway.",
+            ["white", "tesla", "sedan"],
+            None,
+            "vehicle",
+            subjects=["vehicle", "person"],
+        )
+        is True
+    )
+    # Fallback vocabulary preserves vehicle types and plural animals without subjects.
+    assert _description_mentions_class("Red coupe exits.", [], None, "vehicle") is True
+    assert _description_mentions_class("Blue hatchback parks.", [], None, "vehicle") is True
+    assert _description_mentions_class("Two foxes walk alongside a man.", [], None, "animal") is True
+    assert _description_mentions_class("Raccoons near the porch.", [], None, "animal") is True
+
+    # Structured vehicle_interaction overrides prose verb matching; fallback uses whole tokens.
     assert (
         _is_plausible_vehicle_person_link(
             "Person climbs out of the parked SUV.",
@@ -417,11 +448,16 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
         )
         is False
     )
-
-    # Structured animals=["deer"] overrides CLIP bobcat even if description omits the word "deer".
-    worker.wildlife.classify = AsyncMock(
-        return_value=WildlifeResult("bobcat", 0.30, True, ("animal",))
+    assert (
+        _is_plausible_vehicle_person_link(
+            "A person stands on the doorstep in front of a parked car.",
+            face_inside_vehicle=False,
+        )
+        is False
     )
+
+    # Structured animals=["deer"] overrides CLIP bobcat, appends deer to generic prose, and tags thumbnail.
+    worker.wildlife.classify = AsyncMock(return_value=None)
     worker.vision.describe = AsyncMock(
         return_value=VisionResult(
             description="Animal stands still near the right edge of the driveway.",
@@ -452,5 +488,8 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
         },
     )
     payload = worker._post_ram_callback.await_args.args[1]
-    assert "bobcat" not in payload["description"].lower()
+    assert payload["description"] == (
+        "Animal stands still near the right edge of the driveway. Detected animal: deer."
+    )
+    assert "deer" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
     assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]

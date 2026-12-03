@@ -132,6 +132,12 @@ def test_compact_prompt_rules_and_schema_compatibility():
     assert empty_scene.animals == []
     assert empty_scene.vehicle_interaction is None
 
+    # Non-empty invalid subjects (e.g. ["deer"]) degrade to None instead of empty-scene []
+    invalid_subjects = parse_vision_output(
+        '{"description":"Deer on driveway.","tags":["deer"],"subjects":["deer"]}'
+    )
+    assert invalid_subjects.subjects is None
+
 
 # ---------------------------------------------------------------------------
 # make_frame_strip

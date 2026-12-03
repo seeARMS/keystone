@@ -54,7 +54,7 @@ DEFAULT_SYSTEM_PROMPT = (
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
     '"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}\n'
-    "subjects: visible classes ([] if empty). animals: visible species ([] if none). "
+    "subjects: classes in description ([] if empty). animals: visible species ([] if none). "
     "vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.\n"
     "attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys."
 )
@@ -271,7 +271,10 @@ def parse_vision_output(raw_text: str) -> VisionResult:
     raw_subjects = parsed.get("subjects")
     subjects: list[str] | None = None
     if isinstance(raw_subjects, list):
-        subjects = list(
+        non_empty_entries = [
+            item for item in raw_subjects if not (isinstance(item, str) and not item.strip())
+        ]
+        valid_subjects = list(
             dict.fromkeys(
                 s
                 for item in raw_subjects
@@ -280,6 +283,10 @@ def parse_vision_output(raw_text: str) -> VisionResult:
                 if s in _SUBJECT_SET
             )
         )
+        # Only preserve an explicit empty list when the model actually returned no subjects;
+        # unrecognized entries (e.g. ["deer"]) degrade to None so callers fall back safely.
+        if valid_subjects or not non_empty_entries:
+            subjects = valid_subjects
     raw_animals = parsed.get("animals")
     animals: list[str] | None = None
     if isinstance(raw_animals, list):
