@@ -16,6 +16,8 @@ Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI K
 
 ## What you get
 
+These defaults describe the sample `config.yaml`. The guided installers prompt for feature choices, and the [Home Assistant OS app](#home-assistant-os) has its own defaults.
+
 - **Plain-English & photo search (Find Anything)** — *on by default*
   Type *"red Tesla today"* or *"person with a backpack last hour"* — or upload a reference photo — right in Protect's native search bar. Works locally on CPU with no extra setup.
 
@@ -49,7 +51,7 @@ Pick the install method that matches your setup. Every method sets up both Keyst
 ### Home Assistant OS
 
 1. [Add the Keystone app repository](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FseeARMS%2Fkeystone). You can also add `https://github.com/seeARMS/keystone` under **Settings → Apps → Install app → ⋮ → Repositories**.
-2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Save, then start the app.
+2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Review the [feature switches and model terms](home-assistant/keystone/DOCS.md#feature-switches), then save and start the app.
 3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address and follow the [Find Anything setup](#after-adopting-in-protect).
 
 Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for hardware sizing, port conflicts and troubleshooting.
@@ -182,7 +184,7 @@ For Find Anything search on Protect 7.3+ without Docker Compose, install Postgre
 
 Open **UniFi Protect → UniFi Devices** and adopt the discovered **AI Key**. Initial credentials are `ubnt` / `ubnt` and Protect rotates them automatically on adoption.
 
-**What works out of the box:** Only **Find Anything search** is turned on by default. Event descriptions require a vision server (Ollama or an API), and optional features — speech transcripts, faces, license plates, Enhance Face, third-party camera detections, and backfilling older footage — start **off** in `config.yaml` so Keystone doesn't unexpectedly download extra models, use extra RAM, or enable biometric/audio features without you opting in.
+The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognition, Enhance Face, Face Recognition and AI Port enabled. Use its [Configuration switches](home-assistant/keystone/DOCS.md#feature-switches) to manage them. The table below shows the defaults for `config.yaml`. Event descriptions require a vision server (Ollama or an API).
 
 | Feature | Default | Turn on in `config.yaml` | Turn on in UniFi Protect |
 | --- | --- | --- | --- |

@@ -3,6 +3,26 @@
 set -euo pipefail
 
 image=${1:?Pass the tag of a built Keystone Home Assistant app image.}
+manifest="$(dirname "${BASH_SOURCE[0]}")/../home-assistant/keystone/config.yaml"
+
+# Check the packaged launcher and base image agree on the default features
+# without starting the model downloads that a normal first boot performs.
+docker run --rm -i --network none --entrypoint python3 "$image" -c '
+import os
+import runpy
+import sys
+
+import yaml
+from keystone.config import load_config
+
+options = yaml.safe_load(sys.stdin)["options"] | {"controller_ip": "192.0.2.10"}
+launcher = runpy.run_path("/app/ha-run.py")
+os.environ.update(launcher["app_environment"](options))
+config = load_config("/app/config.example.yaml")
+for feature in ("stt", "lpr", "enhance", "faces", "aiport"):
+    assert getattr(config, feature).enabled, f"{feature} disabled in app defaults"
+' <"$manifest"
+
 volume=$(docker volume create)
 app=
 
@@ -18,7 +38,8 @@ trap cleanup EXIT
 
 data_mount="type=volume,source=$volume,target=/data"
 edit_data() {
-  docker run --rm -i --network none --mount "$data_mount" --entrypoint bash "$image" -se
+  docker run --rm -i --network none --mount "$data_mount" -e "SMOKE_OPTIONS=$1" \
+    --entrypoint bash "$image" -se
 }
 
 start() {
@@ -30,6 +51,8 @@ start() {
 from urllib.request import urlopen
 print(urlopen("http://127.0.0.1:8088/api/status", timeout=1).read().decode())
 ' 2>/dev/null); then
+      jq -e '[.stt, .lpr, .enhance, .faces, .aiport] | all(.enabled == false)' \
+        <<<"$status" >/dev/null
       return
     fi
     test "$(docker inspect -f '{{.State.Running}}' "$app")" = true || return 1
@@ -50,10 +73,18 @@ stop() {
   app=
 }
 
-# Preseed the TLS pins because there is no Protect console in CI. The Ollama
-# embedding backend also lets packaging tests run without downloading models.
-edit_data <<'BASH'
-printf '%s\n' '{"controller_ip":"192.0.2.10"}' >/data/options.json
+# Test the opt-outs during a real boot with no model downloads. Preseed the TLS
+# pins because there is no Protect console in CI.
+options='{
+  "controller_ip": "192.0.2.10",
+  "speech_to_text": false,
+  "license_plate_recognition": false,
+  "enhance_face": false,
+  "face_recognition": false,
+  "ai_port": false
+}'
+edit_data "$options" <<'BASH'
+printf '%s\n' "$SMOKE_OPTIONS" >/data/options.json
 install -d -m 0700 -o keystone -g keystone /data/state
 printf '%064d\n' 0 | tee /data/state/controller-{control,search}.sha256 >/dev/null
 BASH
@@ -68,8 +99,9 @@ psql -c "CREATE TABLE smoke_vectors (embedding vector(3)); INSERT INTO smoke_vec
 stop
 
 # Emulate an options save and retained adoption state before replacing the container.
-edit_data <<'BASH'
-printf '%s\n' '{"controller_ip":"192.0.2.10","vision_base_url":"http://192.0.2.20:11434","vision_model":"test-model"}' >/data/options.json
+options=$(jq -c '. + {vision_base_url: "http://192.0.2.20:11434", vision_model: "test-model"}' <<<"$options")
+edit_data "$options" <<'BASH'
+printf '%s\n' "$SMOKE_OPTIONS" >/data/options.json
 printf '\n# Retained local setting\n' >>/data/config.yaml
 setpriv --reuid=keystone --regid=keystone --init-groups -- python3 - <<'PY'
 import json

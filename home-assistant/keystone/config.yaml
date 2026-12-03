@@ -1,7 +1,7 @@
 name: Keystone
 slug: keystone
-version: "0.1.0"
-description: Local AI Key and Find Anything search for UniFi Protect
+version: "0.1.1"
+description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:
   - amd64
@@ -12,9 +12,19 @@ timeout: 60
 backup: cold
 options:
   vision_provider: ollama
+  speech_to_text: true
+  license_plate_recognition: true
+  enhance_face: true
+  face_recognition: true
+  ai_port: true
 schema:
   controller_ip: str
   vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
   vision_base_url: url?
   vision_model: str?
   vision_api_key: password?
+  speech_to_text: bool
+  license_plate_recognition: bool
+  enhance_face: bool
+  face_recognition: bool
+  ai_port: bool

@@ -4,13 +4,13 @@
 
 - Home Assistant OS on 64-bit x86 (`amd64`) or ARM (`aarch64`), and UniFi Protect 7.3 or later.
 - Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
-- For sizing, start with a host that has 2–4 CPU cores, at least 4 GB total RAM for a light setup, and several GB of free space on its data disk. Leave room for Home Assistant, other apps, downloaded models and the growing search database. A busy Home Assistant host may need 8 GB or more. Keystone uses the `int8` search models in this app to reduce memory use. Find Anything runs on CPU, with no GPU required.
-- The host needs internet access during installation to download the image and on first start to fetch the search models. Keystone includes PostgreSQL with pgvector.
+- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. On a smaller host, disable features you do not use. Keystone uses `int8` search models to reduce memory use, and the included models run on CPU.
+- The host needs internet access to download the container image and fetch models as features initialize or are used. Speech-to-Text, face recognition, Enhance Face, plate recognition and AI Port detections add model downloads on top of the search models. Keystone includes PostgreSQL with pgvector.
 
 ## Install and adopt
 
 1. In Home Assistant, go to **Settings → Apps → Install app → ⋮ → Repositories** and add `https://github.com/seeARMS/keystone`.
-2. Select **Keystone → Install**. Open **Configuration**, enter the Protect console's IPv4 address, and save. Keep the vision URL blank to start with search only.
+2. Select **Keystone → Install**. Open **Configuration**, enter the Protect console's IPv4 address, and review the [feature switches](#feature-switches) before starting. Keep the vision URL blank with the default Ollama provider to skip event descriptions. Save your changes.
 3. Start Keystone from **Info** and watch the **Log** tab for startup and model downloads. In **UniFi Protect → UniFi Devices**, find the **AI Key** at your Home Assistant OS host's IP and select **Adopt**. Initial credentials are `ubnt` / `ubnt` if prompted. Protect rotates them during adoption.
 4. In Protect, enable **Settings → Intelligence → Basic Object Recognition** and Smart Detections on the camera you want to search. Trigger a new smart detection, then search for it with **Find Anything**. The first query may take longer while the text model loads. Older events are outside this initial test because historical indexing is off by default.
 
@@ -28,6 +28,20 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 
 Run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence**. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
+### Feature switches
+
+All five switches start on. Change them on Keystone's **Configuration** tab, select **Save**, and restart the app to apply your changes. The switches make the features available to Protect. Turning on **AI Port** starts a second discoverable device. Adopt it separately in Protect and choose which cameras to pair with it.
+
+| Switch | Protect setup |
+| --- | --- |
+| **Speech-to-Text** (`speech_to_text`) | Enable **Settings → Intelligence → Speech-to-Text** and turn on **Speech** audio detection for cameras with microphones. |
+| **License Plate Recognition** (`license_plate_recognition`) | On G4/G5 cameras, enable **Legacy Camera Enhancement → License Plate Recognition**. For cameras paired to the AI Port, enable **License Plate** smart detection. |
+| **Enhance Face** (`enhance_face`) | Select **Enhance** on a face crop in Protect. |
+| **Face Recognition** (`face_recognition`) | On G4/G5 cameras, enable **Legacy Camera Enhancement → Face Recognition**. For cameras paired to the AI Port, enable **Face** smart detection. |
+| **AI Port** (`ai_port`) | Adopt **AI Port** in **UniFi Devices** at the Home Assistant OS host's IP, pair your ONVIF cameras, then choose their smart detections in Protect. |
+
+**Face Recognition model terms.** Keystone downloads pretrained InsightFace weights at runtime. The weights are licensed for non-commercial research only. If your use falls outside those terms, turn off **Face Recognition** before starting the app or obtain the appropriate rights. [InsightFace model license](https://github.com/deepinsight/insightface#license)
+
 ## Host ports and troubleshooting
 
 The app shares the Home Assistant OS host's network so Protect can discover it by LAN broadcast and connect back at the same IP. Home Assistant Core and other apps share these host ports. Free any conflicting port or run Keystone on a dedicated LAN IP using a [separate deployment](https://github.com/seeARMS/keystone#kubernetes--dedicated-ip-deployments).
@@ -37,10 +51,13 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Protect ↔ Home Assistant OS | `10001/UDP` | LAN discovery |
 | Protect → Home Assistant OS | `8080/TCP` | AI Key adoption and management over HTTPS |
 | Protect → Home Assistant OS | `5432/TCP` | Find Anything's PostgreSQL connection over TLS, restricted to `controller_ip` |
+| Protect → Home Assistant OS | `443/TCP` | AI Port adoption and management over HTTPS, when **AI Port** is on |
 | Home Assistant OS → Protect | `7442–7444/TCP` | Protect control, search and media connections |
+| Home Assistant OS → Protect | `7550–7551/TCP` | AI Port video ingest, when **AI Port** is on |
+| Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
 | Home Assistant OS loopback | `8088/TCP` | Local Keystone status dashboard |
 
-Home Assistant's usual `8123/TCP` web port is separate. The optional virtual AI Port uses `443/TCP` in other deployments and is off by default here. The status dashboard listens on `127.0.0.1` and stays on the host.
+Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on `127.0.0.1` and stays on the host.
 
 - **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or a reverse proxy on `8080/TCP` can prevent startup.
 - **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.

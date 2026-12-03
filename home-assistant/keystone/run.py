@@ -7,18 +7,26 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 OPTIONS_PATH = Path("/data/options.json")
+FEATURE_ENV = {
+    "speech_to_text": "KEYSTONE_STT_ENABLED",
+    "license_plate_recognition": "KEYSTONE_LPR_ENABLED",
+    "enhance_face": "KEYSTONE_ENHANCE_ENABLED",
+    "face_recognition": "KEYSTONE_FACES_ENABLED",
+    "ai_port": "KEYSTONE_AIPORT_ENABLED",
+}
 
 
-def app_environment(options: dict[str, str | None]) -> dict[str, str]:
+def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     def option(name: str) -> str:
-        return (options.get(name) or "").strip()
+        return str(options.get(name) or "").strip()
 
     try:
         address = IPv4Address(option("controller_ip"))
     except AddressValueError:
         raise ValueError("Set controller_ip to your Protect console's LAN IPv4 address.") from None
 
-    env = {"KEYSTONE_CONTROLLER_HOST": str(address)}
+    env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
+    env["KEYSTONE_CONTROLLER_HOST"] = str(address)
     provider = option("vision_provider") or "ollama"
     url = option("vision_base_url")
     model = option("vision_model")

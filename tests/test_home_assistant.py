@@ -2,10 +2,19 @@ import runpy
 from pathlib import Path
 
 import pytest
+import yaml
 
 APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
 app_environment = runpy.run_path(str(APP_DIR / "run.py"))["app_environment"]
 CONSOLE_IP = "192.0.2.10"
+FEATURE_ENV = {
+    "speech_to_text": "KEYSTONE_STT_ENABLED",
+    "license_plate_recognition": "KEYSTONE_LPR_ENABLED",
+    "enhance_face": "KEYSTONE_ENHANCE_ENABLED",
+    "face_recognition": "KEYSTONE_FACES_ENABLED",
+    "ai_port": "KEYSTONE_AIPORT_ENABLED",
+}
+ENABLED_FEATURES = dict.fromkeys(FEATURE_ENV.values(), "true")
 
 
 @pytest.mark.parametrize("address", ["", "192.0.2.300", "192.0.2.10/24", "protect.example.com"])
@@ -16,9 +25,21 @@ def test_console_address_must_be_one_ipv4_address(address):
 
 def test_vision_is_disabled_until_an_endpoint_is_configured():
     assert app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None}) == {
+        **ENABLED_FEATURES,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": "disabled",
     }
+
+
+@pytest.mark.parametrize(("option", "variable"), FEATURE_ENV.items())
+def test_each_feature_defaults_on_and_can_be_disabled(option, variable):
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["schema"][option] == "bool"
+    assert manifest["options"][option] is True
+
+    options = {**manifest["options"], "controller_ip": CONSOLE_IP, option: False}
+    env = app_environment(options)
+    assert {key: env[key] for key in FEATURE_ENV.values()} == ENABLED_FEATURES | {variable: "false"}
 
 
 @pytest.mark.parametrize(
@@ -42,6 +63,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         }
     )
     expected = {
+        **ENABLED_FEATURES,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,
     }
