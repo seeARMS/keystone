@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -141,6 +142,16 @@ def test_shell_setup_syntax(script):
     subprocess.run(["bash", "-n", SCRIPTS / script], check=True)
 
 
+def _make_fake_venv(tmp_path: Path) -> Path:
+    fake_venv = tmp_path / "venv"
+    bin_dir = fake_venv / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = bin_dir / "python"
+    wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n", encoding="utf-8")
+    wrapper.chmod(0o755)
+    return fake_venv
+
+
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
 def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     # Exercise the real writer against the repo template without running the system installer.
@@ -155,12 +166,13 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
         'write_if_changed() { cat > "$1"; }\n'
         f"{start}{body}{end}\nwrite_config"
     )
+    fake_venv = _make_fake_venv(tmp_path)
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", harness],
         env={
             **os.environ,
             **vision_env,
-            "VENV": str(Path(sys.executable).parent.parent),
+            "VENV": str(fake_venv),
             "SRC_DIR": str(REPO),
             "CONFIG": str(config_path),
             "KEYSTONE_CONTROLLER_IP": CONTROLLER,
@@ -172,3 +184,37 @@ def test_install_config_generation(tmp_path, vision_env, provider, base_url):
     assert config.controller.host == CONTROLLER
     assert config.vision.provider == provider
     assert config.vision.base_url == base_url
+
+
+def test_install_status_readback_ignores_shell_vision_env(tmp_path):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition(
+        "\nread -r controller web_host web_port web_enabled vision_provider < <("
+    )
+    line_end = tail.find('|| die "Could not read $CONFIG."')
+    assert start and line_end != -1
+    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s\\n' \"$vision_provider\"\n"
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        f'controller:\n  host: "{CONTROLLER}"\n'
+        'device:\n  advertise_ip: "192.0.2.11"\n'
+        "vision:\n  provider: ollama\n  base_url: http://192.0.2.30:11434\n",
+        encoding="utf-8",
+    )
+    fake_venv = _make_fake_venv(tmp_path)
+
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        env={
+            **os.environ,
+            "VENV": str(fake_venv),
+            "CONFIG": str(config_path),
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "ollama"

@@ -172,8 +172,9 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
-# Read settings back through Keystone's own loader, so they match what it will use.
-read -r controller web_host web_port web_enabled vision_provider < <(KEYSTONE_CONFIG=$CONFIG "$VENV/bin/python" -c '
+# Read settings back through Keystone's own loader with a clean environment so shell
+# KEYSTONE_* variables can't differ from what the systemd unit will actually load.
+read -r controller web_host web_port web_enabled vision_provider < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
 from keystone.config import load_config
 c = load_config()
 print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower())
