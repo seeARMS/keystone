@@ -71,6 +71,16 @@ export interface AccelerationStatus {
   openvino?: boolean
   precision?: string
   activeProviders?: Record<string, string>
+  gpuWatchdog?: {
+    restartOnLoss?: boolean
+    suspended?: boolean
+    recentRestarts?: number
+    maxRestarts?: number
+    windowMinutes?: number
+    lossDetectedAt?: number | null
+    lossModel?: string | null
+    lossError?: string | null
+  }
   [key: string]: unknown
 }
 

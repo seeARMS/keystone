@@ -18,7 +18,7 @@ from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
-from .ort_runtime import inference_health, openvino_available
+from .ort_runtime import GPU_WATCHDOG, inference_health, openvino_available
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -52,6 +52,13 @@ class KeystoneRuntime:
         self.vocab = RamTagVocabulary()
         self.vision = vision or VisionClient(self.config.vision)
         accel = self.config.acceleration
+        # Before any model loads: may put every model on the CPU after repeated GPU losses.
+        GPU_WATCHDOG.configure(
+            self.config.state_dir,
+            enabled=accel.restart_on_gpu_loss,
+            max_restarts=accel.gpu_loss_max_restarts,
+            window_minutes=accel.gpu_loss_window_minutes,
+        )
         self.embedder = embedder or create_embedder(self.config.embeddings, acceleration=accel)
         self.notifier = EventNotifier(self.config.notifier)
         self.faces: FaceRecognizer | None = (
@@ -183,6 +190,7 @@ class KeystoneRuntime:
             "ffmpegHwaccel": accel.ffmpeg_hwaccel,
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,
+            "gpuWatchdog": GPU_WATCHDOG.status(),
         }
 
     def get_activity(self) -> list[dict[str, Any]]:

@@ -103,6 +103,12 @@ class AccelerationConfig:
     openvino_precision: str = "FP16"  # "FP16" | "FP32" | "ACCURACY" (applied on GPU/NPU)
     ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi"
     ffmpeg_device: str = "/dev/dri/renderD128"
+    # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
+    # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
+    # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
+    restart_on_gpu_loss: bool = True
+    gpu_loss_max_restarts: int = 3
+    gpu_loss_window_minutes: int = 30
 
 
 @dataclass
@@ -555,6 +561,13 @@ class Config:
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
+        acc.restart_on_gpu_loss = bool(acc.restart_on_gpu_loss)
+        acc.gpu_loss_max_restarts = int(acc.gpu_loss_max_restarts)
+        if acc.gpu_loss_max_restarts < 1:
+            raise ValueError("acceleration.gpu_loss_max_restarts must be >= 1")
+        acc.gpu_loss_window_minutes = int(acc.gpu_loss_window_minutes)
+        if acc.gpu_loss_window_minutes < 1:
+            raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
     def validate_vision(self) -> None:
         """Normalize and validate vision.* layout and cross-camera settings."""

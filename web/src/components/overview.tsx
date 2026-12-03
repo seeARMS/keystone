@@ -125,7 +125,7 @@ export function Overview({
           <span
             className={cn(
               "inline-flex h-7 items-center gap-1.5 rounded-md border bg-card px-2.5 font-mono text-xs md:hidden",
-              accel.hardware ? "text-info" : "text-muted-foreground",
+              accel.warning ? "text-warning" : accel.hardware ? "text-info" : "text-muted-foreground",
             )}
           >
             <Cpu className="size-3.5" strokeWidth={1.75} />

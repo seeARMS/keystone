@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Cpu, Monitor, Moon, Pause, Play, RefreshCw, Sun } from "lucide-react"
+import { AlertTriangle, Cpu, Monitor, Moon, Pause, Play, RefreshCw, Sun } from "lucide-react"
 import { cn } from "cn"
 
 import { SoftBadge, StatusDot } from "@/components/status"
@@ -113,9 +113,16 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
         <Button
           variant="ghost"
           size="sm"
-          className={cn("gap-1.5 font-mono text-xs font-normal", accel.hardware ? "text-info" : "text-muted-foreground")}
+          className={cn(
+            "gap-1.5 font-mono text-xs font-normal",
+            accel.warning ? "text-warning" : accel.hardware ? "text-info" : "text-muted-foreground",
+          )}
         >
-          <Cpu className="size-3.5" strokeWidth={1.75} />
+          {accel.warning ? (
+            <AlertTriangle className="size-3.5" strokeWidth={1.75} />
+          ) : (
+            <Cpu className="size-3.5" strokeWidth={1.75} />
+          )}
           {accel.label}
         </Button>
       </PopoverTrigger>
@@ -127,6 +134,16 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           </div>
           {accel.precision && <SoftBadge mono>{accel.precision}</SoftBadge>}
         </div>
+        {(accel.warning || accel.note) && (
+          <p
+            className={cn(
+              "mx-3 mt-3 rounded-md px-2.5 py-2 text-xs leading-relaxed",
+              accel.warning ? "bg-warning-soft text-warning" : "bg-muted text-muted-foreground",
+            )}
+          >
+            {accel.warning ?? accel.note}
+          </p>
+        )}
         {accel.models.length ? (
           <ul className="max-h-80 overflow-y-auto p-1.5">
             {accel.models.map((m) => (

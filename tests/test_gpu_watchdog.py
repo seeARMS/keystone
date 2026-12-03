@@ -1,0 +1,210 @@
+"""GPU device-loss recovery: detect a banned GPU context, restart, and guard against loops."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from keystone.config import Config
+from keystone.ort_runtime import (
+    CPU_EP,
+    GPU_LOSS_EXIT_CODE,
+    GPU_WATCHDOG,
+    OPENVINO_EP,
+    GpuWatchdog,
+    create_onnx_session,
+    guard_session,
+    is_device_lost_error,
+    provider_uses_gpu,
+)
+
+GPU = "OpenVINOExecutionProvider(GPU)"
+# The two messages Keystone logged on CT153 after the xe engine reset on 2026-12-02.
+FIRST = (
+    "RuntimeException: [ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running "
+    "OpenVINO-EP-subgraph_2 node. Exception from src/plugins/intel_gpu/src/runtime/ocl/ocl_memory.cpp:584:\n"
+    "[GPU] clWaitForEvents, error code: -14 CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST"
+)
+LATER = (
+    "RuntimeException: [ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running "
+    "OpenVINO-EP-subgraph_7 node. Exception from src/plugins/intel_gpu/src/runtime/ocl/ocl_common.hpp:56:\n"
+    "[GPU] CL_OUT_OF_RESOURCES exception."
+)
+
+
+@pytest.fixture
+def watchdog(tmp_path: Path) -> Iterator[tuple[GpuWatchdog, list[int]]]:
+    """The process-wide watchdog, configured on a temp state dir with a recording handler."""
+    calls: list[int] = []
+    GPU_WATCHDOG.reset()
+    GPU_WATCHDOG.handler = calls.append
+    GPU_WATCHDOG.configure(tmp_path, enabled=True, max_restarts=3, window_minutes=30)
+    yield GPU_WATCHDOG, calls
+    GPU_WATCHDOG.reset()
+
+
+def test_classifies_device_lost_errors_and_gpu_providers() -> None:
+    assert is_device_lost_error(FIRST) and is_device_lost_error(LATER)
+    assert is_device_lost_error("ZE_RESULT_ERROR_DEVICE_LOST")
+    assert not is_device_lost_error("Got invalid dimensions for input: pixel_values")
+    assert not is_device_lost_error("")
+    assert provider_uses_gpu(GPU)
+    assert provider_uses_gpu("OpenVINOExecutionProvider(AUTO:GPU,CPU)")
+    assert not provider_uses_gpu("OpenVINOExecutionProvider(CPU)")
+    assert not provider_uses_gpu(CPU_EP)
+
+
+def test_three_device_lost_errors_restart_once_and_record_it(
+    watchdog: tuple[GpuWatchdog, list[int]], tmp_path: Path
+) -> None:
+    wd, calls = watchdog
+    wd.report("face:scrfd_2.5g", GPU, FIRST)
+    wd.report("aiport:yolox_m", GPU, LATER)
+    assert calls == []  # two could be transient
+    wd.report("aiport:yolox_m", GPU, LATER)
+    assert calls == [GPU_LOSS_EXIT_CODE]
+    for _ in range(10):  # every later error in the same process is ignored
+        wd.report("clip:vision", GPU, LATER)
+    assert calls == [GPU_LOSS_EXIT_CODE]
+
+    status = wd.status()
+    assert status["lossModel"] == "aiport:yolox_m"
+    assert "CL_OUT_OF_RESOURCES" in status["lossError"]
+    history = json.loads((tmp_path / "gpu-device-loss.json").read_text())["restarts"]
+    assert len(history) == 1
+
+
+def test_ignores_cpu_sessions_and_unrelated_errors(watchdog: tuple[GpuWatchdog, list[int]]) -> None:
+    wd, calls = watchdog
+    for _ in range(5):
+        wd.report("aiport:vad", CPU_EP, LATER)  # a CPU model can't lose the GPU
+        wd.report("clip:vision", GPU, "Got invalid dimensions for input")
+    assert calls == []
+    assert wd.status()["lossDetectedAt"] is None
+
+
+def test_disabled_watchdog_reports_but_never_exits(tmp_path: Path) -> None:
+    calls: list[int] = []
+    wd = GpuWatchdog()
+    wd.handler = calls.append
+    wd.configure(tmp_path, enabled=False)
+    for _ in range(3):
+        wd.report("face:scrfd_2.5g", GPU, LATER)
+    assert calls == []
+    assert wd.status()["lossDetectedAt"] is not None
+    assert not (tmp_path / "gpu-device-loss.json").exists()
+
+
+def test_guarded_gpu_session_triggers_the_restart(watchdog: tuple[GpuWatchdog, list[int]]) -> None:
+    _, calls = watchdog
+
+    class _Dead:
+        def run(self, *_: Any) -> None:
+            raise RuntimeError(LATER)
+
+    sess = guard_session(_Dead(), label="test:dead-gpu", provider=GPU)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            sess.run(None, {})
+    assert calls == [GPU_LOSS_EXIT_CODE]
+
+
+def test_repeated_losses_suspend_the_gpu_and_force_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_ms = int(time.time() * 1000)
+    old = now_ms - 45 * 60_000  # outside the 30-minute window
+    state = tmp_path / "gpu-device-loss.json"
+
+    wd = GpuWatchdog()
+    state.write_text(json.dumps({"restarts": [old, now_ms - 60_000, now_ms - 30_000]}))
+    wd.configure(tmp_path, max_restarts=3, window_minutes=30)
+    assert wd.suspended is False and wd.status()["recentRestarts"] == 2
+
+    state.write_text(json.dumps({"restarts": [now_ms - 90_000, now_ms - 60_000, now_ms - 30_000]}))
+    wd.configure(tmp_path, max_restarts=3, window_minutes=30)
+    assert wd.suspended is True
+
+    # A suspended GPU makes the session factory skip OpenVINO entirely.
+    import onnxruntime as ort
+
+    created: list[Any] = []
+
+    class _Ort:
+        def __init__(self, path: str, opts: Any = None, providers: Any = None, **_: Any) -> None:
+            created.append(providers)
+            self.providers = providers
+
+        def get_providers(self) -> list[str]:
+            return list(self.providers)
+
+    monkeypatch.setattr(ort, "InferenceSession", _Ort)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: [OPENVINO_EP, CPU_EP])
+    monkeypatch.setattr("keystone.ort_runtime.GPU_WATCHDOG", wd)
+    _, label = create_onnx_session(tmp_path / "m.onnx", label="test:suspended")
+    assert label == CPU_EP and created == [[CPU_EP]]
+
+    # A corrupt history file never suspends.
+    state.write_text("{not json")
+    wd.configure(tmp_path)
+    assert wd.suspended is False
+
+
+def test_runtime_configures_the_watchdog_and_reports_it(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from keystone.app import KeystoneRuntime
+
+    cfg = Config(state_dir=tmp_path)
+    cfg.acceleration.gpu_loss_max_restarts = 2
+    runtime = KeystoneRuntime(cfg, embedder=SimpleNamespace(active_provider=CPU_EP))  # type: ignore[arg-type]
+    report = runtime.get_status()["acceleration"]["gpuWatchdog"]
+    assert report["restartOnLoss"] is True
+    assert report["maxRestarts"] == 2 and report["windowMinutes"] == 30
+    assert report["suspended"] is False
+    GPU_WATCHDOG.reset()
+
+
+@pytest.mark.parametrize(("field", "value"), [("gpu_loss_max_restarts", 0), ("gpu_loss_window_minutes", 0)])
+def test_rejects_invalid_gpu_loss_settings(tmp_path: Path, field: str, value: int) -> None:
+    cfg = Config(state_dir=tmp_path)
+    setattr(cfg.acceleration, field, value)
+    with pytest.raises(ValueError):
+        cfg.resolve_defaults()
+
+
+def test_daemon_handler_exits_the_process_with_the_restart_code(tmp_path: Path) -> None:
+    """End to end in a child process: the real handler ends the process with code 75."""
+    import subprocess
+    import sys
+
+    script = f"""
+import sys
+from keystone.ort_runtime import GPU_WATCHDOG, exit_for_restart, guard_session
+GPU_WATCHDOG.configure({str(tmp_path)!r})
+GPU_WATCHDOG.handler = exit_for_restart
+class Dead:
+    def run(self, *a):
+        raise RuntimeError({LATER!r})
+s = guard_session(Dead(), label="face:scrfd_2.5g", provider={GPU!r})
+for _ in range(5):
+    try:
+        s.run(None, {{}})
+    except RuntimeError:
+        pass
+print("still running")
+sys.exit(0)
+"""
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env={"PYTHONPATH": src}, capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == GPU_LOSS_EXIT_CODE, proc.stderr
+    assert "still running" not in proc.stdout
+    assert "GPU context lost" in proc.stderr
+    assert len(json.loads((tmp_path / "gpu-device-loss.json").read_text())["restarts"]) == 1

@@ -150,6 +150,10 @@ export interface AccelView {
   label: string
   detail: string
   hardware: boolean
+  /** Set when the GPU was lost: suspended, or lost with automatic restart off. */
+  warning?: string
+  /** Informational: recent automatic restarts after GPU losses. */
+  note?: string
   precision?: string
   models: { key: string; label: string; provider: string; hardware: boolean; loaded: boolean }[]
 }
@@ -168,6 +172,36 @@ const MODEL_LABELS: Record<string, string> = {
 }
 
 export function detectAcceleration(status: KeystoneStatus): AccelView {
+  const view = detectAccelerationBase(status)
+  const wd = obj<NonNullable<NonNullable<KeystoneStatus["acceleration"]>["gpuWatchdog"]>>(
+    status.acceleration?.gpuWatchdog,
+  )
+  const restarts = num(wd.recentRestarts)
+  const window = num(wd.windowMinutes, 30)
+  if (wd.suspended) {
+    return {
+      ...view,
+      label: "CPU · GPU suspended",
+      hardware: false,
+      warning: `The GPU was lost ${restarts} times in ${window} min, so every model is running on the CPU. Restart Keystone to try the GPU again.`,
+    }
+  }
+  if (num(wd.lossDetectedAt) > 0 && !wd.restartOnLoss) {
+    return {
+      ...view,
+      warning: `The GPU was lost${wd.lossModel ? ` (first seen in ${wd.lossModel})` : ""} and GPU models will keep failing. Automatic restart is off (acceleration.restart_on_gpu_loss); restart Keystone to recover.`,
+    }
+  }
+  if (restarts > 0) {
+    return {
+      ...view,
+      note: `Restarted ${restarts} time${restarts === 1 ? "" : "s"} in the last ${window} min to recover a lost GPU.`,
+    }
+  }
+  return view
+}
+
+function detectAccelerationBase(status: KeystoneStatus): AccelView {
   const accel = obj<NonNullable<KeystoneStatus["acceleration"]>>(status.acceleration)
   const emb = obj<NonNullable<KeystoneStatus["embeddings"]>>(status.embeddings)
   const models = Object.entries(obj<Record<string, string>>(accel.activeProviders)).map(
@@ -187,7 +221,9 @@ export function detectAcceleration(status: KeystoneStatus): AccelView {
     const backend = str(accel.backend || accel.provider || accel.executionProvider)
     const device = str(accel.device || accel.openvinoDevice)
     if (active) {
-      return { ...base, label: active, detail: backend || active, hardware: !active.toUpperCase().startsWith("CPU") }
+      const pretty = /^openvino$/i.test(backend) ? "OpenVINO" : backend
+      const where = device ? ` on ${device.toUpperCase()}` : ""
+      return { ...base, label: active, detail: pretty ? `${pretty}${where}` : active, hardware: !active.toUpperCase().startsWith("CPU") }
     }
     const lb = backend.toLowerCase()
     if (lb.includes("openvino") || accel.openvino) {

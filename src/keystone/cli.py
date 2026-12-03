@@ -15,6 +15,7 @@ import yaml
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION
 from .config import Config, load_config
+from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
     cert_fingerprint_sha256,
     fetch_peer_certificate_der,
@@ -33,6 +34,8 @@ def _setup_logging(level: str) -> None:
 
 async def _run_daemon(config: Config) -> None:
     runtime = KeystoneRuntime(config)
+    # Only the daemon exits on GPU loss (its supervisor restarts it); tools and tests don't.
+    GPU_WATCHDOG.handler = exit_for_restart
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
 

@@ -95,6 +95,12 @@ acceleration:
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
   ffmpeg_hwaccel: none              # none | auto (probe device) | vaapi (AI Port analyzer decode; auto-falls back to CPU)
   ffmpeg_device: /dev/dri/renderD128
+  # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
+  # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
+  # Docker restart policy brings it back with a fresh GPU context.
+  restart_on_gpu_loss: true
+  gpu_loss_max_restarts: 3          # after this many GPU-loss restarts...
+  gpu_loss_window_minutes: 30       # ...within this window, start on the CPU instead (no restart loop)
 
 # Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
 # Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.

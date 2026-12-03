@@ -299,3 +299,33 @@ describe("model health", () => {
     expect(modelsFor("control", inference)).toEqual([])
   })
 })
+
+describe("GPU watchdog", () => {
+  const accel = (gpuWatchdog: NonNullable<KeystoneStatus["acceleration"]>["gpuWatchdog"]) =>
+    detectAcceleration({ acceleration: { provider: "openvino", openvinoDevice: "GPU", gpuWatchdog } })
+
+  it("stays quiet while the GPU is healthy", () => {
+    const view = accel({ restartOnLoss: true, suspended: false, recentRestarts: 0 })
+    expect(view).toMatchObject({ label: "OpenVINO · GPU", hardware: true })
+    expect(view.warning).toBeUndefined()
+    expect(view.note).toBeUndefined()
+  })
+
+  it("notes recent recovery restarts", () => {
+    expect(accel({ restartOnLoss: true, recentRestarts: 1, windowMinutes: 30 }).note).toBe(
+      "Restarted 1 time in the last 30 min to recover a lost GPU.",
+    )
+  })
+
+  it("warns and relabels when the GPU is suspended", () => {
+    const view = accel({ restartOnLoss: true, suspended: true, recentRestarts: 3, windowMinutes: 30 })
+    expect(view).toMatchObject({ label: "CPU · GPU suspended", hardware: false })
+    expect(view.warning).toContain("lost 3 times in 30 min")
+  })
+
+  it("warns when the GPU was lost with automatic restart off", () => {
+    const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
+    expect(view.warning).toContain("first seen in face:scrfd_2.5g")
+    expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})

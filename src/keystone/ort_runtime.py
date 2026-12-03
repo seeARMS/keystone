@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
+import sys
 import threading
 import time
 import weakref
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -138,6 +143,7 @@ class GuardedSession:
                 self.consecutive_failures += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
                 self.last_error_at = _now_ms()
+            GPU_WATCHDOG.report(self.label, self.provider, self.last_error or "")
             raise
         with self._lock:
             self.runs += 1
@@ -190,6 +196,186 @@ def inference_health() -> dict[str, dict[str, Any]]:
             "lastSuccessAt": max((s.last_success_at or 0) for s in sessions) or None,
         }
     return report
+
+
+# ---------------------------------------------------------------------------
+# GPU device loss: detect it, restart for a fresh GPU context, fall back to CPU
+# if it keeps happening.
+# ---------------------------------------------------------------------------
+
+#: Process exit code meaning "the GPU context was lost; restart me" (EX_TEMPFAIL).
+GPU_LOSS_EXIT_CODE = 75
+#: Device-lost errors from GPU sessions within ``_LOSS_WINDOW_S`` that confirm the loss.
+_LOSS_THRESHOLD = 3
+_LOSS_WINDOW_S = 120.0
+_STATE_FILE = "gpu-device-loss.json"
+
+# What OpenVINO's GPU plugin reports once the kernel has reset the engine and banned the
+# process's OpenCL context (seen on Intel xe after "Engine memory CAT error"), plus the
+# Level Zero / generic device-lost spellings.
+_DEVICE_LOST_RE = re.compile(
+    r"CL_OUT_OF_RESOURCES|CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST|CL_DEVICE_NOT_AVAILABLE"
+    r"|CL_INVALID_COMMAND_QUEUE|ZE_RESULT_ERROR_DEVICE_LOST|DEVICE_LOST",
+    re.IGNORECASE,
+)
+
+
+def is_device_lost_error(message: str) -> bool:
+    """True for errors that mean the GPU context is gone (not a bad input or shape)."""
+    return bool(_DEVICE_LOST_RE.search(message or ""))
+
+
+def provider_uses_gpu(provider: str) -> bool:
+    """True when a session label runs on an OpenVINO GPU (or a device list including it)."""
+    device = extract_openvino_device(provider or "")
+    return bool(device) and "GPU" in device.upper()
+
+
+def exit_for_restart(code: int = GPU_LOSS_EXIT_CODE) -> None:
+    """Flush logs and leave immediately so the supervisor starts a fresh process.
+
+    A graceful shutdown can hang on teardown of the dead GPU context (systemd had to
+    SIGKILL Keystone after its 90 s stop timeout on 2026-12-02), so skip it.
+    """
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:
+            pass
+    sys.stderr.flush()
+    os._exit(code)
+
+
+class GpuWatchdog:
+    """Turns a lost GPU context into a supervised restart, with a restart-loop guard.
+
+    After the kernel resets the GPU engine it bans the faulting OpenCL context. All
+    OpenVINO GPU sessions in the process share that context and every later run fails,
+    and recreating sessions in-process reuses it, so only a new process recovers.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        self.enabled = False
+        self.state_path: Path | None = None
+        self.max_restarts = 3
+        self.window_minutes = 30
+        self.suspended = False
+        self.recent_restarts: list[int] = []
+        self._losses: deque[float] = deque()
+        self.loss_detected_at: int | None = None
+        self.loss_label: str | None = None
+        self.loss_error: str | None = None
+        self.triggered = False
+        self.handler: Callable[[int], None] | None = None
+
+    def configure(
+        self,
+        state_dir: str | Path,
+        *,
+        enabled: bool = True,
+        max_restarts: int = 3,
+        window_minutes: int = 30,
+    ) -> None:
+        """Load restart history; suspend the GPU if it was lost too often recently."""
+        with self._lock:
+            handler = self.handler
+            self.reset()
+            self.handler = handler
+            self.enabled = bool(enabled)
+            self.max_restarts = max(1, int(max_restarts))
+            self.window_minutes = max(1, int(window_minutes))
+            self.state_path = Path(state_dir) / _STATE_FILE
+            self.recent_restarts = self._recent(self._read_history())
+            self.suspended = self.enabled and len(self.recent_restarts) >= self.max_restarts
+        if self.suspended:
+            LOG.error(
+                "GPU suspended: Keystone restarted %d times in %d min after losing the GPU, "
+                "so all models run on the CPU this time. Restart Keystone to try the GPU again.",
+                len(self.recent_restarts),
+                self.window_minutes,
+            )
+
+    def _read_history(self) -> list[int]:
+        if self.state_path is None:
+            return []
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            return [int(t) for t in data.get("restarts", []) if isinstance(t, (int, float))]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def _recent(self, restarts: list[int]) -> list[int]:
+        cutoff = _now_ms() - self.window_minutes * 60_000
+        return sorted(t for t in restarts if t >= cutoff)
+
+    def _record_restart(self) -> None:
+        if self.state_path is None:
+            return
+        history = sorted([*self._read_history(), _now_ms()])[-20:]
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"restarts": history}), encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            LOG.warning("Could not record GPU restart in %s: %s", self.state_path, exc)
+
+    def report(self, label: str, provider: str, error: str) -> None:
+        """Called by GuardedSession on every failed run."""
+        if not provider_uses_gpu(provider) or not is_device_lost_error(error):
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._losses.append(now)
+            while self._losses and now - self._losses[0] > _LOSS_WINDOW_S:
+                self._losses.popleft()
+            if self.triggered or len(self._losses) < _LOSS_THRESHOLD:
+                return
+            self.triggered = True
+            self.loss_detected_at = _now_ms()
+            self.loss_label = label
+            self.loss_error = error[:_MAX_ERROR_CHARS]
+            handler = self.handler if self.enabled else None
+        LOG.critical(
+            "GPU context lost: %d device-lost errors in %.0f s (latest from %s: %s). "
+            "Every GPU model in this process will keep failing until it restarts.",
+            _LOSS_THRESHOLD,
+            _LOSS_WINDOW_S,
+            label,
+            error.splitlines()[0][:300] if error else "",
+        )
+        if not self.enabled:
+            LOG.critical("acceleration.restart_on_gpu_loss is off; staying up with the GPU unusable.")
+            return
+        self._record_restart()
+        if handler is None:
+            LOG.critical("No restart handler installed (not running as the daemon); not exiting.")
+            return
+        LOG.critical(
+            "Exiting with code %d so the supervisor (systemd Restart=on-failure, Docker "
+            "restart policy) starts Keystone with a new GPU context.",
+            GPU_LOSS_EXIT_CODE,
+        )
+        handler(GPU_LOSS_EXIT_CODE)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "restartOnLoss": self.enabled,
+            "suspended": self.suspended,
+            "recentRestarts": len(self.recent_restarts),
+            "maxRestarts": self.max_restarts,
+            "windowMinutes": self.window_minutes,
+            "lossDetectedAt": self.loss_detected_at,
+            "lossModel": self.loss_label,
+            "lossError": self.loss_error,
+        }
+
+
+GPU_WATCHDOG = GpuWatchdog()
 
 
 def _make_session_options(ort: Any, threads: int) -> Any:
@@ -267,7 +453,7 @@ def create_onnx_session(
     )
 
     available = list(ort.get_available_providers() or ())
-    want_ov = allow_openvino and provider_mode in {"auto", "openvino"}
+    want_ov = allow_openvino and provider_mode in {"auto", "openvino"} and not GPU_WATCHDOG.suspended
 
     if want_ov and OPENVINO_EP in available:
         ov_opts = build_openvino_provider_options(
