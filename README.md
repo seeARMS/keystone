@@ -545,7 +545,24 @@ Reasoning models count their thinking against `max_tokens`, so a short caption b
 | Protect → Keystone | `TCP 8080` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
 | Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when AI Port enabled) |
 | Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |
-| Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (optional if adopted by IP) |
+| Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (required for initial AI Key adoption; Protect probes from an ephemeral UDP port) |
+
+#### Adopting across VLANs
+
+UniFi Protect only populates an unadopted AI Key's IP address from UDP `10001` discovery (connections on `:7442` before adoption are rejected before Protect stores the IP, causing `Unknown device host: UP-AI-KEY [... @ null]`). Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently.
+
+If Keystone and Protect are on different VLANs, use either option during initial adoption:
+
+1. **UDP `10001` broadcast/multicast relay (automatic):** Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Keystone's VLAN (for example with `udp-broadcast-relay-redux`). Keystone replies unicast to Protect's ephemeral source port.
+2. **One-shot unicast announce (no relay needed):** Find `unifi-protect`'s current ephemeral UDP discovery port on your Protect console (`ss -ulpn | grep unifi-protect`), then send a single discovery packet while Keystone is running:
+
+```bash
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
+# or in Docker:
+docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+```
+
+You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once adopted.
 
 ### Kubernetes & dedicated-IP deployments
 
@@ -554,7 +571,7 @@ Reasoning models count their thinking against `max_tokens`, so a short caption b
 
 1. **Use one IP for adoption and search.** Protect expects TCP `8080` (AI Key), `5432` (PostgreSQL), and `443` (when AI Port is enabled) on the same IP. Give `ghcr.io/seearms/keystone-aio` a dedicated LAN IP with Docker `macvlan` or a Multus network attachment. On Kubernetes, you can also expose one Pod through a `LoadBalancer` Service, using the all-in-one image or separate Keystone and PostgreSQL containers in that Pod. With MetalLB or Cilium BGP, set `externalTrafficPolicy: Local` so PostgreSQL sees Protect's real source IP.
 2. **Advertise the IP Protect can reach.** Without `hostNetwork: true`, set `device.advertise_ip` (`KEYSTONE_DEVICE_ADVERTISE_IP`) to the external IP, such as the LoadBalancer IP or the dedicated LAN IP. This keeps Keystone from advertising an internal pod IP.
-3. **Give discovery a path to the LAN.** UDP `10001` broadcast discovery needs Layer 2 reachability to Protect. Use `hostNetwork`, Multus, or Docker `macvlan` on Protect's LAN for automatic discovery. If you only have routed access, adopt by IP and allow the required connections in the table above.
+3. **Give discovery a path to the LAN.** UDP `10001` broadcast discovery needs Layer 2 reachability to Protect. Use `hostNetwork`, Multus, or Docker `macvlan` on Protect's LAN for automatic discovery. If you only have routed access, use one of the [cross-VLAN adoption](#adopting-across-vlans) options above and allow the required connections in the table above.
 
 > If your LoadBalancer or container network rewrites the source IP and preserving it is unavailable, follow the [Docker Compose NAT guidance](#docker-compose) for `KEYSTONE_CONTROLLER_TRUSTED_PEERS` and `KEYSTONE_DEVICE_ADVERTISE_IP`.
 

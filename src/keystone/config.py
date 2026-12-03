@@ -72,6 +72,7 @@ class DeviceConfig:
     mgmt_use_tls: bool = True
     discovery_enabled: bool = True
     discovery_port: int = 10001
+    discovery_controller_port: int = 0  # Optional cross-VLAN Protect UDP discovery port (from ss -ulpn)
     username: str = "ubnt"
     password: str = "ubnt"  # Factory enrollment password; Protect rotates on adoption
     sync_postgres_password: bool = False  # Sync rotated password to local PG 'unifi-protect' role
@@ -384,6 +385,12 @@ class Config:
             self.device.mac = normalize_mac(self.device.mac)
         if self.aiport.mac:
             self.aiport.mac = normalize_mac(self.aiport.mac)
+        disc_ctrl_port = int(self.device.discovery_controller_port or 0)
+        if not 0 <= disc_ctrl_port <= 65535:
+            raise ValueError(
+                f"device.discovery_controller_port must be between 0 and 65535 (got {disc_ctrl_port})"
+            )
+        self.device.discovery_controller_port = disc_ctrl_port
         if not self.aiport.detector_model_dir:
             self.aiport.detector_model_dir = str(self.state_dir / "models" / "yolox")
         if not self.aiport.audio_vad_model_dir:
@@ -783,6 +790,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("DEVICE_BIND_HOST", cfg.device, "bind_host", str),
         ("DEVICE_MGMT_PORT", cfg.device, "mgmt_port", int),
         ("DEVICE_DISCOVERY_ENABLED", cfg.device, "discovery_enabled", _as_bool),
+        ("DEVICE_DISCOVERY_CONTROLLER_PORT", cfg.device, "discovery_controller_port", int),
         ("DEVICE_USERNAME", cfg.device, "username", str),
         ("DEVICE_PASSWORD", cfg.device, "password", str),
         ("DEVICE_SYNC_POSTGRES_PASSWORD", cfg.device, "sync_postgres_password", _as_bool),

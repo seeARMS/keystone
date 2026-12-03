@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import socket
@@ -15,6 +16,7 @@ LOG = logging.getLogger(__name__)
 
 DISCOVERY_PORT = 10001
 DISCOVERY_MCAST_GROUP = "233.89.188.1"
+_UNICAST_ANNOUNCE_INTERVAL_S = 30.0
 _HEADER = struct.Struct(">BBH")
 _TLV = struct.Struct(">BH")
 
@@ -57,7 +59,8 @@ def build_discovery_response(
     version = str(info.get("version", "2.2.8"))
 
     fields = [
-        (0x02, mac + addr.packed),
+        (0x02, mac + addr.packed),  # IPINFO (addresses[] on Protect 7.4+; primary on older Protect)
+        (0x2F, mac + addr.packed),  # PRIMARY_ADDRESS (required for host/ip on Protect 7.4+)
         (0x01, mac),
         (0x0A, struct.pack(">I", uptime)),
         (0x0B, hostname.encode("utf-8")[:63]),
@@ -79,6 +82,43 @@ class DiscoveryTarget:
     hostname: str
     info_provider: Callable[[], dict[str, Any]]
     adopted_provider: Callable[[], bool]
+
+
+def resolve_ipv4(host: str) -> str:
+    """Resolve an IPv4 address or hostname to a concrete IPv4 string."""
+    cleaned = (host or "").strip()
+    if not cleaned:
+        raise ValueError("Controller host is empty")
+    try:
+        return str(ipaddress.IPv4Address(cleaned))
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(cleaned, None, socket.AF_INET, socket.SOCK_DGRAM)
+    if not infos:
+        raise OSError(f"No IPv4 address resolved for {cleaned!r}")
+    return str(infos[0][4][0])
+
+
+def send_discovery_announce(
+    target: DiscoveryTarget,
+    controller_host: str,
+    controller_port: int,
+) -> tuple[str, int]:
+    """Send a single unsolicited Ubiquiti v1 discovery packet directly to Protect's UDP socket."""
+    if not 1 <= int(controller_port) <= 65535:
+        raise ValueError(f"controller_port must be between 1 and 65535 (got {controller_port!r})")
+    dest_ip = resolve_ipv4(controller_host)
+    pkt = build_discovery_response(
+        target.info_provider(),
+        ip=target.advertise_ip,
+        hostname=target.hostname,
+        adopted=target.adopted_provider(),
+        command=0,
+    )
+    dest = (dest_ip, int(controller_port))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as udp_sock:
+        udp_sock.sendto(pkt, dest)
+    return dest
 
 
 class DiscoveryProtocol(asyncio.DatagramProtocol):
@@ -130,6 +170,9 @@ class DiscoveryService:
         hostname: str = "",
         info_provider: Callable[[], dict[str, Any]] | None = None,
         adopted_provider: Callable[[], bool] | None = None,
+        unicast_controller_host: str = "",
+        unicast_controller_port: int = 0,
+        unicast_interval_s: float = _UNICAST_ANNOUNCE_INTERVAL_S,
     ) -> None:
         self._port = port
         if targets is not None:
@@ -145,7 +188,11 @@ class DiscoveryService:
                     adopted_provider=adopted_provider,
                 )
             ]
+        self._unicast_host = (unicast_controller_host or "").strip()
+        self._unicast_port = int(unicast_controller_port or 0)
+        self._unicast_interval_s = float(unicast_interval_s)
         self._transport: asyncio.DatagramTransport | None = None
+        self._unicast_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         loop = asyncio.get_running_loop()
@@ -165,6 +212,54 @@ class DiscoveryService:
         )
         summary = ", ".join(f"{t.hostname}@{t.advertise_ip}({t.mac})" for t in self._targets)
         LOG.info("UDP discovery listening on 0.0.0.0:%d (advertising %s)", self._port, summary)
+        if self._unicast_host and 1 <= self._unicast_port <= 65535:
+            self._unicast_task = asyncio.create_task(
+                self._unicast_announce_loop(),
+                name="keystone-discovery-unicast",
+            )
+
+    async def _unicast_announce_loop(self) -> None:
+        """Periodically unicast v1 discovery packets to Protect's UDP socket until adopted."""
+        logged = False
+        while self._transport is not None:
+            pending = [t for t in self._targets if not t.adopted_provider()]
+            if not pending:
+                if logged:
+                    LOG.info("All discovery targets adopted; stopping unicast discovery announces")
+                return
+            try:
+                dest_ip = await asyncio.to_thread(resolve_ipv4, self._unicast_host)
+                sent = 0
+                for target in pending:
+                    if target.adopted_provider() or self._transport is None:
+                        continue
+                    pkt = build_discovery_response(
+                        target.info_provider(),
+                        ip=target.advertise_ip,
+                        hostname=target.hostname,
+                        adopted=False,
+                        command=0,
+                    )
+                    self._transport.sendto(pkt, (dest_ip, self._unicast_port))
+                    sent += 1
+                if sent and not logged:
+                    LOG.info(
+                        "Sent unicast v1 discovery announce to %s:%d for %d unadopted target(s)",
+                        dest_ip,
+                        self._unicast_port,
+                        sent,
+                    )
+                    logged = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning(
+                    "Unicast discovery announce to %s:%d failed: %s",
+                    self._unicast_host,
+                    self._unicast_port,
+                    exc,
+                )
+            await asyncio.sleep(self._unicast_interval_s)
 
     def _join_multicast(self, sock: socket.socket) -> None:
         """Join Ubiquiti multicast discovery on advertised LAN interfaces and the default interface."""
@@ -198,6 +293,11 @@ class DiscoveryService:
             )
 
     async def stop(self) -> None:
+        if self._unicast_task is not None:
+            self._unicast_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._unicast_task
+            self._unicast_task = None
         if self._transport is not None:
             self._transport.close()
             self._transport = None

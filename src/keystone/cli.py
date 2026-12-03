@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
 import os
 import shlex
@@ -19,6 +20,7 @@ from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
 from .config import Config, load_config
+from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
@@ -478,6 +480,130 @@ def _cmd_reset_adoption(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_persisted_device_state(state_dir: Path, configured_mac: str) -> tuple[str, bool] | None:
+    """Read (MAC, adopted) from device-state.json without writing or mutating daemon state."""
+    state_path = state_dir / "device-state.json"
+    state: dict = {}
+    if state_path.is_file():
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            state = raw
+    mac = (configured_mac or str(state.get("mac") or "")).strip().upper()
+    if not mac:
+        return None
+    return mac, bool(state.get("adopted", False))
+
+
+def _cmd_announce(args: argparse.Namespace) -> int:
+    config_path = macos_cli.default_config_path(args.config)
+    try:
+        cfg = load_config(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"announce: {exc}", file=sys.stderr)
+        return 1
+    _setup_logging(cfg.log_level)
+
+    host = (args.host or cfg.controller.host or "").strip()
+    if not host:
+        print("announce: no controller host configured (set controller.host or pass --host)", file=sys.stderr)
+        return 1
+    port = args.port if args.port is not None else cfg.device.discovery_controller_port
+    if not 1 <= int(port) <= 65535:
+        print(
+            "announce: pass --port <UDP_PORT> (or set device.discovery_controller_port). "
+            "On the Protect console, find unifi-protect's UDP discovery port with: "
+            "ss -ulpn | grep unifi-protect",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.target == "aikey" and not cfg.device.enabled:
+        print("announce: AI Key is disabled in config (device.enabled: false)", file=sys.stderr)
+        return 1
+    if args.target == "aiport" and not cfg.aiport.enabled:
+        print("announce: AI Port is disabled in config (aiport.enabled: false)", file=sys.stderr)
+        return 1
+
+    specs: list[tuple[str, Path, str, str, str, str, str, str]] = []
+    if args.target in ("all", "aikey") and cfg.device.enabled:
+        specs.append(
+            (
+                "AI Key",
+                cfg.state_dir,
+                cfg.device.mac,
+                cfg.device.advertise_ip,
+                cfg.device.hostname,
+                cfg.device.model,
+                cfg.device.sysid,
+                cfg.device.firmware_version,
+            )
+        )
+    if args.target in ("all", "aiport") and cfg.aiport.enabled:
+        specs.append(
+            (
+                "AI Port",
+                cfg.state_dir / "aiport",
+                cfg.aiport.mac,
+                cfg.effective_aiport_advertise_ip,
+                cfg.aiport.hostname,
+                cfg.aiport.model,
+                cfg.aiport.sysid,
+                cfg.aiport.firmware_version,
+            )
+        )
+
+    targets: list[tuple[str, DiscoveryTarget]] = []
+    missing: list[str] = []
+    try:
+        for label, state_dir, conf_mac, adv_ip, hostname, model, sysid, fw in specs:
+            persisted = _read_persisted_device_state(state_dir, conf_mac)
+            if persisted is None:
+                missing.append(f"{label} ({state_dir / 'device-state.json'})")
+                continue
+            mac, adopted = persisted
+            info = {"mac": mac, "type": model, "sysid": sysid, "version": fw, "uptime": 1}
+            targets.append(
+                (
+                    model,
+                    DiscoveryTarget(
+                        mac=mac,
+                        advertise_ip=adv_ip,
+                        hostname=hostname,
+                        info_provider=lambda info=info: info,
+                        adopted_provider=lambda adopted=adopted: adopted,
+                    ),
+                )
+            )
+    except (OSError, ValueError) as exc:
+        print(f"announce: failed to read persisted device state: {exc}", file=sys.stderr)
+        return 1
+
+    if not targets:
+        joined = ", ".join(missing) or "configured devices"
+        print(
+            f"announce: no persisted device MAC found for {joined}. "
+            "Start Keystone first so it generates its identity and listens for adoption.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if missing:
+        print(f"announce: skipping uninitialized target(s): {', '.join(missing)}", file=sys.stderr)
+
+    try:
+        for model, target in targets:
+            dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+            print(
+                f"Sent v1 discovery announce for {target.hostname} "
+                f"({model}, MAC={target.mac}, IP={target.advertise_ip}, "
+                f"adopted={target.adopted_provider()}) to {dest_ip}:{dest_port}"
+            )
+    except (OSError, ValueError) as exc:
+        print(f"announce: failed to send discovery packet: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog=APP_SLUG,
@@ -494,6 +620,25 @@ def main(argv: list[str] | None = None) -> int:
     p_trust.add_argument("--pin", action="store_true", help="Save fetched fingerprints to state_dir")
     p_trust.add_argument("--control-fingerprint", default="", help="Expected control/media SHA-256")
     p_trust.add_argument("--search-fingerprint", default="", help="Expected search port SHA-256")
+
+    p_announce = sub.add_parser(
+        "announce",
+        help="Send a one-shot unicast v1 discovery packet to Protect (for cross-VLAN adoption)",
+    )
+    p_announce.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    p_announce.add_argument("--host", default="", help="Override controller.host IP/hostname")
+    p_announce.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Protect's UDP discovery port (on the console: ss -ulpn | grep unifi-protect)",
+    )
+    p_announce.add_argument(
+        "--target",
+        choices=_RESET_TARGETS,
+        default="all",
+        help="Which enabled device(s) to announce (default: all)",
+    )
 
     p_init = sub.add_parser("init", help="Generate a starter YAML config file")
     p_init.add_argument("-o", "--output", default="config.yaml", help="Output path")
@@ -564,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_init(args)
     if args.subcommand == "trust":
         return _cmd_trust(args)
+    if args.subcommand == "announce":
+        return _cmd_announce(args)
     if args.subcommand == "faces":
         return _cmd_faces(args)
     if args.subcommand == "run":

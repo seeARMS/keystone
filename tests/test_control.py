@@ -23,7 +23,7 @@ from keystone.tls import (
     cert_fingerprint_sha256,
     ensure_device_certificate,
 )
-from keystone.ucp4 import decode_message, make_request, make_response
+from keystone.ucp4 import decode_message, make_response
 
 
 async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
@@ -184,102 +184,15 @@ def test_control_profile_validation_and_normalization():
         cfg.validate_controller()
 
 
-async def test_unadopted_control_announces_without_subprotocol_errors_then_adopts(tmp_path: Path):
-    announced = asyncio.Event()
+async def test_unadopted_control_waits_for_adopt_and_logs_unexpected_mgmt_requests(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
     synced = asyncio.Event()
     seen_headers: list[dict[str, str]] = []
 
     async def ws_handler(request: web.Request) -> web.WebSocketResponse:
         seen_headers.append(dict(request.headers))
         # Simulate Protect 7.3+ device-service (no Sec-WebSocket-Protocol echoed)
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            await ws.close(code=1008, message=b"Not adopted yet")
-            return ws
-        await _answer_timesync(ws)
-        synced.set()
-        async for _ in ws:
-            pass
-        return ws
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
-        await ctrl.start()
-        # Before /api/adopt, Keystone announces once to :7442 (so UNVRs without UDP 10001 still
-        # see the AI Key) without raising UCP4Error: Unexpected WebSocket subprotocol: None.
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.15)
-        assert len(seen_headers) == 1
-        assert seen_headers[0]["x-adopted"] == "false"
-        assert "x-token" not in seen_headers[0]
-        assert ctrl.connected is False
-        assert ctrl.connections == 0
-        assert ctrl.last_error is None
-
-        assert await _post_adopt(cfg, token="fresh-adopt-token", protocol="WSS") == 200
-
-        await asyncio.wait_for(synced.wait(), timeout=3)
-        await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-        assert len(seen_headers) == 2
-        assert seen_headers[1]["x-token"] == "fresh-adopt-token"
-        assert seen_headers[1]["x-adopted"] == "false"
-        assert ctrl.last_error is None
-        assert "token" not in (ctrl.store.state.get("management") or {})
-
-
-async def test_unadopted_announce_holds_open_socket_readonly_until_adopt(tmp_path: Path):
-    announced = asyncio.Event()
-    unadopted_closed = asyncio.Event()
-    synced = asyncio.Event()
-    unadopted_replies: list[bytes] = []
-
-    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            # Sending a command on an unadopted socket must be ignored (no replies or mutations).
-            _, wire = make_request("getInfo", {})
-            await ws.send_bytes(wire)
-            async for frame in ws:
-                if frame.type == aiohttp.WSMsgType.BINARY:
-                    unadopted_replies.append(frame.data)
-            unadopted_closed.set()
-            return ws
-        await _answer_timesync(ws)
-        synced.set()
-        async for _ in ws:
-            pass
-        return ws
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
-        await ctrl.start()
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.1)
-        assert unadopted_replies == []
-        assert ctrl.connected is False
-        assert ctrl.last_error is None
-
-        assert await _post_adopt(cfg, token="held-adopt-token") == 200
-
-        await asyncio.wait_for(unadopted_closed.wait(), timeout=3)
-        await asyncio.wait_for(synced.wait(), timeout=3)
-        await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-        assert unadopted_replies == []
-        assert ctrl.last_error is None
-
-
-async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-):
-    announced = asyncio.Event()
-    synced = asyncio.Event()
-
-    async def ws_handler(request: web.Request) -> web.StreamResponse:
-        if not request.headers.get("x-token") and request.headers.get("x-adopted") != "true":
-            announced.set()
-            return web.Response(status=401, text="Unauthorized")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await _answer_timesync(ws)
@@ -291,9 +204,12 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
     caplog.set_level("WARNING", logger="keystone.control")
     async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
         await ctrl.start()
-        await asyncio.wait_for(announced.wait(), timeout=3)
-        await asyncio.sleep(0.1)
+        # Before /api/adopt, Keystone must not open :7442 (unadopted :7442 connections are
+        # rejected by Protect with 403 before host is recorded, creating an un-adoptable @ null card).
+        await asyncio.sleep(0.15)
+        assert seen_headers == []
         assert ctrl.connected is False
+        assert ctrl.connections == 0
         assert ctrl.last_error is None
         assert caplog.records == []
 
@@ -316,25 +232,33 @@ async def test_unadopted_announce_http_401_is_quiet_and_adopts_on_request(
             assert "\n" not in caplog.records[0].getMessage()
             assert "'/bad\\ninjected'" in caplog.records[0].getMessage()
 
-        assert await _post_adopt(cfg, token="after-401-token") == 200
+        assert await _post_adopt(cfg, token="fresh-adopt-token", protocol="WSS") == 200
 
         await asyncio.wait_for(synced.wait(), timeout=3)
         await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
+        assert len(seen_headers) == 1
+        assert seen_headers[0]["x-token"] == "fresh-adopt-token"
+        assert seen_headers[0]["x-adopted"] == "false"
+        assert ctrl.last_error is None
+        assert "token" not in (ctrl.store.state.get("management") or {})
 
 
-async def test_adopt_interrupts_stalled_unadopted_announce_immediately(tmp_path: Path):
-    announce_started = asyncio.Event()
-    release_stalled_announce = asyncio.Event()
+async def test_stalled_control_handshake_times_out_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import keystone.control as control_mod
+
+    monkeypatch.setattr(control_mod, "_WS_HANDSHAKE_TIMEOUT_S", 0.05)
+    release_first = asyncio.Event()
     synced = asyncio.Event()
-    seen_tokens: list[str | None] = []
+    attempts = 0
 
     async def ws_handler(request: web.Request) -> web.StreamResponse:
-        token = request.headers.get("x-token")
-        seen_tokens.append(token)
-        if not token and request.headers.get("x-adopted") != "true":
-            announce_started.set()
-            await release_stalled_announce.wait()
-            return web.Response(status=401)
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await release_first.wait()
+            return web.Response(status=500)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await _answer_timesync(ws)
@@ -343,51 +267,111 @@ async def test_adopt_interrupts_stalled_unadopted_announce_immediately(tmp_path:
             pass
         return ws
 
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, cfg):
+    async with _control_fixture(tmp_path, ws_handler, pending_token="retry-token") as (ctrl, _cfg):
         try:
             await ctrl.start()
-            await asyncio.wait_for(announce_started.wait(), timeout=3)
-
-            # Controller never answers the unadopted upgrade; /api/adopt must interrupt it
-            # immediately rather than waiting behind the stalled handshake.
-            assert await _post_adopt(cfg, token="interrupt-adopt-token") == 200
-
-            await asyncio.wait_for(synced.wait(), timeout=3)
+            await asyncio.wait_for(synced.wait(), timeout=4)
             await _wait_until(lambda: ctrl.store.adopted and ctrl.connected)
-            assert seen_tokens == [None, "interrupt-adopt-token"]
-            assert ctrl.last_error is None
-            assert "token" not in (ctrl.store.state.get("management") or {})
-        finally:
-            release_stalled_announce.set()
-
-
-async def test_stalled_unadopted_announce_times_out_and_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    import keystone.control as control_mod
-
-    monkeypatch.setattr(control_mod, "_WS_HANDSHAKE_TIMEOUT_S", 0.05)
-    release_first = asyncio.Event()
-    retried = asyncio.Event()
-    attempts = 0
-
-    async def ws_handler(request: web.Request) -> web.StreamResponse:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            await release_first.wait()
-            return web.Response(status=401)
-        retried.set()
-        return web.Response(status=401)
-
-    async with _control_fixture(tmp_path, ws_handler) as (ctrl, _cfg):
-        try:
-            await ctrl.start()
-            await asyncio.wait_for(retried.wait(), timeout=3)
             assert attempts >= 2
-            await _wait_until(lambda: ctrl.last_error is None)
+            assert ctrl.last_error is None
         finally:
             release_first.set()
+
+
+async def test_discovery_unicast_announce_loop_sends_0x2f_and_stops_when_adopted():
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.setblocking(False)
+    recv_port = receiver.getsockname()[1]
+
+    adopted_flag = False
+    target = DiscoveryTarget(
+        mac="021122334455",
+        advertise_ip="192.0.2.50",
+        hostname="keystone-vlan",
+        info_provider=lambda: {
+            "mac": "021122334455",
+            "type": "UP-AI-KEY",
+            "sysid": "0xa5f0",
+            "version": "2.2.8",
+            "uptime": 5,
+        },
+        adopted_provider=lambda: adopted_flag,
+    )
+    svc = DiscoveryService(
+        port=0,
+        targets=[target],
+        unicast_controller_host="127.0.0.1",
+        unicast_controller_port=recv_port,
+        unicast_interval_s=0.05,
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        await svc.start()
+        pkt = await asyncio.wait_for(loop.sock_recv(receiver, 4096), timeout=3)
+        expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("021122334455") + bytes([192, 0, 2, 50])
+        assert expected_primary in pkt
+
+        adopted_flag = True
+        await _wait_until(lambda: svc._unicast_task is not None and svc._unicast_task.done())
+    finally:
+        await svc.stop()
+        receiver.close()
+
+
+async def test_cli_announce_sends_unicast_v1_packet_and_validates_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    from keystone.cli import main as cli_main
+
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(2.0)
+    recv_port = receiver.getsockname()[1]
+
+    state_dir = tmp_path / "state"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {state_dir}\n"
+        "controller:\n"
+        "  host: 127.0.0.1\n"
+        "device:\n"
+        "  hostname: keystone-cli\n"
+        "  advertise_ip: 192.0.2.77\n",
+        encoding="utf-8",
+    )
+
+    try:
+        # Fails cleanly when no port is given.
+        assert cli_main(["announce", "-c", str(cfg_path)]) == 1
+        assert "ss -ulpn | grep unifi-protect" in capsys.readouterr().err
+
+        # Fails cleanly before Keystone has persisted a device MAC (and does not create state).
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 1
+        assert "Start Keystone first" in capsys.readouterr().err
+        assert not (state_dir / "device-state.json").exists()
+
+        # Persisted MAC is announced without mutating device-state.json.
+        store = DeviceStateStore(state_dir, "0266778899AA")
+        before_bytes = store.path.read_bytes()
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 0
+        out = capsys.readouterr().out
+        assert "0266778899AA" in out
+        assert f"127.0.0.1:{recv_port}" in out
+        assert store.path.read_bytes() == before_bytes
+
+        pkt, _addr = receiver.recvfrom(4096)
+        expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("0266778899AA") + bytes([192, 0, 2, 77])
+        assert expected_primary in pkt
+        assert b"UP-AI-KEY" in pkt
+    finally:
+        receiver.close()
+
+    # Invalid discovery_controller_port is rejected by config validation.
+    bad_cfg = Config(state_dir=tmp_path / "bad_state")
+    bad_cfg.device.discovery_controller_port = 70000
+    with pytest.raises(ValueError, match="discovery_controller_port"):
+        bad_cfg.resolve_defaults()
 
 
 async def test_discovery_multicast_joins_advertise_ip_and_default_interface(

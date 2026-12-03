@@ -15,7 +15,7 @@ import shlex
 import ssl
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -58,7 +58,6 @@ _QUEUE_FIELDS = (
 # Protect 7.3.74 runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
-_UNADOPTED_ANNOUNCE_INTERVAL_S = 30.0
 _WS_HANDSHAKE_TIMEOUT_S = 15.0
 
 
@@ -472,39 +471,43 @@ class ControlService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
-        announced_logged = False
         while True:
             async with self._lock:
                 self._wake.clear()
                 ready = self.store.adopted or bool(
                     (self.store.state.get("management") or {}).get("token")
                 )
+            if not ready:
+                LOG.info(
+                    "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s); "
+                    "Protect discovers AI Keys via UDP 10001 (across VLANs, relay UDP 10001 or run "
+                    "`keystone announce --port <protect-udp-port>`)",
+                    "https" if self.config.device.mgmt_use_tls else "http",
+                    self.config.device.advertise_ip,
+                    self.config.device.mgmt_port,
+                    self.store.mac,
+                    self.config.controller.host,
+                )
+                await self._wake.wait()
+                backoff = 1.0
+                continue
             try:
-                if not ready:
-                    interrupted = await self._run_until_wake(
-                        self._announce_unadopted(log_wait=not announced_logged)
-                    )
-                    if interrupted:
-                        backoff = 1.0
-                        continue
-                    announced_logged = True
+                interrupted = await self._run_until_wake(self._connect_once())
+                if interrupted:
                     backoff = 1.0
-                    wait_s = _UNADOPTED_ANNOUNCE_INTERVAL_S
-                else:
-                    announced_logged = False
-                    interrupted = await self._run_until_wake(self._connect_once())
-                    if interrupted:
-                        backoff = 1.0
-                        continue
-                    backoff = 1.0
-                    wait_s = backoff
+                    continue
+                backoff = 1.0
+                wait_s = backoff
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                action = "Control WSS disconnected" if ready else "Control WSS announce failed"
-                LOG.warning("%s (%s); retrying in %.0fs", action, self.last_error, backoff)
+                LOG.warning(
+                    "Control WSS disconnected (%s); retrying in %.0fs",
+                    self.last_error,
+                    backoff,
+                )
                 wait_s = backoff
                 backoff = min(30.0, backoff * 2)
             try:
@@ -513,11 +516,15 @@ class ControlService:
             except TimeoutError:
                 pass
 
-    @contextlib.asynccontextmanager
-    async def _open_control_socket(
-        self, headers: dict[str, str]
-    ) -> AsyncIterator[aiohttp.ClientWebSocketResponse]:
+    async def _connect_once(self) -> None:
         assert self._session is not None
+        async with self._lock:
+            headers = self._ws_headers()
+            self._pending_token = headers.get("x-token")
+            generation = self._adoption_generation
+
+        profile = self.config.controller.control_profile
+        handlers: set[asyncio.Task[None]] = set()
         try:
             ws = await asyncio.wait_for(
                 self._session.ws_connect(
@@ -536,75 +543,6 @@ class ControlService:
                 f"Control WSS handshake timed out after {_WS_HANDSHAKE_TIMEOUT_S:.0f}s"
             ) from None
         async with ws:
-            yield ws
-
-    async def _announce_unadopted(self, *, log_wait: bool) -> None:
-        """Announce this unadopted AI Key on :7442 so Protect lists it even without UDP 10001.
-
-        UniFi Protect controllers (especially UNVRs on separate VLANs where L2 discovery does not
-        reach) register an unadopted AI Key candidate from the outbound :7442 headers before
-        calling HTTPS /api/adopt. Never sends timeSync or dispatches commands while unadopted.
-        """
-        async with self._lock:
-            if self.store.adopted or (self.store.state.get("management") or {}).get("token"):
-                return
-            headers = self._ws_headers()
-            generation = self._adoption_generation
-
-        def _log_waiting() -> None:
-            if log_wait:
-                LOG.info(
-                    "Announced AI Key to %s; waiting for Protect adoption on %s://%s:%d (MAC=%s)",
-                    self.control_url,
-                    "https" if self.config.device.mgmt_use_tls else "http",
-                    self.config.device.advertise_ip,
-                    self.config.device.mgmt_port,
-                    self.store.mac,
-                )
-
-        try:
-            async with self._open_control_socket(headers) as ws:
-                resp = getattr(ws, "_response", None)
-                raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
-                if ws.protocol != "ucp4" and raw_proto is not None:
-                    raise UCP4Error(f"Unexpected WebSocket subprotocol: {raw_proto!r}")
-
-                superseded = False
-                async with self._lock:
-                    if generation != self._adoption_generation:
-                        superseded = True
-                    else:
-                        self._ws = ws
-                        self.last_error = None
-                if superseded:
-                    await ws.close()
-                    return
-
-                try:
-                    _log_waiting()
-                    async for frame in ws:
-                        if frame.type == aiohttp.WSMsgType.ERROR:
-                            break
-                        LOG.debug("Ignoring frame type=%s on unadopted announce socket", frame.type)
-                finally:
-                    if self._ws is ws:
-                        self._ws = None
-        except aiohttp.WSServerHandshakeError as exc:
-            if exc.status in (401, 403):
-                self.last_error = None
-                _log_waiting()
-                return
-            raise
-
-    async def _connect_once(self) -> None:
-        async with self._lock:
-            headers = self._ws_headers()
-            self._pending_token = headers.get("x-token")
-            generation = self._adoption_generation
-
-        profile = self.config.controller.control_profile
-        handlers: set[asyncio.Task[None]] = set()
-        async with self._open_control_socket(headers) as ws:
             resp = getattr(ws, "_response", None)
             raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
             accepted_ds = (

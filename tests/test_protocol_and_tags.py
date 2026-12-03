@@ -79,8 +79,28 @@ def test_discovery_query_and_response():
     ver, cmd, plen = struct.unpack_from(">BBH", pkt)
     assert (ver, cmd) == (1, 0)
     assert len(pkt) == 4 + plen
-    # Verify sysid TLV (0x10) is little-endian 0xa5f0
-    assert b"\x10\x00\x02\xf0\xa5" in pkt
+
+    tlvs: dict[int, bytes] = {}
+    offset = 4
+    while offset < len(pkt):
+        kind, length = struct.unpack_from(">BH", pkt, offset)
+        offset += 3
+        tlvs[kind] = pkt[offset : offset + length]
+        offset += length
+
+    expected_mac_ip = bytes.fromhex(mac) + bytes([192, 0, 2, 10])
+    assert tlvs[0x02] == expected_mac_ip  # IPINFO
+    assert tlvs[0x2F] == expected_mac_ip  # PRIMARY_ADDRESS (Protect 7.4+)
+    assert tlvs[0x10] == b"\xf0\xa5"  # sysid 0xa5f0 little-endian
+    assert tlvs[0x17] == struct.pack(">I", 1)  # factory-default / unadopted
+
+    pkt_adopted = build_discovery_response(
+        {"mac": mac, "uptime": 42, "sysid": "0xa5f0", "type": "UP-AI-KEY", "version": "2.2.8"},
+        ip="192.0.2.10",
+        hostname="keystone",
+        adopted=True,
+    )
+    assert b"\x17\x00\x04\x00\x00\x00\x00" in pkt_adopted
 
 
 def test_ram_tags_red_tesla_mapping():
