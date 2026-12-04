@@ -491,6 +491,7 @@ write_if_changed() { cat >"$1"; }
             "VENV": str(venv),
             "SRC_DIR": str(REPO),
             "CONFIG": str(config_path),
+            "STATE_DIR": str(tmp_path / "state"),
             "UNIT": str(tmp_path / "keystone.service"),
             "ADMIN_URL": "postgresql:///postgres",
             "KEYSTONE_CONTROLLER_IP": CONTROLLER,
@@ -526,16 +527,85 @@ write_if_changed() { cat >"$1"; }
         ]
         assert "libze-intel-gpu1 is unavailable" in result.stderr
         assert "SupplementaryGroups=render video\n" in unit
+        assert (tmp_path / "state/intel/openvino_telemetry").read_text(encoding="ascii") == "0\n"
     else:
         assert actions == (
-            ["pip uninstall -y onnxruntime onnxruntime-openvino", base_install]
+            [
+                "pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry",
+                base_install,
+            ]
             if preinstalled else [base_install]
         )
         assert "SupplementaryGroups=" not in unit
+        assert not (tmp_path / "state/intel/openvino_telemetry").exists()
     if preinstalled:
         assert config_path.read_text(encoding="utf-8") == original
     else:
         assert load_config(config_path).acceleration.ffmpeg_hwaccel == "auto"
+
+
+def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
+    venv = _make_fake_venv(tmp_path)
+    pip = venv / "bin/pip"
+    pip.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = show ]; then\n'
+        '  shift\n'
+        '  for pkg in "$@"; do [ "$pkg" = openvino ] && exit 0; done\n'
+        '  exit 1\n'
+        'fi\n'
+        'printf "pip %s\\n" "$*" >>"$TRACE"\n',
+        encoding="utf-8",
+    )
+    pip.chmod(0o755)
+    trace = tmp_path / "trace"
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + "\ninstall_keystone_packages\n"],
+        env={
+            **os.environ,
+            "TRACE": str(trace),
+            "VENV": str(venv),
+            "SRC_DIR": str(REPO),
+            "accel_mode": "cpu",
+            "has_openvino": "false",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert trace.read_text(encoding="utf-8").splitlines() == [
+        "pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry",
+        f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
+    ]
+
+
+def test_install_startup_failure_reports_signal_crash(tmp_path):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition("\nif ! $healthy; then\n")
+    block, end, _ = tail.partition("\nfi\n")
+    assert start and end
+    snippet = _source_install_lib() + r'''
+journalctl() { echo "keystone[123]: free(): invalid next size (fast)"; }
+systemctl() {
+    case "$*" in
+        *"-p Result"*) echo "signal" ;;
+        *"-p ExecMainStatus"*) echo "6" ;;
+    esac
+}
+healthy=false
+version="Keystone 0.1.6"
+CONFIG="/etc/keystone/config.yaml"
+''' + start + block + end
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "crashed during startup (systemd Result=signal, status=6)" in result.stderr
+    assert "KEYSTONE_ACCEL=cpu" in result.stderr
+    assert "Check controller.host" not in result.stderr
 
 
 def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):

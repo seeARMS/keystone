@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import logging
 import os
 import platform
 import re
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import weakref
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -98,24 +103,139 @@ def cuda_available() -> bool:
     return _provider_available(CUDA_EP)
 
 
+_OPENVINO_PROBE_TIMEOUT_S = 10
+_OPENVINO_PROBE_LOCK = threading.Lock()
+_OPENVINO_PROBE_SCRIPT = (
+    "import json\n"
+    "from openvino import Core\n"
+    "core = Core()\n"
+    "devices = []\n"
+    "for device_id in core.available_devices:\n"
+    "    try:\n"
+    "        name = core.get_property(device_id, 'FULL_DEVICE_NAME')\n"
+    "    except Exception:\n"
+    "        name = device_id\n"
+    "    devices.append([str(device_id), str(name or device_id)])\n"
+    "print(json.dumps(devices))\n"
+)
+
+
+@dataclass(frozen=True)
+class OpenVinoProbeResult:
+    devices: tuple[tuple[str, str], ...] | None
+    error: str | None = None
+    crashed: bool = False
+
+
+def _signal_name(sig_num: int) -> str:
+    try:
+        return signal.Signals(sig_num).name
+    except ValueError:
+        return f"signal {sig_num}"
+
+
+def _classify_openvino_probe_failure(returncode: int, stderr: str) -> OpenVinoProbeResult:
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    tail = lines[-1][:200] if lines else ""
+    suffix = f": {tail}" if tail else ""
+    if returncode < 0 or returncode > 128:
+        sig_num = -returncode if returncode < 0 else returncode - 128
+        return OpenVinoProbeResult(
+            None,
+            error=f"OpenVINO device probe crashed ({_signal_name(sig_num)}){suffix}",
+            crashed=True,
+        )
+    if any(tok in (stderr or "") for tok in ("ModuleNotFoundError", "ImportError")):
+        return OpenVinoProbeResult(None)
+    return OpenVinoProbeResult(
+        None,
+        error=f"OpenVINO device probe failed (exit {returncode}){suffix}",
+        crashed=False,
+    )
+
+
 @lru_cache(maxsize=1)
+def _probe_openvino_status_cached() -> OpenVinoProbeResult:
+    try:
+        spec = importlib.util.find_spec("openvino")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is None:
+        return OpenVinoProbeResult(None)
+
+    # Isolate native OpenVINO device enumeration in a short-lived child process so a
+    # driver/library heap corruption (SIGABRT/SIGSEGV) or dual-runtime collision never
+    # kills the Keystone daemon, and opt out of OpenVINO's GA4 telemetry in the child.
+    with tempfile.TemporaryDirectory(prefix="keystone-ov-probe-") as tmp_dir:
+        telemetry_dir = Path(tmp_dir) / "intel"
+        telemetry_dir.mkdir()
+        (telemetry_dir / "openvino_telemetry").write_text("0\n", encoding="ascii")
+        env = {
+            **os.environ,
+            "HOME": tmp_dir,
+            "XDG_CONFIG_HOME": tmp_dir,
+            "DO_NOT_TRACK": "1",
+        }
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", _OPENVINO_PROBE_SCRIPT],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=_OPENVINO_PROBE_TIMEOUT_S,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            msg = f"OpenVINO device probe timed out after {_OPENVINO_PROBE_TIMEOUT_S}s"
+            LOG.warning("%s; disabling OpenVINO for this run", msg)
+            return OpenVinoProbeResult(None, error=msg, crashed=True)
+        except OSError as exc:
+            msg = f"OpenVINO device probe could not start: {exc}"
+            LOG.warning("%s", msg)
+            return OpenVinoProbeResult(None, error=msg, crashed=False)
+
+    if result.returncode != 0:
+        outcome = _classify_openvino_probe_failure(result.returncode, result.stderr)
+        if outcome.error:
+            LOG.warning("%s", outcome.error)
+        return outcome
+
+    output_lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not output_lines:
+        return OpenVinoProbeResult(None, error="OpenVINO device probe returned no output")
+    try:
+        parsed = json.loads(output_lines[-1])
+        if not isinstance(parsed, list):
+            raise ValueError("expected a JSON list")
+        devices = tuple((str(device_id), str(name or device_id)) for device_id, name in parsed)
+    except (ValueError, TypeError) as exc:
+        msg = f"OpenVINO device probe returned invalid output: {exc}"
+        LOG.warning("%s", msg)
+        return OpenVinoProbeResult(None, error=msg)
+    return OpenVinoProbeResult(devices)
+
+
+def probe_openvino_status() -> OpenVinoProbeResult:
+    """Return cached OpenVINO device enumeration outcome from an isolated subprocess."""
+    with _OPENVINO_PROBE_LOCK:
+        return _probe_openvino_status_cached()
+
+
+def _clear_openvino_probe_cache() -> None:
+    with _OPENVINO_PROBE_LOCK:
+        _probe_openvino_status_cached.cache_clear()
+
+
+probe_openvino_status.cache_clear = _clear_openvino_probe_cache  # type: ignore[attr-defined]
+
+
 def probe_openvino_devices() -> tuple[tuple[str, str], ...] | None:
     """Return detected device IDs and names, or None if enumeration failed."""
-    try:
-        from openvino import Core
+    return probe_openvino_status().devices
 
-        core = Core()
-        ids = core.available_devices
-    except Exception:
-        return None
-    devices = []
-    for device_id in ids:
-        try:
-            name = core.get_property(device_id, "FULL_DEVICE_NAME")
-        except Exception:
-            name = device_id
-        devices.append((device_id, str(name or device_id)))
-    return tuple(devices)
+
+probe_openvino_devices.cache_clear = _clear_openvino_probe_cache  # type: ignore[attr-defined]
 
 
 def extract_openvino_device(provider_label: str) -> str | None:
@@ -549,9 +669,12 @@ def openvino_targets_gpu(device: str) -> bool:
 
 def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
     """Resolve missing OpenVINO targets before ORT silently selects the CPU."""
+    probe = probe_openvino_status()
+    if probe.crashed:
+        return None, f"{probe.error}. Avoiding OpenVINO in-process."
     if device.upper() in {"CPU", "AUTO:CPU"}:
         return "CPU", None
-    devices = probe_openvino_devices()
+    devices = probe.devices
     if devices is None:
         return device, None
     available = {device_id.upper() for device_id, _ in devices}

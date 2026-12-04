@@ -283,8 +283,13 @@ def _report_acceleration(cfg: Config) -> None:
     else:
         print(f"INFO  Video decode: software (ffmpeg_hwaccel={cfg.acceleration.ffmpeg_hwaccel})")
     print(f"INFO  ONNX Runtime providers: {', '.join(available_providers()) or 'unavailable'}")
-    devices = ", ".join(f"{dev['id']} ({dev['name']})" for dev in report["openvinoDevices"])
-    print(f"INFO  OpenVINO devices: {devices or 'none detected'}")
+    if not cfg.acceleration.enabled:
+        print("INFO  OpenVINO devices: skipped (acceleration disabled)")
+    elif cfg.acceleration.provider not in {"auto", "openvino"}:
+        print(f"INFO  OpenVINO devices: skipped (provider={cfg.acceleration.provider})")
+    else:
+        devices = ", ".join(f"{dev['id']} ({dev['name']})" for dev in report["openvinoDevices"])
+        print(f"INFO  OpenVINO devices: {devices or 'none detected'}")
     for hint in report["diagnostics"]:
         print(f"WARN  {hint}")
 

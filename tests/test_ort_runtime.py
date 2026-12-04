@@ -594,9 +594,8 @@ def test_create_onnx_session_silent_cpu_fallback_label(
 )
 def test_openvino_device_resolution(monkeypatch, spec, devices, target, fell_back):
     env = _install_fake_ort(monkeypatch)
-    monkeypatch.setitem(sys.modules, "openvino", types.SimpleNamespace(Core=lambda: types.SimpleNamespace(
-        available_devices=devices, get_property=lambda device, _: device,
-    )))
+    probe_result = ort_runtime.OpenVinoProbeResult(tuple((device, device) for device in devices))
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: probe_result)
     session, provider = create_onnx_session(
         "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
     )
@@ -612,6 +611,28 @@ def test_openvino_device_resolution(monkeypatch, spec, devices, target, fell_bac
         assert options["device_type"] == target
         if target == "CPU":
             assert "load_config" not in options and "precision" not in options
+
+
+@pytest.mark.parametrize("device", ["AUTO:GPU,CPU", "CPU"])
+def test_create_onnx_session_avoids_openvino_after_probe_crash(monkeypatch, device):
+    env = _install_fake_ort(monkeypatch)
+    monkeypatch.setattr(
+        ort_runtime,
+        "probe_openvino_status",
+        lambda: ort_runtime.OpenVinoProbeResult(
+            None, error="OpenVINO device probe crashed (SIGABRT)", crashed=True
+        ),
+    )
+    session, provider = create_onnx_session(
+        "model.onnx",
+        acceleration=AccelerationConfig(provider="auto", openvino_device=device),
+        label=f"test:ov-probe-crash:{device}",
+    )
+    assert provider == CPU_EP
+    assert [call["providers"] for call in env.calls] == [[CPU_EP]]
+    assert session.fell_back is True
+    assert session.requested_provider == f"{OPENVINO_EP}({device})"
+    assert session.fallback_reason and "SIGABRT" in session.fallback_reason
 
 
 def test_openvino_ort_runtime_cpu_switch_is_reported(monkeypatch):
@@ -962,9 +983,15 @@ async def test_runtime_status_includes_acceleration_report(
 ):
     monkeypatch.setattr(ort_runtime, "_REGISTRY", {})
     _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CUDA_EP, CPU_EP])
-    monkeypatch.setitem(sys.modules, "openvino", types.SimpleNamespace(Core=lambda: types.SimpleNamespace(
-        available_devices=["CPU"], get_property=lambda *_: "Intel CPU",
-    )))
+    probe_calls = 0
+
+    def fake_probe():
+        nonlocal probe_calls
+        probe_calls += 1
+        return ort_runtime.OpenVinoProbeResult((("CPU", "Intel CPU"),))
+
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", fake_probe)
+    monkeypatch.setattr("keystone.acceleration.probe_openvino_status", fake_probe)
     monkeypatch.setattr(sys, "platform", "linux")
     node = hw_probe.RenderNode("/dev/dri/renderD129", True, 104, "0x8086", "0x4680")
     monkeypatch.setattr("keystone.acceleration.probe_render_nodes", lambda: (node,))
@@ -991,12 +1018,13 @@ async def test_runtime_status_includes_acceleration_report(
     acc = status["acceleration"]
     assert acc["enabled"] is enabled
     assert acc["cudaAvailable"] is True
-    assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
     assert acc["hardware"]["renderNodes"] == [{
         "path": node.path, "accessible": True, "gid": 104,
         "vendor": "Intel", "vendorId": "0x8086", "deviceId": "0x4680",
     }]
     if enabled:
+        assert probe_calls > 0
+        assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
         assert acc["hardware"]["videoDecode"] == {"ready": True, "backend": "vaapi", "device": node.path}
         assert "intel-opencl-icd" in acc["diagnostics"][0]
         assert acc["activeProviders"]["embeddingsVision"] == f"{OPENVINO_EP}(CPU)"
@@ -1005,6 +1033,8 @@ async def test_runtime_status_includes_acceleration_report(
         assert "no accelerator matching" in fallback["reason"]
         assert status["inference"]["clip:vision"]["fellBack"] is True
     else:
+        assert probe_calls == 0
+        assert acc["openvinoDevices"] == []
         assert acc["hardware"]["videoDecode"] == {"ready": False, "backend": "software", "device": None}
         assert acc["diagnostics"] == []
         assert acc["activeProviders"]["embeddingsVision"] == CPU_EP

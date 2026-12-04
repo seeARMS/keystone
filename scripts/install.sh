@@ -422,9 +422,10 @@ with open(sys.argv[1], "rb") as file:
 PY
     )
     while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
-  elif [ "$has_openvino" = true ]; then
-    # Either wheel's uninstall can remove files owned by the other.
-    "$pip" uninstall -y onnxruntime onnxruntime-openvino
+  elif [ "$has_openvino" = true ] || "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+    # Either onnxruntime wheel's uninstall can remove files owned by the other;
+    # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
+    "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
   fi
   "$pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
   if [ "$accel_mode" = intel ]; then
@@ -457,6 +458,20 @@ install_intel_drivers() {
   if [ "${#packages[@]}" -gt 0 ]; then
     apt-get install -y -qq --no-install-recommends "${packages[@]}" >/dev/null
   fi
+}
+
+disable_openvino_telemetry() {
+  local state_dir=${STATE_DIR:-/var/lib/keystone}
+  local consent_dir="$state_dir/intel"
+  local consent_file="$consent_dir/openvino_telemetry"
+  [ -f "$consent_file" ] && return 0
+  if [ "$(id -u)" -eq 0 ] && id keystone >/dev/null 2>&1; then
+    install -d -m 0700 -o keystone -g keystone "$state_dir"
+    install -d -m 0750 -o keystone -g keystone "$consent_dir"
+  else
+    mkdir -p "$consent_dir"
+  fi
+  printf '0\n' | write_if_changed "$consent_file" 0640 keystone:keystone || true
 }
 
 write_unit() {
@@ -581,6 +596,7 @@ fi
 if [ "$accel_mode" = intel ]; then
   say "Installing Intel GPU runtime packages"
   install_intel_drivers
+  disable_openvino_telemetry
 fi
 install_keystone_packages
 
@@ -666,7 +682,12 @@ ip=$(hostname -I | awk '{print $1}')
 version=$("$VENV/bin/keystone" --version)
 if ! $healthy; then
   journalctl -u keystone -n 20 --no-pager || true
-  die "$version is installed but didn't start. Check controller.host in $CONFIG, then: journalctl -u keystone -f"
+  service_result=$(systemctl show -p Result --value keystone 2>/dev/null || true)
+  service_status=$(systemctl show -p ExecMainStatus --value keystone 2>/dev/null || true)
+  if [ "$service_result" = signal ] || [ "$service_result" = core-dump ]; then
+    die "$version crashed during startup (systemd Result=$service_result, status=$service_status). Check the journal output above; if you enabled Intel GPU acceleration on an unsupported GPU (such as Intel Gen 9/9.5 UHD 630), re-run with KEYSTONE_ACCEL=cpu. Full logs: journalctl -u keystone -n 100 --no-pager"
+  fi
+  die "$version is installed but didn't start (systemd Result=${service_result:-unknown}, status=${service_status:-unknown}). Check the journal output above and controller.host in $CONFIG, then: journalctl -u keystone -f"
 fi
 say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
