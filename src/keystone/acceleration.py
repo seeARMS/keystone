@@ -59,16 +59,23 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
                         "/dev/kfd requires read/write access. Give the Keystone process access via "
                         f"the device's owning group (GID {kfd.gid})."
                     )
+            amd_nodes = (
+                {node for node in nodes if node.vendor == "AMD" or node.vendor_id is None}
+                if wants_migraphx
+                else set()
+            )
             needs_dri = mode == "vaapi" or (accel.provider == "openvino" and wants_openvino_gpu)
             if not nodes and (
                 wants_migraphx or (needs_dri and not hw_probe.probe_vaapi_device(accel.ffmpeg_device))
             ):
                 hints.append("No /dev/dri render nodes found. Check the host GPU driver and pass the render device through to the container or VM.")
+            elif wants_migraphx and not amd_nodes:
+                hints.append("No AMD /dev/dri render node found. Pass the AMD GPU's render device through to the container or VM.")
 
             candidates = hw_probe.vaapi_candidates(mode, accel.ffmpeg_device)
             for node in nodes:
                 decode_needs_node = not backend and (node.path in candidates or (mode == "auto" and not candidates))
-                if not node.accessible and (wants_migraphx or wants_openvino_gpu or decode_needs_node):
+                if not node.accessible and (node in amd_nodes or wants_openvino_gpu or decode_needs_node):
                     hints.append(
                         f"{node.path} requires read/write access. Give the Keystone process access via "
                         f"the render node's owning group (GID {node.gid})."

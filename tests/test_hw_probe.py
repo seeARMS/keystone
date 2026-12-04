@@ -263,6 +263,34 @@ def test_migraphx_diagnostics(linux_devices, monkeypatch, kfd_access, render_acc
         assert not hints
 
 
+def test_migraphx_diagnostics_filter_render_nodes_by_vendor(linux_devices, monkeypatch):
+    dev, sysfs = linux_devices
+    kfd = dev / "kfd"
+    kfd.touch()
+    intel = _render_node(dev, sysfs, "renderD128", "0x8086")
+    monkeypatch.setattr(os, "access", lambda path, _: Path(path) != intel)
+    monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (MIGRAPHX, CPU))
+    monkeypatch.setattr("keystone.acceleration.probe_openvino_devices", lambda: None)
+
+    config = AccelerationConfig(provider="migraphx", ffmpeg_hwaccel="none")
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["diagnostics"] == [
+        "No AMD /dev/dri render node found. Pass the AMD GPU's render device through to the container or VM."
+    ]
+
+    amd = _render_node(dev, sysfs, "renderD129", "0x1002")
+    hw_probe.probe_render_nodes.cache_clear()
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["diagnostics"] == []
+
+    monkeypatch.setattr(os, "access", lambda path, _: Path(path) == kfd)
+    hw_probe.probe_render_nodes.cache_clear()
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert len(report["diagnostics"]) == 1
+    assert str(amd) in report["diagnostics"][0]
+    assert str(intel) not in report["diagnostics"][0]
+
+
 @pytest.mark.parametrize("explicit_vaapi", [True, False])
 def test_doctor_hardware_is_read_only_and_informational(
     linux_devices, tmp_path, monkeypatch, capsys, explicit_vaapi
