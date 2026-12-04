@@ -2611,6 +2611,7 @@ class AiPortService:
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
                                 uses_camera_clock=uses_camera_clock,
+                                frame_read_mono_ms=int(now_mono * 1000),
                                 box_motion_fn=motion_gate.box_has_motion,
                                 faces=faces,
                             )

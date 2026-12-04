@@ -118,11 +118,12 @@ def test_tracker_preserves_tracks_across_clock_changes(
     person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
     (first,) = tracker.update(
         [person], frame, wall_ms=1_000_000 + first_ms, stream_ms=first_ms,
-        uses_camera_clock=first_uses_camera_clock,
+        uses_camera_clock=first_uses_camera_clock, frame_read_mono_ms=10_000,
     )
     leave, second = tracker.update(
         [person], frame, wall_ms=1_000_000 + second_ms, stream_ms=second_ms,
-        uses_camera_clock=second_uses_camera_clock, box_motion_fn=lambda _: False,
+        uses_camera_clock=second_uses_camera_clock, frame_read_mono_ms=10_333,
+        box_motion_fn=lambda _: False,
     )
     assert tracker.active
     assert second["descriptors"][0]["trackerID"] == first["descriptors"][0]["trackerID"]
@@ -136,6 +137,23 @@ def test_tracker_preserves_tracks_across_clock_changes(
     )
     assert end["edgeType"] == "leave"
     assert end["clockWall"] >= second["clockWall"]
+
+
+def test_tracker_expires_missing_track_after_outage_during_clock_switch():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update(
+        [person], frame, wall_ms=1_008_000, stream_ms=8_000,
+        uses_camera_clock=True, frame_read_mono_ms=40_000,
+    )
+
+    (leave,) = tracker.update(
+        [], frame, wall_ms=1_070_000, stream_ms=70_000, frame_read_mono_ms=70_000,
+    )
+    assert leave["edgeType"] == "leave"
+    assert leave["clockWall"] == enter["clockWall"]
+    assert not tracker.active
 
 
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
