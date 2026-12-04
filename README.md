@@ -136,6 +136,8 @@ In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Instal
 
 Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Template fields override the matching settings in `config.yaml`.
 
+The container uses bundled PostgreSQL by default. To connect an existing server, see [Use an existing PostgreSQL server with keystone-aio](#use-an-existing-postgresql-server-with-keystone-aio).
+
 <details>
 <summary>Manual install</summary>
 
@@ -676,6 +678,8 @@ You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_
 
 ### Kubernetes & dedicated-IP deployments
 
+The all-in-one image can also [use an existing PostgreSQL server](#use-an-existing-postgresql-server-with-keystone-aio) while keeping Find Anything on the same IP as Keystone.
+
 <details>
 <summary>Networking requirements for Kubernetes, macvlan, and LoadBalancer setups</summary>
 
@@ -686,6 +690,43 @@ You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_
 > If your LoadBalancer or container network rewrites the source IP and preserving it is unavailable, follow the [Docker Compose NAT guidance](#docker-compose) for `KEYSTONE_CONTROLLER_TRUSTED_PEERS` and `KEYSTONE_DEVICE_ADVERTISE_IP`.
 
 </details>
+
+### Use an existing PostgreSQL server with keystone-aio
+
+Use PostgreSQL 16+ with `pgvector`, `pg_trgm`, and `intarray` available. Enable TLS with a server certificate, `ssl = on`, and `ssl_min_protocol_version = 'TLSv1.2'`. Protect uses the fixed name `unifi-protect` for both the role and the database, so use one Keystone per PostgreSQL cluster. You manage PostgreSQL and pgvector upgrades on that server.
+
+1. Keep Keystone's LAN network (`br0` on Unraid) and attach the container to PostgreSQL's Docker network as a second network. On Unraid 7.4+, choose the database network under **Additional Networks** in the Keystone container template. Unraid saves that attachment across updates and re-creation. See the [Unraid 7.4 release notes](https://docs.unraid.net/unraid-os/release-notes/7.4.0/#containers--docker).
+
+   For a manual attachment, run `docker network connect <database-network> <keystone-container>`. Docker can also assign a fixed address with `--ip` on a network with a configured subnet. After replacing a container with a manual attachment, reconnect it. See [Docker's network connect reference](https://docs.docker.com/reference/cli/docker/network/connect/) and the [Unraid Docker docs](https://docs.unraid.net/unraid-os/using-unraid-to/run-docker-containers/managing-and-customizing-containers/).
+
+2. From the database server, run [`docker/init-protect-db.sql`](docker/init-protect-db.sql) as a PostgreSQL superuser. Then use `\password keystone` in `psql` to set the rotation role's password. Protect sets the separate `unifi-protect` password during adoption.
+
+   ```bash
+   psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -f docker/init-protect-db.sql
+   psql -X -U postgres -d postgres -c "SET password_encryption = 'scram-sha-256'" -c '\password keystone'
+   ```
+
+3. Use `docker network inspect <database-network>` to find Keystone's address on that network. Add these rules to the server's `pg_hba.conf` before any matching broader rules, replacing `192.0.2.20/32` with that address as a single-host CIDR (`/32` for IPv4, `/128` for IPv6). Reload PostgreSQL. If the address changes after container recreation, update the rules and reload again.
+
+   ```text
+   hostssl  unifi-protect           unifi-protect  192.0.2.20/32  scram-sha-256
+   hostssl  postgres,unifi-protect  keystone       192.0.2.20/32  scram-sha-256
+   ```
+
+   The forwarder accepts connections on Keystone's port 5432 from the controller and any `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. It passes TLS through to PostgreSQL, which sees Keystone's address on the shared network. Restrict access for these two roles to that address.
+
+4. Set the following variables and restart the container. Unraid exposes them in **Advanced View**.
+
+   | Variable | Value |
+   | --- | --- |
+   | `KEYSTONE_POSTGRES_HOST` | PostgreSQL's container name on the shared network, or its IP address. A blank value selects the bundled database. |
+   | `KEYSTONE_POSTGRES_PORT` | Port on the server. Defaults to `5432`. |
+   | `KEYSTONE_POSTGRES_USER` | Rotation role. Defaults to `keystone`. A custom role needs the same login, grants and database access. |
+   | `KEYSTONE_POSTGRES_PASSWORD` | Password for the rotation role. Required in external mode. |
+
+   External mode generates the password-sync URL with `sslmode=require`. It takes precedence over any `KEYSTONE_DEVICE_POSTGRES_ADMIN_URL` value.
+
+A newly configured external database starts with an empty search index. When switching an already adopted AI Key, re-adopt it in Protect to set the login password on the external server. Keystone keeps the old `/data/postgres` directory so you can switch back.
 
 ### Development
 

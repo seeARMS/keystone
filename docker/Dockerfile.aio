@@ -1,5 +1,5 @@
-# Keystone and its Find Anything database in one container, for hosts such as Unraid
-# where Keystone gets its own LAN IP. Protect expects both at that address.
+# Keystone and its Find Anything endpoint in one container, for hosts such as
+# Unraid where Keystone gets its own LAN IP. Protect expects both at that address.
 FROM python:3.12-slim-trixie AS runtime
 
 # The entrypoint creates the database cluster in /data, not the package at build time.

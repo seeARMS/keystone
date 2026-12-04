@@ -11,10 +11,12 @@ import ssl
 import struct
 import subprocess
 import sys
+import time
+from collections.abc import Mapping
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import urlopen
 
 import yaml
@@ -27,6 +29,7 @@ from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
 from .ort_runtime import available_providers
+from .pg_forward import ForwardConfig
 
 
 def _tcp_open(host: str, port: int) -> bool:
@@ -47,9 +50,15 @@ def ollama_reachable(base_url: str) -> bool:
         return False
 
 
-def _postgres_tls(host: str, port: int) -> bool:
+def _postgres_tls(host: str, port: int) -> bool | None:
+    """Return None when TCP cannot connect, or whether the server supports TLS."""
     try:
-        with socket.create_connection((host, port), timeout=2) as sock:
+        sock = socket.create_connection((host, port), timeout=2)
+    except OSError:
+        return None
+
+    try:
+        with sock:
             sock.sendall(struct.pack("!II", 8, 80877103))  # PostgreSQL SSLRequest
             if sock.recv(1) != b"S":
                 return False
@@ -134,8 +143,12 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     # The server advertised to Protect is local except when a TCP admin URL is
     # configured (for example a sidecar). Unix-socket setups still need TCP TLS.
     host, port = _postgres_tcp_target(dsn)
-    tls = _postgres_tls(host, port)
+    tls = bool(_postgres_tls(host, port))
+    role, extensions = _postgres_permissions(dsn, psql)
+    return tls, role, extensions
 
+
+def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     argv, env = ControlService._build_psql_command(dsn, psql)
     role = _probe_process(
         argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
@@ -151,7 +164,54 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
         pg_argv = argv
         pg_sql = '\\connect unifi-protect\n\\pset tuples_only on\n\\pset format unaligned\n' + pg_sql
     extensions = _probe_process(pg_argv, stdin=pg_sql, env=env) == "3"
-    return tls, role, extensions
+    return role, extensions
+
+
+def external_postgres_admin_url(env: Mapping[str, str]) -> str:
+    """Validate the AIO external PostgreSQL settings and return Keystone's admin URL.
+
+    The URL never includes the password; the entrypoint passes it via PGPASSWORD.
+    """
+    config = ForwardConfig.from_env(env)
+    user = quote(env["KEYSTONE_POSTGRES_USER"], safe="")
+    print(f"Using external PostgreSQL at {config.upstream}.", file=sys.stderr)
+    dsn = f"postgresql://{user}@{config.upstream}/postgres?sslmode=require"
+    check_external_postgres(dsn)
+    return dsn
+
+
+def check_external_postgres(dsn: str) -> None:
+    """Validate an AIO upstream, allowing startup if it is still unreachable."""
+    host, port = _postgres_tcp_target(dsn)
+    for attempt in range(10):
+        if attempt:
+            time.sleep(1)
+        tls = _postgres_tls(host, port)
+        if tls is not None:
+            break
+    else:
+        print(
+            "ERROR: External PostgreSQL is unreachable after 10 attempts. "
+            "Starting Keystone anyway. Password sync will retry.",
+            file=sys.stderr,
+        )
+        return
+    if not tls:
+        raise ValueError("External PostgreSQL needs TLS 1.2 or newer. Enable ssl = on and configure a certificate.")
+
+    role, extensions = _postgres_permissions(dsn, "psql")
+    if not role:
+        raise ValueError(
+            'The external PostgreSQL login could not rotate the "unifi-protect" password. '
+            "Check KEYSTONE_POSTGRES_USER, KEYSTONE_POSTGRES_PASSWORD and access to the postgres database, "
+            "then apply docker/init-protect-db.sql as a superuser."
+        )
+    if not extensions:
+        raise ValueError(
+            'The "unifi-protect" database must be accessible to KEYSTONE_POSTGRES_USER and have '
+            "vector, pg_trgm and intarray. Check CONNECT privileges and pg_hba.conf, "
+            "then apply docker/init-protect-db.sql."
+        )
 
 
 def _decode_proc_ip(hex_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
