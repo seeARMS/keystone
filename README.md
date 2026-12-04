@@ -555,12 +555,10 @@ Reasoning models count their thinking against `max_tokens`, so a short caption b
 
 #### Adopting across VLANs
 
-UniFi Protect only populates an unadopted AI Key's IP address from UDP `10001` discovery (connections on `:7442` before adoption are rejected before Protect stores the IP, causing `Unknown device host: UP-AI-KEY [... @ null]`). Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently.
-
-If Keystone and Protect are on different VLANs, use either option during initial adoption:
+UniFi Protect only populates an unadopted AI Key's IP address from UDP `10001` discovery (connections on `:7442` before adoption are rejected before Protect stores the IP). **On a separate VLAN, nothing will appear in the Protect UI until discovery reaches Protect** using one of the two options below. Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently.
 
 1. **UDP `10001` broadcast/multicast relay (automatic):** Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Keystone's VLAN (for example with `udp-broadcast-relay-redux`). Keystone replies unicast to Protect's ephemeral source port.
-2. **One-shot unicast announce (no relay needed):** Find `unifi-protect`'s current ephemeral UDP discovery port on your Protect console (`ss -ulpn | grep unifi-protect`), then send a single discovery packet while Keystone is running:
+2. **Unicast announce (no relay needed):** Find `unifi-protect`'s current ephemeral UDP discovery port on your Protect console (`ss -ulpn | grep unifi-protect`), allow UDP from Keystone → Protect on that port, and send a discovery packet while Keystone is running:
 
 ```bash
 keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
@@ -568,7 +566,7 @@ keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
 docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
 ```
 
-You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once adopted.
+You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once all enabled targets are adopted. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
 
 ### Kubernetes & dedicated-IP deployments
 

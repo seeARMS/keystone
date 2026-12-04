@@ -480,8 +480,11 @@ class ControlService:
             if not ready:
                 LOG.info(
                     "Waiting for Protect adoption on %s://%s:%d (MAC=%s, controller=%s); "
-                    "Protect discovers AI Keys via UDP 10001 (across VLANs, relay UDP 10001 or run "
-                    "`keystone announce --port <protect-udp-port>`)",
+                    "Protect discovers AI Keys via UDP 10001 — if Protect is on another VLAN, "
+                    "nothing will appear in Protect until you relay UDP 10001 or run "
+                    "`keystone announce --port <port>` (or set "
+                    "KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT=<port>), where <port> is from "
+                    "`ss -ulpn | grep unifi-protect` on the Protect console",
                     "https" if self.config.device.mgmt_use_tls else "http",
                     self.config.device.advertise_ip,
                     self.config.device.mgmt_port,
