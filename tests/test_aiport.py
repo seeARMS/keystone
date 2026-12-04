@@ -1240,6 +1240,60 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
     assert upload.await_args.args[1] == cam.latest_frame
 
 
+@pytest.mark.parametrize("with_relay", [False, True])
+async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc._started_at = 90.0
+    svc._clock_offset_ms = 250
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    if with_relay:
+        cam.relay = SimpleNamespace(
+            current_clocks=lambda: (int(now * 1000) + 250, int((now - 80) * 1000)),
+        )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    # Use local motion inside the detection box so the real tracker opens an event.
+    image = Image.new("RGB", (320, 180), "black")
+    image.paste("white", (32, 36, 96, 144))
+    frame = BytesIO()
+    image.save(frame, format="JPEG")
+    frames = iter([_make_jpeg((0, 0, 0)), frame.getvalue()])
+
+    async def next_frame(_size):
+        frame = next(frames, b"")
+        if not frame:
+            svc._cameras.clear()
+        return frame
+
+    async def detect(_frame):
+        nonlocal now
+        if now == 100.0:
+            now += 1
+            return []
+        now += 20
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame),
+        stderr=None,
+        returncode=0,
+        wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    await svc._analyze_camera_loop(cam)
+
+    send.assert_awaited_once()
+    fn, event = send.await_args.args
+    assert fn == "EventSmartDetect"
+    assert event["edgeType"] == "enter"
+    assert now == 121.0
+    assert event["clockWall"] == 101_250
+    assert event["clockStream"] == (21_000 if with_relay else 11_000)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_analyzer_motion_only_lpr_emits_plate_and_throttles(tmp_path, monkeypatch, enabled):
     plate = PlateDetection(

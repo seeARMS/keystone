@@ -2513,16 +2513,18 @@ class AiPortService:
                         cam.frames_analyzed += 1
 
                         now_mono = time.monotonic()
+                        # Stamp this frame before inference can advance the relay clock.
+                        if cam.relay is not None:
+                            wall_ms, stream_ms = cam.relay.current_clocks()
+                        else:
+                            wall_ms = int(time.time() * 1000) + self._clock_offset_ms
+                            stream_ms = int((now_mono - self._started_at) * 1000)
                         has_motion = motion_gate.has_motion(frame)
                         if not baseline_seeded:
                             baseline_seeded = True
                             last_forced_infer = now_mono
                             with self._live_detection():
                                 dets = await self.detector.detect(frame)
-                            if cam.relay is not None:
-                                wall_ms, _ = cam.relay.current_clocks()
-                            else:
-                                wall_ms = int(time.time() * 1000) + self._clock_offset_ms
                             cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                             continue
 
@@ -2540,12 +2542,6 @@ class AiPortService:
                         with self._live_detection():
                             dets = await self.detector.detect(frame)
                             faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
-                            if cam.relay is not None:
-                                wall_ms, stream_ms = cam.relay.current_clocks()
-                            else:
-                                wall_ms = int(time.time() * 1000) + self._clock_offset_ms
-                                stream_ms = int((now_mono - self._started_at) * 1000)
-
                             pkg_dets = await self._maybe_scan_packages(
                                 cam,
                                 dets,
