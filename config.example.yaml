@@ -103,6 +103,9 @@ vision:
   cross_camera_min_similarity: 0.62 # Strong CLIP cosine similarity match across cameras
   cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)
   cross_camera_max_sightings: 3     # Max chronological other-camera sightings included in the prompt
+  # allowed_cameras:                # Optional privacy allowlist: only these camera IDs or camera
+  #   - 5A2B3C4D5E6F               # keys may send frames and metadata to the vision provider.
+  #   - front-door                  # Empty (default) allows every camera; unknown IDs are rejected.
 
 # Hardware acceleration for ONNX Runtime and AI Port FFmpeg decode.
 # Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).

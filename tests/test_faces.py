@@ -711,6 +711,7 @@ class _Vision:
         summary_only=False,
         people=None,
         focus_objects=None,
+        camera_id=None,
     ):
         from keystone.vlm import VisionResult
 

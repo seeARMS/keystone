@@ -1336,6 +1336,10 @@ class WorkerService:
         for sighting in self._recent_sightings:
             if sighting.camera_id == camera_id or not sighting.description:
                 continue
+            # Do not let a camera outside vision.allowed_cameras leak its description into
+            # another camera's prompt.
+            if not self.config.vision.camera_allowed(sighting.camera_id):
+                continue
             timing = _sighting_gap_and_delta(
                 sighting, start_ms=start_ms, end_ms=end_ms, now=now, window_s=window_s
             )
@@ -1446,6 +1450,7 @@ class WorkerService:
                     or sighting.camera_id == camera_id
                     or not sighting.description
                     or sighting.episode_id not in matched_episodes
+                    or not self.config.vision.camera_allowed(sighting.camera_id)
                 ):
                     continue
                 if active_classes and not has_bridge:
@@ -3666,6 +3671,7 @@ class WorkerService:
                     hint=hint,
                     people=[i.prompt_label() for i in identities],
                     focus_objects=trigger_objects,
+                    camera_id=camera_id,
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 # Drop tentative (low-CLIP cross-view) propagated identities unless the VLM
@@ -4098,6 +4104,7 @@ class WorkerService:
                     hint=hint,
                     people=[i.prompt_label() for i in identities],
                     focus_objects=trigger_objects,
+                    camera_id=camera_id,
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
                 cam_label = self._camera_label(camera_id)
@@ -4522,6 +4529,7 @@ class WorkerService:
                 summary_only=True,
                 hint=hint,
                 people=[i.prompt_label() for i in identities],
+                camera_id=cam_id or None,
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         await self._post_json_callback(job.res_url, {"description": vlm_result.description})

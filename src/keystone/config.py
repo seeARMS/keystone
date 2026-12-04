@@ -108,10 +108,27 @@ class VisionConfig:
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
+    # Empty means every camera may use vision. When set, only these camera ids or
+    # configured camera keys may send frames and metadata to the vision provider.
+    allowed_cameras: list[str] = field(default_factory=list)
 
     @property
     def captions_enabled(self) -> bool:
         return self.provider.lower() != "disabled" and bool(self.model)
+
+    def camera_allowed(self, camera_id: str | None) -> bool:
+        """Whether vision inference may run for this camera.
+
+        An empty allowlist allows every camera, including calls without a camera id.
+        Once an allowlist is configured, a missing or empty id is rejected so the
+        policy fails closed.
+        """
+        if not self.allowed_cameras:
+            return True
+        if camera_id is None or not str(camera_id).strip():
+            return False
+        wanted = _normalize_camera_id(camera_id)
+        return any(_normalize_camera_id(entry) == wanted for entry in self.allowed_cameras)
 
     def resolved_api_key(self) -> str:
         key = str(self.api_key)
@@ -744,6 +761,12 @@ class Config:
         self.vision.cross_camera_max_sightings = int(self.vision.cross_camera_max_sightings)
         if not 1 <= self.vision.cross_camera_max_sightings <= 8:
             raise ValueError("vision.cross_camera_max_sightings must be between 1 and 8")
+        raw_allowed = self.vision.allowed_cameras
+        if isinstance(raw_allowed, str):
+            raw_allowed = raw_allowed.replace(",", " ").split()
+        self.vision.allowed_cameras = [
+            str(entry).strip() for entry in (raw_allowed or []) if str(entry).strip()
+        ]
         self.faces.propagation_companion_min_similarity = float(
             self.faces.propagation_companion_min_similarity
         )
@@ -753,6 +776,11 @@ class Config:
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _normalize_camera_id(value: str) -> str:
+    """Compare camera ids the way the worker matches configured keys (MAC punctuation ignored)."""
+    return str(value).replace(":", "").replace("-", "").strip().upper()
 
 
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
@@ -908,6 +936,12 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
             float,
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
+        (
+            "VISION_ALLOWED_CAMERAS",
+            cfg.vision,
+            "allowed_cameras",
+            lambda value: [entry.strip() for entry in value.split(",") if entry.strip()],
+        ),
         ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),

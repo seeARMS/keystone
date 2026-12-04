@@ -479,14 +479,21 @@ class VisionClient:
         summary_only: bool = False,
         people: list[str] | None = None,
         focus_objects: list[str] | None = None,
+        camera_id: str | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
         ``people`` lists verified identities (e.g. "Alex (identified by face recognition)");
         when empty the model is told nothing about names and must describe people generically.
+        ``camera_id`` is checked against ``vision.allowed_cameras`` before any image leaves
+        the process; a configured allowlist rejects unknown ids.
         """
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
+        if not self.config.camera_allowed(camera_id):
+            raise PermissionError(
+                f"Camera {camera_id or '<unknown>'} is not listed in vision.allowed_cameras"
+            )
         if not images:
             raise ValueError("At least one image is required")
 

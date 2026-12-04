@@ -123,6 +123,7 @@ class _ScriptedVision:
         summary_only=False,
         people=None,
         focus_objects=None,
+        camera_id=None,
     ):
         self.calls.append(
             {
