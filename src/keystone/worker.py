@@ -3803,7 +3803,6 @@ class WorkerService:
                 vision_enabled=False,
                 has_animal_detection=has_animal_detection,
                 vocab=self.vocab,
-                description_is_english=description_is_english,
             )
             for species in reconciled_wildlife.append_species:
                 vlm_result.description = (

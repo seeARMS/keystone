@@ -498,14 +498,12 @@ def reconcile_wildlife_with_vlm(
 
     Prefers structured ``vlm_animals`` / ``vlm_subjects`` from the VLM JSON schema, falling back
     to token extraction only when a custom prompt or plain-text response omits structured fields.
-    A localized description (``description_is_english=False``) is never parsed with the English
+    A localized VLM description (``description_is_english=False``) is never parsed with the English
     species matcher (French "mare" = pond) and gets no English ``append_species`` suffix.
     """
     if not vision_enabled:
-        append: tuple[str, ...] = ()
-        if description_is_english:
-            extracted = extract_vlm_animals(description, ())
-            append = tuple(sp for sp in clip_species if sp not in extracted.canonical)
+        extracted = extract_vlm_animals(description, ())
+        append = tuple(sp for sp in clip_species if sp not in extracted.canonical)
         return ReconciledWildlife(
             species=dict(clip_species),
             by_crop=dict(by_crop),

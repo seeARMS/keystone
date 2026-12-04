@@ -91,23 +91,20 @@ def test_consolidate_wildlife_crops_votes_per_tracker():
     assert all(m.species == "deer" for m in crops.values())
 
 
-@pytest.mark.parametrize(
-    ("vision_enabled", "vlm_animals"),
-    [(True, ["deer"]), (True, []), (False, None)],
-)
-def test_reconcile_wildlife_without_english_caption_suffix(vision_enabled, vlm_animals):
+@pytest.mark.parametrize("vlm_animals", [["deer"], []])
+def test_reconcile_wildlife_without_english_caption_suffix(vlm_animals):
     deer = WildlifeResult("deer", 0.4, False, ("deer",))
     reconciled = reconcile_wildlife_with_vlm(
         clip_species={"deer": deer},
         by_crop={(1, 3000): deer},
         # "mare" (French for pond) must not be read as the English horse alias.
-        description="Un animal traverse la cour près de la mare." if vision_enabled else "",
+        description="Un animal traverse la cour près de la mare.",
         vlm_tags=[],
-        vision_enabled=vision_enabled,
+        vision_enabled=True,
         has_animal_detection=True,
         vocab=RamTagVocabulary(),
         vlm_animals=vlm_animals,
-        vlm_subjects=["animal"] if vision_enabled else None,
+        vlm_subjects=["animal"],
         description_is_english=False,
     )
 

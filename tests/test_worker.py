@@ -142,9 +142,12 @@ async def test_empty_detection_posts_empty_results(worker):
 
 
 @pytest.mark.parametrize("use_roi", [True, False])
-async def test_animal_without_indexed_animal_thumbnail(worker, use_roi):
+# With vision off there is no VLM caption to localize, so vision.language must not drop the suffix.
+@pytest.mark.parametrize("language", ["", "French"])
+async def test_animal_without_indexed_animal_thumbnail(worker, use_roi, language):
     worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("deer", 0.4, False, ("deer",)))
     worker.vision.enabled = False
+    worker.config.vision.language = language
     body = {
         "ramType": "video",
         "reqUrl": "/export",
