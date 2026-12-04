@@ -1665,14 +1665,15 @@ class WorkerService:
             if attributes
             else {}
         )
-        person_mentioned = _description_mentions_class(
-            desc, tags, attributes, "person", subjects=subjects
-        )
-        event_classes_set: set[str] = {
-            c
-            for c in distinct_classes
-            if _description_mentions_class(desc, tags, attributes, c, subjects=subjects)
-        }
+        localized = bool(self.config.vision.localized_description_language)
+
+        def mentions_class(object_class: str) -> bool:
+            if localized and subjects is not None:
+                return object_class in subjects
+            return _description_mentions_class(desc, tags, attributes, object_class, subjects=subjects)
+
+        person_mentioned = mentions_class("person")
+        event_classes_set = {c for c in distinct_classes if mentions_class(c)}
         if person_mentioned:
             event_classes_set.add("person")
         if not event_classes_set:
@@ -1691,18 +1692,12 @@ class WorkerService:
 
         added = 0
         for norm_class, raw_vecs in grouped.items():
-            if norm_class and not _description_mentions_class(
-                desc, tags, attributes, norm_class, subjects=subjects
-            ):
+            if norm_class and not mentions_class(norm_class):
                 # In mixed-class events (e.g. vehicle + distant person), never attach a
                 # vehicle-only caption to the person class; also guard single-class events
                 # whose caption clearly describes a different object class instead.
                 other_mentioned = any(
-                    other != norm_class
-                    and _description_mentions_class(
-                        desc, tags, attributes, other, subjects=subjects
-                    )
-                    for other in SUBJECT_TYPES
+                    other != norm_class and mentions_class(other) for other in SUBJECT_TYPES
                 )
                 if multi_class or other_mentioned:
                     continue

@@ -552,6 +552,23 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
 
 
+def test_localized_mixed_class_sightings_use_structured_subjects(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        description="Une personne marche près d'une voiture brune.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR), ("animal", VECTOR)],
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["person", "vehicle"],
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person", "vehicle"}
+    assert all(s.event_classes == {"person", "vehicle"} for s in worker._recent_sightings)
+
+
 @pytest.mark.parametrize("ram_type", ["video", "image"])
 async def test_localized_description_uses_structured_ram_tags(worker, ram_type):
     worker.config.vision.language = "  French "
