@@ -115,7 +115,7 @@ describe("acceleration", () => {
         precision: "FP16",
         activeProviders: { embeddingsVision: "OpenVINOExecutionProvider(AUTO:GPU,CPU)" },
       },
-    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO on AUTO:GPU,CPU", precision: "FP16", hardware: true })
+    })).toMatchObject({ label: "OpenVINO · AUTO:GPU,CPU", detail: "OpenVINO automatic device selection (AUTO:GPU,CPU)", precision: "FP16", hardware: false })
     expect(detectAcceleration({
       acceleration: {
         provider: "auto",
@@ -129,9 +129,90 @@ describe("acceleration", () => {
         provider: "openvino",
         openvinoDevice: "GPU",
         precision: "FP16",
+        ffmpegHwaccel: "auto",
         activeProviders: { embeddingsVision: "CPUExecutionProvider" },
+        hardware: {
+          renderNodes: [],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
       },
-    })).toMatchObject({ label: "CPU", detail: "Hardware acceleration disabled", hardware: false })
+    })).toMatchObject({
+      label: "CPU",
+      detail: "Hardware acceleration disabled",
+      videoDecode: "Software · hardware decode disabled",
+      hardware: false,
+    })
+  })
+
+  it("reports OpenVINO CPU fallback, device names, and diagnostics", () => {
+    const reason = "OpenVINO found CPU and no accelerator matching AUTO:GPU,CPU."
+    const view = detectAcceleration({
+      acceleration: {
+        provider: "openvino",
+        openvinoDevice: "AUTO:GPU,CPU",
+        openvinoDevices: [{ id: "CPU", name: "Intel CPU" }],
+        diagnostics: ["Check intel-opencl-icd."],
+        activeProviders: { aiportDetector: "OpenVINOExecutionProvider(CPU)" },
+        fallbacks: { "aiport:yolox_tiny": { requestedProvider: "OpenVINOExecutionProvider(AUTO:GPU,CPU)", reason } },
+        hardware: {
+          renderNodes: [{ path: "/dev/dri/renderD129", gid: 104, accessible: true, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" }],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: true, backend: "vaapi", device: "/dev/dri/renderD129" },
+        },
+      },
+      aiport: { pairedCameras: [{ hwaccelBackend: "vaapi" }] },
+    })
+    expect(view).toMatchObject({
+      label: "OpenVINO · CPU",
+      hardware: false,
+      models: [{ provider: "OpenVINO · CPU", hardware: false }],
+      devices: ["Intel 0x4680"],
+      videoDecode: "VA-API · active on 1 camera",
+      fallbacks: [{ model: "aiport:yolox_tiny", requestedProvider: "OpenVINO · AUTO:GPU,CPU", reason }],
+      diagnostics: ["Check intel-opencl-icd."],
+    })
+  })
+
+  it("shows verified OpenVINO devices and does not infer acceleration from settings", () => {
+    const activeProviders = { faceDetector: "OpenVINOExecutionProvider(GPU)" }
+    const openvinoDevices = [{ id: "GPU.0", name: "Intel UHD Graphics 770" }]
+    expect(detectAcceleration({ acceleration: { activeProviders, openvinoDevices } })).toMatchObject({
+      devices: ["Intel UHD Graphics 770"], hardware: true,
+    })
+    expect(detectAcceleration({
+      acceleration: {
+        activeProviders,
+        openvinoDevices,
+        hardware: {
+          renderNodes: [
+            { path: "/dev/dri/renderD128", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" },
+          ],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    }).devices).toEqual(["Intel UHD Graphics 770"])
+    expect(detectAcceleration({
+      acceleration: {
+        activeProviders,
+        openvinoDevices,
+        hardware: {
+          renderNodes: [
+            { path: "/dev/dri/renderD128", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x4680" },
+            { path: "/dev/dri/renderD129", accessible: true, gid: 109, vendor: "Intel", vendorId: "0x8086", deviceId: "0x56a0" },
+          ],
+          gpuDeviceFiles: [],
+          videoDecode: { ready: false, backend: "software", device: null },
+        },
+      },
+    }).devices).toEqual(["Intel UHD Graphics 770", "Intel 0x4680", "Intel 0x56a0"])
+    expect(detectAcceleration({ acceleration: { activeProviders, openvinoDevices: [] } })).toMatchObject({
+      hardware: false, detail: "OpenVINO execution device unverified",
+    })
+    expect(detectAcceleration({
+      acceleration: { provider: "openvino", openvinoDevice: "GPU", activeProviders: { faceDetector: "CPUExecutionProvider" } },
+    })).toMatchObject({ label: "CPU", hardware: false })
   })
 
   it("prefers the explicit label and lists per-model providers", () => {

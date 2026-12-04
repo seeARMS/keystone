@@ -15,15 +15,16 @@ from typing import Any
 
 import numpy as np
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
 import keystone.aiport as aiport_mod
+import keystone.hw_probe as hw_probe
 import keystone.ort_runtime as ort_runtime
 from keystone.aiport import (
     AiPortService,
     PairedCameraState,
     build_analyzer_ffmpeg_args,
-    probe_vaapi_device,
 )
 from keystone.aiport_detector import SmartDetectTracker, SnapshotRingBuffer, YoloxDetector
 from keystone.app import KeystoneRuntime
@@ -53,9 +54,11 @@ from keystone.ort_runtime import (
     create_onnx_session,
     extract_openvino_device,
     openvino_available,
+    probe_vaapi_device,
     probe_videotoolbox,
 )
 from keystone.stt import WhisperOnnxTranscriber, whisper_model_files
+from keystone.web_ui import create_status_app
 
 
 class _FakeOrtEnv:
@@ -148,6 +151,14 @@ def _install_fake_ort(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> _FakeOr
     return env
 
 
+@pytest.fixture(autouse=True)
+def _isolate_openvino_probe(monkeypatch):
+    monkeypatch.setitem(sys.modules, "openvino", None)
+    ort_runtime.probe_openvino_devices.cache_clear()
+    yield
+    ort_runtime.probe_openvino_devices.cache_clear()
+
+
 def _make_jpeg(size: tuple[int, int] = (64, 48), color: tuple[int, int, int] = (40, 120, 200)) -> bytes:
     buf = BytesIO()
     Image.new("RGB", size, color).save(buf, format="JPEG")
@@ -167,7 +178,8 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert cfg.acceleration.openvino_cache_dir == str(tmp_path.resolve() / "ov_cache")
     assert cfg.acceleration.openvino_precision == "FP16"
     assert cfg.acceleration.openvino_gpu_large_allocations is True
-    assert cfg.acceleration.ffmpeg_hwaccel == "none"
+    assert cfg.acceleration.ffmpeg_hwaccel == "auto"
+    assert ort_runtime.normalize_ffmpeg_hwaccel("") == "auto"
     assert cfg.acceleration.ffmpeg_device == "/dev/dri/renderD128"
 
     yml = tmp_path / "cfg.yaml"
@@ -563,6 +575,92 @@ def test_create_onnx_session_silent_cpu_fallback_label(
     assert label == CPU_EP
 
 
+@pytest.mark.parametrize(
+    ("spec", "devices", "target", "fell_back"),
+    [
+        ("AUTO:GPU,CPU", ["CPU"], "CPU", True),
+        ("AUTO:NPU,GPU,CPU", ["CPU"], "CPU", True),
+        ("AUTO", ["CPU"], "CPU", True),
+        ("CPU", ["CPU"], "CPU", False),
+        ("GPU", ["CPU"], None, True),
+        ("NPU", ["CPU", "GPU"], None, True),
+        ("GPU", ["CPU", "GPU.0"], "GPU", False),
+        ("GPU.1", ["CPU", "GPU.0"], None, True),
+        ("NPU", ["CPU", "NPU"], "NPU", False),
+        ("AUTO:GPU,CPU", ["CPU", "GPU"], "AUTO:GPU,CPU", False),
+        ("AUTO:NPU,GPU,CPU", ["CPU", "NPU"], "AUTO:NPU,CPU", False),
+        ("AUTO:NPU,GPU", ["CPU", "GPU"], "GPU", False),
+    ],
+)
+def test_openvino_device_resolution(monkeypatch, spec, devices, target, fell_back):
+    env = _install_fake_ort(monkeypatch)
+    monkeypatch.setitem(sys.modules, "openvino", types.SimpleNamespace(Core=lambda: types.SimpleNamespace(
+        available_devices=devices, get_property=lambda device, _: device,
+    )))
+    session, provider = create_onnx_session(
+        "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
+    )
+    assert session.requested_provider == f"{OPENVINO_EP}({spec})"
+    assert session.fell_back == fell_back
+    assert bool(session.fallback_reason) == fell_back
+    if target is None:
+        assert provider == CPU_EP
+        assert env.calls[0]["providers"] == [CPU_EP]
+    else:
+        assert provider == f"{OPENVINO_EP}({target})"
+        options = env.calls[0]["provider_options"][0]
+        assert options["device_type"] == target
+        if target == "CPU":
+            assert "load_config" not in options and "precision" not in options
+
+
+def test_openvino_ort_runtime_cpu_switch_is_reported(monkeypatch):
+    env = _install_fake_ort(monkeypatch)
+    session, provider = create_onnx_session("model.onnx", label="test:ov-runtime-switch")
+    assert provider.startswith(OPENVINO_EP)
+
+    def run_on_cpu(*_args):
+        session.wrapped.get_providers = lambda: [CPU_EP]
+        return [np.array([42])]
+
+    monkeypatch.setattr(session.wrapped, "run", run_on_cpu)
+    assert session.run(None, {})[0].item() == 42
+    report = ort_runtime.inference_health()[session.label]
+    assert report["provider"] == CPU_EP and report["fellBack"]
+    assert report["requestedProvider"] == provider
+    assert "switched to CPU during inference" in report["fallbackReason"]
+    assert len(env.calls) == 1
+
+
+def test_clip_embedder_openvino_device_clears_after_runtime_cpu_fallback(monkeypatch, tmp_path):
+    from keystone.config import EmbeddingsConfig
+    from keystone.embedder import ClipOnnxEmbedder
+
+    env = _install_fake_ort(monkeypatch)
+    emb = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(tmp_path)),
+        acceleration=AccelerationConfig(provider="openvino", openvino_device="GPU"),
+    )
+    session, provider = create_onnx_session(
+        "vision.onnx",
+        acceleration=emb.acceleration,
+        label="clip:vision-fallback-status",
+    )
+    assert provider == f"{OPENVINO_EP}(GPU)"
+    emb._vision_sess = session
+    assert emb.status()["openvinoDevice"] == "GPU"
+
+    def run_on_cpu(*_args):
+        session.wrapped.get_providers = lambda: [CPU_EP]
+        return [np.ones((1, 768), dtype=np.float32)]
+
+    monkeypatch.setattr(session.wrapped, "run", run_on_cpu)
+    session.run(None, {})
+    assert emb.status()["provider"] == CPU_EP
+    assert emb.status()["openvinoDevice"] is None
+    assert len(env.calls) == 1
+
+
 # ---------------------------------------------------------------------------
 # Subsystem wiring: CLIP, YOLOX, Face, LPR, Enhancer, Whisper STT, App status
 # ---------------------------------------------------------------------------
@@ -859,10 +957,19 @@ async def test_face_enhancer_and_lpr_providers(
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_runtime_status_includes_acceleration_report(
+async def test_runtime_status_includes_acceleration_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
 ):
-    _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
+    monkeypatch.setattr(ort_runtime, "_REGISTRY", {})
+    _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CUDA_EP, CPU_EP])
+    monkeypatch.setitem(sys.modules, "openvino", types.SimpleNamespace(Core=lambda: types.SimpleNamespace(
+        available_devices=["CPU"], get_property=lambda *_: "Intel CPU",
+    )))
+    monkeypatch.setattr(sys, "platform", "linux")
+    node = hw_probe.RenderNode("/dev/dri/renderD129", True, 104, "0x8086", "0x4680")
+    monkeypatch.setattr("keystone.acceleration.probe_render_nodes", lambda: (node,))
+    monkeypatch.setattr("keystone.acceleration.probe_gpu_device_files", lambda: ())
+    monkeypatch.setattr("keystone.acceleration.probe_video_decode", lambda *_: ("vaapi", node.path))
     cfg = Config(state_dir=tmp_path)
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.acceleration.enabled = enabled
@@ -875,9 +982,34 @@ def test_runtime_status_includes_acceleration_report(
     cfg.enhance.enabled = True
     cfg.stt.enabled = True
     runtime = KeystoneRuntime(cfg)
-    status = runtime.get_status()
+    session, _ = create_onnx_session("clip.onnx", acceleration=cfg.acceleration, label="clip:vision")
+    runtime.embedder._vision_sess = session
+    async with TestClient(TestServer(create_status_app(runtime.get_status, list))) as client:
+        response = await client.get("/api/status")
+        assert response.status == 200
+        status = await response.json()
     acc = status["acceleration"]
     assert acc["enabled"] is enabled
+    assert acc["cudaAvailable"] is True
+    assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
+    assert acc["hardware"]["renderNodes"] == [{
+        "path": node.path, "accessible": True, "gid": 104,
+        "vendor": "Intel", "vendorId": "0x8086", "deviceId": "0x4680",
+    }]
+    if enabled:
+        assert acc["hardware"]["videoDecode"] == {"ready": True, "backend": "vaapi", "device": node.path}
+        assert "intel-opencl-icd" in acc["diagnostics"][0]
+        assert acc["activeProviders"]["embeddingsVision"] == f"{OPENVINO_EP}(CPU)"
+        fallback = acc["fallbacks"]["clip:vision"]
+        assert fallback["requestedProvider"] == f"{OPENVINO_EP}(AUTO:NPU,GPU,CPU)"
+        assert "no accelerator matching" in fallback["reason"]
+        assert status["inference"]["clip:vision"]["fellBack"] is True
+    else:
+        assert acc["hardware"]["videoDecode"] == {"ready": False, "backend": "software", "device": None}
+        assert acc["diagnostics"] == []
+        assert acc["activeProviders"]["embeddingsVision"] == CPU_EP
+        assert acc["fallbacks"] == {}
+        assert status["inference"]["clip:vision"]["fellBack"] is False
     assert acc["provider"] == "auto"
     assert acc["openvinoAvailable"] is True
     assert acc["openvinoDevice"] == "AUTO:NPU,GPU,CPU"
@@ -1027,7 +1159,8 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     cfg.resolve_defaults()
 
     monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
-    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda dev: dev == "/dev/dri/renderD128")
+    monkeypatch.setattr(hw_probe, "vaapi_candidates", lambda _mode, _device: ("/dev/dri/renderD129",))
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, dev: dev == "/dev/dri/renderD129")
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_VAAPI", stream_url="rtsp://127.0.0.1/s1")
     cam.tracker = SmartDetectTracker(device_id="CAM_VAAPI", snapshots=SnapshotRingBuffer())
@@ -1052,6 +1185,7 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     assert "-hwaccel" in captured_cmds[0]
     assert captured_cmds[0][captured_cmds[0].index("-hwaccel") + 1] == "vaapi"
     assert captured_cmds[0].index("-hwaccel") < captured_cmds[0].index("-i")
+    assert captured_cmds[0][captured_cmds[0].index("-hwaccel_device") + 1] == "/dev/dri/renderD129"
     assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
     assert "-hwaccel" not in captured_cmds[1]
     assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
@@ -1070,10 +1204,11 @@ async def test_aiport_vaapi_stays_disabled_when_probe_false(
     cfg.resolve_defaults()
 
     monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
-    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", lambda _dev: False)
+    monkeypatch.setattr(hw_probe, "vaapi_candidates", lambda _mode, device: (device,))
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _dev: False)
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_NO_DRI", stream_url="rtsp://127.0.0.1/s1")
-    assert await svc._analyzer_hwaccel(cam) is None
+    assert await svc._analyzer_hwaccel(cam) == (None, None)
 
 
 @pytest.mark.parametrize(
@@ -1089,11 +1224,10 @@ async def test_aiport_acceleration_disabled_skips_decode_probes(tmp_path, monkey
     cfg.aiport.enabled = True
     cfg.acceleration = AccelerationConfig(enabled=False, ffmpeg_hwaccel=mode)
     monkeypatch.setattr(aiport_mod.sys, "platform", platform)
-    monkeypatch.setattr(aiport_mod, "probe_vaapi_device", unexpected_probe)
-    monkeypatch.setattr(aiport_mod, "probe_videotoolbox", unexpected_probe)
+    monkeypatch.setattr(aiport_mod, "probe_video_decode", unexpected_probe)
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_CPU", stream_url="rtsp://127.0.0.1/s1")
-    assert await svc._analyzer_hwaccel(cam) is None
+    assert await svc._analyzer_hwaccel(cam) == (None, None)
 
 
 async def test_aiport_vaapi_preserved_after_successful_frames(
@@ -1104,6 +1238,8 @@ async def test_aiport_vaapi_preserved_after_successful_frames(
     cfg.aiport.enabled = True
     cfg.acceleration.ffmpeg_hwaccel = "vaapi"
     cfg.resolve_defaults()
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
 
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_OK", stream_url="rtsp://127.0.0.1/s1")
@@ -1142,6 +1278,8 @@ async def test_aiport_vaapi_exception_with_zero_frames_falls_back(
     cfg.aiport.enabled = True
     cfg.acceleration.ffmpeg_hwaccel = "vaapi"
     cfg.resolve_defaults()
+    monkeypatch.setattr(aiport_mod.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
 
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
     cam = PairedCameraState(device_id="CAM_EXC", stream_url="rtsp://127.0.0.1/s1")
@@ -1250,6 +1388,8 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
     assert emb.text_active_provider == "CPUExecutionProvider"
     assert emb._openvino_device is None
     assert "produced non-finite output" in caplog.text
+    assert emb._vision_sess.fell_back and emb._text_sess.fell_back
+    assert emb._vision_sess.requested_provider == provider
 
 
 @pytest.mark.parametrize(
@@ -1540,7 +1680,12 @@ def test_accelerated_provider_fallback(monkeypatch, mode, ep, failure):
         assert session.run(None, {})[0].item() == 42.0
     assert session.provider == CPU_EP
     assert len(env.calls) == (1 if failure in {"missing", "silent"} else 2)
-    assert ort_runtime.inference_health()[label]["provider"] == CPU_EP
+    report = ort_runtime.inference_health()[label]
+    assert report["provider"] == CPU_EP
+    assert session.fell_back and report["fellBack"]
+    assert report["requestedProvider"] == ep
+    assert report["fallbackReason"]
+    assert report["failures"] == 0
 
 
 def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):
@@ -1553,7 +1698,7 @@ def test_videotoolbox_probe_caches_ffmpeg_capabilities(monkeypatch):
 
     probe_videotoolbox.cache_clear()
     monkeypatch.setattr(ort_runtime.sys, "platform", "darwin")
-    monkeypatch.setattr(ort_runtime.subprocess, "run", run)
+    monkeypatch.setattr(hw_probe.subprocess, "run", run)
     try:
         assert probe_videotoolbox("/usr/bin/ffmpeg")
         assert probe_videotoolbox("/usr/bin/ffmpeg")

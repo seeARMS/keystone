@@ -79,6 +79,8 @@ docker compose up -d
 
 During setup, enter your UniFi Protect controller's IP address. If you want event descriptions, enter your Ollama or AI server URL; **press Enter to skip descriptions for now** (Find Anything search still works right away).
 
+On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#optional-intel-gpu--npu-acceleration-openvino--va-api) to run `ghcr.io/seearms/keystone:latest-intel` with access to `/dev/dri`.
+
 > **Docker Desktop on macOS/Windows and OrbStack on macOS:** Prefer [native Homebrew on macOS](#macos--apple-silicon-homebrew) or a Linux VM bridged to Protect's LAN. These Docker runtimes can rewrite inbound LAN source addresses, so adoption and PostgreSQL's `pg_hba.conf` see a VM gateway (for example, `192.0.2.1`) or `127.0.0.1` (OrbStack host mode) in place of Protect's IP. LAN UDP `10001` broadcasts do not reach the VM through published ports.
 >
 > If NAT is unavoidable, keep the controller setting pointed at Protect. Set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to the observed gateway IP or a comma-separated list of source IPs/CIDRs and `KEYSTONE_DEVICE_ADVERTISE_IP` to the address Protect can reach. Set both in Compose's `.env` or in the `keystone-aio` container environment. Every host behind the same gateway can pass the source-IP check, so restrict access to the published ports to Protect before NAT. For initial discovery when LAN UDP `10001` broadcasts cannot reach the container, use one of the [cross-VLAN / routed adoption](#adopting-across-vlans) options (UDP `10001` relay or `keystone announce --port <PROTECT_UDP_PORT>`).
@@ -138,6 +140,10 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
 ```
 
 Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP, enter your Protect controller's IP (and optionally a vision provider/URL for descriptions), and apply. Everything is stored in `/mnt/user/appdata/keystone`; template fields override the matching settings in `config.yaml`.
+
+For Intel GPU acceleration on an amd64 host with `/dev/dri`, switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-intel` (or `:edge-intel` before the next versioned release is tagged). Choose **Add another Path, Port, Variable, Label or Device**, select **Device**, and map `/dev/dri` to `/dev/dri`. At startup, the container grants the Keystone user the numeric groups of the mapped render and card devices automatically.
+
+The template's advanced acceleration fields use `config.yaml` when left blank. Set **Acceleration provider** to `auto` for automatic inference provider selection and **FFmpeg hardware acceleration** to `auto` to enable AI Port hardware video decode, or set those options in the acceleration section of `config.yaml`.
 
 ### macOS / Apple Silicon (Homebrew)
 
@@ -447,7 +453,29 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 ### Optional Intel GPU / NPU acceleration (OpenVINO & VA-API)
 
-Keystone defaults to CPU and software video decode with the standard Linux installation. The [Linux and Proxmox installers](#proxmox-lxc-debian-or-ubuntu) can install the Intel runtime for OpenVINO inference and VA-API decoding on hosts such as Intel Core Ultra, Arc, or N100.
+On compatible Intel GPUs (such as Core Ultra, Arc, or N100), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API. The amd64 `:latest-intel` images (or `:edge-intel` from `main` before the next versioned release is tagged) include both runtimes, [Unraid setup](#unraid) uses the all-in-one image, and the [Linux and Proxmox installers](#proxmox-lxc-debian-or-ubuntu) can install the Intel runtime natively.
+
+For **Docker Compose**, run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.intel.yml
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/setup-compose.py
+python3 setup-compose.py
+docker compose -f docker-compose.yml -f docker-compose.intel.yml up -d
+```
+
+In a repository checkout, use the included override and run `python3 scripts/setup-compose.py` for setup. Keep both `-f` options on later Compose commands, including image updates. The override appends `-intel` to `KEYSTONE_IMAGE_TAG` for Keystone, so set the base tag in `.env` (for example `edge`). If your host has multiple GPUs, set `KEYSTONE_RENDER_GID` to the owning group of the node selected by `acceleration.ffmpeg_device`.
+
+The Intel Compose override supplies `KEYSTONE_ACCEL_FFMPEG_HWACCEL=auto`. To use software decode with this override, set `KEYSTONE_ACCEL_FFMPEG_HWACCEL=none` in `.env`. An explicit environment value takes precedence over `config.yaml`.
+
+For **native installs**, install compatible OpenVINO and VA-API drivers for your hardware and replace the CPU ONNX Runtime wheel after installing Keystone.
+
+```bash
+pip uninstall -y onnxruntime
+pip install 'onnxruntime-openvino>=1.21.0' 'openvino>=2025.0.0'
+```
+
+Configure inference and video decode under `acceleration` in `config.yaml`.
 
 ```yaml
 acceleration:
@@ -524,7 +552,7 @@ With these settings, `auto` selects CoreML for SCRFD at 640 px and ArcFace `w600
 
 To run an individual model on CPU, add its label from the `inference` section of `/api/status` to `acceleration.cpu_models`, for example `["face:w600k_r50"]`. The environment equivalent is the comma-separated `KEYSTONE_ACCEL_CPU_MODELS`.
 
-On macOS, `keystone macos setup` starts with `ffmpeg_hwaccel: none` (software decode); set `ffmpeg_hwaccel: auto` to check for VideoToolbox in the configured FFmpeg. On Linux it probes the VA-API device. VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend and the active inference provider for loaded models. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
+AI Port decode defaults to `ffmpeg_hwaccel: auto`. On Linux it checks that the configured FFmpeg can initialize VA-API on the render device. If the default `/dev/dri/renderD128` is missing, it checks other accessible render nodes. On macOS, `auto` checks for VideoToolbox in the configured FFmpeg. `keystone macos setup` writes `ffmpeg_hwaccel: none` for new setups. Change it to `auto` to opt in. VideoToolbox samples frames on hardware surfaces, then downloads the selected frames in NV12 or P010 before scaling and JPEG encoding. A camera with a decoder failure falls back to software decode. The dashboard shows each camera's decode backend. Its Acceleration popover shows detected devices, decode readiness, loaded inference providers, and CPU fallbacks. Run `keystone doctor` for local device permissions and driver diagnostics. Set `ffmpeg_hwaccel: none` to use software decode everywhere.
 
 Use the [Apple Silicon inference benchmark](docs/macos-inference-benchmark.md) to compare CLIP, detection and caption latency, CPU use and memory on your Mac.
 

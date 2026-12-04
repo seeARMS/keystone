@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 from PIL import Image
 
-from keystone import aiport
+from keystone import aiport, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import (
     Detection,
@@ -1081,7 +1081,10 @@ async def test_analyzer_hardware_reconnect_policy(tmp_path, monkeypatch, backend
     svc.config.acceleration.ffmpeg_hwaccel = backend
     if backend == "videotoolbox":
         monkeypatch.setattr(aiport.sys, "platform", "darwin")
-        monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+        monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
+    else:
+        monkeypatch.setattr(aiport.sys, "platform", "linux")
+        monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
     launch = asyncio.create_subprocess_exec
     hw = []
     script = (
@@ -1121,11 +1124,11 @@ async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
     svc.config.acceleration.ffmpeg_hwaccel = "auto"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
     probe = Mock(return_value=True)
-    monkeypatch.setattr(aiport, "probe_videotoolbox", probe)
-    assert await svc._analyzer_hwaccel(cam) == "videotoolbox"
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", probe)
+    assert await svc._analyzer_hwaccel(cam) == ("videotoolbox", None)
     probe.assert_called_once_with(svc.config.ffmpeg_path)
     probe.return_value = False
-    assert await svc._analyzer_hwaccel(cam) is None
+    assert await svc._analyzer_hwaccel(cam) == (None, None)
     cam.hwaccel_backend = "videotoolbox"
     status = svc.status()["pairedCameras"][0]
     assert status["hwaccelBackend"] == "videotoolbox"
@@ -1140,7 +1143,7 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
-    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
     stderr = asyncio.StreamReader()
     stderr.feed_data(b"VideoToolbox hardware accelerator failed to decode picture\n")
     stderr.feed_eof()
@@ -1168,7 +1171,7 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
-    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
 
     def decoder(*, pixel_format=None):
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()

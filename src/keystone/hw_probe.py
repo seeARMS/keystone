@@ -1,0 +1,159 @@
+"""Read-only hardware inventory and FFmpeg decode readiness probes."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+DEFAULT_VAAPI_DEVICE = "/dev/dri/renderD128"
+_DRI = Path("/dev/dri")
+_DRM_SYSFS = Path("/sys/class/drm")
+_KFD = Path("/dev/kfd")
+_NVIDIA = Path("/dev/nvidia0")
+_VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}
+_VAAPI_LOCK = threading.Lock()
+_VAAPI_FAILURE_TTL_S = 60.0
+_VAAPI_CACHE: dict[tuple[str, str], tuple[bool, float]] = {}
+
+
+@dataclass(frozen=True)
+class RenderNode:
+    path: str
+    accessible: bool
+    gid: int
+    vendor_id: str | None
+    device_id: str | None
+
+    @property
+    def vendor(self) -> str | None:
+        return _VENDORS.get(self.vendor_id or "")
+
+
+def _read_pci_id(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="ascii").strip().lower() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+@lru_cache(maxsize=1)
+def probe_render_nodes() -> tuple[RenderNode, ...]:
+    if sys.platform != "linux":
+        return ()
+    try:
+        paths = sorted(_DRI.glob("renderD*"))
+    except OSError:
+        return ()
+    nodes = []
+    for path in paths:
+        try:
+            gid = path.stat().st_gid
+        except OSError:
+            continue
+        pci = _DRM_SYSFS / path.name / "device"
+        nodes.append(RenderNode(
+            str(path), os.access(path, os.R_OK | os.W_OK), gid,
+            _read_pci_id(pci / "vendor"), _read_pci_id(pci / "device"),
+        ))
+    return tuple(nodes)
+
+
+def probe_gpu_device_files() -> tuple[str, ...]:
+    if sys.platform != "linux":
+        return ()
+    return tuple(str(path) for path in (_KFD, _NVIDIA) if os.path.exists(path))
+
+
+def probe_vaapi_device(device: str) -> bool:
+    """Check read/write access to the configured VA-API render node."""
+    return bool(device) and os.path.exists(device) and os.access(device, os.R_OK | os.W_OK)
+
+
+def _probe_vaapi_ffmpeg(ffmpeg_path: str, device: str) -> bool:
+    if not probe_vaapi_device(device):
+        return False
+    key = (ffmpeg_path, device)
+    now = time.monotonic()
+    cached = _VAAPI_CACHE.get(key)
+    if cached is not None:
+        ok, expires_at = cached
+        if ok or now < expires_at:
+            return ok
+    try:
+        subprocess.run(
+            [
+                ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-init_hw_device", f"vaapi=va:{device}",
+                "-f", "lavfi", "-i", "nullsrc=s=16x16", "-frames:v", "1", "-f", "null", "-",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        if len(_VAAPI_CACHE) >= 16:
+            _VAAPI_CACHE.clear()
+        _VAAPI_CACHE[key] = (False, time.monotonic() + _VAAPI_FAILURE_TTL_S)
+        return False
+    if len(_VAAPI_CACHE) >= 16:
+        _VAAPI_CACHE.clear()
+    _VAAPI_CACHE[key] = (True, float("inf"))
+    return True
+
+
+def _clear_vaapi_cache() -> None:
+    with _VAAPI_LOCK:
+        _VAAPI_CACHE.clear()
+
+
+_probe_vaapi_ffmpeg.cache_clear = _clear_vaapi_cache  # type: ignore[attr-defined]
+
+
+def probe_vaapi_ffmpeg(ffmpeg_path: str, device: str) -> bool:
+    # Lock serializes concurrent misses when cameras start together.
+    with _VAAPI_LOCK:
+        return _probe_vaapi_ffmpeg(ffmpeg_path, device)
+
+
+@lru_cache(maxsize=8)
+def probe_videotoolbox(ffmpeg_path: str) -> bool:
+    """Check whether the configured macOS FFmpeg advertises VideoToolbox decode."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            [ffmpeg_path, "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "videotoolbox" in result.stdout.splitlines()
+
+
+def vaapi_candidates(mode: str, device: str) -> tuple[str, ...]:
+    if sys.platform != "linux" or mode not in {"auto", "vaapi"}:
+        return ()
+    if mode == "auto" and device == DEFAULT_VAAPI_DEVICE and not os.path.exists(device):
+        return tuple(node.path for node in probe_render_nodes() if node.accessible)
+    return (device,)
+
+
+def probe_video_decode(ffmpeg_path: str, mode: str, device: str) -> tuple[str | None, str | None]:
+    """Return the available backend and its selected device, if required."""
+    if sys.platform == "darwin" and mode in {"auto", "videotoolbox"}:
+        if probe_videotoolbox(ffmpeg_path):
+            return "videotoolbox", None
+    for path in vaapi_candidates(mode, device):
+        if probe_vaapi_ffmpeg(ffmpeg_path, path):
+            return "vaapi", path
+    return None, None

@@ -9,6 +9,7 @@ from typing import Any
 
 from aiohttp import web
 
+from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService
 from .brand import APP_NAME, APP_VERSION
 from .config import Config
@@ -23,6 +24,7 @@ from .notifier import EventNotifier
 from .ort_runtime import (
     GPU_WATCHDOG,
     coreml_available,
+    cuda_available,
     inference_health,
     migraphx_available,
     openvino_available,
@@ -115,6 +117,7 @@ class KeystoneRuntime:
         vision_auth_error = getattr(self.vision, "auth_error", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
+        inference = inference_health()
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
@@ -165,8 +168,8 @@ class KeystoneRuntime:
             "cameras": {
                 cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
             },
-            "acceleration": self._acceleration_status(),
-            "inference": inference_health(),
+            "acceleration": self._acceleration_status(inference),
+            "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
             "enhance": self.enhancer.status() if self.enhancer else {"enabled": False},
             "stt": self._stt_status(protect_ai),
@@ -188,7 +191,7 @@ class KeystoneRuntime:
             ),
         }
 
-    def _acceleration_status(self) -> dict[str, Any]:
+    def _acceleration_status(self, inference: dict[str, dict[str, Any]]) -> dict[str, Any]:
         accel = self.config.acceleration
         active: dict[str, str] = {}
         if self.config.device.enabled and self.config.embeddings.enabled and self.embedder is not None:
@@ -231,12 +234,21 @@ class KeystoneRuntime:
             "coremlComputeUnits": accel.coreml_compute_units,
             "coremlModelFormat": accel.coreml_model_format,
             "coremlCacheDir": accel.coreml_cache_dir,
+            "cudaAvailable": cuda_available(),
             "migraphxAvailable": migraphx_available(),
             "migraphxPrecision": accel.migraphx_precision,
             "migraphxCacheDir": accel.migraphx_cache_dir,
             "ffmpegHwaccel": accel.ffmpeg_hwaccel,
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,
+            "fallbacks": {
+                label: {
+                    "requestedProvider": model["requestedProvider"],
+                    "reason": model["fallbackReason"],
+                }
+                for label, model in inference.items() if model["fellBack"]
+            },
+            **acceleration_diagnostics(accel, self.config.ffmpeg_path),
             "gpuWatchdog": GPU_WATCHDOG.status(),
         }
 
@@ -446,6 +458,9 @@ class KeystoneRuntime:
 
         # 2. Start optional status web UI
         if self.config.web.enabled:
+            await asyncio.to_thread(
+                acceleration_diagnostics, self.config.acceleration, self.config.ffmpeg_path,
+            )
             ui_app = create_status_app(
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],

@@ -535,9 +535,7 @@ write_if_changed() { cat >"$1"; }
     if preinstalled:
         assert config_path.read_text(encoding="utf-8") == original
     else:
-        assert load_config(config_path).acceleration.ffmpeg_hwaccel == (
-            "auto" if expected == "intel" else "none"
-        )
+        assert load_config(config_path).acceleration.ffmpeg_hwaccel == "auto"
 
 
 def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):
@@ -574,8 +572,8 @@ def test_native_install_keeps_cpu_wheel_when_openvino_download_fails(tmp_path):
     assert not any("uninstall" in line for line in actions)
 
 
-@pytest.mark.parametrize(("answer", "decode"), [("", "auto"), ("n", "none")])
-def test_interactive_installer_offers_intel_gpu(tmp_path, answer, decode):
+@pytest.mark.parametrize(("answer", "device"), [("", "/dev/dri/renderD129"), ("n", "/dev/dri/renderD128")])
+def test_interactive_installer_offers_intel_gpu(tmp_path, answer, device):
     config_path = tmp_path / "config.yaml"
     result = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
@@ -605,8 +603,8 @@ write_config
     )
     assert "Enable Intel GPU acceleration (OpenVINO + VA-API) [Y/n]" in result.stderr
     accel = load_config(config_path).acceleration
-    assert accel.ffmpeg_hwaccel == decode
-    assert accel.ffmpeg_device == ("/dev/dri/renderD129" if decode == "auto" else "/dev/dri/renderD128")
+    assert accel.ffmpeg_hwaccel == "auto"
+    assert accel.ffmpeg_device == device
 
 
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)

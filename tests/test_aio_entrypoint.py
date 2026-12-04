@@ -93,6 +93,21 @@ def test_unraid_template_variables():
     assert aiport.get("Default") == "false|true"
     assert aiport.text == "false"
 
+    for target, default in {
+        "PROVIDER": "|auto|openvino|cpu",
+        "OPENVINO_DEVICE": "",
+        "FFMPEG_HWACCEL": "|auto|vaapi|none",
+    }.items():
+        field = variables[f"KEYSTONE_ACCEL_{target}"]
+        assert field.get("Default") == default
+        assert field.get("Display") == "advanced"
+        assert field.get("Required") == "false"
+        assert not field.text
+
+    assert container.findtext("Repository") == "ghcr.io/seearms/keystone-aio:latest"
+    assert "ghcr.io/seearms/keystone-aio:latest-intel" in container.findtext("Overview", "")
+    assert not container.findall("./Config[@Type='Device']")
+
 
 @pytest.fixture(scope="module")
 def aio_bash():
@@ -116,10 +131,29 @@ def aio_start(tmp_path, aio_bash):
     pgdata.mkdir()
     (pgdata / "PG_VERSION").write_text("17\n")
     config_path = tmp_path / "config.yaml"
+    # Point the real startup script at test devices without touching the host's /dev/dri.
+    entrypoint = tmp_path / ENTRYPOINT.name
+    entrypoint.write_text(ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/"))
     stubs = {
         "install": 'if [ "$1" != "-d" ]; then cp "$EXAMPLE_CONFIG" "$KEYSTONE_CONFIG"; fi',
         "chown": "exit 0",
-        "setpriv": 'shift 4; exec "$@"',
+        "setpriv": r"""is_keystone=false
+if [ "$1" = "--reuid=keystone" ]; then is_keystone=true; fi
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    if "$is_keystone"; then printf '%s\n' "$1" >> "$SETPRIV_LOG"; fi
+    shift
+done
+test "$#" -gt 0 || exit 1
+shift
+exec "$@"
+""",
+        "id": 'test "$*" = "-G keystone" && echo "10001 78 107"',
+        "stat": """case "${3##*/}" in
+    renderD128|card1) echo 109 ;;
+    card0) echo 107 ;;
+    *) exit 1 ;;
+esac
+""",
         "postgres": 'echo "$$" > "$PGDATA/test.pid"; exec sleep 15',
         "pg_isready": 'while [ ! -s "$PGDATA/test.pid" ]; do sleep 0.01; done',
         "psql": 'if [ "${6:-}" = "-c" ]; then echo 1; else cat >/dev/null; fi',
@@ -145,6 +179,7 @@ PY
         "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
         "EXAMPLE_CONFIG": str(EXAMPLE_CONFIG),
         "TEST_PYTHON": sys.executable,
+        "SETPRIV_LOG": str(tmp_path / "setpriv.log"),
         "PGDATA": str(pgdata),
         "KEYSTONE_CONFIG": str(config_path),
         "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
@@ -154,7 +189,7 @@ PY
 
     def start(**overrides):
         result = subprocess.run(
-            [aio_bash, ENTRYPOINT],
+            [aio_bash, entrypoint],
             env={**env, **overrides},
             capture_output=True,
             text=True,
@@ -164,6 +199,26 @@ PY
         return json.loads(result.stdout.splitlines()[-1])
 
     return start, config_path
+
+
+@pytest.mark.parametrize("has_dri", [False, True])
+def test_aio_keystone_supplementary_groups(aio_start, has_dri):
+    start, config_path = aio_start
+    dri = config_path.parent / "dri"
+    dri.mkdir()
+    (dri / "renderD129").touch()  # A regular file should never supply a group.
+    if has_dri:
+        for name in ("renderD128", "card0", "card1"):
+            (dri / name).symlink_to("/dev/null")
+
+    start()
+
+    groups = "--groups=78,107,109,10001" if has_dri else "--init-groups"
+    assert (config_path.parent / "setpriv.log").read_text().splitlines() == [
+        "--reuid=keystone",
+        "--regid=keystone",
+        groups,
+    ]
 
 
 @pytest.mark.parametrize("provider", [None, "", "ollama"])

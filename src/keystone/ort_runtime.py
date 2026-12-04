@@ -8,7 +8,6 @@ import logging
 import os
 import platform
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -18,6 +17,9 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from .hw_probe import probe_vaapi_device as probe_vaapi_device
+from .hw_probe import probe_videotoolbox as probe_videotoolbox
 
 if TYPE_CHECKING:
     from .config import AccelerationConfig
@@ -59,7 +61,7 @@ def normalize_openvino_precision(value: str) -> str:
 
 
 def normalize_ffmpeg_hwaccel(value: str) -> str:
-    key = str(value or "none").strip().lower()
+    key = str(value or "auto").strip().lower()
     if key not in FFMPEG_HWACCEL_MODES:
         raise ValueError(
             f"acceleration.ffmpeg_hwaccel must be one of {FFMPEG_HWACCEL_MODES} (got {value!r})"
@@ -67,13 +69,17 @@ def normalize_ffmpeg_hwaccel(value: str) -> str:
     return key
 
 
-def _provider_available(provider: str) -> bool:
+def available_providers() -> tuple[str, ...]:
     try:
         import onnxruntime as ort
 
-        return provider in (ort.get_available_providers() or ())
+        return tuple(ort.get_available_providers() or ())
     except Exception:
-        return False
+        return ()
+
+
+def _provider_available(provider: str) -> bool:
+    return provider in available_providers()
 
 
 def openvino_available() -> bool:
@@ -88,29 +94,28 @@ def migraphx_available() -> bool:
     return _provider_available(MIGRAPHX_EP)
 
 
-@lru_cache(maxsize=8)
-def probe_videotoolbox(ffmpeg_path: str) -> bool:
-    """Check whether the configured macOS FFmpeg advertises VideoToolbox decode."""
-    if sys.platform != "darwin":
-        return False
+def cuda_available() -> bool:
+    return _provider_available(CUDA_EP)
+
+
+@lru_cache(maxsize=1)
+def probe_openvino_devices() -> tuple[tuple[str, str], ...] | None:
+    """Return detected device IDs and names, or None if enumeration failed."""
     try:
-        result = subprocess.run(
-            [ffmpeg_path, "-hide_banner", "-hwaccels"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return "videotoolbox" in result.stdout.splitlines()
+        from openvino import Core
 
-
-def probe_vaapi_device(device: str) -> bool:
-    """Return True if ``device`` exists and is readable and writable for VA-API decode."""
-    if not device:
-        return False
-    return os.path.exists(device) and os.access(device, os.R_OK | os.W_OK)
+        core = Core()
+        ids = core.available_devices
+    except Exception:
+        return None
+    devices = []
+    for device_id in ids:
+        try:
+            name = core.get_property(device_id, "FULL_DEVICE_NAME")
+        except Exception:
+            name = device_id
+        devices.append((device_id, str(name or device_id)))
+    return tuple(devices)
 
 
 def extract_openvino_device(provider_label: str) -> str | None:
@@ -164,9 +169,7 @@ def _now_ms() -> int:
 class GuardedSession:
     """An ``InferenceSession`` that records whether each ``run()`` succeeds.
 
-    Everything else is forwarded to the wrapped session, so callers are unchanged.
-    Before this, an inference error was only a per-call log line: a model that
-    failed on every call still reported itself ready.
+    It also tracks CPU fallback. Other methods are forwarded to the wrapped session.
     """
 
     def __init__(
@@ -176,10 +179,14 @@ class GuardedSession:
         label: str,
         provider: str = "",
         cpu_fallback: Callable[[], Any] | None = None,
+        requested_provider: str = "",
+        fallback_reason: str | None = None,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self.label = label
         self.provider = provider
+        self.requested_provider = requested_provider or provider
+        self.fallback_reason = fallback_reason[:_MAX_ERROR_CHARS] if fallback_reason else None
         self.created_at = _now_ms()
         self.runs = 0
         self.failures = 0
@@ -214,7 +221,16 @@ class GuardedSession:
     def _run_with_fallback(self, *args: Any, **kwargs: Any) -> Any:
         session, cpu_fallback = self._backend
         if cpu_fallback is None:
-            return session.run(*args, **kwargs)
+            try:
+                return session.run(*args, **kwargs)
+            finally:
+                # ORT can replace OpenVINO with its own CPU session during run().
+                if self.provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
+                    with self._lock:
+                        self.provider = CPU_EP
+                        self.fallback_reason = (
+                            self.fallback_reason or "ONNX Runtime switched to CPU during inference."
+                        )
         try:
             outputs = session.run(*args, **kwargs)
             if not outputs_are_finite(outputs):
@@ -226,7 +242,18 @@ class GuardedSession:
                     LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, exc)
                     self._backend = (cpu_fallback(), None)
                     self.provider = CPU_EP
+                    self.fallback_reason = f"Inference failed: {exc}"[:_MAX_ERROR_CHARS]
             return self.wrapped.run(*args, **kwargs)
+
+    @property
+    def fell_back(self) -> bool:
+        return self.fallback_reason is not None
+
+    def record_cpu_fallback(self, requested_provider: str, reason: str) -> None:
+        """Record the reason a caller loaded this CPU session."""
+        with self._lock:
+            self.requested_provider = requested_provider
+            self.fallback_reason = reason[:_MAX_ERROR_CHARS]
 
     @property
     def failing(self) -> bool:
@@ -262,8 +289,12 @@ def inference_health() -> dict[str, dict[str, Any]]:
             continue
         newest_error = max(sessions, key=lambda s: s.last_error_at or 0)
         newest = max(sessions, key=lambda s: s.created_at)
+        fallback = max((s for s in sessions if s.fell_back), key=lambda s: s.created_at, default=newest)
         report[label] = {
             "provider": newest.provider,
+            "requestedProvider": fallback.requested_provider,
+            "fellBack": fallback.fell_back,
+            "fallbackReason": fallback.fallback_reason,
             "runs": sum(s.runs for s in sessions),
             "failures": sum(s.failures for s in sessions),
             "consecutiveFailures": max(s.consecutive_failures for s in sessions),
@@ -305,7 +336,7 @@ def is_device_lost_error(message: str) -> bool:
 def provider_uses_gpu(provider: str) -> bool:
     """True when a session label runs on an OpenVINO GPU (or a device list including it)."""
     device = extract_openvino_device(provider or "")
-    return bool(device) and "GPU" in device.upper()
+    return bool(device) and openvino_targets_gpu(device)
 
 
 def exit_for_restart(code: int = GPU_LOSS_EXIT_CODE) -> None:
@@ -507,13 +538,43 @@ _OPENVINO_GPU_LARGE_ALLOCATIONS_CONFIG = json.dumps(
 )
 
 
-def _device_targets_gpu(device: str) -> bool:
+def openvino_targets_gpu(device: str) -> bool:
     """Return True if an OpenVINO device spec can schedule work on a GPU."""
     for token in re.split(r"[:,]", device or ""):
         base = token.strip().upper().split(".", 1)[0].split("_", 1)[0]
         if base == "GPU":
             return True
     return False
+
+
+def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
+    """Resolve missing OpenVINO targets before ORT silently selects the CPU."""
+    if device.upper() in {"CPU", "AUTO:CPU"}:
+        return "CPU", None
+    devices = probe_openvino_devices()
+    if devices is None:
+        return device, None
+    available = {device_id.upper() for device_id, _ in devices}
+    available |= {device_id.split(".", 1)[0] for device_id in available}
+    mode, sep, targets = device.upper().partition(":")
+    if mode == "AUTO" and not sep:
+        if available.intersection({"GPU", "NPU"}):
+            return device, None
+        targets = "CPU"
+    elif not sep:
+        targets = mode
+    requested = [target.strip() for target in targets.split(",")]
+    matched = [target for target in requested if target.split("_", 1)[0] in available]
+    if matched and any(target != "CPU" for target in matched):
+        if mode == "AUTO":
+            if len(matched) == 1:
+                return matched[0], None
+            if len(matched) != len(requested):
+                return f"AUTO:{','.join(matched)}", None
+        return device, None
+    visible = ", ".join(device_id for device_id, _ in devices) or "no devices"
+    reason = f"OpenVINO found {visible} and no accelerator matching {device}."
+    return ("CPU" if matched else None), reason
 
 
 def _is_load_config_rejection(exc: Exception) -> bool:
@@ -562,7 +623,7 @@ def build_openvino_provider_options(
     prec = (precision or "").strip().upper()
     if prec and dev.upper() != "CPU":
         opts["precision"] = prec
-    if gpu_large_allocations and _device_targets_gpu(dev):
+    if gpu_large_allocations and openvino_targets_gpu(dev):
         opts["load_config"] = _OPENVINO_GPU_LARGE_ALLOCATIONS_CONFIG
     return opts
 
@@ -632,7 +693,7 @@ def create_onnx_session(
     allow_cuda: bool = False,
     allow_migraphx: bool = False,
     label: str = "",
-) -> tuple[Any, str]:
+) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label."""
     import onnxruntime as ort
 
@@ -645,11 +706,7 @@ def create_onnx_session(
     )
     if not getattr(acceleration, "enabled", True) or tag in getattr(acceleration, "cpu_models", ()):
         provider_mode = "cpu"
-    device = (
-        (getattr(acceleration, "openvino_device", "AUTO:GPU,CPU") or "AUTO:GPU,CPU").strip()
-        if acceleration is not None
-        else "AUTO:GPU,CPU"
-    )
+    device = (getattr(acceleration, "openvino_device", "") or "").strip() or "AUTO:GPU,CPU"
     cache_dir = (
         str(getattr(acceleration, "openvino_cache_dir", "") or "").strip()
         if acceleration is not None
@@ -667,141 +724,136 @@ def create_onnx_session(
     )
 
     available = list(ort.get_available_providers() or ())
+    requested_provider = CPU_EP
+    fallback_reason = None
 
     def create_cpu() -> Any:
         return ort.InferenceSession(
             path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
         )
 
-    def create_with_cpu_fallback(ep: str, options: dict[str, str]) -> tuple[GuardedSession, str]:
-        session = ort.InferenceSession(
-            path_str,
-            _make_session_options(ort, n_threads),
-            providers=[ep, CPU_EP],
-            provider_options=[options, {}],
-        )
-        active = session_provider_label(session)
-        if active == ep:
-            session.disable_fallback()
-            if ep == MIGRAPHX_EP:
-                session = _SerializedSession(session)
-            return GuardedSession(session, label=tag, provider=active, cpu_fallback=create_cpu), active
-        LOG.warning("%s session for %s initialized on %s", ep, tag, active)
-        return guard_session(session, label=tag, provider=active), active
+    def try_accelerated(
+        ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
+    ) -> tuple[GuardedSession, str] | None:
+        nonlocal requested_provider, fallback_reason
+        requested_provider = ep
+        if not usable or ep not in available:
+            fallback_reason = f"{ep} is unavailable."
+        elif GPU_WATCHDOG.suspended and ep != COREML_EP:
+            fallback_reason = "The GPU watchdog suspended acceleration after repeated device losses."
+        else:
+            try:
+                session = ort.InferenceSession(
+                    path_str,
+                    _make_session_options(ort, n_threads),
+                    providers=[ep, CPU_EP],
+                    provider_options=[options(), {}],
+                )
+                active = session_provider_label(session)
+                if active == ep:
+                    session.disable_fallback()
+                    if ep == MIGRAPHX_EP:
+                        session = _SerializedSession(session)
+                    return GuardedSession(session, label=tag, provider=active, cpu_fallback=create_cpu), active
+                fallback_reason = f"ONNX Runtime did not activate {ep}." if active == CPU_EP else None
+                LOG.warning("%s session for %s initialized on %s", ep, tag, active)
+                return GuardedSession(
+                    session, label=tag, provider=active, requested_provider=ep,
+                    fallback_reason=fallback_reason,
+                ), active
+            except Exception as exc:
+                fallback_reason = f"Session initialization failed: {exc}"
+        LOG.warning("%s for %s: %s Using CPU.", ep, tag, fallback_reason)
+        return None
 
-    if allow_cuda and provider_mode == "cuda" and not GPU_WATCHDOG.suspended:
-        if CUDA_EP in available:
+    if allow_cuda and provider_mode == "cuda":
+        result = try_accelerated(CUDA_EP, lambda: {
             # Limit arena growth and cuDNN workspace across concurrent model sessions.
-            cuda_options = {
-                "arena_extend_strategy": "kSameAsRequested",
-                "cudnn_conv_algo_search": "HEURISTIC",
-                "cudnn_conv_use_max_workspace": "0",
-            }
-            try:
-                return create_with_cpu_fallback(CUDA_EP, cuda_options)
-            except Exception as exc:
-                LOG.warning("CUDA session init failed for %s: %s; falling back to CPU", tag, exc)
-        else:
-            LOG.warning("CUDAExecutionProvider requested for %s but unavailable; using CPU", tag)
+            "arena_extend_strategy": "kSameAsRequested",
+            "cudnn_conv_algo_search": "HEURISTIC",
+            "cudnn_conv_use_max_workspace": "0",
+        })
+        if result:
+            return result
 
-    if allow_migraphx and provider_mode == "migraphx" and not GPU_WATCHDOG.suspended:
-        if MIGRAPHX_EP in available:
-            try:
-                # Compiles the model for the GPU on first use, which can take minutes
-                # without a cached program.
-                return create_with_cpu_fallback(MIGRAPHX_EP, _migraphx_options(acceleration))
-            except Exception as exc:
-                LOG.warning("MIGraphX session init failed for %s: %s; falling back to CPU", tag, exc)
-        else:
-            LOG.warning("MIGraphXExecutionProvider requested for %s but unavailable; using CPU", tag)
+    if allow_migraphx and provider_mode == "migraphx":
+        result = try_accelerated(MIGRAPHX_EP, lambda: _migraphx_options(acceleration))
+        if result:
+            return result
 
     want_coreml = allow_coreml and acceleration is not None and (
         provider_mode == "coreml"
         or (provider_mode == "auto" and sys.platform == "darwin" and platform.machine() == "arm64")
     )
-    if want_coreml:
-        if sys.platform == "darwin" and COREML_EP in available:
-            try:
-                coreml_opts = _coreml_options(Path(model_path), acceleration, ort.__version__)
-                return create_with_cpu_fallback(COREML_EP, coreml_opts)
-            except Exception as exc:
-                LOG.warning("CoreML session init failed for %s: %s; falling back to CPU", tag, exc)
-        elif provider_mode == "coreml":
-            LOG.warning("CoreMLExecutionProvider requested for %s but unavailable; using CPU", tag)
+    if want_coreml and (provider_mode == "coreml" or COREML_EP in available):
+        result = try_accelerated(
+            COREML_EP, lambda: _coreml_options(Path(model_path), acceleration, ort.__version__),
+            usable=sys.platform == "darwin",
+        )
+        if result:
+            return result
 
-    want_ov = allow_openvino and provider_mode in {"auto", "openvino"} and not GPU_WATCHDOG.suspended
+    want_ov = allow_openvino and provider_mode in {"auto", "openvino"}
+    resolved_device = None
+    if want_ov and (OPENVINO_EP in available or provider_mode == "openvino"):
+        requested_provider = f"{OPENVINO_EP}({device})"
+        if GPU_WATCHDOG.suspended:
+            fallback_reason = "The GPU watchdog suspended acceleration after repeated device losses."
+        elif OPENVINO_EP not in available:
+            fallback_reason = f"{OPENVINO_EP} is unavailable."
+        else:
+            resolved_device, fallback_reason = _resolve_openvino_device(device)
+        if fallback_reason:
+            LOG.warning("%s for %s: %s Using CPU.", OPENVINO_EP, tag, fallback_reason)
 
-    if want_ov and OPENVINO_EP in available:
+    if resolved_device is not None:
         ov_opts = build_openvino_provider_options(
-            device=device,
+            device=resolved_device,
             cache_dir=cache_dir,
             precision=precision,
             threads=n_threads,
             gpu_large_allocations=gpu_large_allocations,
         )
-        sess: Any = None
-        retry_without_load_config = False
-        try:
-            sess = ort.InferenceSession(
-                path_str,
-                _make_session_options(ort, n_threads),
-                providers=[OPENVINO_EP, CPU_EP],
-                provider_options=[ov_opts, {}],
-            )
-            if "load_config" in ov_opts and _session_dropped_openvino(sess):
-                LOG.warning(
-                    "OpenVINO silently fell back to %s for %s with GPU_ENABLE_LARGE_ALLOCATIONS "
-                    "(device=%s, model=%s); retrying OpenVINO without load_config",
-                    session_provider_label(sess),
-                    tag,
-                    ov_opts["device_type"],
-                    Path(model_path).name,
-                )
-                sess = None
-                retry_without_load_config = True
-        except Exception as exc:
-            if "load_config" in ov_opts and _is_load_config_rejection(exc):
-                LOG.warning(
-                    "OpenVINO rejected GPU_ENABLE_LARGE_ALLOCATIONS for %s (device=%s, model=%s): "
-                    "%s; retrying OpenVINO without load_config",
-                    tag,
-                    ov_opts["device_type"],
-                    Path(model_path).name,
-                    exc,
-                )
-                retry_without_load_config = True
-            else:
-                LOG.warning(
-                    "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
-                    "falling back to %s",
-                    tag,
-                    ov_opts["device_type"],
-                    Path(model_path).name,
-                    exc,
-                    CPU_EP,
-                )
-        if retry_without_load_config:
-            retry_opts = {k: v for k, v in ov_opts.items() if k != "load_config"}
+        attempts = [ov_opts]
+        if "load_config" in ov_opts:
+            attempts.append({key: value for key, value in ov_opts.items() if key != "load_config"})
+        for options in attempts:
+            with_load_config = "load_config" in options
             try:
                 sess = ort.InferenceSession(
                     path_str,
                     _make_session_options(ort, n_threads),
                     providers=[OPENVINO_EP, CPU_EP],
-                    provider_options=[retry_opts, {}],
+                    provider_options=[options, {}],
                 )
-            except Exception as retry_exc:
+            except Exception as exc:
+                if with_load_config and _is_load_config_rejection(exc):
+                    LOG.warning(
+                        "OpenVINO rejected GPU_ENABLE_LARGE_ALLOCATIONS for %s (device=%s): "
+                        "%s; retrying OpenVINO without load_config",
+                        tag, resolved_device, exc,
+                    )
+                    continue
+                fallback_reason = f"OpenVINO session initialization failed: {exc}"
                 LOG.warning(
-                    "OpenVINO session init failed for %s (device=%s, model=%s): %s; "
-                    "falling back to %s",
-                    tag,
-                    retry_opts["device_type"],
-                    Path(model_path).name,
-                    retry_exc,
-                    CPU_EP,
+                    "OpenVINO session init failed for %s (device=%s): %s; falling back to %s",
+                    tag, resolved_device, exc, CPU_EP,
                 )
-        if sess is not None:
+                break
+            if with_load_config and _session_dropped_openvino(sess):
+                LOG.warning(
+                    "OpenVINO silently fell back to %s for %s with GPU_ENABLE_LARGE_ALLOCATIONS "
+                    "(device=%s); retrying OpenVINO without load_config",
+                    session_provider_label(sess), tag, resolved_device,
+                )
+                continue
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
-            sess = guard_session(sess, label=tag, provider=active)
+            if active == CPU_EP:
+                fallback_reason = fallback_reason or "ONNX Runtime initialized the OpenVINO session on CPU."
+            sess = GuardedSession(
+                sess, label=tag, provider=active, requested_provider=requested_provider,
+                fallback_reason=fallback_reason,
+            )
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",
                 tag,
@@ -810,15 +862,8 @@ def create_onnx_session(
                 ov_opts.get("cache_dir", "disabled"),
             )
             return sess, active
-    elif want_ov and provider_mode == "openvino":
-        LOG.warning(
-            "OpenVINOExecutionProvider requested for %s but unavailable (available=%s); "
-            "falling back to %s",
-            tag,
-            available,
-            CPU_EP,
-        )
 
-    sess = create_cpu()
-    active = session_provider_label(sess)
-    return guard_session(sess, label=tag, provider=active), active
+    return GuardedSession(
+        create_cpu(), label=tag, provider=CPU_EP, requested_provider=requested_provider,
+        fallback_reason=fallback_reason,
+    ), CPU_EP

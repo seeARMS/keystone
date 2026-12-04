@@ -73,9 +73,24 @@ END $$;
 GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
 
+# Use the host's numeric device groups even if the container has no matching names.
+dri_gids=()
+for device in /dev/dri/renderD* /dev/dri/card*; do
+  [ -c "$device" ] || continue
+  if gid=$(stat -Lc '%g' "$device"); then
+    dri_gids+=("$gid")
+  fi
+done
+keystone_groups=--init-groups
+if (( ${#dri_gids[@]} )); then
+  existing_gids=$(id -G keystone)
+  gids=$(printf '%s\n' "${dri_gids[@]}" "$existing_gids" | tr ' ' '\n' | sort -un | paste -sd, -)
+  keystone_groups="--groups=$gids"
+fi
+
 # Resolve container-only vision defaults on every start. The YAML stays editable
 # and adding a URL later takes effect without undoing a persisted setting.
-setpriv --reuid=keystone --regid=keystone --init-groups -- python3 - <<'PY' &
+setpriv --reuid=keystone --regid=keystone "$keystone_groups" -- python3 - <<'PY' &
 import os
 from pathlib import Path
 

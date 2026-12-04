@@ -19,11 +19,13 @@ from urllib.request import urlopen
 
 import yaml
 
+from .acceleration import acceleration_diagnostics
 from .config import Config, load_config
 from .control import ControlService
 from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
+from .ort_runtime import available_providers
 
 
 def _tcp_open(host: str, port: int) -> bool:
@@ -256,6 +258,37 @@ def _report_discovery(cfg: Config) -> None:
                   "system services with sudo keystone macos install-daemons.")
 
 
+def _report_acceleration(cfg: Config) -> None:
+    report = acceleration_diagnostics(cfg.acceleration, cfg.ffmpeg_path)
+    hardware = report["hardware"]
+    print(
+        "INFO  Hardware acceleration"
+        if cfg.acceleration.enabled
+        else "INFO  Hardware acceleration: disabled (acceleration.enabled=false)"
+    )
+    if sys.platform == "linux" and not hardware["renderNodes"]:
+        print("INFO  No /dev/dri render nodes detected")
+    for node in hardware["renderNodes"]:
+        gpu = " ".join(filter(None, (node["vendor"], node["deviceId"]))) or "unknown GPU"
+        access = "read/write" if node["accessible"] else "read/write unavailable"
+        print(f"INFO  {gpu} at {node['path']} ({access}, GID {node['gid']})")
+    for path in hardware["gpuDeviceFiles"]:
+        vendor = "AMD ROCm" if path == "/dev/kfd" else "NVIDIA"
+        print(f"INFO  {vendor} device detected at {path}")
+    video = hardware["videoDecode"]
+    if video["ready"]:
+        backend = "VA-API" if video["backend"] == "vaapi" else "VideoToolbox"
+        target = f" on {video['device']}" if video["device"] else ""
+        print(f"INFO  Video decode: {backend} available{target}")
+    else:
+        print(f"INFO  Video decode: software (ffmpeg_hwaccel={cfg.acceleration.ffmpeg_hwaccel})")
+    print(f"INFO  ONNX Runtime providers: {', '.join(available_providers()) or 'unavailable'}")
+    devices = ", ".join(f"{dev['id']} ({dev['name']})" for dev in report["openvinoDevices"])
+    print(f"INFO  OpenVINO devices: {devices or 'none detected'}")
+    for hint in report["diagnostics"]:
+        print(f"WARN  {hint}")
+
+
 def command(path: str | None) -> int:
     try:
         cfg = load_config(default_config_path(path))
@@ -270,6 +303,7 @@ def command(path: str | None) -> int:
         results.append(ok)
 
     check("FFmpeg executable", _probe_process([cfg.ffmpeg_path, "-version"]) is not None)
+    _report_acceleration(cfg)
     if cfg.device.enabled:
         if cfg.device.sync_postgres_password:
             psql = cfg.device.psql_path or resolve_tool("psql") or "psql"

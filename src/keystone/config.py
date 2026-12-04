@@ -14,6 +14,7 @@ import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
+from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 
@@ -144,8 +145,8 @@ class AccelerationConfig:
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
     migraphx_precision: str = "FP32"  # "FP16" | "FP32"
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
-    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
-    ffmpeg_device: str = "/dev/dri/renderD128"
+    ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
+    ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
@@ -699,7 +700,7 @@ class Config:
                 str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
-        acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
+        acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)

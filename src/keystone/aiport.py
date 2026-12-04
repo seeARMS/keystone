@@ -72,9 +72,10 @@ from .control import DeviceStateStore
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
+from .hw_probe import probe_vaapi_device as probe_vaapi_device
+from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
-from .ort_runtime import probe_vaapi_device, probe_videotoolbox
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -2293,19 +2294,13 @@ class AiPortService:
             plate.confidence,
         )
 
-    async def _analyzer_hwaccel(self, cam: PairedCameraState) -> str | None:
+    async def _analyzer_hwaccel(self, cam: PairedCameraState) -> tuple[str | None, str | None]:
         accel = self.config.acceleration
         if not accel.enabled or cam.hwaccel_disabled:
-            return None
-        if accel.ffmpeg_hwaccel == "vaapi":
-            return "vaapi"
-        if accel.ffmpeg_hwaccel in {"auto", "videotoolbox"} and sys.platform == "darwin":
-            if await asyncio.to_thread(probe_videotoolbox, self.config.ffmpeg_path):
-                return "videotoolbox"
-        elif accel.ffmpeg_hwaccel == "auto" and sys.platform == "linux":
-            if probe_vaapi_device(accel.ffmpeg_device):
-                return "vaapi"
-        return None
+            return None, None
+        return await asyncio.to_thread(
+            probe_video_decode, self.config.ffmpeg_path, accel.ffmpeg_hwaccel, accel.ffmpeg_device
+        )
 
     def _package_enabled_for(self, cam: PairedCameraState) -> bool:
         return bool(
@@ -2457,7 +2452,7 @@ class AiPortService:
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
-            hwaccel = await self._analyzer_hwaccel(cam)
+            hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
             frames_this_run = 0
             stderr_task = None
             failure = ""
@@ -2469,7 +2464,7 @@ class AiPortService:
                     stream_url=cam.stream_url,
                     detect_fps=self.config.aiport.detect_fps,
                     analyze_max_width=self.config.aiport.analyze_max_width,
-                    vaapi_device=self.config.acceleration.ffmpeg_device if hwaccel == "vaapi" else None,
+                    vaapi_device=vaapi_device,
                     hwaccel_backend=hwaccel,
                     videotoolbox_format=videotoolbox_format,
                 )

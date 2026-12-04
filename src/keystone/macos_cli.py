@@ -123,6 +123,7 @@ def _setup(args: argparse.Namespace, prefix: Path) -> None:
     state = data.setdefault("state_dir", str(prefix / "var/lib/keystone"))
     if not Path(state).expanduser().is_absolute():
         raise ValueError("macOS services require an absolute state_dir.")
+    # Start macOS-managed services with software decoding unless the operator opts in.
     data.setdefault("acceleration", {}).setdefault("ffmpeg_hwaccel", "none")
     updated = yaml.safe_dump(data, sort_keys=False)
     path.parent.mkdir(parents=True, exist_ok=True)

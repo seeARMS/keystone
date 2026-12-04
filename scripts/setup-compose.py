@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import urllib.request
@@ -29,6 +30,7 @@ from tempfile import NamedTemporaryFile
 from typing import NamedTuple
 
 KEYSTONE_ID = "10001"  # UID and GID of the keystone user in the image
+DRI_DIR = Path("/dev/dri")
 RAW_BASE_URL = "https://raw.githubusercontent.com/seeARMS/keystone"
 COMPOSE_FILENAMES = ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
 
@@ -137,10 +139,28 @@ def create_file(path: Path, contents: str, *, mode: int = 0o600) -> None:
 def parse_env(text: str) -> dict[str, str]:
     values = {}
     for line in text.splitlines():
-        key, sep, value = line.partition("=")
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition("=")
         if sep:
-            values[key.strip()] = value.strip().strip("'\"")
+            name = key.strip()
+            if name.startswith("export") and len(name) > 6 and name[6].isspace():
+                name = name[6:].lstrip()
+            if name:
+                values[name] = value.strip().strip("'\"")
     return values
+
+
+def render_device_gid() -> int | None:
+    for device in sorted(DRI_DIR.glob("renderD*")):
+        try:
+            info = device.stat()
+        except OSError:
+            continue
+        if stat.S_ISCHR(info.st_mode):
+            return info.st_gid
+    return None
 
 
 def yaml_quote(value: str) -> str:
@@ -611,23 +631,28 @@ def main(target: Path | None = None) -> None:
     env_controller = "KEYSTONE_CONTROLLER_IP" in os.environ or env_file.exists()
     env_vision = _has_vision_env(os.environ)
 
+    group_defaults = {"KEYSTONE_CONFIG_GID": str(os.getgid() or KEYSTONE_ID)}
+    render_gid = render_device_gid()
+    if render_gid is not None:
+        group_defaults["KEYSTONE_RENDER_GID"] = str(render_gid)
     if not env_file.exists():
         if config.exists():
             print("Use the controller.host address from your existing config.yaml.")
+        group_settings = "".join(f"{key}={value}\n" for key, value in group_defaults.items())
         create_file(
             env_file,
             f"KEYSTONE_CONTROLLER_IP={controller_address(os.environ)}\n"
             f"KEYSTONE_PG_ADMIN_PASSWORD={secrets.token_hex(32)}\n"
-            f"KEYSTONE_CONFIG_GID={os.getgid() or KEYSTONE_ID}\n",
+            f"{group_settings}",
         )
     env_text = env_file.read_text(encoding="utf-8")
     env = parse_env(env_text)
-    if "KEYSTONE_CONFIG_GID" not in env:
-        # Migrate .env files from before Compose used the operator's group to read config.yaml.
-        env["KEYSTONE_CONFIG_GID"] = str(os.getgid() or KEYSTONE_ID)
-        separator = "" if env_text.endswith("\n") else "\n"
+    missing_groups = {key: value for key, value in group_defaults.items() if key not in env}
+    if missing_groups:
+        separator = "\n" if env_text and not env_text.endswith("\n") else ""
         with env_file.open("a", encoding="utf-8") as f:
-            f.write(f"{separator}KEYSTONE_CONFIG_GID={env['KEYSTONE_CONFIG_GID']}\n")
+            f.write(separator + "".join(f"{key}={value}\n" for key, value in missing_groups.items()))
+        env.update(missing_groups)
 
     created: tuple[VisionChoice, dict[str, bool], str | None, str, str] | None = None
     if not config.exists():

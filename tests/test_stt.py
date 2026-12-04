@@ -796,6 +796,9 @@ def test_openvino_int8_encoder_skips_gpu_warning_when_acceleration_disabled(
 def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     from tokenizers import Tokenizer
 
+    from keystone.ort_runtime import CPU_EP, OPENVINO_EP, guard_session
+
+    encoder = f"{OPENVINO_EP}(GPU)"
     t = WhisperOnnxTranscriber(SttConfig(model_dir=str(tmp_path), quantization="fp16"))
     (tmp_path / "generation_config.json").write_text("{}")
     monkeypatch.setattr(t, "_ensure_files_sync", lambda: None)
@@ -803,9 +806,9 @@ def test_rejected_fp16_decoder_retries_only_decoder(tmp_path, monkeypatch):
     monkeypatch.setattr(Tokenizer, "from_file", lambda _: None)
     monkeypatch.setattr(t, "_init_vocab", lambda _: None)
     create = Mock(side_effect=[
-        (Mock(), "OpenVINOExecutionProvider(GPU)"),
+        (guard_session(Mock(), label="stt:test:encoder", provider=encoder), encoder),
         RuntimeError("Subgraph output (logits) is an outer scope value being returned directly."),
-        (Mock(), "CPUExecutionProvider"),
+        (guard_session(Mock(), label="stt:test:decoder", provider=CPU_EP), CPU_EP),
     ])
     monkeypatch.setattr(stt_mod, "create_onnx_session", create)
     t._load_sync()
