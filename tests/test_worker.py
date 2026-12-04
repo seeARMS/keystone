@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager, closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,7 +13,7 @@ from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
-from keystone.worker import WorkerService
+from keystone.worker import MediaClip, WorkerService, export_lead_seconds
 
 VECTOR = [1.0] + [0.0] * 767
 
@@ -86,6 +87,88 @@ async def test_segment_routes(worker, video):
         assert person["bbox"] == [0.1, 0.2, 0.4, 0.9]
         assert person["contour"] == [[0.1, 0.2], [0.4, 0.2], [0.4, 0.9], [0.1, 0.9]]
         assert "reidEmbedding" not in data["results"][1]
+
+
+EXPORT_START = 1_700_000_010_000
+EXPORT_URL = (
+    "/internal/aiprocessors/video/export"
+    f"?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
+)
+
+
+@pytest.fixture
+def seeks(monkeypatch):
+    """Stand in for ffmpeg and record where each frame extraction seeks to."""
+    seen = []
+
+    async def fake_ffmpeg(*args, **_kwargs):
+        seen.append(args[args.index("-ss") + 1])
+        Path(args[-1]).write_bytes(b"frame")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    monkeypatch.setattr("keystone.worker.asyncio.create_subprocess_exec", fake_ffmpeg)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("first_frame", "lead"),
+    [
+        (str(EXPORT_START - 3656), 3.656),  # the keyframe before the requested start
+        (str(EXPORT_START), 0.0),
+        (str(EXPORT_START + 3000), -3.0),  # the recording itself begins after the start
+        (None, 0.0),
+        ("soon", 0.0),
+        (str(EXPORT_START + 15_000), 0.0),  # not inside the requested window
+        (str(EXPORT_START // 1000), 0.0),  # a clock in seconds
+    ],
+)
+def test_export_lead_seconds(first_frame, lead):
+    headers = {} if first_frame is None else {"x-start-timestamp": first_frame}
+    assert export_lead_seconds(EXPORT_URL, headers) == pytest.approx(lead)
+    assert export_lead_seconds("/internal/files/image", headers) == 0.0
+
+
+async def test_only_video_exports_carry_a_lead(worker):
+    del worker._fetch_bytes
+    worker._fetch_media = AsyncMock(
+        return_value=(b"data", {"x-start-timestamp": str(EXPORT_START - 4000)})
+    )
+    clip = await worker._fetch_bytes(f"https://controller.local{EXPORT_URL}")
+    assert clip == b"data" and clip.lead_s == 4.0
+    assert type(await worker._fetch_bytes("https://controller.local/internal/files/image")) is bytes
+
+
+async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
+    del worker._extract_frame
+    late = MediaClip(b"mp4")
+    late.lead_s = -3.0
+    await worker._extract_frame(late, 2.0)  # before the first frame: the nearest one there is
+    await worker._extract_frame(late, 4.5)
+    await worker._extract_frame(b"mp4", 2.0)
+    assert seeks == ["0.000", "1.500", "2.000"]
+
+
+async def test_recognize_decodes_key_moments_at_their_real_time(worker, seeks):
+    del worker._fetch_bytes, worker._extract_frame
+    worker._fetch_media = AsyncMock(
+        return_value=(b"mp4", {"x-start-timestamp": str(EXPORT_START - 4000)})
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": EXPORT_URL,
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt",
+            "start": EXPORT_START,
+            "end": EXPORT_START + 15_000,
+            "keyMoments": [EXPORT_START + 3000],
+        },
+    )
+    # 3 s into the event is 7 s into a clip that starts 4 s early.
+    assert seeks == ["7.000"]
 
 
 async def test_recognize_person_and_wildlife(worker):
