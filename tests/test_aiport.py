@@ -731,6 +731,177 @@ def test_weak_person_moving_between_samples_confirms_on_second_hit():
     assert [event["edgeType"] for event in events] == ["enter"]
 
 
+def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
+    from PIL import ImageDraw
+
+    def _scene(
+        *,
+        bg: int = 35,
+        streak_x: int | None = None,
+        person_rect: tuple[int, int, int, int] | None = None,
+        lit_right: bool = False,
+    ) -> bytes:
+        img = Image.new("RGB", (320, 180), (bg, bg, bg))
+        draw = ImageDraw.Draw(img)
+        if lit_right:
+            draw.rectangle((140, 0, 319, 179), fill=(120, 120, 120))
+        # Static object permanently present in the bottom-right corner
+        draw.rectangle((276, 134, 316, 178), fill=(150, 150, 150))
+        if streak_x is not None:
+            # Diagonal IR spiderweb strand across the scene clipping the top-right edge of the static patch
+            draw.line((streak_x - 180, 0, streak_x + 15, 165), fill=(245, 245, 245), width=5)
+        if person_rect is not None:
+            draw.rectangle(person_rect, fill=(215, 215, 215))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    static_box = (0.86, 0.74, 0.99, 0.99)
+    person_box = (0.20, 0.25, 0.40, 0.85)
+    gate = MotionGate(threshold=1.8)
+    base = _scene()
+    for _ in range(6):
+        gate.has_motion(base)
+
+    # Oscillating bright streak crosses the static object -> motion fires, foreground stays False
+    for streak_x in (304, 310, 304, 310):
+        assert gate.has_motion(_scene(streak_x=streak_x)) is True
+        assert gate.box_has_motion(static_box) is True
+        assert gate.box_has_foreground(static_box) is False
+
+    # Newly arrived person passes foreground even after pausing motionless
+    with_person = _scene(person_rect=(64, 45, 128, 153))
+    assert gate.has_motion(with_person) is True
+    assert gate.box_has_foreground(person_box) is True
+    assert gate.has_motion(with_person) is False
+    assert gate.box_has_motion(person_box) is False
+    assert gate.box_has_foreground(person_box) is True
+
+    # Non-uniform lighting switch that settles fast-adapts the background model
+    lit = _scene(lit_right=True)
+    gate.has_motion(lit)
+    for _ in range(8):
+        gate.has_motion(lit)
+    assert gate.box_has_foreground(static_box) is False
+
+
+def test_static_background_patch_never_confirms_without_foreground_or_translation():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    boxes = [
+        (0.876, 0.783, 0.999, 0.995),
+        (0.876, 0.752, 0.998, 0.995),  # slight top-edge jitter (IoU ~0.86, shift < 0.02)
+        (0.875, 0.771, 0.998, 0.996),
+    ]
+    # Sustained consecutive hits, including a spike above instant_confirm_conf, stay unconfirmed
+    for i in range(10):
+        box = boxes[i % len(boxes)]
+        conf = 0.88 if i == 4 else 0.62
+        det = Detection("person", conf, (876, 760, 122, 235), box)
+        events = tracker.update(
+            [det],
+            frame,
+            wall_ms=1000 + i * 500,
+            stream_ms=i * 500,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: False,
+        )
+        assert events == []
+
+    # Prior background-matching hits must not let a single transient foreground frame confirm
+    transient = Detection("person", 0.64, (876, 760, 122, 235), boxes[0])
+    assert (
+        tracker.update(
+            [transient],
+            frame,
+            wall_ms=6000,
+            stream_ms=5000,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: True,
+        )
+        == []
+    )
+
+
+def test_low_contrast_moving_person_confirms_once_box_translates():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    # Even a high-confidence dark-on-dark detection waits for translation before confirming,
+    # and preserves its initial anchor across sub-threshold steps.
+    steps = [
+        Detection("person", 0.85, (100, 480, 200, 480), (0.10, 0.48, 0.30, 0.96)),
+        Detection("person", 0.84, (130, 480, 200, 480), (0.13, 0.48, 0.33, 0.96)),
+        Detection("person", 0.86, (160, 480, 200, 480), (0.16, 0.48, 0.36, 0.96)),
+    ]
+    assert (
+        tracker.update(
+            [steps[0]], frame, wall_ms=1000, stream_ms=0,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+        )
+        == []
+    )
+    assert (
+        tracker.update(
+            [steps[1]], frame, wall_ms=1500, stream_ms=500,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+        )
+        == []
+    )
+    events = tracker.update(
+        [steps[2]], frame, wall_ms=2000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
+def test_stationary_person_with_foreground_and_exempt_types_still_confirm():
+    frame = _make_jpeg()
+    # Weak stationary person WITH real foreground confirms on the 3rd consecutive hit
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    person = Detection("person", 0.68, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    for i in range(2):
+        assert (
+            tracker.update(
+                [person], frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+                box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+            )
+            == []
+        )
+    events = tracker.update(
+        [person], frame, wall_ms=2000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+    # High-confidence person WITH real foreground still instant-confirms on hit 1
+    instant_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    strong = Detection("person", 0.85, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    instant_events = instant_tracker.update(
+        [strong], frame, wall_ms=1000, stream_ms=0,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [event["edgeType"] for event in instant_events] == ["enter"]
+
+    # Packages and license-plate detections bypass foreground gating
+    exempt_tracker = SmartDetectTracker(
+        device_id="camera",
+        snapshots=SnapshotRingBuffer(),
+        allowed_types={"package", "vehicle", "licensePlate"},
+    )
+    pkg = Detection("package", 0.60, (400, 700, 120, 120), (0.4, 0.7, 0.52, 0.82))
+    plate = PlateDetection(
+        text="ABC1234", confidence=0.9, det_score=0.9,
+        box_norm=(0.2, 0.5, 0.3, 0.55), box_1000=(200, 500, 100, 50),
+    )
+    veh = Detection("vehicle", 0.62, (100, 300, 300, 300), (0.1, 0.3, 0.4, 0.6), "car", plate=plate)
+    exempt_events = exempt_tracker.update(
+        [pkg, veh], frame, wall_ms=1000, stream_ms=0,
+        box_motion_fn=lambda _: False, box_foreground_fn=lambda _: False,
+    )
+    assert [event["edgeType"] for event in exempt_events] == ["enter"]
+    assert {d["objectType"] for d in exempt_events[0]["descriptors"]} == {"package", "vehicle"}
+
+
 async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(tmp_path: Path):
     import sys
 

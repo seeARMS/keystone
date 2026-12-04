@@ -2848,6 +2848,7 @@ class AiPortService:
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
                                 box_motion_fn=motion_gate.box_has_motion,
+                                box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
                             )
                             self._update_package_person_state(cam, dets, now_mono)
