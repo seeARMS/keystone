@@ -28,6 +28,7 @@ from .coreai_clip import (
 )
 from .ort_runtime import (
     CPU_EP,
+    MIGRAPHX_EP,
     GuardedSession,
     create_onnx_session,
     extract_openvino_device,
@@ -302,7 +303,8 @@ class ClipOnnxEmbedder:
             threads=self.config.threads,
             acceleration=self.acceleration,
             allow_cuda=True,
-            allow_migraphx=True,
+            # MIGraphX recompiles for each input shape, and text inputs vary in length
+            allow_migraphx=encoder == "vision",
             label=f"clip:{encoder}",
         )
         if provider == CPU_EP:
@@ -490,9 +492,17 @@ class ClipOnnxEmbedder:
                 right = max(left + 1, min(w, round(x2 * w)))
                 bottom = max(top + 1, min(h, round(y2 * h)))
                 tensors.append(preprocess_clip_image(img.crop((left, top, right, bottom))))
-        batch = np.stack(tensors).astype(np.float32)
-        embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
+        embeds = self._run_vision(np.stack(tensors).astype(np.float32))
         return [l2_normalize(row.tolist(), CLIP_DIM) for row in embeds]
+
+    def _run_vision(self, batch: np.ndarray) -> np.ndarray:
+        sess = self._vision_sess
+        if len(batch) > 1 and session_provider_label(sess) == MIGRAPHX_EP:
+            # MIGraphX compiles a program per input shape, so keep the batch size at 1
+            return np.concatenate(
+                [sess.run(["image_embeds"], {"pixel_values": image[None]})[0] for image in batch]
+            )
+        return sess.run(["image_embeds"], {"pixel_values": batch})[0]
 
     def _encode_images_sync(self, images: list[bytes]) -> list[list[float] | None]:
         """Embed whole images in batched forward passes; undecodable images map to None."""
@@ -509,7 +519,7 @@ class ClipOnnxEmbedder:
         out: list[list[float] | None] = [None] * len(images)
         for start in range(0, len(tensors), CLIP_MAX_BATCH):
             batch = np.stack(tensors[start : start + CLIP_MAX_BATCH]).astype(np.float32)
-            embeds = self._vision_sess.run(["image_embeds"], {"pixel_values": batch})[0]
+            embeds = self._run_vision(batch)
             for offset, row in enumerate(embeds):
                 out[slots[start + offset]] = l2_normalize(row.tolist(), CLIP_DIM)
         return out

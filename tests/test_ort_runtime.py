@@ -567,6 +567,8 @@ async def test_clip_embedder_provider_status_and_unload(
         def encode(self, _text: str) -> Any:
             return types.SimpleNamespace(ids=[1, 2, 3])
 
+    vision_batches: list[int] = []
+
     def _clip_delegate(path: str) -> Any:
         is_text = Path(path).name.startswith("text_model")
 
@@ -583,6 +585,7 @@ async def test_clip_embedder_provider_status_and_unload(
                     vec = np.ones((1, CLIP_DIM), dtype=np.float32)
                     return [vec]
                 n = feeds["pixel_values"].shape[0]
+                vision_batches.append(n)
                 return [np.ones((n, CLIP_DIM), dtype=np.float32)]
 
         return _Del()
@@ -615,8 +618,14 @@ async def test_clip_embedder_provider_status_and_unload(
     assert st["openvinoDevice"] == ("AUTO:GPU,CPU" if ep == OPENVINO_EP else None)
     assert st["textProvider"] == "unloaded"
 
+    vision_batches.clear()
+    assert len(await emb.embed_images_batch([_make_jpeg()] * 3)) == 3
+    # MIGraphX compiles a program per input shape, so it embeds one image at a time
+    assert vision_batches == ([1, 1, 1] if ep == MIGRAPHX_EP else [3])
+
     await emb.embed_text("red car")
-    assert emb.status()["textProvider"] == expected
+    # Text inputs vary in length, so the text encoder stays off MIGraphX
+    assert emb.status()["textProvider"] == (CPU_EP if ep == MIGRAPHX_EP else expected)
     await emb.close()
     assert emb.status()["provider"] == "unloaded"
     assert emb.status()["openvinoDevice"] is None
@@ -819,7 +828,8 @@ async def test_face_enhancer_and_lpr_providers(
     )
     await lpr.prepare()
     assert lpr.status()["detectorProvider"] == expected
-    assert lpr.status()["ocrProvider"] == expected
+    # OCR batches a varying number of plates, so it stays off MIGraphX
+    assert lpr.status()["ocrProvider"] == (CPU_EP if ep == MIGRAPHX_EP else expected)
 
 
 def test_runtime_status_includes_acceleration_report(

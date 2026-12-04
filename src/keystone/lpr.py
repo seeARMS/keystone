@@ -584,7 +584,14 @@ class LicensePlateRecognizer:
     def ocr_provider(self) -> str:
         return session_provider_label(self._ocr_session) if self._ocr_session is not None else "unloaded"
 
-    def _load_verified(self, spec: LprModelSpec, *, label: str, allow_coreml: bool = False) -> Any:
+    def _load_verified(
+        self,
+        spec: LprModelSpec,
+        *,
+        label: str,
+        allow_coreml: bool = False,
+        allow_migraphx: bool = False,
+    ) -> Any:
         path = ensure_lpr_model(
             spec, self.model_dir, auto_download=bool(self.config.auto_download), downloader=self._downloader
         )
@@ -601,7 +608,7 @@ class LicensePlateRecognizer:
             acceleration=self.acceleration,
             allow_openvino=True,
             allow_cuda=True,
-            allow_migraphx=True,
+            allow_migraphx=allow_migraphx,
             allow_coreml=allow_coreml,
             label=label,
         )
@@ -611,6 +618,8 @@ class LicensePlateRecognizer:
         det = self._load_verified(
             self.detector_spec,
             label=f"lpr:det:{self.detector_spec.key}",
+            # OCR batches a varying number of plates, and MIGraphX recompiles for each shape
+            allow_migraphx=True,
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
         )
         ocr = self._load_verified(
