@@ -2458,6 +2458,9 @@ class AiPortService:
         assert cam.tracker is not None
         camera_clock_target = os.environ.get("KEYSTONE_EXPERIMENT_CAMERA_CLOCK", "").upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
+        frame_timeline_ms = 0.0
+        disconnected_at = None
+        detect_fps = self.config.aiport.detect_fps
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
@@ -2472,11 +2475,12 @@ class AiPortService:
             failure = ""
             network_timeout = False
             rc = None
+            read_started_at = None
             try:
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url=cam.stream_url,
-                    detect_fps=self.config.aiport.detect_fps,
+                    detect_fps=detect_fps,
                     analyze_max_width=self.config.aiport.analyze_max_width,
                     vaapi_device=self.config.acceleration.ffmpeg_device if hwaccel == "vaapi" else None,
                     hwaccel_backend=hwaccel,
@@ -2511,10 +2515,12 @@ class AiPortService:
                 last_forced_infer = 0.0
 
                 while self._cameras.get(cam.device_id) is cam:
+                    read_started_at = time.monotonic()
                     chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                     if not chunk:
                         rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
+                    read_started_at = None
                     buf.extend(chunk)
                     while True:
                         soi = buf.find(b"\xff\xd8")
@@ -2539,6 +2545,13 @@ class AiPortService:
                         cam.frames_analyzed += 1
 
                         now_mono = time.monotonic()
+                        # The fps filter supplies a fixed frame cadence. Only actual
+                        # time spent waiting for a reconnect goes on top of that cadence.
+                        if disconnected_at is not None:
+                            frame_timeline_ms += (now_mono - disconnected_at) * 1000
+                            disconnected_at = None
+                        elif frames_this_run > 1:
+                            frame_timeline_ms += 1000 / detect_fps
                         # Stamp this frame before inference can advance the relay clock.
                         if cam.relay is not None:
                             wall_ms, stream_ms = cam.relay.current_clocks()
@@ -2611,7 +2624,7 @@ class AiPortService:
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
                                 uses_camera_clock=uses_camera_clock,
-                                frame_read_mono_ms=int(now_mono * 1000),
+                                frame_timeline_ms=round(frame_timeline_ms),
                                 box_motion_fn=motion_gate.box_has_motion,
                                 faces=faces,
                             )
@@ -2641,6 +2654,8 @@ class AiPortService:
                     "AI Port analyzer for %s interrupted (%s)", cam.device_id, redact_credentials(failure)
                 )
             finally:
+                if frames_this_run:
+                    disconnected_at = read_started_at if read_started_at is not None else time.monotonic()
                 cam.hwaccel_backend = None
                 for fd in probe_fds:
                     os.close(fd)
