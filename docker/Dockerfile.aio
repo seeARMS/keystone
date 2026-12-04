@@ -7,6 +7,7 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
     && echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.d/keystone.conf \
     && apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
+        mesa-va-drivers \
         ca-certificates \
         libcap2-bin \
         openssl \

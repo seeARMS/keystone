@@ -513,7 +513,11 @@ The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROV
 
 ### AMD GPUs (MIGraphX)
 
-With an ONNX Runtime build that includes the MIGraphX execution provider (ROCm), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider`, and give Keystone access to `/dev/kfd` and `/dev/dri/renderD*`. On an integrated GPU, also set `ffmpeg_hwaccel: vaapi` to decode AI Port streams on the GPU.
+The standard `keystone` and `keystone-aio` Docker images include `mesa-va-drivers`. Pass `/dev/dri` through to the container for out-of-the-box AMD VA-API hardware decode of AI Port streams with `acceleration.ffmpeg_hwaccel: auto` (the default). Give the Keystone process read/write access to the render device.
+
+The standard images ship CPU-only ONNX Runtime. With an ONNX Runtime build that includes the MIGraphX execution provider (ROCm), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider`, and give Keystone read/write access to `/dev/kfd` and `/dev/dri/renderD*`.
+
+AMD's official prebuilt ROCm/MIGraphX wheels target supported GPUs such as RDNA 3/4 Radeon and Instinct models. Older RDNA 2 GPUs such as `gfx1036` fall outside that support. You can pass `HSA_OVERRIDE_GFX_VERSION` as an environment variable at your own risk. The override is experimental and unsupported. On low-compute-unit integrated GPUs such as the Radeon 610M (`gfx1036`), use VA-API for video decode and keep ONNX inference on CPU with `acceleration.provider: cpu`. See [AMD's ONNX Runtime support and installation guide](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/onnxruntime.html).
 
 ```yaml
 acceleration:

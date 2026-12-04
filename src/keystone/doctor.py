@@ -19,6 +19,7 @@ from urllib.request import urlopen
 
 import yaml
 
+from . import hw_probe
 from .acceleration import acceleration_diagnostics
 from .config import Config, load_config
 from .control import ControlService
@@ -273,8 +274,13 @@ def _report_acceleration(cfg: Config) -> None:
         access = "read/write" if node["accessible"] else "read/write unavailable"
         print(f"INFO  {gpu} at {node['path']} ({access}, GID {node['gid']})")
     for path in hardware["gpuDeviceFiles"]:
-        vendor = "AMD ROCm" if path == "/dev/kfd" else "NVIDIA"
-        print(f"INFO  {vendor} device detected at {path}")
+        device = Path(path)
+        permissions = hw_probe.probe_device_access(device)
+        if permissions is None:
+            continue
+        vendor = "AMD ROCm" if device == hw_probe.KFD_DEVICE else "NVIDIA"
+        access = "read/write" if permissions.accessible else "read/write unavailable"
+        print(f"INFO  {vendor} device detected at {path} ({access}, GID {permissions.gid})")
     video = hardware["videoDecode"]
     if video["ready"]:
         backend = "VA-API" if video["backend"] == "vaapi" else "VideoToolbox"

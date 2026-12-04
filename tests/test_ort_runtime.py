@@ -967,9 +967,9 @@ async def test_runtime_status_includes_acceleration_report(
     )))
     monkeypatch.setattr(sys, "platform", "linux")
     node = hw_probe.RenderNode("/dev/dri/renderD129", True, 104, "0x8086", "0x4680")
-    monkeypatch.setattr("keystone.acceleration.probe_render_nodes", lambda: (node,))
-    monkeypatch.setattr("keystone.acceleration.probe_gpu_device_files", lambda: ())
-    monkeypatch.setattr("keystone.acceleration.probe_video_decode", lambda *_: ("vaapi", node.path))
+    monkeypatch.setattr(hw_probe, "probe_render_nodes", lambda: (node,))
+    monkeypatch.setattr(hw_probe, "probe_gpu_device_files", lambda: ("/dev/kfd", "/dev/nvidia0"))
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: ("vaapi", node.path))
     cfg = Config(state_dir=tmp_path)
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.acceleration.enabled = enabled
@@ -992,6 +992,7 @@ async def test_runtime_status_includes_acceleration_report(
     assert acc["enabled"] is enabled
     assert acc["cudaAvailable"] is True
     assert acc["openvinoDevices"] == [{"id": "CPU", "name": "Intel CPU"}]
+    assert acc["hardware"]["gpuDeviceFiles"] == ["/dev/kfd", "/dev/nvidia0"]
     assert acc["hardware"]["renderNodes"] == [{
         "path": node.path, "accessible": True, "gid": 104,
         "vendor": "Intel", "vendorId": "0x8086", "deviceId": "0x4680",

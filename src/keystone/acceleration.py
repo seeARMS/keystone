@@ -6,14 +6,9 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-from .hw_probe import (
-    probe_gpu_device_files,
-    probe_render_nodes,
-    probe_vaapi_device,
-    probe_video_decode,
-    vaapi_candidates,
-)
+from . import hw_probe
 from .ort_runtime import (
+    MIGRAPHX_EP,
     OPENVINO_EP,
     available_providers,
     openvino_targets_gpu,
@@ -25,8 +20,8 @@ if TYPE_CHECKING:
 
 
 def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dict[str, Any]:
-    nodes = probe_render_nodes()
-    gpu_nodes = probe_gpu_device_files()
+    nodes = hw_probe.probe_render_nodes()
+    gpu_nodes = hw_probe.probe_gpu_device_files()
     devices = probe_openvino_devices()
     providers = available_providers()
     hints = []
@@ -34,25 +29,46 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
         backend, device = None, None
     else:
         mode = accel.ffmpeg_hwaccel
-        backend, device = probe_video_decode(ffmpeg_path, mode, accel.ffmpeg_device)
+        backend, device = hw_probe.probe_video_decode(ffmpeg_path, mode, accel.ffmpeg_device)
 
         spec = accel.openvino_device.upper()
+        wants_migraphx = accel.provider == "migraphx"
         wants_openvino = accel.provider == "openvino" or (accel.provider == "auto" and OPENVINO_EP in providers)
         wants_openvino_gpu = wants_openvino and (spec == "AUTO" or openvino_targets_gpu(spec))
         if accel.provider == "openvino" and OPENVINO_EP not in providers:
             hints.append("Install Keystone's OpenVINO extra in the runtime environment to enable the ONNX Runtime provider.")
         elif wants_openvino and devices is None:
             hints.append("Keystone could not enumerate OpenVINO devices. Check that the OpenVINO Python package can load in the runtime environment.")
+        if wants_migraphx and MIGRAPHX_EP not in providers:
+            hints.append(
+                f"MIGraphX requires an ONNX Runtime build with {MIGRAPHX_EP}. "
+                "The standard Docker image ships CPU-only ONNX Runtime. "
+                "Install a compatible ROCm/MIGraphX build or set acceleration.provider to cpu."
+            )
 
         if sys.platform == "linux":
+            if wants_migraphx:
+                kfd = hw_probe.probe_device_access(hw_probe.KFD_DEVICE)
+                if kfd is None:
+                    hints.append(
+                        "No /dev/kfd device found. Check the AMD GPU driver and pass /dev/kfd "
+                        "and /dev/dri through to the container or VM."
+                    )
+                elif not kfd.accessible:
+                    hints.append(
+                        "/dev/kfd requires read/write access. Give the Keystone process access via "
+                        f"the device's owning group (GID {kfd.gid})."
+                    )
             needs_dri = mode == "vaapi" or (accel.provider == "openvino" and wants_openvino_gpu)
-            if needs_dri and not nodes and not probe_vaapi_device(accel.ffmpeg_device):
+            if not nodes and (
+                wants_migraphx or (needs_dri and not hw_probe.probe_vaapi_device(accel.ffmpeg_device))
+            ):
                 hints.append("No /dev/dri render nodes found. Check the host GPU driver and pass the render device through to the container or VM.")
 
-            candidates = vaapi_candidates(mode, accel.ffmpeg_device)
+            candidates = hw_probe.vaapi_candidates(mode, accel.ffmpeg_device)
             for node in nodes:
                 decode_needs_node = not backend and (node.path in candidates or (mode == "auto" and not candidates))
-                if not node.accessible and (wants_openvino_gpu or decode_needs_node):
+                if not node.accessible and (wants_migraphx or wants_openvino_gpu or decode_needs_node):
                     hints.append(
                         f"{node.path} requires read/write access. Give the Keystone process access via "
                         f"the render node's owning group (GID {node.gid})."
@@ -68,7 +84,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
                 )
 
             if not backend:
-                if any(probe_vaapi_device(path) for path in candidates):
+                if any(hw_probe.probe_vaapi_device(path) for path in candidates):
                     hints.append(
                         "FFmpeg could not initialize VA-API on an accessible render node. "
                         "Check FFmpeg's VA-API support and install the matching userspace driver "
