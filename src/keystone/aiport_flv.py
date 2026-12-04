@@ -30,6 +30,11 @@ _TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 _STDERR_DRAIN_TIMEOUT = 0.2
+# Network-only protocol whitelist for camera inputs: a controller-supplied URL or an
+# SDP control reference cannot make FFmpeg open local files, concat lists or pipes.
+FFMPEG_CAMERA_PROTOCOL_WHITELIST = (
+    "rtsp,rtsps,rtp,rtcp,srtp,tcp,udp,tls,http,https"
+)
 
 
 def redact_credentials(text: str) -> str:
@@ -769,6 +774,8 @@ class FlvStreamRelay:
             "1000000",
             "-analyzeduration",
             "2000000",
+            "-protocol_whitelist",
+            FFMPEG_CAMERA_PROTOCOL_WHITELIST,
             "-i",
             self.rtsp_url,
             "-map",

@@ -1067,13 +1067,17 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         vaapi_device="/dev/dri/renderD128",
     )
     i_idx = hw.index("-i")
-    assert hw[i_idx - 6 : i_idx] == [
+    assert hw[i_idx - 8 : i_idx - 2] == [
         "-hwaccel",
         "vaapi",
         "-hwaccel_device",
         "/dev/dri/renderD128",
         "-hwaccel_output_format",
         "vaapi",
+    ]
+    assert hw[i_idx - 2 : i_idx] == [
+        "-protocol_whitelist",
+        aiport_mod.FFMPEG_CAMERA_PROTOCOL_WHITELIST,
     ]
     vf = hw[hw.index("-vf") + 1]
     assert "scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12" in vf
@@ -1089,11 +1093,15 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         hwaccel_backend="videotoolbox",
     )
     vt_i = vt.index("-i")
-    assert vt[vt_i - 4 : vt_i] == [
+    assert vt[vt_i - 6 : vt_i - 2] == [
         "-hwaccel",
         "videotoolbox",
         "-hwaccel_output_format",
         "videotoolbox_vld",
+    ]
+    assert vt[vt_i - 2 : vt_i] == [
+        "-protocol_whitelist",
+        aiport_mod.FFMPEG_CAMERA_PROTOCOL_WHITELIST,
     ]
     assert vt[vt.index("-vf") + 1] == (
         "fps=1.0,hwdownload,format=nv12,scale=w='trunc(min(iw,960)/2)*2':h=-2"

@@ -30,6 +30,7 @@ from keystone.aiport_detector import (
     SnapshotRingBuffer,
 )
 from keystone.aiport_flv import (
+    FFMPEG_CAMERA_PROTOCOL_WHITELIST,
     build_clock_sync_tag,
     normalize_avc_sequence_header,
     parse_flv_destination,
@@ -1501,14 +1502,19 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
 
     async def synthetic_source(*args, **kwargs):
         start = args.index("-rtsp_transport")
-        assert args[start : start + 4] == ("-rtsp_transport", "tcp", "-i", cam.stream_url)
+        assert args[start : start + 2] == ("-rtsp_transport", "tcp")
+        assert args[start + 2 : start + 4] == (
+            "-protocol_whitelist",
+            FFMPEG_CAMERA_PROTOCOL_WHITELIST,
+        )
+        assert args[start + 4 : start + 6] == ("-i", cam.stream_url)
         return await launch(
             *args[:start],
             "-f",
             "lavfi",
             "-i",
             "color=blue:s=1920x1080",
-            *args[start + 4 :],
+            *args[start + 6 :],
             **kwargs,
         )
 

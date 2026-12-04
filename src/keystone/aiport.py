@@ -57,7 +57,12 @@ from .aiport_detector import (
     parse_protect_loiter_zones,
     parse_protect_zones,
 )
-from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
+from .aiport_flv import (
+    FFMPEG_CAMERA_PROTOCOL_WHITELIST,
+    FlvStreamRelay,
+    redact_credentials,
+    terminate_process,
+)
 from .aiport_package import DFinePackageDetector, PackageCameraState
 from .auth import (
     AuthRateLimiter,
@@ -233,6 +238,36 @@ def analyzer_video_filter(
     return f"fps={detect_fps},{software_scale}"
 
 
+_ALLOWED_STREAM_SCHEMES = frozenset({"rtsp", "rtsps"})
+
+
+def validate_stream_url(url: str) -> str:
+    """Return a well-formed ``rtsp://`` or ``rtsps://`` URL; raise ValueError otherwise.
+
+    The controller supplies ``streamUrl`` for Protect restreams and third-party ONVIF
+    cameras, and it is passed to FFmpeg as an input. Restricting the scheme to RTSP keeps
+    other FFmpeg input protocols (file, concat, data, pipe) out of reach; any RTSP host is
+    accepted so ONVIF cameras can still be reached directly by IP or hostname.
+    """
+    value = str(url or "").strip()
+    if not value:
+        raise ValueError("streamUrl is empty")
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in value):
+        raise ValueError("streamUrl contains whitespace or control characters")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("streamUrl is not a valid URL") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_STREAM_SCHEMES:
+        raise ValueError(f"streamUrl scheme must be rtsp or rtsps (got {scheme or 'none'})")
+    if not hostname:
+        raise ValueError("streamUrl has no host")
+    return value
+
+
 def build_analyzer_ffmpeg_args(
     *,
     ffmpeg_path: str,
@@ -278,6 +313,8 @@ def build_analyzer_ffmpeg_args(
         )
     args.extend(
         [
+            "-protocol_whitelist",
+            FFMPEG_CAMERA_PROTOCOL_WHITELIST,
             "-i",
             stream_url,
             "-an",
@@ -1643,7 +1680,16 @@ class AiPortService:
             host = str(source["ip"])
             if ":" in host:
                 host = f"[{host}]"
-            payload = {**payload, "streamUrl": f"rtsp://{host}:{source['port']}/{source['uri']}"}
+            try:
+                payload = {
+                    **payload,
+                    "streamUrl": validate_stream_url(
+                        f"rtsp://{host}:{source['port']}/{source['uri']}"
+                    ),
+                }
+            except ValueError as exc:
+                LOG.warning("AI Port rejected UI stream source %s: %s", source.get("ip"), exc)
+                return {"status": "error", "description": str(exc)}
         reply = await self._handle_onvif_stream_control(payload)
         cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
         if cam is not None and source:
@@ -1658,6 +1704,11 @@ class AiPortService:
         stream_url = str(payload.get("streamUrl") or "")
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
+        try:
+            stream_url = validate_stream_url(stream_url)
+        except ValueError as exc:
+            LOG.warning("AI Port rejected camera %s stream URL: %s", dev_id, exc)
+            return {"status": "error", "description": str(exc)}
 
         cam = self._cameras.get(dev_id)
         url_changed = False
@@ -2000,6 +2051,7 @@ class AiPortService:
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
+                "-protocol_whitelist", FFMPEG_CAMERA_PROTOCOL_WHITELIST,
                 "-i", cam.stream_url, "-map", "0:v:0", "-frames:v", "1", "-q:v", "2",
                 "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -2281,6 +2333,8 @@ class AiPortService:
                     "error",
                     "-rtsp_transport",
                     "tcp",
+                    "-protocol_whitelist",
+                    FFMPEG_CAMERA_PROTOCOL_WHITELIST,
                     "-i",
                     cam.stream_url,
                     "-vn",
