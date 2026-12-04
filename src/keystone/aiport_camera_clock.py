@@ -6,6 +6,7 @@ import asyncio
 import logging
 import struct
 import time
+from collections import deque
 from fractions import Fraction
 
 LOG = logging.getLogger(__name__)
@@ -13,17 +14,18 @@ NTP_UNIX_SECONDS = 2_208_988_800
 CALIBRATION_MS = 6000
 MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
+MAX_PENDING_FRAMES = 64
 
 
 class CameraClock:
     """Estimate a wall-clock origin from a stream-copy output."""
 
     def __init__(self) -> None:
-        self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=64)
+        self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
         self.origin_ms: int | None = None
         self.reference_at_zero_ms: int | None = None
         self.epoch = object()
-        self.previous_calibration: tuple[int, object] | None = None
+        self.calibration_history: deque[tuple[int, int, int, object]] = deque(maxlen=MAX_PENDING_FRAMES)
         self.last_calibrated_epoch: object | None = None
         self.last_calibrated_wall_ms = 0
         self.failed = False
@@ -84,7 +86,9 @@ class CameraClock:
         ):
             if self.calibrated:
                 assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                self.previous_calibration = self.origin_ms + self.reference_at_zero_ms, self.epoch
+                self.calibration_history.append((
+                    self.calibration_pts_ms, pts_ms, self.origin_ms + self.reference_at_zero_ms, self.epoch,
+                ))
             self.epoch = object()
             self.reference_at_zero_ms = None
             self.origin_ms = None
@@ -157,11 +161,7 @@ class CameraClock:
                 # Losing one PTS makes the remaining FIFO association unsafe.
                 self.failed = True
             else:
-                # A queued frame can still belong to the previous clock epoch.
-                calibration = self.previous_calibration
-                if pts_ms >= self.calibration_pts_ms and (self.calibrated or calibration is not None):
-                    assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                    calibration = self.origin_ms + self.reference_at_zero_ms, self.epoch
+                calibration = self._calibration_for_pts(pts_ms)
                 if calibration is not None:
                     pts_origin_ms, epoch = calibration
                     wall_ms = min(pts_origin_ms + pts_ms + protect_offset_ms, read_wall_ms)
@@ -172,3 +172,14 @@ class CameraClock:
                     return wall_ms, epoch
         # Read timestamps can be far ahead of the camera timeline during a backlog.
         return read_wall_ms, None
+
+    def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
+        if pts_ms >= self.calibration_pts_ms:
+            if self.calibrated or self.calibration_history:
+                assert self.origin_ms is not None and self.reference_at_zero_ms is not None
+                return self.origin_ms + self.reference_at_zero_ms, self.epoch
+            return None
+        for start_ms, end_ms, origin_ms, epoch in reversed(self.calibration_history):
+            if start_ms <= pts_ms < end_ms:
+                return origin_ms, epoch
+        return None

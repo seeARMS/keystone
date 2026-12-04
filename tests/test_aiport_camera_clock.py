@@ -37,18 +37,22 @@ async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock.observe(_probe_packet(1, 12), 1_037_000)
     assert clock.resets == 1
     assert clock.samples == 1
-    clock.frame_times.put_nowait(11_000)
-    old_wall_ms, old_epoch = await clock.frame_timestamp(1_040_000, 0)
-    assert old_wall_ms == 1_016_000
-    assert old_epoch is not None
     clock.observe(_probe_packet(2, 13), 1_037_800)
     clock.observe(_probe_packet(3, 14), 1_038_800)
-    clock.frame_times.put_nowait(14_000)
-    new_wall_ms, new_epoch = await clock.frame_timestamp(1_041_000, 0)
-    assert new_epoch is not None and new_epoch is not old_epoch
-    assert new_wall_ms == 1_038_800
-    clock.frame_times.put_nowait(15_000)
-    assert await clock.frame_timestamp(1_042_000, 0) == (1_039_800, new_epoch)
+
+    # A second reset can be observed before any queued JPEG has been analyzed.
+    for pts in range(15, 18):
+        clock.observe(_probe_packet(pts - 14, pts), 1_040_000 + (pts - 15) * 1000)
+    assert clock.resets == 2
+    for pts_ms in (11_000, 14_000, 15_000, 16_000):
+        clock.frame_times.put_nowait(pts_ms)
+    first = await clock.frame_timestamp(1_050_000, 0)
+    second = await clock.frame_timestamp(1_051_000, 0)
+    third = await clock.frame_timestamp(1_052_000, 0)
+    assert [first[0], second[0], third[0]] == [1_016_000, 1_038_800, 1_040_000]
+    assert None not in (first[1], second[1], third[1])
+    assert len({first[1], second[1], third[1]}) == 3
+    assert await clock.frame_timestamp(1_053_000, 0) == (1_041_000, third[1])
 
 
 async def test_late_read_time_does_not_pin_calibrated_frames():
