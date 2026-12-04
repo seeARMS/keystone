@@ -784,6 +784,48 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
         gate.has_motion(lit)
     assert gate.box_has_foreground(static_box) is False
 
+    # Close object covering >50% of the frame must not cancel its own foreground contrast,
+    # while a uniform global exposure shift still reports False.
+    close_gate = MotionGate(threshold=1.8)
+    empty = _scene(bg=40)
+    for _ in range(6):
+        close_gate.has_motion(empty)
+    uniform_shift = _scene(bg=75)
+    close_gate.has_motion(uniform_shift)
+    assert close_gate.box_has_foreground((0.10, 0.10, 0.85, 0.90)) is False
+
+    close_gate = MotionGate(threshold=1.8)
+    for _ in range(6):
+        close_gate.has_motion(empty)
+    close_box = (0.05, 0.05, 0.90, 0.95)  # ~76% of the frame
+    close_person_frame = _scene(bg=40, person_rect=(16, 9, 288, 171))
+    assert close_gate.has_motion(close_person_frame) is True
+    assert close_gate.box_has_foreground(close_box) is True
+    assert close_gate.box_has_foreground((0.0, 0.0, 1.0, 1.0)) is True
+
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    close_det = Detection("person", 0.90, (50, 50, 850, 900), close_box)
+    ev = tracker.update(
+        [close_det],
+        close_person_frame,
+        wall_ms=1000,
+        stream_ms=0,
+        box_motion_fn=lambda _: True,
+        box_foreground_fn=close_gate.box_has_foreground,
+    )
+    assert [e["edgeType"] for e in ev] == ["enter"]
+    # Pausing motionless after confirmation keeps the track active
+    close_gate.has_motion(close_person_frame)
+    ev_pause = tracker.update(
+        [close_det],
+        close_person_frame,
+        wall_ms=1500,
+        stream_ms=500,
+        box_motion_fn=close_gate.box_has_motion,
+        box_foreground_fn=close_gate.box_has_foreground,
+    )
+    assert [e["edgeType"] for e in ev_pause] == ["moving"]
+
 
 def test_static_background_patch_never_confirms_without_foreground_or_translation():
     tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
@@ -808,30 +850,95 @@ def test_static_background_patch_never_confirms_without_foreground_or_translatio
         )
         assert events == []
 
-    # Prior background-matching hits must not let a single transient foreground frame confirm
-    transient = Detection("person", 0.64, (876, 760, 122, 235), boxes[0])
-    assert (
-        tracker.update(
-            [transient],
-            frame,
-            wall_ms=6000,
-            stream_ms=5000,
-            box_motion_fn=lambda _: True,
-            box_foreground_fn=lambda _: True,
+    # Intermittent foreground glitches separated by background-matching frames must reset
+    # the confirmation streak rather than accumulating into an enter event.
+    for offset, fg in enumerate((True, False, False, True, True, False, True, True)):
+        transient = Detection("person", 0.64, (876, 760, 122, 235), boxes[0])
+        assert (
+            tracker.update(
+                [transient],
+                frame,
+                wall_ms=6000 + offset * 500,
+                stream_ms=5000 + offset * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _, ok=fg: ok,
+            )
+            == []
         )
-        == []
+
+    # Separate single-frame foreground glitches (even separated by motionless frames)
+    # cannot confirm a stationary vehicle, and motionless unconfirmed tracks clear active state.
+    veh_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    veh = Detection("vehicle", 0.62, (100, 300, 300, 300), (0.1, 0.3, 0.4, 0.6), "car")
+    for offset, (motion, fg) in enumerate(
+        (
+            (True, False),
+            (True, True),
+            (True, False),
+            (True, True),
+            (True, False),
+            (False, False),
+            (True, True),
+        )
+    ):
+        assert (
+            veh_tracker.update(
+                [veh],
+                frame,
+                wall_ms=1000 + offset * 500,
+                stream_ms=offset * 500,
+                box_motion_fn=lambda _, m=motion: m,
+                box_foreground_fn=lambda _, ok=fg: ok,
+            )
+            == []
+        )
+        if not motion:
+            assert veh_tracker.active is False
+
+    # Foreground-rejected unconfirmed tracks must never transition to stationary after
+    # stationary_timeout_ms and bypass foreground checks on minor box-resize jitter.
+    timeout_tracker = SmartDetectTracker(
+        device_id="camera", snapshots=SnapshotRingBuffer(), stationary_timeout_ms=2_000
     )
+    anchor_det = Detection("person", 0.70, (200, 200, 200, 200), (0.20, 0.20, 0.40, 0.40))
+    # Resize to IoU ~0.70, center shift 0.03 (triggers wake_iou < 0.72, but below clear_move)
+    jitter_det = Detection("person", 0.70, (200, 200, 200, 286), (0.20, 0.20, 0.40, 0.486))
+    for i in range(6):
+        assert (
+            timeout_tracker.update(
+                [anchor_det],
+                frame,
+                wall_ms=1000 + i * 500,
+                stream_ms=i * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _: False,
+            )
+            == []
+        )
+    for j in range(3):
+        assert (
+            timeout_tracker.update(
+                [jitter_det],
+                frame,
+                wall_ms=4000 + j * 500,
+                stream_ms=3000 + j * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _: False,
+            )
+            == []
+        )
 
 
-def test_low_contrast_moving_person_confirms_once_box_translates():
+@pytest.mark.parametrize("conf", [0.65, 0.85])
+def test_low_contrast_moving_person_confirms_once_box_translates(conf):
     tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
     frame = _make_jpeg()
-    # Even a high-confidence dark-on-dark detection waits for translation before confirming,
-    # and preserves its initial anchor across sub-threshold steps.
+    # Both weak and high-confidence dark-on-dark detections wait for translation before
+    # confirming, preserving their initial anchor across sub-threshold steps.
     steps = [
-        Detection("person", 0.85, (100, 480, 200, 480), (0.10, 0.48, 0.30, 0.96)),
-        Detection("person", 0.84, (130, 480, 200, 480), (0.13, 0.48, 0.33, 0.96)),
-        Detection("person", 0.86, (160, 480, 200, 480), (0.16, 0.48, 0.36, 0.96)),
+        Detection("person", conf, (100, 480, 200, 480), (0.10, 0.48, 0.30, 0.96)),
+        Detection("person", conf, (130, 480, 200, 480), (0.13, 0.48, 0.33, 0.96)),
+        Detection("person", conf, (160, 480, 200, 480), (0.16, 0.48, 0.36, 0.96)),
     ]
     assert (
         tracker.update(

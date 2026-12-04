@@ -357,7 +357,7 @@ class MotionGate:
         self._bg: np.ndarray | None = None
         self._bg_frames: int = 0
         self._last_local_diff: np.ndarray | None = None
-        self._last_bg_diff: np.ndarray | None = None
+        self._last_bg_delta: np.ndarray | None = None
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
@@ -370,7 +370,7 @@ class MotionGate:
             self._bg = gray.copy()
             self._bg_frames = 1
             self._last_local_diff = None
-            self._last_bg_diff = None
+            self._last_bg_delta = None
             return True
         delta = gray - self._prev
         self._prev = gray
@@ -381,8 +381,8 @@ class MotionGate:
 
         # Exposure-compensated difference against the slow-adapting scene background
         bg_delta = gray - self._bg
+        self._last_bg_delta = bg_delta
         bg_diff = np.abs(bg_delta - float(np.median(bg_delta)))
-        self._last_bg_diff = bg_diff
 
         if self._bg_frames < 5:
             # Blend quickly during startup warmup to flush any transient frame-0 artifact.
@@ -433,18 +433,28 @@ class MotionGate:
         min_core_median: float = 8.0,
     ) -> bool:
         """Return True if the interior core of box_norm differs materially from the static background."""
-        diff = self._last_bg_diff
-        if diff is None:
+        delta = self._last_bg_delta
+        if delta is None:
             return True
-        x1, y1, x2, y2 = _roi_bounds(diff.shape, box_norm)
+        x1, y1, x2, y2 = _roi_bounds(delta.shape, box_norm)
         mx = int((x2 - x1) * 0.2)
         my = int((y2 - y1) * 0.2)
-        core = diff[y1 + my : max(y1 + my + 1, y2 - my), x1 + mx : max(x1 + mx + 1, x2 - mx)]
+        core = delta[y1 + my : max(y1 + my + 1, y2 - my), x1 + mx : max(x1 + mx + 1, x2 - mx)]
         if core.size == 0:
             return False
-        if float(np.median(core)) >= min_core_median:
+        box_area = (y2 - y1) * (x2 - x1)
+        if delta.size - box_area >= int(delta.size * 0.05):
+            # Estimate global exposure/IR shift outside the candidate box so an object
+            # covering >50% of the frame does not cancel its own foreground contrast.
+            outside_mask = np.ones(delta.shape, dtype=bool)
+            outside_mask[y1:y2, x1:x2] = False
+            bg_shift = float(np.median(delta[outside_mask]))
+        else:
+            bg_shift = 0.0
+        core_diff = np.abs(core - bg_shift)
+        if float(np.median(core_diff)) >= min_core_median:
             return True
-        return float(np.mean(core >= pixel_delta)) >= min_core_fraction
+        return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
 
 
 class SnapshotRingBuffer:
@@ -1379,41 +1389,41 @@ class SmartDetectTracker:
                 anchor_locked = False
                 if not tr.confirmed:
                     has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
-                    if has_motion:
-                        has_fg = (
-                            exempt
-                            or box_foreground_fn is None
-                            or box_foreground_fn(det.box_norm)
-                        )
-                        clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
-                        if not has_fg and not clear_move:
-                            # Interior still matches the static background and the box has not
-                            # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
-                            tr.hits = max(1, tr.hits - 1)
-                            anchor_locked = True
-                        else:
-                            required_hits = self.confirm_hits
-                            if det.object_type == "person" and not moved and not tr.pending_crossings:
-                                # Two brief classifications of a fixed patch can coincide with IR noise.
-                                required_hits = max(3, required_hits)
-                            if (
-                                exempt
-                                or tr.hits >= required_hits
-                                or det.confidence >= self.instant_confirm_conf
-                            ):
-                                tr.confirmed = True
-                    elif det.object_type == "person":
+                    if not has_motion:
                         del self._tracks[best_tid]
                         continue
+                    has_fg = (
+                        exempt
+                        or box_foreground_fn is None
+                        or box_foreground_fn(det.box_norm)
+                    )
+                    clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
+                    if not has_fg and not clear_move:
+                        # Interior still matches the static background and the box has not
+                        # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
+                        tr.hits = 0
+                        anchor_locked = True
                     else:
-                        # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
-                        tr.hits = max(1, tr.hits - 1)
+                        if not has_fg:
+                            # Clear translation proves at least two distinct positions (anchor -> now).
+                            tr.hits = max(tr.hits, 2)
+                        required_hits = self.confirm_hits
+                        if det.object_type == "person" and not moved and not tr.pending_crossings:
+                            # Two brief classifications of a fixed patch can coincide with IR noise.
+                            required_hits = max(3, required_hits)
+                        if (
+                            exempt
+                            or tr.hits >= required_hits
+                            or det.confidence >= self.instant_confirm_conf
+                        ):
+                            tr.confirmed = True
 
                 if moved and not anchor_locked:
                     tr.anchor_box_norm = det.box_norm
                     tr.last_moved_ms = wall_ms
                 elif (
-                    self.stationary_timeout_ms > 0
+                    tr.confirmed
+                    and self.stationary_timeout_ms > 0
                     and (wall_ms - tr.last_moved_ms) >= self.stationary_timeout_ms
                     and self._may_go_stationary(tr, wall_ms)
                 ):
@@ -1460,7 +1470,7 @@ class SmartDetectTracker:
                     first_seen_ms=wall_ms,
                     last_seen_ms=wall_ms,
                     zones=zids,
-                    hits=1,
+                    hits=1 if has_fg else 0,
                     confirmed=confirmed,
                     best_conf=det.confidence,
                     best_wall_ms=wall_ms,
