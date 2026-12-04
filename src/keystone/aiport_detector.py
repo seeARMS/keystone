@@ -826,6 +826,7 @@ class SmartDetectTracker:
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _last_moving_ms: int = 0
+    _last_frame_clocks: tuple[int, int] | None = None
     # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
     _line_counts: dict[int, dict[str, list[int]]] = field(default_factory=dict)
     # Per line -> per objectType -> [A2B add, B2A add] not yet reported
@@ -1243,6 +1244,17 @@ class SmartDetectTracker:
         ``faces`` (optional) are native Protect face observations for this same frame; each is
         linked to the person track containing it and reported as an ``objectType: "face"`` track.
         """
+        events: list[dict[str, Any]] = []
+        if self._last_frame_clocks is not None and wall_ms < self._last_frame_clocks[0]:
+            # Finish the old event in its own clock domain before tracking this frame.
+            previous_wall_ms, previous_stream_ms = self._last_frame_clocks
+            if self._event_open:
+                events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
+            self._event_open = False
+            self._event_tracks.clear()
+            self._tracks.clear()
+        self._last_frame_clocks = wall_ms, stream_ms
+
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
             zids = self._matching_zones(d)
@@ -1440,8 +1452,6 @@ class SmartDetectTracker:
         ]
         for tr in confirmed_active:
             self._event_tracks[tr.tracker_id] = tr
-
-        events: list[dict[str, Any]] = []
 
         # Force-close very long events so Protect + AI Key caption them promptly
         if self._event_open and (wall_ms - self._event_started_ms >= self.max_event_ms or not confirmed_active):

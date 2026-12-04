@@ -51,6 +51,8 @@ class CameraClock:
         return args
 
     def observe(self, payload: bytes, arrival_ms: int) -> None:
+        if self.failed:
+            return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
         if version_flags >> 24 != 1:
             return
@@ -70,12 +72,15 @@ class CameraClock:
             # B-frames can arrive out of order while staying on the same clock.
             if not reference_shift and self.last_pts_ms - pts_ms <= 2000:
                 return
+            # An overlapping PTS range cannot identify the epoch of queued JPEGs.
+            # Keep analyzing them with read timestamps until FFmpeg reconnects.
+            self.failed = True
+            LOG.warning("AI Port camera clock media PTS rewound; using read timestamps until reconnect")
+            return
         if reference_shift or (
             self.last_reference_ms is not None and reference_ms < self.last_reference_ms
         ):
-            if self.last_pts_ms is not None and pts_ms <= self.last_pts_ms:
-                self.previous_pts_origin_ms = None
-            elif self.calibrated:
+            if self.calibrated:
                 assert self.origin_ms is not None and self.reference_at_zero_ms is not None
                 self.previous_pts_origin_ms = self.origin_ms + self.reference_at_zero_ms
             self.reference_at_zero_ms = None

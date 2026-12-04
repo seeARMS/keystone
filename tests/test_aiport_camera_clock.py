@@ -54,3 +54,17 @@ async def test_late_read_time_does_not_pin_calibrated_frames():
         clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
     clock.frame_times.put_nowait(3_000)
     assert await clock.frame_wall_ms(1_041_000, 0) == 1_008_000
+
+
+async def test_camera_clock_falls_back_when_packet_pts_rewinds():
+    clock = CameraClock()
+    for pts in range(12):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+    assert clock.calibrated
+
+    clock.frame_times.put_nowait(11_000)
+    for pts in range(3):
+        clock.observe(_probe_packet(1 + pts, pts), 1_017_000 + pts * 1000)
+    assert not clock.calibrated
+    assert await clock.frame_wall_ms(1_040_000, 0) == 1_040_000
+    assert await clock.frame_wall_ms(1_041_000, 0) == 1_041_000

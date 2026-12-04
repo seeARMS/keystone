@@ -2618,8 +2618,8 @@ class AiPortService:
                                     LOG.info(
                                         "AI Port camera clock event cam=%s edge=%s readWallMs=%d "
                                         "eventWallMs=%d correctionMs=%d samples=%d valid=%s",
-                                        cam.device_id, ev_payload["edgeType"], read_wall_ms, wall_ms,
-                                        read_wall_ms - wall_ms, camera_clock.samples,
+                                        cam.device_id, ev_payload["edgeType"], read_wall_ms, ev_payload["clockWall"],
+                                        read_wall_ms - ev_payload["clockWall"], camera_clock.samples,
                                         camera_clock.calibrated,
                                     )
                                 await self._emit_smart_event(cam, ev_payload)

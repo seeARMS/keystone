@@ -102,6 +102,21 @@ def test_flv_clock_sync_and_destination_parser():
     assert normalize_avc_sequence_header(canon) == canon
 
 
+def test_tracker_closes_old_event_before_switching_to_earlier_frame_time():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    car = Detection("vehicle", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (first,) = tracker.update([car], frame, wall_ms=1_040_000, stream_ms=40_000)
+    leave, second = tracker.update([car], frame, wall_ms=1_008_000, stream_ms=8_000)
+    assert first["edgeType"] == second["edgeType"] == "enter"
+    assert leave["edgeType"] == "leave"
+    assert leave["clockWall"] == first["clockWall"] == 1_040_000
+    assert leave["clockStream"] == first["clockStream"] == 40_000
+    (end,) = tracker.update([], frame, wall_ms=1_012_000, stream_ms=12_000)
+    assert end["edgeType"] == "leave"
+    assert end["clockWall"] >= second["clockWall"]
+
+
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
     gate = MotionGate(threshold=3.0)
     dark = _make_jpeg((10, 10, 10))
