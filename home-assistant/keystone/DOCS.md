@@ -4,7 +4,7 @@
 
 - Home Assistant OS on 64-bit x86 (`amd64`) or ARM (`aarch64`), and UniFi Protect 7.3 or later.
 - Put the Home Assistant OS host and Protect console on the same LAN for automatic discovery. Use a stable IPv4 address for both, such as a DHCP reservation. A VM needs a bridged LAN adapter for discovery.
-- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. On a smaller host, disable features you do not use. Keystone uses `int8` search models to reduce memory use, and the included models run on CPU.
+- For the full feature set, start with 4 CPU cores, 8 GB of RAM and 16 GB of free space on the Home Assistant OS data disk. Actual usage depends on camera activity and your other apps. The image, downloaded models, search database and backups all use that disk. On a smaller host, disable features you do not use. Keystone uses `int8` search models to reduce memory use. The included models run on the CPU unless Keystone finds a [supported Intel GPU](#hardware-acceleration).
 - The host needs internet access to download the container image and fetch models as features initialize or are used. Speech-to-Text, face recognition, Enhance Face, plate recognition and AI Port detections add model downloads on top of the search models. Keystone includes PostgreSQL with pgvector.
 
 ## Install and adopt
@@ -41,6 +41,12 @@ All five switches start on. Change them on Keystone's **Configuration** tab, sel
 | **Enhance Face** (`enhance_face`) | Select **Enhance** on a face crop in Protect. |
 | **Face Recognition** (`face_recognition`) | On G4/G5 cameras, enable **Legacy Camera Enhancement → Face Recognition**. For cameras paired to the AI Port, enable **Face** smart detection. |
 | **AI Port** (`ai_port`) | Adopt **AI Port** in **UniFi Devices** at the Home Assistant OS host's IP, pair your ONVIF cameras, then choose their smart detections in Protect. |
+
+### Hardware acceleration
+
+The app can use the Home Assistant OS host's GPU without any configuration. On `amd64`, it builds from Keystone's Intel image. With an Intel GPU such as an N100, Keystone runs supported models with OpenVINO and decodes AI Port video with VA-API. With an AMD GPU, Keystone decodes AI Port video with VA-API and runs the models on the CPU. On `aarch64`, and on hosts without a GPU, everything runs on the CPU.
+
+To check what Keystone uses, open the dashboard and select the badge at the top right, for example **CPU** or **OpenVINO · GPU**. It lists the detected hardware, the provider for each model and the video decode backend. After an update that turns on the GPU, the first start can take longer while OpenVINO compiles the models. Keystone keeps the compiled models in the app's data for later starts.
 
 **Face Recognition model terms.** Keystone downloads pretrained InsightFace weights at runtime. The weights are licensed for non-commercial research only. If your use falls outside those terms, turn off **Face Recognition** before starting the app or obtain the appropriate rights. [InsightFace model license](https://github.com/deepinsight/insightface#license)
 

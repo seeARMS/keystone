@@ -108,10 +108,17 @@ class VisionConfig:
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
+    language: str = ""
 
     @property
     def captions_enabled(self) -> bool:
         return self.provider.lower() != "disabled" and bool(self.model)
+
+    @property
+    def localized_description_language(self) -> str:
+        """Return the configured language, or an empty string for default English behavior."""
+        language = (self.language or "").strip()
+        return "" if language.casefold() in {"english", "en"} else language
 
     def resolved_api_key(self) -> str:
         key = str(self.api_key)
@@ -739,6 +746,9 @@ class Config:
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
+        if self.vision.language is not None and not isinstance(self.vision.language, str):
+            raise ValueError('vision.language must be text; quote YAML values such as "no"')
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
@@ -904,6 +914,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_PROVIDER", cfg.vision, "provider", str),
         ("VISION_BASE_URL", cfg.vision, "base_url", str),
         ("VISION_MODEL", cfg.vision, "model", str),
+        ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),

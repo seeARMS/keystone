@@ -87,6 +87,25 @@ def test_vision_extra_body_config(tmp_path: Path):
     }
 
 
+def test_vision_language_config_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        "device:\n  advertise_ip: 192.0.2.10\nvision:\n  language: French\n",
+        encoding="utf-8",
+    )
+    assert load_config(yml, use_env=False).vision.language == "French"
+
+    monkeypatch.setenv("KEYSTONE_VISION_LANGUAGE", "Spanish")
+    assert load_config(yml).vision.language == "Spanish"
+
+    yml.write_text(
+        "device:\n  advertise_ip: 192.0.2.10\nvision:\n  language: no\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="vision.language must be text"):
+        load_config(yml, use_env=False)
+
+
 @pytest.mark.parametrize("value", ["[]", "false", "0", "'invalid'", "null"])
 def test_vision_extra_body_requires_mapping(tmp_path: Path, value: str):
     yml = tmp_path / "cfg.yaml"
@@ -390,6 +409,37 @@ async def openai_server() -> AsyncIterator[tuple[VisionClient, list[Reply], list
 async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
     async with _vision_server(*_SERVERS[request.param]) as server:
         yield server
+
+
+@pytest.mark.parametrize(
+    ("custom_prompt", "summary_only", "base_prompt"),
+    [
+        pytest.param("", False, DEFAULT_SYSTEM_PROMPT, id="default"),
+        pytest.param("  Custom camera instructions.  ", False, "Custom camera instructions.", id="custom"),
+        pytest.param("Custom camera instructions.", True, _SUMMARY_SYSTEM_PROMPT, id="summary"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("language", "localized"),
+    [("", False), ("English", False), ("en", False), ("  ENGLISH\t", False), ("  French ", True)],
+)
+async def test_description_language_system_prompt(
+    openai_server, custom_prompt, summary_only, base_prompt, language, localized,
+):
+    client, _, payloads = openai_server
+    client.config.language = language
+    client.config.custom_prompt = custom_prompt
+    await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+
+    suffix = ""
+    if localized:
+        suffix = "\nWrite the description value in French."
+        if not summary_only:
+            suffix += (
+                " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
+                "and attribute values in lowercase English."
+            )
+    assert payloads[0]["messages"][0]["content"] == base_prompt + suffix
 
 
 @pytest.mark.parametrize("status", [400, 422])

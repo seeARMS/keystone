@@ -57,6 +57,23 @@ def probe_device_access(path: Path) -> DeviceAccess | None:
     return DeviceAccess(accessible=os.access(path, os.R_OK | os.W_OK), gid=gid)
 
 
+def permissions_allow_rw(path: str | Path) -> bool:
+    """Return True if the file's mode bits give this process read/write access."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if os.getuid() == 0:
+        return True
+    if st.st_uid == os.getuid():
+        bits = 0o600
+    elif st.st_gid == os.getgid() or st.st_gid in os.getgroups():
+        bits = 0o060
+    else:
+        bits = 0o006
+    return st.st_mode & bits == bits
+
+
 @lru_cache(maxsize=1)
 def probe_render_nodes() -> tuple[RenderNode, ...]:
     if sys.platform != "linux":

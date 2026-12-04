@@ -1,6 +1,7 @@
 import asyncio
 import time
 from contextlib import asynccontextmanager, closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,7 +13,7 @@ from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
-from keystone.worker import WorkerService
+from keystone.worker import MediaClip, WorkerService, export_lead_seconds
 
 VECTOR = [1.0] + [0.0] * 767
 
@@ -88,6 +89,88 @@ async def test_segment_routes(worker, video):
         assert "reidEmbedding" not in data["results"][1]
 
 
+EXPORT_START = 1_700_000_010_000
+EXPORT_URL = (
+    "/internal/aiprocessors/video/export"
+    f"?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
+)
+
+
+@pytest.fixture
+def seeks(monkeypatch):
+    """Stand in for ffmpeg and record where each frame extraction seeks to."""
+    seen = []
+
+    async def fake_ffmpeg(*args, **_kwargs):
+        seen.append(args[args.index("-ss") + 1])
+        Path(args[-1]).write_bytes(b"frame")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    monkeypatch.setattr("keystone.worker.asyncio.create_subprocess_exec", fake_ffmpeg)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("first_frame", "lead"),
+    [
+        (str(EXPORT_START - 3656), 3.656),  # the keyframe before the requested start
+        (str(EXPORT_START), 0.0),
+        (str(EXPORT_START + 3000), -3.0),  # the recording itself begins after the start
+        (None, 0.0),
+        ("soon", 0.0),
+        (str(EXPORT_START + 15_000), 0.0),  # not inside the requested window
+        (str(EXPORT_START // 1000), 0.0),  # a clock in seconds
+    ],
+)
+def test_export_lead_seconds(first_frame, lead):
+    headers = {} if first_frame is None else {"x-start-timestamp": first_frame}
+    assert export_lead_seconds(EXPORT_URL, headers) == pytest.approx(lead)
+    assert export_lead_seconds("/internal/files/image", headers) == 0.0
+
+
+async def test_only_video_exports_carry_a_lead(worker):
+    del worker._fetch_bytes
+    worker._fetch_media = AsyncMock(
+        return_value=(b"data", {"x-start-timestamp": str(EXPORT_START - 4000)})
+    )
+    clip = await worker._fetch_bytes(f"https://controller.local{EXPORT_URL}")
+    assert clip == b"data" and clip.lead_s == 4.0
+    assert type(await worker._fetch_bytes("https://controller.local/internal/files/image")) is bytes
+
+
+async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
+    del worker._extract_frame
+    late = MediaClip(b"mp4")
+    late.lead_s = -3.0
+    await worker._extract_frame(late, 2.0)  # before the first frame: the nearest one there is
+    await worker._extract_frame(late, 4.5)
+    await worker._extract_frame(b"mp4", 2.0)
+    assert seeks == ["0.000", "1.500", "2.000"]
+
+
+async def test_recognize_decodes_key_moments_at_their_real_time(worker, seeks):
+    del worker._fetch_bytes, worker._extract_frame
+    worker._fetch_media = AsyncMock(
+        return_value=(b"mp4", {"x-start-timestamp": str(EXPORT_START - 4000)})
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": "video",
+            "reqUrl": EXPORT_URL,
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt",
+            "start": EXPORT_START,
+            "end": EXPORT_START + 15_000,
+            "keyMoments": [EXPORT_START + 3000],
+        },
+    )
+    # 3 s into the event is 7 s into a clip that starts 4 s early.
+    assert seeks == ["7.000"]
+
+
 async def test_recognize_person_and_wildlife(worker):
     worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("hawk", 0.35, True, ("bird",)))
     await execute(
@@ -142,9 +225,12 @@ async def test_empty_detection_posts_empty_results(worker):
 
 
 @pytest.mark.parametrize("use_roi", [True, False])
-async def test_animal_without_indexed_animal_thumbnail(worker, use_roi):
+# With vision off there is no VLM caption to localize, so vision.language must not drop the suffix.
+@pytest.mark.parametrize("language", ["", "French"])
+async def test_animal_without_indexed_animal_thumbnail(worker, use_roi, language):
     worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("deer", 0.4, False, ("deer",)))
     worker.vision.enabled = False
+    worker.config.vision.language = language
     body = {
         "ramType": "video",
         "reqUrl": "/export",
@@ -550,6 +636,83 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+
+
+def test_localized_mixed_class_sightings_use_structured_subjects(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        description="Une personne marche près d'une voiture brune.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR), ("animal", VECTOR)],
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["person", "vehicle"],
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person", "vehicle"}
+    assert all(s.event_classes == {"person", "vehicle"} for s in worker._recent_sightings)
+
+
+def test_localized_sightings_without_subjects_ignore_prose_class_words(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        # French "car" means "because"; it must not mark the caption as a vehicle sighting.
+        description="Une femme marche vers la porte car il pleut.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR)],
+        tags=["person"],
+        attributes={"clothing": "red coat"},
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person"}
+
+
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_localized_description_uses_structured_ram_tags(worker, ram_type):
+    worker.config.vision.language = "  French "
+    worker.wildlife.classify = AsyncMock(return_value=None)
+    description = "Un cerf longe une voiture brune car la voie est fermée pour travaux."
+    worker.vision.describe.return_value = VisionResult(
+        description=description,
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["animal", "vehicle"],
+        animals=["deer"],
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": ram_type,
+            "reqUrl": "/media",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [600, 200, 150, 180], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == description
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    assert {"driveway", "brown", "deer"} <= scene_tags
+    assert {"car", "pour"}.isdisjoint(scene_tags)
+    if ram_type == "video":
+        thumbnail_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+        assert {"driveway", "deer"} <= thumbnail_tags
+        assert {"car", "pour"}.isdisjoint(thumbnail_tags)
 
 
 @asynccontextmanager

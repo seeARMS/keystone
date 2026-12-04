@@ -19,6 +19,19 @@ if TYPE_CHECKING:
     from .config import AccelerationConfig
 
 
+def _access_hint(path: str, gid: int, owner: str) -> str:
+    if hw_probe.permissions_allow_rw(path):
+        # The kernel's device policy (cgroup) denies the node despite its permissions.
+        return (
+            f"{path} is blocked although its permissions give Keystone read/write access. "
+            "Pass the device through to the container or VM, for example with Docker's --device option."
+        )
+    return (
+        f"{path} requires read/write access. Give the Keystone process access via "
+        f"{owner} owning group (GID {gid})."
+    )
+
+
 def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dict[str, Any]:
     nodes = hw_probe.probe_render_nodes()
     gpu_nodes = hw_probe.probe_gpu_device_files()
@@ -66,10 +79,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
                         "and /dev/dri through to the container or VM."
                     )
                 elif not kfd.accessible:
-                    hints.append(
-                        "/dev/kfd requires read/write access. Give the Keystone process access via "
-                        f"the device's owning group (GID {kfd.gid})."
-                    )
+                    hints.append(_access_hint(str(hw_probe.KFD_DEVICE), kfd.gid, "the device's"))
             amd_nodes = (
                 {node for node in nodes if node.vendor == "AMD" or node.vendor_id is None}
                 if wants_migraphx
@@ -87,10 +97,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
             for node in nodes:
                 decode_needs_node = not backend and (node.path in candidates or (mode == "auto" and not candidates))
                 if not node.accessible and (node in amd_nodes or wants_openvino_gpu or decode_needs_node):
-                    hints.append(
-                        f"{node.path} requires read/write access. Give the Keystone process access via "
-                        f"the render node's owning group (GID {node.gid})."
-                    )
+                    hints.append(_access_hint(node.path, node.gid, "the render node's"))
 
             if (
                 wants_openvino_gpu and devices and all(device_id == "CPU" for device_id, _ in devices)

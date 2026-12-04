@@ -522,6 +522,23 @@ WantedBy=multi-user.target
 EOF
 }
 
+# keystone_pg_hba_block HOST PEERS: prints the managed pg_hba.conf block for controller.host
+# and the comma-separated controller.trusted_peers CIDRs. When the console also routes
+# Keystone's VLAN, Protect connects from its address on that VLAN, not from controller.host.
+keystone_pg_hba_block() {
+  local cidr
+  case "$1" in
+    */*) cidr=$1 ;;
+    *:*) cidr=$1/128 ;;
+    *[!0-9.]*) cidr=$1 ;;  # a hostname
+    *) cidr=$1/32 ;;
+  esac
+  printf '%s\n' "# BEGIN keystone: managed by install.sh from controller.host and controller.trusted_peers. Add other rules outside this block." \
+    "hostssl unifi-protect   unifi-protect   $cidr   scram-sha-256"
+  KEYSTONE_CONTROLLER_TRUSTED_PEERS=$2 "$VENV/bin/python" -I -m keystone.peer_networks  # same rules as Docker
+  printf '%s\n' "# END keystone"
+}
+
 if [ "${KEYSTONE_INSTALL_LIB_ONLY:-0}" = 1 ]; then
   return 0
 fi
@@ -615,10 +632,10 @@ write_unit
 
 # Read settings back through Keystone's own loader with a clean environment so shell
 # KEYSTONE_* variables can't differ from what the systemd unit will actually load.
-read -r controller web_host web_port web_enabled vision_provider < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
+read -r controller web_host web_port web_enabled vision_provider trusted_peers < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
 from keystone.config import load_config
 c = load_config()
-print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower())
+print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower(), ",".join(c.controller.trusted_peers))
 ') || die "Could not read $CONFIG."
 
 say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
@@ -632,17 +649,9 @@ ssl_min_protocol_version = 'TLSv1.2'
 ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'
 ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'
 EOF
-case "$controller" in
-  */*) cidr=$controller ;;
-  *:*) cidr=$controller/128 ;;
-  *[!0-9.]*) cidr=$controller ;;  # a hostname
-  *) cidr=$controller/32 ;;
-esac
 {
   sed '/^# BEGIN keystone/,/^# END keystone/d' "$pg_conf/pg_hba.conf"
-  printf '%s\n' "# BEGIN keystone: managed by install.sh from controller.host. Add other rules outside this block." \
-    "hostssl unifi-protect   unifi-protect   $cidr   scram-sha-256" \
-    "# END keystone"
+  keystone_pg_hba_block "$controller" "$trusted_peers"
 } | write_if_changed "$pg_conf/pg_hba.conf" 0640 postgres:postgres && restart_pg=true
 if $restart_pg; then
   systemctl restart "postgresql@$pg_major-$pg_cluster"

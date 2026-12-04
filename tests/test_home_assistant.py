@@ -71,6 +71,13 @@ def test_vision_is_disabled_until_an_endpoint_is_configured():
     }
 
 
+def test_app_requests_gpu_access():
+    # Supervisor mounts the host's /dev in every app, but its device cgroup
+    # blocks /dev/dri unless the app requests video access.
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["video"] is True
+
+
 def test_dashboard_uses_the_ingress_port_supervisor_assigned(monkeypatch):
     manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert manifest["host_network"] and manifest["ingress"] and manifest["ingress_port"] == 0

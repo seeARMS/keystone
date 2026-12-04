@@ -249,16 +249,24 @@ def clean_segments(
     return out
 
 
+def export_start_ms(headers: Mapping[str, str]) -> int | None:
+    """Wall-clock time of an export's first sample, as Protect reports it in the response headers.
+
+    Protect starts an export at the nearest sample it can decode from, not at the requested
+    ``start``, so clip-relative positions must be anchored here rather than to the request.
+    """
+    for key in ("x-timestamp", "x-start-timestamp"):
+        value = headers.get(key, "")
+        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
+            return int(value)
+    return None
+
+
 def event_stt_segments(
     raw: list[SttSegment], audio_ms: int, headers: Mapping[str, str], *, start_ms: int, end_ms: int
 ) -> list[dict[str, Any]]:
     """Anchor clip-relative cues to the export clock and intersect them with the event."""
-    origin = start_ms
-    for key in ("x-timestamp", "x-start-timestamp"):
-        value = headers.get(key, "")
-        if re.fullmatch(r"[1-9][0-9]{0,15}", value):
-            origin = int(value)
-            break
+    origin = export_start_ms(headers) or start_ms
     if origin <= 0:
         raise ValueError("Missing audio export start timestamp")
     cues = []

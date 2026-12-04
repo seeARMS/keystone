@@ -492,11 +492,14 @@ def reconcile_wildlife_with_vlm(
     vocab: RamTagVocabulary,
     vlm_animals: Sequence[str] | None = None,
     vlm_subjects: Sequence[str] | None = None,
+    description_is_english: bool = True,
 ) -> ReconciledWildlife:
     """Reconcile zero-shot CLIP wildlife guesses against the VLM's multi-frame output.
 
     Prefers structured ``vlm_animals`` / ``vlm_subjects`` from the VLM JSON schema, falling back
     to token extraction only when a custom prompt or plain-text response omits structured fields.
+    A localized VLM description (``description_is_english=False``) is never parsed with the English
+    species matcher (French "mare" = pond) and gets no English ``append_species`` suffix.
     """
     if not vision_enabled:
         extracted = extract_vlm_animals(description, ())
@@ -508,18 +511,19 @@ def reconcile_wildlife_with_vlm(
             overridden_clip=(),
         )
 
+    prose = description if description_is_english else ""
     if vlm_animals is not None:
         extracted = _extract_structured_animals(vlm_animals, vlm_subjects)
         # If the VLM said an animal is present (or omitted subjects) but left animals=[], check
         # description/tags as a safety net so we still never contradict a species named in prose.
         if not extracted.has_specific_animal and not extracted.denies_animals:
-            fallback = extract_vlm_animals(description, vlm_tags)
+            fallback = extract_vlm_animals(prose, vlm_tags)
             if fallback.has_specific_animal or fallback.denies_animals or fallback.negated_canonical:
                 extracted = fallback
     elif vlm_subjects is not None and "animal" not in vlm_subjects:
         extracted = VlmAnimalExtraction(canonical=(), other=(), denies_animals=True)
     else:
-        extracted = extract_vlm_animals(description, vlm_tags)
+        extracted = extract_vlm_animals(prose, vlm_tags)
 
     if extracted.has_specific_animal:
         overridden = tuple(sp for sp in clip_species if sp not in extracted.canonical)
@@ -548,19 +552,20 @@ def reconcile_wildlife_with_vlm(
         # If the VLM only named the species in structured fields while keeping the prose caption
         # generic (e.g. "An animal crosses the driveway." + animals=["bobcat"]), append the
         # confirmed VLM species so Protect captions and notifications do not lose it.
-        desc_animals = extract_vlm_animals(description, ())
-        if (has_animal_detection or clip_species) and not desc_animals.has_specific_animal:
+        append_species: tuple[str, ...] = ()
+        if (
+            description_is_english
+            and (has_animal_detection or clip_species)
+            and not extract_vlm_animals(description, ()).has_specific_animal
+        ):
             desc_tokens = tokenize_words(description)
             desc_singulars = {c for tok in desc_tokens for c in singular_candidates(tok)}
-            missing = tuple(
+            append_species = tuple(
                 sp
                 for sp in vlm_species
                 if not contains_token_sequence(desc_tokens, tokenize_words(sp))
                 and not (len(sp.split()) == 1 and sp in desc_singulars)
             )
-            append_species = missing
-        else:
-            append_species = ()
         return ReconciledWildlife(
             species=resolved,
             by_crop=resolved_crops,
@@ -587,7 +592,7 @@ def reconcile_wildlife_with_vlm(
     return ReconciledWildlife(
         species=kept_species,
         by_crop=kept_crops,
-        append_species=tuple(kept_species),
+        append_species=tuple(kept_species) if description_is_english else (),
         overridden_clip=overridden,
     )
 

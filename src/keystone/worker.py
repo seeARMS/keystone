@@ -44,7 +44,13 @@ from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
 from .reid import REID_MODEL, project_to_reid_1024
-from .stt import Transcriber, build_stt_payload, event_stt_segments, extract_audio
+from .stt import (
+    Transcriber,
+    build_stt_payload,
+    event_stt_segments,
+    export_start_ms,
+    extract_audio,
+)
 from .taxonomy import DELIVERY_TOKENS, OBJECT_FILTER_WORDS, singular_candidates
 from .text_utils import contains_token_sequence, name_mentioned, redact_names, tokenize_words
 from .tls import PinnedTCPConnector
@@ -1108,10 +1114,42 @@ def resolve_caption_moments(
     return eff_moments, None
 
 
+_VIDEO_EXPORT_PATH = "/internal/aiprocessors/video/export"
+# A clip begins at the keyframe before the requested start, a few seconds early at most. A header
+# that puts it further back than this is not a clip start we can seek by.
+_MAX_EXPORT_LEAD_S = 60.0
+
+
+class MediaClip(bytes):
+    """A video export, with how far before the requested start its first frame is."""
+
+    lead_s: float = 0.0
+
+
+def export_lead_seconds(url: str, headers: Mapping[str, str]) -> float:
+    """Seconds from an export's first frame to its requested ``start``.
+
+    Protect begins a clip at the keyframe at or before ``start`` (positive lead) or, when the
+    recording itself begins later, at the recording's first frame (negative lead). Returns 0.0,
+    i.e. "the clip starts where it was asked to", when the response does not say or says something
+    implausible.
+    """
+    actual = export_start_ms(headers)
+    query = dict(parse_qsl(urlsplit(url).query))
+    try:
+        start, end = int(query["start"]), int(query["end"])
+    except (KeyError, ValueError):
+        return 0.0
+    if actual is None or actual >= end:
+        return 0.0
+    lead = (start - actual) / 1000.0
+    return lead if lead <= _MAX_EXPORT_LEAD_S else 0.0
+
+
 def rewrite_export_to_mp4(url: str, window: tuple[int, int] | None = None) -> str:
     """Rewrite Protect /internal/aiprocessors/video/export format=ubv -> format=mp4 (+ optional window)."""
     parsed = urlsplit(url)
-    if parsed.path != "/internal/aiprocessors/video/export":
+    if parsed.path != _VIDEO_EXPORT_PATH:
         return url
     pairs = parse_qsl(parsed.query, keep_blank_values=True)
     updated: list[tuple[str, str]] = []
@@ -1665,14 +1703,18 @@ class WorkerService:
             if attributes
             else {}
         )
-        person_mentioned = _description_mentions_class(
-            desc, tags, attributes, "person", subjects=subjects
-        )
-        event_classes_set: set[str] = {
-            c
-            for c in distinct_classes
-            if _description_mentions_class(desc, tags, attributes, c, subjects=subjects)
-        }
+        localized = bool(self.config.vision.localized_description_language)
+
+        def mentions_class(object_class: str) -> bool:
+            if not localized:
+                return _description_mentions_class(desc, tags, attributes, object_class, subjects=subjects)
+            if subjects is not None:
+                return object_class in subjects
+            # Localized prose can't be matched against English class words (French "car" = because).
+            return _description_mentions_class("", tags, attributes, object_class)
+
+        person_mentioned = mentions_class("person")
+        event_classes_set = {c for c in distinct_classes if mentions_class(c)}
         if person_mentioned:
             event_classes_set.add("person")
         if not event_classes_set:
@@ -1691,18 +1733,12 @@ class WorkerService:
 
         added = 0
         for norm_class, raw_vecs in grouped.items():
-            if norm_class and not _description_mentions_class(
-                desc, tags, attributes, norm_class, subjects=subjects
-            ):
+            if norm_class and not mentions_class(norm_class):
                 # In mixed-class events (e.g. vehicle + distant person), never attach a
                 # vehicle-only caption to the person class; also guard single-class events
                 # whose caption clearly describes a different object class instead.
                 other_mentioned = any(
-                    other != norm_class
-                    and _description_mentions_class(
-                        desc, tags, attributes, other, subjects=subjects
-                    )
-                    for other in SUBJECT_TYPES
+                    other != norm_class and mentions_class(other) for other in SUBJECT_TYPES
                 )
                 if multi_class or other_mentioned:
                     continue
@@ -2863,13 +2899,18 @@ class WorkerService:
                     self._queue.task_done()
 
     async def _fetch_bytes(self, url: str) -> bytes:
-        data, _ = await self._fetch_media(url)
-        return data
+        data, headers = await self._fetch_media(url)
+        if urlsplit(url).path != _VIDEO_EXPORT_PATH:
+            return data
+        clip = MediaClip(data)
+        clip.lead_s = export_lead_seconds(url, headers)
+        LOG.debug("Video export starts %.3fs before the requested start", clip.lead_s)
+        return clip
 
     async def _fetch_media(self, url: str) -> tuple[bytes, Mapping[str, str]]:
         assert self._session is not None
         path = urlsplit(url).path
-        is_video_export = path == "/internal/aiprocessors/video/export"
+        is_video_export = path == _VIDEO_EXPORT_PATH
         delays = self._export_retry_delays if is_video_export else (0.0,)
         last_err: Exception | None = None
         for attempt, delay in enumerate(delays, start=1):
@@ -2917,6 +2958,9 @@ class WorkerService:
     async def _extract_frame(
         self, mp4_bytes: bytes, offset_s: float, *, max_side: int | None = None
     ) -> bytes:
+        """Decode the frame ``offset_s`` after the clip's requested start."""
+        # Callers measure from the requested start; the file's own clock starts at its first frame.
+        offset_s += getattr(mp4_bytes, "lead_s", 0.0)
         with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
             src = Path(tmpdir) / "clip.mp4"
             dst = Path(tmpdir) / "frame.jpg"
@@ -3551,6 +3595,7 @@ class WorkerService:
         # Run VLM for rich description + tags + attributes.
         # Build context hint and record sightings inside _vlm_sem so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
@@ -3768,6 +3813,7 @@ class WorkerService:
                     vocab=self.vocab,
                     vlm_animals=vlm_result.animals,
                     vlm_subjects=vlm_result.subjects,
+                    description_is_english=description_is_english,
                 )
                 for species in reconciled_wildlife.append_species:
                     vlm_result.description = (
@@ -3830,6 +3876,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
 
         for match in wildlife_species.values():
@@ -3873,6 +3920,7 @@ class WorkerService:
                         attributes=obj_attrs,
                         description=vlm_result.description if single_class_scene else "",
                         object_class=kind,
+                        mine_description=description_is_english,
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
@@ -4073,6 +4121,7 @@ class WorkerService:
             face_result.identities if face_result else [],
         )
         self._remember_event_identities(event_id, identities)
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
@@ -4155,6 +4204,7 @@ class WorkerService:
                         vocab=self.vocab,
                         vlm_animals=vlm_result.animals,
                         vlm_subjects=vlm_result.subjects,
+                        description_is_english=description_is_english,
                     )
                     if vlm_result.animals
                     else None
@@ -4185,6 +4235,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
         if self.vision.enabled and describe_wildlife is not None:
             for match in describe_wildlife.species.values():
