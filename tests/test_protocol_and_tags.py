@@ -721,7 +721,9 @@ def test_trigger_object_focus_prompt_and_face_reject_reasons():
         ],
     }
     assert extract_trigger_objects(person_only) == ["person"]
-    assert "Focus your description on the person(s)" in build_focus_line(["person"])
+    person_hint = build_focus_line(["person"])
+    assert "If a person is visible" in person_hint
+    assert "If nobody is visible" in person_hint
     assert build_focus_line(["vehicle"]) == ""
     assert build_focus_line(["person", "vehicle"]) == ""
     assert "Focus your description on the animal(s)" in build_focus_line(["animal"])

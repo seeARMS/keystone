@@ -148,12 +148,13 @@ class RamTagVocabulary:
         description: str = "",
         object_class: str | None = None,
         max_tags: int = 20,
+        exclude_tags: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
         """Build Protect-compatible ``[{tag, confScore}, ...]`` list validated against ramTags."""
         scored: dict[str, float] = {}
 
         def add(tag: str, score: float) -> None:
-            if tag in self.tags:
+            if tag in self.tags and tag not in exclude_tags:
                 prev = scored.get(tag, 0.0)
                 if score > prev:
                     scored[tag] = round(score, 4)

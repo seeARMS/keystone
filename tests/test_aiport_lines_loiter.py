@@ -176,6 +176,12 @@ def test_a2b_crossing_reported_immediately_with_counts():
     assert crossing_ev["zonesStatus"]["1"]["status"] == "moving"  # zone reporting unchanged
 
 
+def test_slow_crossing_confirms_weak_person_on_second_observation():
+    tracker = _tracker(lines=parse_protect_lines(LINE_RAW), confirm_hits=2)
+    events, _ = _run(tracker, [[_det("person", 0.5, y, conf=0.65)] for y in (0.49, 0.51)])
+    assert _line_events(events)[0]["person"]["crosslineA2BAdd"] == 1
+
+
 def test_b2a_crossing_and_direction_filter():
     tr = _tracker(lines=parse_protect_lines(LINE_RAW))
     events, _ = _run(tr, _walk(0.75, 0.30, 8))

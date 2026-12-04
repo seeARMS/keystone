@@ -81,13 +81,15 @@ vision:
   model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
   # For oMLX, LM Studio, or another OpenAI-compatible server, set provider to openai-compatible,
   # use its API base URL (e.g. http://192.0.2.20:1234/v1), and set model to the served model ID.
-  # api_key: ""                     # Set if the server requires a bearer token
+  # api_key: "${MY_VISION_KEY}"       # Supply this variable in the service environment if auth is required
   # extra_body:                     # Optional request fields for openai and openai-compatible
+  #   reasoning_effort: "none"      # Disable reasoning on servers that support it
   #   chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
   #   response_format: null       # Skip requesting JSON mode
   keep_alive: 30m
   timeout_seconds: 75
   max_tokens: 220
+  reasoning_first: false            # Start with the reasoning budget on known reasoning models
   reasoning_max_tokens: 2048        # Retry budget when reasoning uses up max_tokens (0 disables)
   num_ctx: 4096
   max_image_side: 960

@@ -215,10 +215,6 @@ class ControlService:
         return bool(emb.enabled and emb.backend.lower() == "clip" and emb.retroactive_processing)
 
     @property
-    def _vision_enabled(self) -> bool:
-        return self.config.vision.provider.lower() != "disabled" and bool(self.config.vision.model)
-
-    @property
     def _post_vlm_summary(self) -> bool | None:
         if not self._post_vlm_by_camera:
             return None
@@ -242,7 +238,7 @@ class ControlService:
         return out
 
     def get_info(self) -> dict[str, Any]:
-        vision_on = self._vision_enabled
+        vision_on = self.config.vision.captions_enabled
         emb_on = self.config.embeddings.enabled
         clip_on = emb_on and self.config.embeddings.backend.lower() == "clip"
         flags: dict[str, Any] = {
@@ -836,7 +832,8 @@ class ControlService:
                 prev_summary = self._post_vlm_summary
                 self._post_vlm_by_camera[str(body.get("camera") or "")] = post_vlm
                 new_summary = self._post_vlm_summary
-                if self._vision_enabled and new_summary is False and prev_summary is not False:
+                vision_on = self.config.vision.captions_enabled
+                if vision_on and new_summary is False and prev_summary is not False:
                     LOG.info(
                         "Protect sent recognizeKeyFrames with postVLM=false (AI Summary is off "
                         "in Protect); Keystone still captions and uploads descriptions (click "
@@ -844,7 +841,7 @@ class ControlService:
                         "Protect 7.4+, toggle Settings → Intelligence → Basic Understanding Off "
                         "then On and click Apply Changes (or use Selected Only) to enable AI Summary"
                     )
-                elif self._vision_enabled and new_summary is True and prev_summary is False:
+                elif vision_on and new_summary is True and prev_summary is False:
                     LOG.info("Protect sent recognizeKeyFrames with postVLM=true (AI Summary enabled)")
             return await self.job_handler({"command": "recognizeKeyFrames", "payload": body})
 

@@ -137,8 +137,9 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
         return ""
     if "person" in kinds:
         return (
-            "Detected subject: person. Focus your description on the person(s) and their action "
-            "(even if small or partially visible in the background) rather than stationary vehicles or clutter."
+            "Check the frames for a possible person, including in the background. "
+            "If a person is visible, describe them and any visible action. "
+            "If nobody is visible, describe the scene and omit person tags."
         )
     if "animal" in kinds:
         return (
@@ -441,16 +442,19 @@ class VisionClient:
 
     def __init__(self, config: VisionConfig) -> None:
         self.config = config
+        self.auth_error: str | None = None
+        self._api_key = ""
+        if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
+            self._api_key = config.resolved_api_key()
         self._session: aiohttp.ClientSession | None = None
         # Request changes each model's OpenAI-compatible server asked for (see _OPENAI_FIXES).
         self._openai_fixes: dict[str, set[str]] = {}
-        # The model whose reasoning retry last produced an answer; its later calls start
-        # with vision.reasoning_max_tokens instead of truncating again.
+        # A retry that reached the backend confirms it accepts the larger budget.
         self._reasoning_model: str | None = None
 
     @property
     def enabled(self) -> bool:
-        return self.config.provider.lower() != "disabled" and bool(self.config.model)
+        return self.config.captions_enabled
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -641,8 +645,8 @@ class VisionClient:
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
             )
         headers: dict[str, str] = {}
-        if self.config.api_key:
-            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         payload: dict[str, Any] = {
             "temperature": 0,
             "response_format": {"type": "json_object"},
@@ -671,7 +675,7 @@ class VisionClient:
         """Send with ``max_tokens`` and return the answer, retrying once with
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
         reasoning_budget = self.config.reasoning_max_tokens
-        if self._reasoning_model == self.config.model:
+        if self.config.reasoning_first or self._reasoning_model == self.config.model:
             max_tokens = max(max_tokens, reasoning_budget)
         text, cut_off = await send(max_tokens)
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
@@ -683,8 +687,7 @@ class VisionClient:
             )
             max_tokens = reasoning_budget
             text, cut_off = await send(max_tokens)
-            if cut_off is None:
-                self._reasoning_model = self.config.model
+            self._reasoning_model = self.config.model
         if cut_off == "reasoning":
             raise RuntimeError(
                 f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
@@ -698,11 +701,21 @@ class VisionClient:
             )
         return text
 
+    def _check_auth(self, label: str, status: int) -> None:
+        if status in {401, 403}:
+            # Some providers echo the rejected credential in the response body.
+            hint = "check backend permissions" if label == "Ollama" else "check vision.api_key and backend permissions"
+            self.auth_error = f"{label} HTTP {status}: {hint}"
+            raise RuntimeError(self.auth_error)
+        if status == 200:
+            self.auth_error = None
+
     async def _post_json(
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
         async with session.post(url, json=payload, headers=headers) as resp:
+            self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
                 raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
@@ -715,6 +728,7 @@ class VisionClient:
         fixes: list[str] = []
         while True:
             async with session.post(url, json=payload, headers=headers) as resp:
+                self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     self._openai_fixes.setdefault(self.config.model, set()).update(fixes)
                     return await resp.json()
@@ -748,7 +762,7 @@ class VisionClient:
             )
         content.append({"type": "text", "text": user_prompt})
         headers = {
-            "x-api-key": self.config.api_key,
+            "x-api-key": self._api_key,
             "anthropic-version": "2023-06-01",
         }
         payload = {

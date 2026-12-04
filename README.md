@@ -381,7 +381,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 - Protect sends historical events in batches and marks each done as Keystone indexes it.
 - Backfill uses a separate queue. Live jobs are dispatched first. On macOS, historical thumbnails are encoded in smaller batches so live jobs and camera analyzers have more frequent opportunities to run.
 - **Low-power hosts:** Set `embeddings.retroactive_batch_delay_ms: 200` (or `500`) on a Raspberry Pi or N100 mini PC to leave CPU headroom during long backfills.
-- Track progress on the dashboard's **Find Anything** card or in `/api/status`.
+- Track progress on the dashboard's **Find Anything** card or in `/api/status`. During startup, `search.semanticIndex.ready` can be false with zero tags while the index loads. AI Port per-camera `framesAnalyzed` and `eventsEmitted` counters reset on restart.
 
 </details>
 
@@ -541,7 +541,21 @@ vision:
 
 Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
 
-Reasoning models count their thinking against `max_tokens`, so a short caption budget can run out before the model answers. Keystone reads each provider's stop signal (`finish_reason`, Ollama's `done_reason`, Anthropic's `stop_reason`). When reasoning (`reasoning_content`, `reasoning`, thinking content or blocks, `<think>` tags or reported reasoning tokens) used up the budget before a usable answer, it retries once with `vision.reasoning_max_tokens` (default `2048`, `0` disables) and keeps that budget for the model once the retry answers. An answer cut off partway through its JSON is reported as an error rather than used as a caption. For OpenAI reasoning models (o-series, GPT-5), which reject `max_tokens` and a non-default `temperature`, Keystone switches to `max_completion_tokens` and the default temperature when the API asks for it. Captions from reasoning models are slower and cost more; where the server allows it, turn reasoning off through `vision.extra_body` instead.
+If the endpoint requires a key, set `KEYSTONE_VISION_API_KEY` in the service environment, or use `vision.api_key: "${MY_VISION_KEY}"` to reference another variable. For Docker, pass that variable into the Keystone container through Compose `environment` or `env_file`. The vision client resolves the reference at startup and reports a missing or empty variable by name. Local endpoints that accept unauthenticated requests can leave the key blank. After an HTTP 401 or 403, the dashboard shows the backend error and `/api/status` reports `vision.ready: false` with `vision.lastError`. A successful backend request clears the error. Readiness reflects observed requests without a startup probe.
+
+Reasoning models share their output budget between thinking and answering. For faster captions on OpenAI-compatible servers that support it, set `vision.extra_body: {reasoning_effort: "none"}`. The supported reasoning controls depend on the server and model.
+
+To keep reasoning enabled, configure a budget for image prompts. This example gives event captions and on-demand summaries up to 6144 tokens from their first request, including immediately after a restart.
+
+```yaml
+vision:
+  reasoning_first: true
+  reasoning_max_tokens: 6144
+```
+
+Choose the budget with both time limits in mind. At 57 tokens/s, generating 6144 tokens alone takes about 108 seconds. The default `vision.timeout_seconds` is 75 seconds per backend request, and Protect on-demand jobs have at most 120 seconds **from admission**, including queue and frame processing time.
+
+By default Keystone starts with the caption budget. If reasoning exhausts it before a usable answer, Keystone retries once with `vision.reasoning_max_tokens` (default `2048`, `0` disables). Once the backend accepts that budget, subsequent requests for the model start with it. Incomplete JSON raises an error. For OpenAI reasoning models that require `max_completion_tokens` or the default temperature, Keystone adapts when the endpoint requests those parameters.
 
 ---
 

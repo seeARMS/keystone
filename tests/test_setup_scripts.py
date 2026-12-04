@@ -724,7 +724,8 @@ def test_install_status_readback_ignores_shell_vision_env(tmp_path):
     assert result.stdout.strip() == "ollama"
 
 
-def test_install_post_start_summary_reflects_config(tmp_path):
+@pytest.mark.parametrize("provider", ["disabled", "openai-compatible"])
+def test_install_post_start_summary_reflects_config(tmp_path, provider):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     marker = '\nenv -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<\'PY\'\n'
     _, start, tail = installer.partition(marker)
@@ -734,7 +735,8 @@ def test_install_post_start_summary_reflects_config(tmp_path):
         f"state_dir: {tmp_path / 'state'}\n"
         f'controller:\n  host: "{CONTROLLER}"\n'
         'device:\n  advertise_ip: "192.0.2.11"\n'
-        "vision:\n  provider: disabled\n"
+        f"vision:\n  provider: {provider}\n"
+        "  api_key: ${SERVICE_ONLY_KEY}\n"
         "stt:\n  enabled: true\n"
         "lpr:\n  enabled: true\n"
         "enhance:\n  enabled: true\n"
@@ -757,13 +759,15 @@ def test_install_post_start_summary_reflects_config(tmp_path):
         check=True,
     )
     assert "✓ Find Anything search" in result.stdout
-    assert "✗ Event descriptions" in result.stdout
+    mark = "✗" if provider == "disabled" else "✓"
+    assert f"{mark} Event descriptions" in result.stdout
     assert "✓ Speech-to-Text transcripts" in result.stdout
     assert "✓ License plate recognition" in result.stdout
     assert "✓ Enhance Face" in result.stdout
     assert "✗ Face recognition" in result.stdout
     assert "✗ Virtual AI Port" in result.stdout
-    assert "Basic Object Recognition, Speech-to-Text" in result.stdout
+    summary = ", AI Summary" if provider != "disabled" else ""
+    assert f"Basic Object Recognition{summary}, Speech-to-Text" in result.stdout
     assert "Basic Understanding — toggle it Off then On" in result.stdout
     assert "Legacy Camera Enhancement → License Plate Recognition" in result.stdout
     assert "ssh -L 8088:127.0.0.1:8088 root@192.0.2.50" in result.stdout

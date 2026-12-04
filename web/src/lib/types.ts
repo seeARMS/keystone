@@ -56,6 +56,8 @@ export interface WorkerStatus {
 }
 
 export interface VisionStatus {
+  ready?: boolean
+  lastError?: string | null
   provider?: string
   model?: string
   baseUrl?: string

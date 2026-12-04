@@ -537,11 +537,10 @@ say "$version is running on $ip"
 env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" - "$CONFIG" "$ip" <<'PY'
 import sys
 from keystone.config import load_config
-from keystone.vlm import VisionClient
 
 config_path, ip = sys.argv[1], sys.argv[2]
 c = load_config()
-vision_on = VisionClient(c.vision).enabled
+vision_on = c.vision.captions_enabled
 emb_backend = (c.embeddings.backend or "clip").lower()
 emb_label = "CLIP" if emb_backend == "clip" else emb_backend
 

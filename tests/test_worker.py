@@ -329,6 +329,28 @@ async def test_empty_vlm_scene_discards_clip_wildlife_false_positive(worker):
     assert "wildlife" not in worker.recent_activity[0]
 
 
+@pytest.mark.parametrize("subjects,expected_person", [([], False), (None, True), (["person"], True)])
+async def test_person_thumbnail_tag_respects_explicit_empty_scene(worker, subjects, expected_person):
+    worker.vision.describe.return_value = VisionResult(
+        description="No person visible in the yard." if subjects == [] else "View of the yard.",
+        subjects=subjects,
+    )
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result", "camera": "cam",
+        "event": "evt", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [300, 300, 300, 400], "objectType": "person",
+        }}],
+    })
+    payload = worker._post_ram_callback.await_args.args[1]
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    assert "yard" in scene_tags
+    assert "person" not in scene_tags
+    thumbnail = payload["thumbnailTags"][0]
+    assert ("person" in {t["tag"] for t in thumbnail["tags"]}) == expected_person
+    assert thumbnail["imgEmbed"] == VECTOR
+
+
 async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
     worker.wildlife.classify = AsyncMock(
         return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))

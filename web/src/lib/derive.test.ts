@@ -232,6 +232,12 @@ describe("activity feed", () => {
 })
 
 describe("services", () => {
+  it("shows a vision authentication error before a caption failure streak", () => {
+    const error = "OpenAI-compatible HTTP 401: check vision.api_key and backend permissions"
+    expect(service("vision", { ...status, vision: { ...status.vision, ready: false, lastError: error } }))
+      .toMatchObject({ tone: "error", state: "Failing", error })
+  })
+
   it("summarises every subsystem from the demo payload", () => {
     const control = service("control")
     expect(control).toMatchObject({ tone: "ok", state: "Online", headline: "Home NVR" })

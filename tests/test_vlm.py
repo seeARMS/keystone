@@ -15,6 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from PIL import Image
 
+from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
 from keystone.vlm import (
     _JSON_SCHEMA,
@@ -410,7 +411,7 @@ async def test_openai_retries_and_caches_response_format_rejection(openai_server
     ) == 1
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500])
+@pytest.mark.parametrize("status", [404, 429, 500])
 async def test_openai_does_not_retry_other_statuses(openai_server, status):
     client, statuses, payloads = openai_server
     statuses.append(status)
@@ -419,6 +420,70 @@ async def test_openai_does_not_retry_other_statuses(openai_server, status):
         await client._call_openai("System", "User", ["aW1hZ2U="])
     (request,) = payloads
     assert request["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_vision_auth_failure_and_recovery(tmp_path, monkeypatch, status):
+    monkeypatch.setenv("CAPTION_KEY", "example-token")
+    monkeypatch.delenv("KEYSTONE_VISION_API_KEY", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "vision:\n  provider: openai-compatible\n  api_key: ${CAPTION_KEY}\n"
+    )
+    cfg = load_config(path)
+    headers = []
+
+    async def handler(request):
+        headers.append(request.headers.get("Authorization"))
+        if len(headers) == 1:
+            return web.Response(status=status, text="rejected example-token")
+        return web.json_response(_completion({"content": "A dog."}))
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    async with TestServer(app) as server:
+        cfg.vision.base_url = str(server.make_url("/v1"))
+        runtime = KeystoneRuntime(cfg)
+        try:
+            images = [_jpeg((32, 32), (0, 0, 0))]
+            with pytest.raises(RuntimeError, match="check vision.api_key") as exc:
+                await runtime.vision.describe(images)
+            vision = runtime.get_status()["vision"]
+            assert vision["ready"] is False
+            assert vision["lastError"] == str(exc.value)
+            assert "example-token" not in str(vision)
+            assert cfg.vision.api_key == "${CAPTION_KEY}"
+            await runtime.vision.describe(images)
+            vision = runtime.get_status()["vision"]
+            assert vision["ready"] is True
+            assert vision["lastError"] is None
+            assert headers == ["Bearer example-token"] * 2
+        finally:
+            await runtime.vision.close()
+            runtime.history.close()
+
+
+@pytest.mark.parametrize("vision_server", ["ollama"], indirect=True)
+async def test_ollama_proxy_auth_failure_and_recovery(vision_server):
+    client, replies, _ = vision_server
+    replies.append(401)
+    images = [_jpeg((32, 32), (0, 0, 0))]
+    with pytest.raises(RuntimeError, match="Ollama HTTP 401") as exc:
+        await client.describe(images)
+    assert client.auth_error == str(exc.value)
+    await client.describe(images)
+    assert client.auth_error is None
+
+
+@pytest.mark.parametrize("value", [None, "", "   "])
+def test_missing_vision_api_key_reference_fails_at_startup(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("CAPTION_KEY", raising=False)
+    else:
+        monkeypatch.setenv("CAPTION_KEY", value)
+    with pytest.raises(ValueError, match=r"vision.api_key.*CAPTION_KEY"):
+        VisionClient(VisionConfig(provider="openai-compatible", api_key="${CAPTION_KEY}"))
 
 
 async def test_openai_raises_if_response_format_retry_is_rejected(openai_server):
@@ -530,6 +595,15 @@ async def test_openai_raises_clear_error_when_reasoning_exhausts_retry_budget(op
     assert [payload["max_tokens"] for payload in payloads] == [220, 2048]
 
 
+@pytest.mark.parametrize("summary_only", [True, False])
+async def test_reasoning_first_uses_configured_budget_on_first_image(openai_server, summary_only):
+    client, _, payloads = openai_server
+    client.config.reasoning_first = True
+    client.config.reasoning_max_tokens = 6144
+    await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+    assert [p["max_tokens"] for p in payloads] == [6144]
+
+
 async def test_openai_reasoning_retry_can_be_disabled(openai_server):
     client, replies, payloads = openai_server
     client.config.reasoning_max_tokens = 0
@@ -585,7 +659,7 @@ async def test_openai_raises_when_reasoning_retry_cuts_off_json(openai_server):
         await client.describe(images)
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
-    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 220]
+    assert [payload["max_tokens"] for payload in payloads] == [220, 2048, 2048]
 
 
 async def test_openai_raises_when_answer_cuts_off_json_without_reasoning(openai_server):

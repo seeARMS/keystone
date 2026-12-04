@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import socket
 from dataclasses import dataclass, field
@@ -102,6 +103,24 @@ class VisionConfig:
     cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
     extra_body: dict[str, Any] = field(default_factory=dict)
+    reasoning_first: bool = False
+
+    @property
+    def captions_enabled(self) -> bool:
+        return self.provider.lower() != "disabled" and bool(self.model)
+
+    def resolved_api_key(self) -> str:
+        key = str(self.api_key)
+        if not key.startswith("${"):
+            return key
+        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
+        if not ref:
+            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
+        name = ref.group(1)
+        value = os.environ.get(name, "")
+        if not value.strip():
+            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
+        return value
 
 
 @dataclass
@@ -694,6 +713,8 @@ class Config:
 
         if isinstance(self.vision.process_past_deadline, str):
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
+        if isinstance(self.vision.reasoning_first, str):
+            self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))

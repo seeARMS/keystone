@@ -691,6 +691,43 @@ def test_inbox_motion_gate_blocks_static_ir_false_positives():
     assert [e["edgeType"] for e in ev_move] == ["moving"]
 
 
+def test_weak_person_needs_consecutive_evidence_before_enter():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.71, (600, 600, 200, 350), (0.6, 0.6, 0.8, 0.95))
+
+    # Motion in the same patch can coincide with intermittent weak person boxes.
+    samples = [
+        ([person], True),
+        ([], True),
+        ([person], True),
+        ([person], True),
+        ([person], False),
+        ([person], True),
+        ([person], True),
+    ]
+    for i, (detections, motion) in enumerate(samples):
+        assert tracker.update(
+            detections, frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+            box_motion_fn=Mock(return_value=motion),
+        ) == []
+
+    # A sustained observation still confirms a person standing in place.
+    events = tracker.update([person], frame, wall_ms=4500, stream_ms=3500, box_motion_fn=lambda _: True)
+    assert [event["edgeType"] for event in events] == ["enter"]
+    assert events[0]["descriptors"][0]["firstShownTimeMs"] == 3500
+
+
+def test_weak_person_moving_between_samples_confirms_on_second_hit():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    first = Detection("person", 0.65, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    moved = Detection("person", 0.67, (360, 300, 200, 500), (0.36, 0.3, 0.56, 0.8))
+    assert tracker.update([first], frame, wall_ms=1000, stream_ms=0) == []
+    events = tracker.update([moved], frame, wall_ms=1500, stream_ms=500)
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
 async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(tmp_path: Path):
     import sys
 

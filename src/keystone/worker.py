@@ -3823,7 +3823,10 @@ class WorkerService:
         wildlife_by_crop = reconciled_wildlife.by_crop
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
+        # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.
+        exclude_tags = ("person",) if vlm_result.subjects == [] else ()
         scene_ram_tags = self.vocab.map_event_tags(
+            exclude_tags=exclude_tags,
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
@@ -3865,6 +3868,7 @@ class WorkerService:
                     emb = [round(v, 6) for v in vec]
                     obj_attrs = _filter_attributes_for_object(vlm_result.attributes, kind)
                     obj_tags = self.vocab.map_event_tags(
+                        exclude_tags=exclude_tags,
                         candidate_tags=vlm_result.tags if single_class_scene else None,
                         attributes=obj_attrs,
                         description=vlm_result.description if single_class_scene else "",
