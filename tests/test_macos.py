@@ -229,10 +229,13 @@ def test_provision_hba_preserves_owner_tcp_and_rejects_auto_conf_override(tmp_pa
         return ""
 
     monkeypatch.setattr(macos_postgres.Cluster, "sql", fake_sql)
-    macos_postgres._provision(cluster, "/tmp", "192.0.2.10", "operator")
+    macos_postgres._provision(cluster, "/tmp", "192.0.2.10", "operator", ["192.0.2.1/32"])
     hba = (data / "pg_hba.conf").read_text()
     assert 'host all "operator" all reject' not in hba
     assert "hostssl unifi-protect unifi-protect 192.0.2.10/32 scram-sha-256" in hba
+    # A console that routes Keystone's VLAN connects from its address on that VLAN.
+    peer_rule = "hostssl unifi-protect unifi-protect 192.0.2.1/32 scram-sha-256"
+    assert hba.index(peer_rule) < hba.index("host all unifi-protect all reject")
     assert "host all all 127.0.0.1/32 trust" in hba
 
     overridden = valid_rows.replace(

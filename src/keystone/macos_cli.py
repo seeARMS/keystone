@@ -137,7 +137,7 @@ def _setup(args: argparse.Namespace, prefix: Path) -> None:
         candidate.flush()
         cfg = load_config(candidate.name, use_env=False)
     cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    provision(cluster, str(ip), user)
+    provision(cluster, str(ip), user, cfg.controller.trusted_peers)
     if not path.exists() or yaml.safe_load(path.read_text()) != data:
         write_file(path, updated.encode(), 0o640)
     else:

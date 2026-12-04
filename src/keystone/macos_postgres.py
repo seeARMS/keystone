@@ -7,6 +7,7 @@ import shlex
 import socket
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -179,7 +180,9 @@ def _check_effective_settings(rows: str) -> None:
             )
 
 
-def _provision(cluster: Cluster, directory: str, controller: str, user: str) -> None:
+def _provision(
+    cluster: Cluster, directory: str, controller: str, user: str, peers: Sequence[str]
+) -> None:
     def sql(statement: str) -> str:
         return cluster.sql(statement, directory=directory)
 
@@ -207,6 +210,12 @@ def _provision(cluster: Cluster, directory: str, controller: str, user: str) -> 
         raise RuntimeError("Keystone requires cluster-local PostgreSQL configuration files.")
 
     conf, hba, ident = postgres_files
+    # When the console also routes Keystone's VLAN, Protect connects from its address on
+    # that VLAN, so allow controller.trusted_peers as well as controller.host.
+    protect_rules = "\n".join(
+        f"hostssl unifi-protect unifi-protect {source} scram-sha-256"
+        for source in (f"{controller}/32", *peers)
+    )
     updates = {
         conf: managed_block(
             conf.read_text(), "include_if_exists = 'keystone.conf'", first=False
@@ -215,7 +224,7 @@ def _provision(cluster: Cluster, directory: str, controller: str, user: str) -> 
 local postgres keystone peer map=keystone
 local all keystone reject
 host all keystone all reject
-hostssl unifi-protect unifi-protect {controller}/32 scram-sha-256
+{protect_rules}
 local all unifi-protect reject
 host all unifi-protect all reject"""),
         ident: managed_block(ident.read_text(), f"keystone {user} keystone"),
@@ -264,11 +273,11 @@ host all unifi-protect all reject"""),
         raise
 
 
-def provision(cluster: Cluster, controller: str, user: str) -> None:
+def provision(cluster: Cluster, controller: str, user: str, peers: Sequence[str]) -> None:
     if cluster.data.stat().st_uid != os.geteuid():
         raise RuntimeError("Run setup as the non-root owner of the Homebrew PostgreSQL cluster.")
     if cluster.ctl("status", check=False).returncode == 0:
-        _provision(cluster, PG_SOCKET, controller, user)
+        _provision(cluster, PG_SOCKET, controller, user, peers)
         cluster.ctl("reload")
         print(f"Restart the running {cluster.formula} server to apply listen address changes "
               "(install-daemons does this).")
@@ -283,6 +292,6 @@ def provision(cluster: Cluster, controller: str, user: str) -> None:
             "start",
         )
         try:
-            _provision(cluster, directory, controller, user)
+            _provision(cluster, directory, controller, user, peers)
         finally:
             cluster.ctl("-m", "fast", "-w", "-t", "30", "stop")

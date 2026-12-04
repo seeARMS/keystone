@@ -1073,19 +1073,22 @@ source "$1"
         assert "KEYSTONE_ACCEL_FFMPEG_DEVICE=" not in environment
 
 
-def test_install_status_readback_ignores_shell_vision_env(tmp_path):
+@pytest.mark.parametrize(
+    ("peers", "expected_peers"), [([], ""), (["192.0.2.1", "2001:db8::/64"], "192.0.2.1/32,2001:db8::/64")]
+)
+def test_install_config_readback_ignores_shell_env_and_reads_trusted_peers(tmp_path, peers, expected_peers):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     _, start, tail = installer.partition(
-        "\nread -r controller web_host web_port web_enabled vision_provider < <("
+        "\nread -r controller web_host web_port web_enabled vision_provider trusted_peers < <("
     )
     line_end = tail.find('|| die "Could not read $CONFIG."')
     assert start and line_end != -1
-    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s\\n' \"$vision_provider\"\n"
+    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s|%s\\n' \"$vision_provider\" \"$trusted_peers\"\n"
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"state_dir: {tmp_path / 'state'}\n"
-        f'controller:\n  host: "{CONTROLLER}"\n'
+        f'controller:\n  host: "{CONTROLLER}"\n  trusted_peers: {peers!r}\n'
         'device:\n  advertise_ip: "192.0.2.11"\n'
         "vision:\n  provider: ollama\n  base_url: http://192.0.2.30:11434\n",
         encoding="utf-8",
@@ -1104,7 +1107,7 @@ def test_install_status_readback_ignores_shell_vision_env(tmp_path):
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == "ollama"
+    assert result.stdout.strip() == f"ollama|{expected_peers}"
 
 
 @pytest.mark.parametrize("provider", ["disabled", "openai-compatible"])
@@ -1240,3 +1243,29 @@ def test_proxmox_lxc_memory_sizing(extra_env, expected_memory):
         check=True,
     )
     assert result.stdout.strip() == expected_memory
+
+
+@pytest.mark.parametrize(
+    ("host", "peers", "expected"),
+    [
+        (CONTROLLER, "", [f"{CONTROLLER}/32"]),
+        # A console that routes Keystone's VLAN connects from its address on that VLAN.
+        (CONTROLLER, "192.0.2.1/32,2001:db8::/64", [f"{CONTROLLER}/32", "192.0.2.1/32", "2001:db8::/64"]),
+        ("2001:db8::10", "", ["2001:db8::10/128"]),
+        ("protect.example", "", ["protect.example"]),
+    ],
+)
+def test_install_pg_hba_block_allows_controller_and_trusted_peers(tmp_path, host, peers, expected):
+    snippet = _source_install_lib() + f"keystone_pg_hba_block {shlex.quote(host)} {shlex.quote(peers)}\n"
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", snippet],
+        env={**os.environ, "VENV": str(_make_fake_venv(tmp_path))},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("# BEGIN keystone") and lines[-1] == "# END keystone"
+    assert lines[1:-1] == [
+        f"hostssl unifi-protect   unifi-protect   {source}   scram-sha-256" for source in expected
+    ]
