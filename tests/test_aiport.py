@@ -105,9 +105,13 @@ def test_flv_clock_sync_and_destination_parser():
 def test_tracker_closes_old_event_before_switching_to_earlier_frame_time():
     tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
     frame = _make_jpeg()
-    car = Detection("vehicle", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
-    (first,) = tracker.update([car], frame, wall_ms=1_040_000, stream_ms=40_000)
-    leave, second = tracker.update([car], frame, wall_ms=1_008_000, stream_ms=8_000)
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (first,) = tracker.update([person], frame, wall_ms=1_040_000, stream_ms=40_000)
+    leave, second = tracker.update(
+        [person], frame, wall_ms=1_008_000, stream_ms=8_000, box_motion_fn=lambda _: False,
+    )
+    assert tracker.active
+    assert second["descriptors"][0]["trackerID"] == first["descriptors"][0]["trackerID"]
     assert first["edgeType"] == second["edgeType"] == "enter"
     assert leave["edgeType"] == "leave"
     assert leave["clockWall"] == first["clockWall"] == 1_040_000

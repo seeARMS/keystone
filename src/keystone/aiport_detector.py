@@ -771,6 +771,28 @@ class _Track:
     plate_candidates: list[tuple[str, float]] = field(default_factory=list)
     lpr_attempts: int = 0
 
+    def rebase_after_clock_change(self, wall_ms: int, delta_ms: int) -> None:
+        """Keep matching and dwell state while starting a fresh event."""
+        self.first_seen_ms = wall_ms
+        self.last_seen_ms += delta_ms
+        self.last_moved_ms += delta_ms
+        if self.idle_since_ms:
+            self.idle_since_ms += delta_ms
+        if self.color_wall_ms is not None:
+            self.color_wall_ms += delta_ms
+        for timestamps in (self.line_last_cross_ms, self.loiter_entered, self.loitering):
+            for zone_id in timestamps:
+                timestamps[zone_id] += delta_ms
+
+        self.best_conf = 0.0
+        self.best_wall_ms = 0
+        self.best_stream_ms = 0
+        self.best_frame_bytes = b""
+        self.reset_face()
+        self.lines_active.clear()
+        self.lines_crossed.clear()
+        self.loiter_hit = set(self.loitering)
+
     def reset_face(self) -> None:
         self.face = None
         self.face_tracker_id = 0
@@ -1252,7 +1274,8 @@ class SmartDetectTracker:
                 events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
             self._event_open = False
             self._event_tracks.clear()
-            self._tracks.clear()
+            for track in self._tracks.values():
+                track.rebase_after_clock_change(wall_ms, wall_ms - previous_wall_ms)
         self._last_frame_clocks = wall_ms, stream_ms
 
         filtered: list[tuple[Detection, list[int]]] = []
