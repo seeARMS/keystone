@@ -118,6 +118,8 @@ class PairedCameraState:
     latest_frame: bytes = b""
     events_emitted: int = 0
     frames_analyzed: int = 0
+    analyzer_timeline_ms: float = 0.0
+    analyzer_disconnected_at: float | None = None
     enabled_audio_types: set[str] = field(default_factory=set)  # Protect ChangeAudioEventsSettings
     audio_speak_enabled: bool = False  # Mirror of "alrmSpeak" in enabled_audio_types
     audio_vad_task: asyncio.Task[None] | None = None
@@ -2729,10 +2731,8 @@ class AiPortService:
         assert cam.tracker is not None
         camera_clock_target = str(self.config.aiport.camera_clock or "").strip().upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
-        frame_timeline_ms = 0.0
         read_clock_epoch = object()
         read_clock_offset_ms = None
-        disconnected_at = None
         detect_fps = self.config.aiport.detect_fps
 
         while self._cameras.get(cam.device_id) is cam:
@@ -2787,7 +2787,7 @@ class AiPortService:
                 buf = bytearray()
                 last_forced_infer = 0.0
                 read_wait_ms = 0.0
-                run_timeline_start_ms = frame_timeline_ms
+                run_timeline_start_ms = cam.analyzer_timeline_ms
 
                 while self._cameras.get(cam.device_id) is cam:
                     read_started_at = time.monotonic()
@@ -2822,14 +2822,14 @@ class AiPortService:
 
                         now_mono = time.monotonic()
                         if frames_this_run == 1:
-                            if disconnected_at is not None:
-                                run_timeline_start_ms += (now_mono - disconnected_at) * 1000
-                                disconnected_at = None
+                            if cam.analyzer_disconnected_at is not None:
+                                run_timeline_start_ms += (now_mono - cam.analyzer_disconnected_at) * 1000
+                                cam.analyzer_disconnected_at = None
                             read_wait_ms = 0.0
                         # A queued burst can cover the same interval as a read stall.
                         # Compare cumulative times so the two clocks do not add up.
                         sampled_ms = (frames_this_run - 1) * 1000 / detect_fps
-                        frame_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
+                        cam.analyzer_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
                         # Stamp this frame before inference can advance the relay clock.
                         if cam.relay is not None:
                             wall_ms, stream_ms = cam.relay.current_clocks()
@@ -2910,7 +2910,7 @@ class AiPortService:
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
                                 clock_epoch=clock_epoch,
-                                frame_timeline_ms=round(frame_timeline_ms),
+                                frame_timeline_ms=round(cam.analyzer_timeline_ms),
                                 box_motion_fn=motion_gate.box_has_motion,
                                 box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
@@ -2944,7 +2944,9 @@ class AiPortService:
                 )
             finally:
                 if frames_this_run:
-                    disconnected_at = read_started_at if read_started_at is not None else time.monotonic()
+                    cam.analyzer_disconnected_at = (
+                        read_started_at if read_started_at is not None else time.monotonic()
+                    )
                 cam.hwaccel_backend = None
                 for fd in probe_fds:
                     os.close(fd)

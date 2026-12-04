@@ -1634,6 +1634,59 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
     assert upload.await_args.args[1] == cam.latest_frame
 
 
+async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    monkeypatch.setattr(
+        aiport, "MotionGate",
+        lambda **_kwargs: SimpleNamespace(
+            has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+        ),
+    )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    waiting_for_frame = asyncio.Event()
+    never = asyncio.Event()
+    frame = _make_jpeg()
+    first_frames = iter([frame, frame])
+    next_frames = iter([frame, frame])
+
+    async def first_read(_size):
+        chunk = next(first_frames, None)
+        if chunk is not None:
+            return chunk
+        waiting_for_frame.set()
+        await never.wait()
+
+    async def next_read(_size):
+        chunk = next(next_frames, b"")
+        if not chunk:
+            svc._cameras.clear()
+        return chunk
+
+    sources = [
+        SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+        for read in (first_read, next_read)
+    ]
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=sources))
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=[[], [person], [], []]))
+
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        await asyncio.wait_for(waiting_for_frame.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    now += 30
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+    assert [call.args[1]["edgeType"] for call in send.await_args_list] == ["enter", "leave"]
+    assert not cam.tracker.active
+
+
 @pytest.mark.parametrize("with_relay", [False, True])
 @pytest.mark.parametrize("input_stall_s", [0, 15])
 async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):
