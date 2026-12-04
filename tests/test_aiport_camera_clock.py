@@ -18,10 +18,10 @@ async def test_camera_clock_preserves_timing_when_inference_falls_behind():
     stderr.feed_eof()
     assert await clock.read_stderr(stderr) == b"some warning\n"
 
-    wall_ms, epoch = await clock.frame_timestamp(1_023_000, 50)
+    wall_ms, epoch = await clock.frame_timestamp(1_023_000, 1_022_950)
     assert wall_ms == 1_008_250
     assert epoch is not None
-    assert await clock.frame_timestamp(1_041_000, 50) == (1_009_250, epoch)
+    assert await clock.frame_timestamp(1_041_000, 1_040_950) == (1_009_250, epoch)
 
 
 async def test_camera_clock_recalibrates_after_reference_goes_backward():
@@ -37,6 +37,7 @@ async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock.observe(_probe_packet(1, 12), 1_037_000)
     assert clock.resets == 1
     assert clock.samples == 1
+    assert clock._calibration_for_pts(12_000) is None
     clock.observe(_probe_packet(2, 13), 1_037_800)
     clock.observe(_probe_packet(3, 14), 1_038_800)
 
@@ -46,24 +47,24 @@ async def test_camera_clock_recalibrates_after_reference_goes_backward():
     assert clock.resets == 2
     for pts_ms in (11_000, 14_000, 15_000, 16_000):
         clock.frame_times.put_nowait(pts_ms)
-    first = await clock.frame_timestamp(1_050_000, 0)
-    second = await clock.frame_timestamp(1_051_000, 0)
-    third = await clock.frame_timestamp(1_052_000, 0)
+    first = await clock.frame_timestamp(1_050_000, 1_050_000)
+    second = await clock.frame_timestamp(1_051_000, 1_051_000)
+    third = await clock.frame_timestamp(1_052_000, 1_052_000)
     assert [first[0], second[0], third[0]] == [1_016_000, 1_038_800, 1_040_000]
     assert None not in (first[1], second[1], third[1])
     assert len({first[1], second[1], third[1]}) == 3
-    assert await clock.frame_timestamp(1_053_000, 0) == (1_041_000, third[1])
+    assert await clock.frame_timestamp(1_053_000, 1_053_000) == (1_041_000, third[1])
 
 
 async def test_late_read_time_does_not_pin_calibrated_frames():
     clock = CameraClock()
     clock.frame_times.put_nowait(0)
-    assert await clock.frame_timestamp(1_040_000, 0) == (1_040_000, None)
+    assert await clock.frame_timestamp(1_040_000, 1_040_000) == (1_040_000, None)
 
     for pts in range(3):
         clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
     clock.frame_times.put_nowait(3_000)
-    wall_ms, epoch = await clock.frame_timestamp(1_041_000, 0)
+    wall_ms, epoch = await clock.frame_timestamp(1_041_000, 1_041_000)
     assert wall_ms == 1_008_000
     assert epoch is not None
 
@@ -78,27 +79,27 @@ async def test_camera_clock_falls_back_when_packet_pts_rewinds():
     for pts in range(3):
         clock.observe(_probe_packet(1 + pts, pts), 1_017_000 + pts * 1000)
     assert not clock.calibrated
-    assert await clock.frame_timestamp(1_040_000, 0) == (1_040_000, None)
-    assert await clock.frame_timestamp(1_041_000, 0) == (1_041_000, None)
+    assert await clock.frame_timestamp(1_040_000, 1_040_000) == (1_040_000, None)
+    assert await clock.frame_timestamp(1_041_000, 1_041_000) == (1_041_000, None)
 
 
 def test_rolling_clock_origin_follows_drift_without_stepping():
     clock = CameraClock()
     for pts in range(4):
         clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
-    assert clock.origin_ms == 905_000
+    assert clock.origin_mono_ms == 905_000
 
     for pts in range(4, 181):
         clock.observe(_probe_packet(100 + pts, pts), 1_005_500 + pts * 1000)
-    assert clock.origin_ms == 905_000
+    assert clock.origin_mono_ms == 905_000
 
     # Once the original minimum expires, a 500 ms change is slewed at 1 ms/s.
     clock.observe(_probe_packet(281, 181), 1_186_500)
     clock.observe(_probe_packet(282, 182), 1_187_500)
     clock.observe(_probe_packet(283, 183), 1_188_500)
-    assert clock.origin_ms == 905_001
+    assert clock.origin_mono_ms == 905_001
     clock.observe(_probe_packet(284, 184), 1_188_980)
-    assert clock.origin_ms == 905_000
+    assert clock.origin_mono_ms == 905_000
 
 
 async def test_probe_drains_after_malformed_box():
@@ -112,18 +113,23 @@ async def test_probe_drains_after_malformed_box():
     assert stream.at_eof()
 
 
-async def test_camera_clock_propagates_material_protect_offset_correction():
+async def test_camera_clock_propagates_material_wall_clock_correction():
     clock = CameraClock()
     for pts in range(3):
         clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
     for pts_ms in (3_000, 4_000, 5_000, 6_000):
         clock.frame_times.put_nowait(pts_ms)
 
-    wall_ms, epoch = await clock.frame_timestamp(1_050_000, 30_000)
+    wall_ms, epoch = await clock.frame_timestamp(1_050_000, 1_020_000)
     assert wall_ms == 1_038_000
-    assert await clock.frame_timestamp(1_050_000, 29_995) == (1_038_995, epoch)
+    assert await clock.frame_timestamp(1_050_000, 1_020_005) == (1_038_995, epoch)
 
-    corrected_ms, corrected_epoch = await clock.frame_timestamp(1_020_000, 0)
+    corrected_ms, corrected_epoch = await clock.frame_timestamp(1_020_000, 1_020_000)
     assert corrected_ms == 1_010_000
     assert corrected_epoch is not epoch
-    assert await clock.frame_timestamp(1_021_000, 0) == (1_011_000, corrected_epoch)
+    assert await clock.frame_timestamp(1_021_000, 1_021_000) == (1_011_000, corrected_epoch)
+
+    clock.frame_times.put_nowait(7_000)
+    wall_ms, forward_epoch = await clock.frame_timestamp(1_052_000, 1_022_000)
+    assert wall_ms == 1_042_000
+    assert forward_epoch is not corrected_epoch

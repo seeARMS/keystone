@@ -933,6 +933,10 @@ class SmartDetectTracker:
     def lpr_enabled(self) -> bool:
         return "licensePlate" in self.allowed_types
 
+    @property
+    def last_frame_wall_ms(self) -> int | None:
+        return self._last_frame_clocks[0] if self._last_frame_clocks is not None else None
+
     def lpr_candidates(
         self, wall_ms: int, *, lock_conf: float, max_attempts: int = 20
     ) -> list[tuple[int, tuple[float, float, float, float]]]:

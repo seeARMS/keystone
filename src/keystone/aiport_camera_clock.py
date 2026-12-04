@@ -21,18 +21,18 @@ CLOCK_STEP_TOLERANCE_MS = 1000
 
 
 class CameraClock:
-    """Estimate a wall-clock origin from a stream-copy output."""
+    """Estimate a monotonic-clock origin from a stream-copy output."""
 
     def __init__(self) -> None:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
-        self.origin_ms: float | None = None
+        self.origin_mono_ms: float | None = None
         self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
         self.epoch = object()
         self.calibration_history: deque[tuple[int, int, int, object]] = deque(maxlen=MAX_PENDING_FRAMES)
         self._output_calibration_epoch: object | None = None
         self._output_epoch = object()
-        self._output_offset_ms = 0
+        self._output_wall_offset_ms = 0
         self._output_wall_ms = 0
         self.failed = False
         self.samples = 0
@@ -60,7 +60,7 @@ class CameraClock:
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
-    def observe(self, payload: bytes, arrival_ms: int) -> None:
+    def observe(self, payload: bytes, arrival_mono_ms: int) -> None:
         if self.failed:
             return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
@@ -91,13 +91,13 @@ class CameraClock:
             self.last_reference_ms is not None and reference_ms < self.last_reference_ms
         ):
             if self.calibrated:
-                assert self.origin_ms is not None and self.reference_at_zero_ms is not None
+                assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None
                 self.calibration_history.append((
-                    self.calibration_pts_ms, pts_ms, round(self.origin_ms) + self.reference_at_zero_ms, self.epoch,
+                    self.calibration_pts_ms, pts_ms, round(self.origin_mono_ms) + self.reference_at_zero_ms, self.epoch,
                 ))
             self.epoch = object()
             self.reference_at_zero_ms = None
-            self.origin_ms = None
+            self.origin_mono_ms = None
             self._offset_minima.clear()
             self.samples = 0
             self.resets += 1
@@ -108,7 +108,7 @@ class CameraClock:
         if self.reference_at_zero_ms is None:
             self.reference_at_zero_ms = at_zero
             self.calibration_pts_ms = pts_ms
-        self._update_origin(pts_ms, arrival_ms - reference_ms, elapsed_pts_ms)
+        self._update_origin(pts_ms, arrival_mono_ms - reference_ms, elapsed_pts_ms)
         self.samples += 1
 
     def _update_origin(self, pts_ms: int, offset_ms: int, elapsed_pts_ms: int) -> None:
@@ -119,14 +119,14 @@ class CameraClock:
             self._offset_minima.pop()
         self._offset_minima.append((pts_ms, offset_ms))
         target_ms = self._offset_minima[0][1]
-        if self.origin_ms is None or pts_ms - self.calibration_pts_ms < INITIAL_CALIBRATION_MS:
-            self.origin_ms = target_ms
+        if self.origin_mono_ms is None or pts_ms - self.calibration_pts_ms < INITIAL_CALIBRATION_MS:
+            self.origin_mono_ms = target_ms
         else:
             # Let the origin follow oscillator drift without stepping when a low-delay
             # sample expires or a stalled RTSP pipeline catches up.
             limit_ms = elapsed_pts_ms * ORIGIN_SLEW_PER_MS
-            delta_ms = target_ms - self.origin_ms
-            self.origin_ms += max(-limit_ms, min(delta_ms, limit_ms))
+            delta_ms = target_ms - self.origin_mono_ms
+            self.origin_mono_ms += max(-limit_ms, min(delta_ms, limit_ms))
 
     async def read_probe(self, stream: asyncio.StreamReader, device_id: str) -> None:
         try:
@@ -146,11 +146,11 @@ class CameraClock:
                 if kind == b"prft" and remaining == 24:
                     resets = self.resets
                     samples = self.samples
-                    self.observe(await stream.readexactly(24), time.time_ns() // 1_000_000)
+                    self.observe(await stream.readexactly(24), time.monotonic_ns() // 1_000_000)
                     if self.resets != resets:
                         LOG.info("AI Port camera clock reset cam=%s; recalibrating", device_id)
                     if self.samples == MIN_CALIBRATION_SAMPLES and samples != self.samples:
-                        LOG.info("AI Port camera clock calibrated cam=%s originMs=%d", device_id, self.origin_ms)
+                        LOG.info("AI Port camera clock calibrated cam=%s originMonoMs=%d", device_id, self.origin_mono_ms)
                     continue
                 while remaining:
                     chunk = await stream.readexactly(min(remaining, 65536))
@@ -159,8 +159,8 @@ class CameraClock:
             pass
         finally:
             LOG.info(
-                "AI Port camera clock probe cam=%s samples=%d originMs=%s valid=%s",
-                device_id, self.samples, self.origin_ms, not self.failed and self.samples > 0,
+                "AI Port camera clock probe cam=%s samples=%d originMonoMs=%s valid=%s",
+                device_id, self.samples, self.origin_mono_ms, not self.failed and self.samples > 0,
             )
 
     async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
@@ -178,7 +178,7 @@ class CameraClock:
                 del tail[:-4096]
         return bytes(tail)
 
-    async def frame_timestamp(self, read_wall_ms: int, protect_offset_ms: int) -> tuple[int, object | None]:
+    async def frame_timestamp(self, read_wall_ms: int, read_mono_ms: int) -> tuple[int, object | None]:
         """Return the timestamp and its calibration identity, or None for read time."""
         if not self.failed:
             try:
@@ -190,21 +190,24 @@ class CameraClock:
                 calibration = self._calibration_for_pts(pts_ms)
                 if calibration is not None:
                     pts_origin_ms, epoch = calibration
-                    wall_ms = min(pts_origin_ms + pts_ms + protect_offset_ms, read_wall_ms)
-                    return self._timestamp_in_protect_clock(wall_ms, epoch, protect_offset_ms)
+                    # Arrival calibration stays on the monotonic clock. Apply host
+                    # and Protect wall-clock corrections only when stamping the frame.
+                    wall_offset_ms = read_wall_ms - read_mono_ms
+                    wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
+                    return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
         # Read timestamps can be far ahead of the camera timeline during a backlog.
         return read_wall_ms, None
 
     def _timestamp_in_protect_clock(
-        self, wall_ms: int, calibration_epoch: object, protect_offset_ms: int,
+        self, wall_ms: int, calibration_epoch: object, wall_offset_ms: int,
     ) -> tuple[int, object]:
         if (
             calibration_epoch is not self._output_calibration_epoch
-            or abs(protect_offset_ms - self._output_offset_ms) > CLOCK_STEP_TOLERANCE_MS
+            or abs(wall_offset_ms - self._output_wall_offset_ms) > CLOCK_STEP_TOLERANCE_MS
         ):
             self._output_calibration_epoch = calibration_epoch
             self._output_epoch = object()
-            self._output_offset_ms = protect_offset_ms
+            self._output_wall_offset_ms = wall_offset_ms
         else:
             wall_ms = max(self._output_wall_ms, wall_ms)
         self._output_wall_ms = wall_ms
@@ -212,9 +215,9 @@ class CameraClock:
 
     def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
         if pts_ms >= self.calibration_pts_ms:
-            if self.calibrated or self.calibration_history:
-                assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                return round(self.origin_ms) + self.reference_at_zero_ms, self.epoch
+            if self.calibrated:
+                assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None
+                return round(self.origin_mono_ms) + self.reference_at_zero_ms, self.epoch
             return None
         for start_ms, end_ms, origin_ms, epoch in reversed(self.calibration_history):
             if start_ms <= pts_ms < end_ms:

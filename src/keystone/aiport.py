@@ -2785,6 +2785,7 @@ class AiPortService:
                 buf = bytearray()
                 last_forced_infer = 0.0
                 read_wait_ms = 0.0
+                run_timeline_start_ms = frame_timeline_ms
 
                 while self._cameras.get(cam.device_id) is cam:
                     read_started_at = time.monotonic()
@@ -2818,14 +2819,15 @@ class AiPortService:
                         cam.frames_analyzed += 1
 
                         now_mono = time.monotonic()
-                        # Use sampler cadence for queued frames. Waiting on input
-                        # can extend that interval; inference runs outside that wait.
-                        if disconnected_at is not None:
-                            frame_timeline_ms += (now_mono - disconnected_at) * 1000
-                            disconnected_at = None
-                        elif frames_this_run > 1:
-                            frame_timeline_ms += max(1000 / detect_fps, read_wait_ms)
-                        read_wait_ms = 0.0
+                        if frames_this_run == 1:
+                            if disconnected_at is not None:
+                                run_timeline_start_ms += (now_mono - disconnected_at) * 1000
+                                disconnected_at = None
+                            read_wait_ms = 0.0
+                        # A queued burst can cover the same interval as a read stall.
+                        # Compare cumulative times so the two clocks do not add up.
+                        sampled_ms = (frames_this_run - 1) * 1000 / detect_fps
+                        frame_timeline_ms = run_timeline_start_ms + max(sampled_ms, read_wait_ms)
                         # Stamp this frame before inference can advance the relay clock.
                         if cam.relay is not None:
                             wall_ms, stream_ms = cam.relay.current_clocks()
@@ -2835,14 +2837,14 @@ class AiPortService:
                         read_wall_ms = wall_ms
                         clock_epoch = None
                         if camera_clock is not None:
-                            wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, self._clock_offset_ms)
+                            wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, int(now_mono * 1000))
                             stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
                             if frames_this_run == 10:
                                 LOG.info(
-                                    "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMs=%s",
+                                    "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
                                     cam.device_id, camera_clock.samples,
                                     camera_clock.calibrated,
-                                    read_wall_ms - wall_ms, camera_clock.origin_ms,
+                                    read_wall_ms - wall_ms, camera_clock.origin_mono_ms,
                                 )
                         has_motion = motion_gate.has_motion(frame)
                         if not baseline_seeded:
@@ -2919,7 +2921,9 @@ class AiPortService:
                                 and has_vehicle
                                 and self._lpr_ready_for(cam)
                             ):
-                                await self._run_lpr(cam, frame, wall_ms)
+                                tracked_wall_ms = cam.tracker.last_frame_wall_ms
+                                assert tracked_wall_ms is not None
+                                await self._run_lpr(cam, frame, tracked_wall_ms)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

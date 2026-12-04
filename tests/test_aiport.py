@@ -161,13 +161,16 @@ def test_tracker_expires_missing_track_after_outage_during_clock_switch():
 
 
 def test_tracker_ignores_small_backward_wall_clock_adjustment():
-    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer(), allowed_types={"vehicle", "licensePlate"},
+    )
     frame = _make_jpeg()
-    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
-    (enter,) = tracker.update([person], frame, wall_ms=1_000_000, stream_ms=1000)
+    vehicle = Detection("vehicle", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update([vehicle], frame, wall_ms=1_000_000, stream_ms=1000)
     assert enter["edgeType"] == "enter"
-    assert tracker.update([person], frame, wall_ms=999_995, stream_ms=995) == []
+    assert tracker.update([vehicle], frame, wall_ms=999_995, stream_ms=995) == []
     assert tracker.active
+    assert tracker.last_frame_wall_ms == 1_000_000
+    assert tracker.lpr_candidates(tracker.last_frame_wall_ms, lock_conf=0.99)
     # A subsequent forced leave must still use the original clock floor.
     tracker._tracks.clear()
     (leave,) = tracker.update([], frame, wall_ms=999_996, stream_ms=996)
@@ -1624,6 +1627,7 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
 @pytest.mark.parametrize("input_stall_s", [0, 15])
 async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):
     svc, cam = _analyzer_camera(tmp_path)
+    cam.tracker.stationary_timeout_ms = 120_000
     svc._started_at = 90.0
     svc._clock_offset_ms = 250
     now = 100.0
@@ -1639,7 +1643,8 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     image.paste("white", (32, 36, 96, 144))
     frame = BytesIO()
     image.save(frame, format="JPEG")
-    frames = iter([_make_jpeg((0, 0, 0)), frame.getvalue()])
+    burst_frames = 3 if input_stall_s else 1
+    frames = iter([_make_jpeg((0, 0, 0)), frame.getvalue() * burst_frames])
 
     async def next_frame(_size):
         nonlocal now
@@ -1671,12 +1676,13 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     monkeypatch.setattr(cam.tracker, "update", update)
     await svc._analyze_camera_loop(cam)
 
-    assert update.call_args.kwargs["frame_timeline_ms"] == max(1000, input_stall_s * 1000)
-    send.assert_awaited_once()
-    fn, event = send.await_args.args
+    assert [call.kwargs["frame_timeline_ms"] for call in update.call_args_list] == (
+        [max(1000, input_stall_s * 1000)] * burst_frames
+    )
+    fn, event = send.await_args_list[0].args
     assert fn == "EventSmartDetect"
     assert event["edgeType"] == "enter"
-    assert now == 140.0 + input_stall_s
+    assert now == 120.0 + input_stall_s + 20 * burst_frames
     assert event["clockWall"] == 120_250 + input_stall_s * 1000
     assert event["clockStream"] == (40_000 if with_relay else 30_000) + input_stall_s * 1000
 
