@@ -401,6 +401,14 @@ class KeystoneRuntime:
                 if self.search is not None:
                     await self.search.start()
 
+            def _on_reset_notify() -> None:
+                if self.discovery is not None:
+                    self.discovery.ensure_unicast_announce_loop()
+
+            async def _on_reset() -> None:
+                if self.search is not None:
+                    await self.search.stop()
+
             self.control = ControlService(
                 self.config,
                 self.store,
@@ -409,6 +417,8 @@ class KeystoneRuntime:
                 job_handler=self.worker.submit,
                 queue_status=self.worker.status,
                 on_adopted=_on_adopted,
+                on_reset=_on_reset,
+                on_reset_notify=_on_reset_notify,
             )
 
             # 1. Start HTTPS management API (/api/info, /api/adopt)
@@ -482,6 +492,10 @@ class KeystoneRuntime:
             await self.worker.start()
 
         if self.config.aiport.enabled:
+            def _on_aiport_reset() -> None:
+                if self.discovery is not None:
+                    self.discovery.ensure_unicast_announce_loop()
+
             self.aiport = AiPortService(
                 self.config,
                 expected_fingerprint=control_fp,
@@ -489,6 +503,7 @@ class KeystoneRuntime:
                 face_recognizer=self.faces,  # shared instance: zero duplicate model RAM
                 lpr=self.lpr,  # shared instance: zero duplicate model RAM
                 embedder=self.embedder if self.config.embeddings.enabled else None,
+                on_reset=_on_aiport_reset,
             )
             if self.worker is not None:
                 self.worker.detector = getattr(self.aiport, "detector", None)
@@ -554,16 +569,20 @@ class KeystoneRuntime:
             )
 
     async def stop(self) -> None:
+        aiport_cleanup_ok = True
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
         if self.aiport is not None:
-            await self.aiport.stop()
-            self.aiport = None
-        if self.search is not None:
-            await self.search.stop()
+            aiport_cleanup_ok = await self.aiport.stop()
+            if aiport_cleanup_ok:
+                self.aiport = None
+        # Stop control first: its adoption/reset callbacks must be drained before the
+        # final search stop, or a queued callback can recreate the search task.
         if self.control is not None:
             await self.control.stop()
+        if self.search is not None:
+            await self.search.stop()
         if self.worker is not None:
             await self.worker.stop()
         if self._mgmt_runner is not None:
@@ -582,3 +601,7 @@ class KeystoneRuntime:
             await self.stt.close()
         await self.notifier.close()
         self.history.close()
+        if not aiport_cleanup_ok:
+            LOG.error(
+                "AI Port shutdown left camera retirements incomplete; service retained for retry"
+            )

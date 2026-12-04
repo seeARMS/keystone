@@ -20,7 +20,7 @@ import time
 import uuid
 import zlib
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,7 +68,7 @@ from .auth import (
     verify_credential_sync,
 )
 from .config import PROTECT_API_PORT, Config
-from .control import DeviceStateStore
+from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
@@ -315,9 +315,11 @@ class AiPortService:
         embedder: Embedder | None = None,
         package_detector: DFinePackageDetector | None = None,
         history: HistoryStore | None = None,
+        on_reset: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.history = history
+        self.on_reset = on_reset
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
@@ -391,7 +393,15 @@ class AiPortService:
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
+        self._state_epoch = 0
+        self._adoption_generation = 0
+        self._resetting = False
+        self._stopping = False
         self._cameras: dict[str, PairedCameraState] = {}
+        # Keyed by id(cam) so a fresh pairing may reuse the same device ID while the
+        # previous camera object is still being stopped.
+        self._retiring_cameras: dict[int, PairedCameraState] = {}
+        self._retiring_tasks: dict[int, asyncio.Task[None]] = {}
 
         self.connected = False
         self.authenticated = False
@@ -401,6 +411,7 @@ class AiPortService:
         self.total_smart_events = 0
         self.total_audio_events = 0
         self.total_audio_events_by_type: dict[str, int] = {}
+        self._audio_event_seq: dict[str, int] = {}
         self.total_faces = 0
         self.total_packages = 0
         self._package_retry_after = 0.0
@@ -764,6 +775,7 @@ class AiPortService:
             return web.json_response({"error": "JSON object required"}, status=422)
         async with self._lock:
             stored_cred, adopted = self._credential_snapshot()
+            epoch = self._state_epoch
         matched, retry_after = await self._auth_limiter.verify_password(
             request.remote,
             body.get("username"),
@@ -782,6 +794,10 @@ class AiPortService:
         if not matched:
             return web.json_response({"error": "Invalid credentials"}, status=401)
         async with self._lock:
+            if self._resetting:
+                return web.json_response({"error": "Device reset in progress"}, status=409)
+            if epoch != self._state_epoch:
+                return web.json_response({"error": "Device reset"}, status=409)
             sid = secrets.token_hex(16)
             if len(self._sessions) >= 64:
                 oldest = min(self._sessions, key=self._sessions.__getitem__)
@@ -834,6 +850,8 @@ class AiPortService:
         if not isinstance(hosts, list) or not hosts:
             return web.json_response({"error": "Missing controller hosts"}, status=400)
 
+        async with self._lock:
+            epoch = self._state_epoch
         if "username" in body or "password" in body:
             async with self._lock:
                 stored_cred, adopted = self._credential_snapshot()
@@ -860,6 +878,10 @@ class AiPortService:
             session_checked = False
 
         async with self._lock:
+            if self._resetting:
+                return web.json_response({"error": "Device reset in progress"}, status=409)
+            if epoch != self._state_epoch:
+                return web.json_response({"error": "Device reset"}, status=409)
             if not session_checked and not self._session_valid(request):
                 LOG.warning("Rejected AI Port /api/1.2/manage from %s: unauthenticated", request.remote)
                 return web.json_response({"error": "Authentication required"}, status=401)
@@ -882,16 +904,18 @@ class AiPortService:
                 "protocol": "wss",
             }
             self.store.save()
+            self._adoption_generation += 1
             self._wake.set()
             ws = self._ws
-            if ws is not None and not ws.closed:
-                await ws.close()
-            LOG.info("Accepted Protect AI Port adoption from %s; connecting avclient WSS", request.remote)
-            return web.json_response({"status": "ok"})
+        if ws is not None and not ws.closed:
+            await ws.close()
+        LOG.info("Accepted Protect AI Port adoption from %s; connecting avclient WSS", request.remote)
+        return web.json_response({"status": "ok"})
 
     async def start(self) -> None:
         if self._task is not None:
             return
+        self._stopping = False
         cert_path, key_path = ensure_device_certificate(
             self.state_dir, self.mac, self.advertise_ip
         )
@@ -993,19 +1017,35 @@ class AiPortService:
                 self._camera_names_loop(), name="keystone-aiport-camera-names"
             )
 
-    async def stop(self) -> None:
+    async def stop(self) -> bool:
+        first_ok = True
+        # Invalidate in-flight RPC mutations before awaiting optional helpers or cameras.
+        self._stopping = True
+        async with self._lock:
+            self._state_epoch += 1
         if self._camera_names_task is not None:
             self._camera_names_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._camera_names_task
+            await join_cancelled_task(self._camera_names_task)
             self._camera_names_task = None
-        for cam in list(self._cameras.values()):
-            await self._stop_camera_pipelines(cam)
+        # Flush active audio events while the avclient socket is still writable.
+        try:
+            first_ok = bool(await self._clear_camera_pipelines())
+        except Exception:
+            LOG.exception("AI Port camera cleanup failed during shutdown; retained for retry")
+            first_ok = False
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            await join_cancelled_task(self._task)
             self._task = None
+        # Catch cameras a late handler paired before cancellation. The second pass decides
+        # the final outcome: a successful retry means no work remains.
+        try:
+            cleanup_ok = bool(await self._clear_camera_pipelines())
+        except Exception:
+            LOG.exception("AI Port late camera cleanup failed during shutdown; retained for retry")
+            cleanup_ok = False
+        if not first_ok and cleanup_ok:
+            LOG.warning("AI Port camera cleanup failed on the first pass but completed on retry")
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -1020,6 +1060,7 @@ class AiPortService:
             self._mgmt_runner = None
         self.connected = False
         self.authenticated = False
+        return cleanup_ok
 
     def _ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
         host = self.config.controller.host
@@ -1041,7 +1082,7 @@ class AiPortService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
-        while True:
+        while not self._stopping:
             self._wake.clear()
             has_token = bool((self.store.state.get("management") or {}).get("token"))
             if not self.adopted and not has_token:
@@ -1097,6 +1138,9 @@ class AiPortService:
 
     async def _connect_once(self) -> None:
         assert self._session is not None
+        async with self._lock:
+            epoch = self._state_epoch
+            generation = self._adoption_generation
         url, headers = self._ws_url_and_headers()
         handlers: set[asyncio.Task[None]] = set()
         time_sync_task: asyncio.Task[None] | None = None
@@ -1109,11 +1153,17 @@ class AiPortService:
             autoclose=True,
             autoping=True,
         ) as ws:
-            self._ws = ws
-            self.connected = True
-            self.authenticated = False
-            self.last_error = None
-            self.connections += 1
+            async with self._lock:
+                superseded = generation != self._adoption_generation
+                if not superseded:
+                    self._ws = ws
+                    self.connected = True
+                    self.authenticated = False
+                    self.last_error = None
+                    self.connections += 1
+            if superseded:
+                await ws.close()
+                return
             LOG.info(
                 "Connected AI Port avclient WSS to %s (MAC=%s, adopted=%s, protocol=%s)",
                 url.split("?")[0],
@@ -1153,33 +1203,52 @@ class AiPortService:
 
             try:
                 async for msg in ws:
+                    raw_text: str | None = None
                     if msg.type == aiohttp.WSMsgType.TEXT:
-                        task = asyncio.create_task(self._handle_text(msg.data))
-                        handlers.add(task)
-                        task.add_done_callback(handlers.discard)
+                        raw_text = msg.data
                     elif msg.type == aiohttp.WSMsgType.BINARY:
                         raw_bytes = msg.data
                         if raw_bytes[:1] == b"\x78":
                             with contextlib.suppress(zlib.error):
                                 raw_bytes = zlib.decompress(raw_bytes)
                         raw_text = raw_bytes.decode("utf-8", errors="replace")
-                        task = asyncio.create_task(self._handle_text(raw_text))
-                        handlers.add(task)
-                        task.add_done_callback(handlers.discard)
                     elif msg.type == aiohttp.WSMsgType.ERROR:
                         raise ConnectionError(f"AI Port WSS error (close_code={ws.close_code})")
+                    if raw_text is None:
+                        continue
+                    parsed = self._parse_msg(raw_text)
+                    if parsed is None:
+                        continue
+                    if (
+                        str(parsed.get("functionName") or "") == "factoryReset"
+                        and not int(parsed.get("inResponseTo") or 0)
+                    ):
+                        # Commit the reset inline: a following CLOSE must not cancel the
+                        # handler before it persists the unadopted state. A failed or
+                        # superseded reset leaves the connection alive.
+                        if await self._handle_msg(parsed, epoch, generation):
+                            break
+                        continue
+                    task = asyncio.create_task(
+                        self._handle_msg(parsed, epoch, generation)
+                    )
+                    handlers.add(task)
+                    task.add_done_callback(handlers.discard)
             finally:
+                owned: list[asyncio.Task[None]] = []
                 if time_sync_task is not None:
                     time_sync_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await time_sync_task
+                    owned.append(time_sync_task)
                 for task in handlers:
                     task.cancel()
-                if handlers:
-                    await asyncio.gather(*handlers, return_exceptions=True)
-                self._ws = None
-                self.connected = False
-                self.authenticated = False
+                owned.extend(handlers)
+                try:
+                    if owned:
+                        await asyncio.gather(*owned, return_exceptions=True)
+                finally:
+                    self._ws = None
+                    self.connected = False
+                    self.authenticated = False
 
     async def _time_sync_loop(self) -> None:
         while True:
@@ -1191,15 +1260,17 @@ class AiPortService:
             if mid:
                 self._pending_time_sync[mid] = t0
 
-    async def _handle_text(self, raw: str) -> None:
+    def _parse_msg(self, raw: str) -> dict[str, Any] | None:
         try:
             msg = json.loads(raw)
         except ValueError:
             LOG.warning("Invalid JSON from Protect avclient: %r", raw[:120])
-            return
-        if not isinstance(msg, dict):
-            return
+            return None
+        return msg if isinstance(msg, dict) else None
 
+    async def _handle_msg(
+        self, msg: dict[str, Any], epoch: int, generation: int
+    ) -> bool:
         fn = str(msg.get("functionName") or "")
         msg_id = int(msg.get("messageId") or 0)
         in_resp = int(msg.get("inResponseTo") or 0)
@@ -1220,23 +1291,61 @@ class AiPortService:
                     payload.get("controllerName", "?"),
                     payload.get("controllerVersion", "?"),
                 )
-            return
+            return False
 
         self.command_counts[fn] = self.command_counts.get(fn, 0) + 1
         LOG.debug("AI Port RPC: %s (id=%d, resp=%s)", fn, msg_id, resp_expected)
 
+        reset_committed = False
         try:
-            reply = await self._dispatch_rpc(fn, payload)
-        except Exception as exc:
-            LOG.exception("AI Port RPC %s failed: %s", fn, exc)
-            reply = {"status": "error", "description": str(exc)}
+            try:
+                reply = await self._dispatch_rpc(fn, payload, epoch, generation)
+                reset_committed = fn == "factoryReset" and bool(
+                    reply.pop("_resetCommitted", False)
+                )
+            except Exception as exc:
+                LOG.exception("AI Port RPC %s failed: %s", fn, exc)
+                reply = {"status": "error", "description": str(exc)}
 
-        if resp_expected:
-            await self._send_msg(fn, reply, response_expected=False, in_response_to=msg_id)
+            if resp_expected:
+                await self._send_msg(fn, reply, response_expected=False, in_response_to=msg_id)
+        finally:
+            if fn == "factoryReset":
+                # Hold the enrollment barrier through the reply attempt; a failed or
+                # superseded reset never reaches this commit flag.
+                self._resetting = False
+            if reset_committed:
+                # The owning reader breaks out after this inline reset and closes its own
+                # socket; waking the loop is the only signal it needs.
+                self._wake.set()
+                if self.on_reset is not None:
+                    try:
+                        self.on_reset()
+                    except Exception:
+                        LOG.exception("AI Port reset callback failed")
+        return reset_committed
 
-    async def _dispatch_rpc(self, fn: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _is_current(self, epoch: int) -> bool:
+        """A connection that predates an adoption reset must not mutate state."""
+        return epoch == self._state_epoch
+
+    async def _dispatch_rpc(
+        self,
+        fn: str,
+        payload: dict[str, Any],
+        epoch: int | None = None,
+        generation: int | None = None,
+    ) -> dict[str, Any]:
+        if epoch is None:
+            epoch = self._state_epoch
+        if generation is None:
+            generation = self._adoption_generation
         if fn == "ubnt_avclient_paramAgreement":
             async with self._lock:
+                if generation != self._adoption_generation:
+                    return {"status": "error", "description": "connection superseded"}
+                if not self._is_current(epoch):
+                    return {"status": "error", "description": "device reset"}
                 if not self.store.adopted:
                     self.store.state["adopted"] = True
                     mgmt = self.store.state.get("management")
@@ -1244,7 +1353,7 @@ class AiPortService:
                         mgmt.pop("token", None)
                     self.store.save()
                     LOG.info("AI Port adoption confirmed by Protect paramAgreement!")
-            self.authenticated = True
+                self.authenticated = True
             return {
                 "authToken": secrets.token_hex(16),
                 "features": self._features_payload(),
@@ -1265,34 +1374,71 @@ class AiPortService:
             }
 
         if fn == "ResetAIPortStreams":
-            async with self._cameras_lock:
-                old_cams = list(self._cameras.values())
-                self._cameras.clear()
-                for cam in old_cams:
-                    await self._stop_camera_pipelines(cam)
+            result = await self._clear_camera_pipelines(epoch)
+            if result is None:
+                return {"status": "error", "description": "device reset"}
+            if not result:
+                return {"status": "error", "description": "camera teardown failed"}
             LOG.info("ResetAIPortStreams cleared all active AI Port camera pipelines")
             return {"status": "ok"}
 
+        if fn == "factoryReset":
+            committed, cleanup_ok = await self._factory_reset(generation)
+            if not committed:
+                return {"status": "error", "description": "connection superseded"}
+            if not cleanup_ok:
+                return {
+                    "status": "error",
+                    "description": "camera teardown failed",
+                    "_resetCommitted": True,
+                }
+            return {"status": "ok", "_resetCommitted": True}
+
+        if fn in {"OnvifStreamControl", "UiStreamControl"} and not bool(
+            payload.get("streaming", False)
+        ):
+            dev_id = str(payload.get("deviceID") or "").strip().upper()
+            if not dev_id:
+                return {"status": "error", "description": "missing deviceID"}
+            result = await self._retire_camera(dev_id, epoch)
+            if result is None:
+                return {"status": "error", "description": "device reset"}
+            if not result:
+                return {"status": "error", "description": "camera teardown failed"}
+            used_points = len(self._cameras) * 3
+            LOG.info("AI Port unpaired/stopped ONVIF camera %s (usedPoints=%d)", dev_id, used_points)
+            return {"status": "stopped", "usedPoints": used_points}
+
         if fn == "OnvifStreamControl":
             async with self._cameras_lock:
+                if not self._is_current(epoch):
+                    return {"status": "error", "description": "device reset"}
                 return await self._handle_onvif_stream_control(payload)
 
         if fn == "UiStreamControl":
             async with self._cameras_lock:
+                if not self._is_current(epoch):
+                    return {"status": "error", "description": "device reset"}
                 return await self._handle_ui_stream_control(payload)
 
         if fn == "ChangeVideoSettings":
             async with self._cameras_lock:
+                if not self._is_current(epoch):
+                    return {"status": "error", "description": "device reset"}
                 return await self._handle_change_video_settings(payload)
 
         if fn == "ChangeAudioEventsSettings":
             async with self._cameras_lock:
+                if not self._is_current(epoch):
+                    return {"status": "error", "description": "device reset"}
                 return await self._handle_change_audio_events_settings(payload)
 
         if fn == "GetRequest":
             return await self._handle_get_request(payload)
 
         if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
+            if not self._is_current(epoch):
+                return {"status": "error", "description": "device reset"}
             return self._handle_smart_detect_settings(payload)
 
         if fn == "UpdateFaceDBRequest":
@@ -1309,11 +1455,15 @@ class AiPortService:
                 if isinstance(pw, str) and pw:
                     cred = await asyncio.to_thread(hash_password_sync, user, pw)
                     async with self._lock:
+                        if not self._is_current(epoch):
+                            return {"status": "error", "description": "device reset"}
                         self.store.state["credential"] = cred
                         self.store.save()
                     LOG.info("Rotated AI Port management password for user %s", user)
                 elif isinstance(hashed_pw, str) and hashed_pw.startswith("$6$"):
                     async with self._lock:
+                        if not self._is_current(epoch):
+                            return {"status": "error", "description": "device reset"}
                         self.store.state["credential"] = {
                             "username": user,
                             "scheme": "sha512-crypt",
@@ -1370,6 +1520,116 @@ class AiPortService:
         LOG.debug("AI Port acknowledging unhandled RPC %s", fn)
         return payload
 
+    async def _factory_reset(self, generation: int | None = None) -> tuple[bool, bool]:
+        """Forget the controller link and pairings so Protect can adopt the AI Port again.
+
+        Protect sends ``factoryReset`` when the operator forgets the AI Port. A real
+        device wipes its adoption state and reboots; Keystone clears the controller
+        link, rotated credential and camera pipelines in place, then waits for a fresh
+        ``/api/1.2/manage`` adoption. The MAC is kept so re-adoption reuses the same
+        identity instead of leaving a stale controller record behind.
+        """
+        try:
+            async with self._lock:
+                if generation is not None and generation != self._adoption_generation:
+                    return False, False
+                self._resetting = True
+                # Publish only after the synchronous save succeeds. A failed write keeps the
+                # existing epoch/connection valid so the reader can continue on this socket.
+                self.store.clear_adoption()
+                self._state_epoch += 1
+                self._sessions.clear()
+                self.authenticated = False
+                self._started_at = time.monotonic()
+        except BaseException:
+            self._resetting = False
+            raise
+        cleanup_ok = True
+        try:
+            cleanup_ok = bool(await self._clear_camera_pipelines())
+        except Exception:
+            LOG.exception("Post-reset camera cleanup failed; retained for shutdown")
+            cleanup_ok = False
+        except BaseException:
+            self._resetting = False
+            raise
+        LOG.info("Factory reset requested by Protect: cleared AI Port adoption state and pairings")
+        return True, cleanup_ok
+
+    async def _retire_camera_task(self, cam: PairedCameraState) -> None:
+        """Stop one camera and unregister it on success; failures stay for retry."""
+        key = id(cam)
+        await self._stop_camera_pipelines(cam)
+        async with self._cameras_lock:
+            if self._retiring_cameras.get(key) is cam:
+                self._retiring_cameras.pop(key, None)
+            if self._retiring_tasks.get(key) is asyncio.current_task():
+                self._retiring_tasks.pop(key, None)
+
+    def _ensure_retirement_task_locked(self, cam: PairedCameraState) -> asyncio.Task[None]:
+        """Return the one teardown task for this camera; caller holds ``_cameras_lock``."""
+        key = id(cam)
+        self._retiring_cameras[key] = cam
+        task = self._retiring_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._retire_camera_task(cam),
+                name=f"keystone-aiport-retire-{key}",
+            )
+            self._retiring_tasks[key] = task
+        return task
+
+    async def _retire_camera(self, device_id: str, epoch: int | None = None) -> bool | None:
+        """Atomically remove a camera and join all of its pending retirements."""
+        async with self._cameras_lock:
+            if epoch is not None and not self._is_current(epoch):
+                return None
+            cams: list[PairedCameraState] = []
+            active = self._cameras.pop(device_id, None)
+            if active is not None:
+                cams.append(active)
+            for cam in self._retiring_cameras.values():
+                if cam.device_id == device_id:
+                    cams.append(cam)
+            if not cams:
+                return True
+            tasks = [self._ensure_retirement_task_locked(cam) for cam in cams]
+        results = await asyncio.gather(
+            *(asyncio.shield(task) for task in tasks), return_exceptions=True
+        )
+        ok = True
+        for result in results:
+            if isinstance(result, BaseException):
+                ok = False
+                if not isinstance(result, asyncio.CancelledError):
+                    LOG.error("AI Port camera retirement failed: %s", result)
+        return ok
+
+    async def _clear_camera_pipelines(self, epoch: int | None = None) -> bool | None:
+        """Stop every paired-camera pipeline; None means the epoch is stale."""
+        async with self._cameras_lock:
+            if epoch is not None and not self._is_current(epoch):
+                return None
+            for cam in self._cameras.values():
+                self._retiring_cameras[id(cam)] = cam
+            self._cameras.clear()
+            pending = [
+                self._ensure_retirement_task_locked(cam)
+                for cam in self._retiring_cameras.values()
+            ]
+        # Join every teardown task. Shield keeps a canceled waiter from canceling the
+        # shared task; gather ensures one failed camera does not skip the others.
+        results = await asyncio.gather(
+            *(asyncio.shield(task) for task in pending), return_exceptions=True
+        )
+        ok = True
+        for result in results:
+            if isinstance(result, BaseException):
+                ok = False
+                if not isinstance(result, asyncio.CancelledError):
+                    LOG.error("AI Port camera retirement failed: %s", result)
+        return ok
+
     async def _handle_ui_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Pair a UniFi camera without on-camera AI (Protect's ``UiStreamControl``).
 
@@ -1391,17 +1651,8 @@ class AiPortService:
 
     async def _handle_onvif_stream_control(self, payload: dict[str, Any]) -> dict[str, Any]:
         dev_id = str(payload.get("deviceID") or "").strip().upper()
-        streaming = bool(payload.get("streaming", False))
         if not dev_id:
             return {"status": "error", "description": "missing deviceID"}
-
-        if not streaming:
-            cam = self._cameras.pop(dev_id, None)
-            if cam is not None:
-                await self._stop_camera_pipelines(cam)
-            used_points = len(self._cameras) * 3
-            LOG.info("AI Port unpaired/stopped ONVIF camera %s (usedPoints=%d)", dev_id, used_points)
-            return {"status": "stopped", "usedPoints": used_points}
 
         stream_url = str(payload.get("streamUrl") or "")
         if not stream_url:
@@ -1442,11 +1693,11 @@ class AiPortService:
                 for ch_key, (ch_dest, ch_stream) in cam.channels.items():
                     cam.relay.set_channel(ch_key, ch_dest, ch_stream)
                 cam.relay.start()
-            if cam.analyzer_task is not None and not cam.analyzer_task.done():
-                cam.analyzer_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cam.analyzer_task
-                cam.analyzer_task = None
+            task = cam.analyzer_task
+            cam.analyzer_task = None
+            if task is not None and not task.done():
+                task.cancel()
+                await join_cancelled_task(task)
 
         self._ensure_analyzer(cam)
         await self._sync_audio_vad(cam)
@@ -1462,13 +1713,13 @@ class AiPortService:
         )
 
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
-        asyncio.create_task(self._emit_camera_ready(dev_id))
+        asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
 
-    async def _emit_camera_ready(self, dev_id: str) -> None:
+    async def _emit_camera_ready(self, cam: PairedCameraState) -> None:
+        dev_id = cam.device_id
         await asyncio.sleep(0.25)
-        cam = self._cameras.get(dev_id)
-        if cam is None:
+        if self._cameras.get(dev_id) is not cam:
             return
         await self._send_msg(
             "EventFeatureFlagsUpdated",
@@ -1478,7 +1729,7 @@ class AiPortService:
             },
         )
         await asyncio.sleep(0.25)
-        if dev_id not in self._cameras:
+        if self._cameras.get(dev_id) is not cam:
             return
         await self._send_msg(
             "EventAIPortStatus",
@@ -1492,8 +1743,7 @@ class AiPortService:
         LOG.info("Emitted EventFeatureFlagsUpdated + EventAIPortStatus ready for %s", dev_id)
         # Re-emit feature flags once after pairing settles in case isPairedWithAiPort toggled after start
         await asyncio.sleep(2.5)
-        cam = self._cameras.get(dev_id)
-        if cam is not None and self.connected:
+        if self._cameras.get(dev_id) is cam and self.connected:
             await self._send_msg(
                 "EventFeatureFlagsUpdated",
                 {
@@ -1818,9 +2068,13 @@ class AiPortService:
         await self._sync_audio_vad(cam)
         return payload
 
+    def _camera_active(self, cam: PairedCameraState) -> bool:
+        """True while this exact pairing is still the active camera for its device ID."""
+        return self._cameras.get(cam.device_id) is cam
+
     def _effective_audio_types(self, cam: PairedCameraState) -> set[str]:
         """Protect-enabled audio types that are also enabled in Keystone config."""
-        if not cam.audio or self._cameras.get(cam.device_id) is not cam:
+        if not cam.audio or not self._camera_active(cam):
             return set()
         allowed = set(self.supported_audio_types)
         return cam.enabled_audio_types & allowed
@@ -1830,7 +2084,7 @@ class AiPortService:
 
     def _new_audio_tracker(self, cam: PairedCameraState) -> AudioEventTracker:
         ap = self.config.aiport
-        return AudioEventTracker(
+        tracker = AudioEventTracker(
             cam.device_id,
             speak_threshold=ap.audio_vad_threshold,
             speak_min_speech_ms=ap.audio_vad_min_speech_ms,
@@ -1844,6 +2098,14 @@ class AiPortService:
             alarm_max_event_seconds=ap.audio_alarms_max_event_seconds,
             alarm_min_dbfs=ap.audio_alarms_min_dbfs,
         )
+        # A replacement pairing must not reuse event IDs that an older pairing for the
+        # same device may still emit a final "leave" for.
+        base = self._audio_event_seq.get(cam.device_id, 0)
+        for retiring in self._retiring_cameras.values():
+            if retiring.device_id == cam.device_id and retiring.audio_tracker is not None:
+                base = max(base, retiring.audio_tracker.event_id)
+        tracker.event_id = base
+        return tracker
 
     async def _sync_audio_vad(self, cam: PairedCameraState) -> None:
         """Start or stop the camera's audio detection loop to match config, SDP audio and Protect."""
@@ -1862,8 +2124,7 @@ class AiPortService:
         cam.audio_vad_task = None
         if task is not None and not task.done():
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await join_cancelled_task(task)
         await self._flush_audio_leave(cam)
 
     def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
@@ -1885,6 +2146,11 @@ class AiPortService:
     ) -> None:
         if not await self._send_msg("EventSmartAudio", payload):
             return
+        event_id = payload.get("eventId")
+        if isinstance(event_id, int):
+            self._audio_event_seq[cam.device_id] = max(
+                self._audio_event_seq.get(cam.device_id, 0), event_id
+            )
         activities = []
         cam.audio_events_emitted += 1
         self.total_audio_events += 1
@@ -1997,6 +2263,8 @@ class AiPortService:
 
         while self._audio_vad_wanted(cam):
             run_speak, run_yamnet = await _ensure_models(self._effective_audio_types(cam))
+            if not self._camera_active(cam):
+                return
             if not run_speak and not run_yamnet:
                 await asyncio.sleep(60.0)
                 continue
@@ -2063,8 +2331,12 @@ class AiPortService:
 
                         if run_speak:
                             probs, rms = await self.audio_vad.process(vad_stream, samples)
+                            if not self._camera_active(cam):
+                                return
                             n = len(probs)
                             for i in range(n):
+                                if not self._camera_active(cam):
+                                    return
                                 back = (n - 1 - i) * FRAME_MS
                                 for payload in tracker.update_speech(
                                     float(probs[i]),
@@ -2080,8 +2352,12 @@ class AiPortService:
                         yamnet_types = effective - {SPEAK_TYPE}
                         if run_yamnet and yamnet_types:
                             results = await self.audio_classifier.process(yamnet_stream, samples)
+                            if not self._camera_active(cam):
+                                return
                             diags = yamnet_stream.last_diagnostics
                             for idx, (alarm_scores, win_rms, trailing_ms) in enumerate(results):
+                                if not self._camera_active(cam):
+                                    return
                                 filtered = {
                                     k: alarm_scores[k] for k in yamnet_types if k in alarm_scores
                                 }
@@ -2137,11 +2413,11 @@ class AiPortService:
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None
-        if cam.analyzer_task is not None:
-            cam.analyzer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await cam.analyzer_task
-            cam.analyzer_task = None
+        task = cam.analyzer_task
+        cam.analyzer_task = None
+        if task is not None:
+            task.cancel()
+            await join_cancelled_task(task)
 
     async def _maybe_scan_faces(
         self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
