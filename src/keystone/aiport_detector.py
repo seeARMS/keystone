@@ -222,6 +222,7 @@ class YoloxDetector:
             threads=self.threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            allow_migraphx=True,
             # The CoreML speedup for YOLOX required the ALL compute-unit setting.
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
             label=f"aiport:{self.variant}",

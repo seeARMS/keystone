@@ -383,7 +383,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
   - **4 GB RAM, 2–4 CPU cores** (typical): comfortable for Find Anything search and up to ~7 HD third-party cameras on CPU.
   - **8 GB RAM**: recommended if you turn on faces, license plates, speech transcripts, and Enhance Face all at once.
 - **Do I need a GPU?**
-  - **Not for search, third-party detections, faces, plates, or transcripts** — those all run well on CPU (and supported models can use [Intel OpenVINO](#optional-intel-gpu--npu-acceleration-openvino--va-api), [NVIDIA CUDA](#nvidia-cuda-with-docker-compose), or [Apple Silicon CoreML](#hardware-acceleration-apple-silicon)).
+  - **Not for search, third-party detections, faces, plates, or transcripts** — those all run well on CPU (and supported models can use [Intel OpenVINO](#optional-intel-gpu--npu-acceleration-openvino--va-api), [NVIDIA CUDA](#nvidia-cuda-with-docker-compose), [AMD MIGraphX](#amd-gpus-migraphx), or [Apple Silicon CoreML](#hardware-acceleration-apple-silicon)).
   - **Helpful for local event descriptions:** A discrete GPU with 6–12 GB VRAM (e.g. RTX 3060/4060, Intel Arc, or an Apple Silicon Mac with unified memory — see [Mac mini sizing](#mac-mini-sizing-for-local-captions)) writes descriptions in **2–5 seconds** using `qwen3.5:9b` (or `qwen3.5:4b` on 6–8 GB cards). An integrated GPU works too, at about **20–25 seconds** per description. Without a GPU, you can use a hosted OpenAI or Anthropic API or disable descriptions.
 - **Google Coral:** Not supported. Keystone uses ONNX models that don't fit in Coral's ~8 MB memory, and regular CPUs handle motion-gated detection easily (~6% CPU for seven 1080p cameras on an Intel Core Ultra 5).
 
@@ -426,7 +426,7 @@ pip install -e ".[openvino]"
 
 ```yaml
 acceleration:
-  provider: auto                  # auto | cpu | openvino | coreml | cuda
+  provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU
   ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
 ```
@@ -454,6 +454,29 @@ docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d --build
 ```
 
 The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+
+### AMD GPUs (MIGraphX)
+
+With an ONNX Runtime build that includes the MIGraphX execution provider (ROCm), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image and text encoders, the face detector and recognizer, the plate detector and OCR, and the GFPGAN face enhancer on an AMD GPU. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider`, and give Keystone access to `/dev/kfd` and `/dev/dri/renderD*`. On an integrated GPU, also set `ffmpeg_hwaccel: vaapi` to decode AI Port streams on the GPU.
+
+```yaml
+acceleration:
+  provider: migraphx
+  migraphx_precision: FP32        # FP32 | FP16
+```
+
+Tested with ONNX Runtime 1.27 on a Radeon 780M (gfx1103, integrated in a Ryzen 9 PRO 8945HS), per inference:
+
+| Model | CPU (2 threads) | MIGraphX FP32 | MIGraphX FP16 |
+|---|---|---|---|
+| AI Port detector (YOLOX-M) | 275 ms | 35 ms | 14 ms |
+| CLIP ViT-L/14 image encoder | 851 ms | 117 ms | 33 ms |
+| Face detector (SCRFD 2.5G) | 38 ms | 5 ms | 2 ms |
+| Face recognizer (w600k_r50) | 58 ms | 12 ms | 4 ms |
+
+FP32 matches the CPU output. FP16 is 2–3.5× faster again, and its outputs had a cosine similarity of at least 0.99997 to the CPU's.
+
+MIGraphX compiles each model for the GPU when it first loads it, which can take a few minutes per model. Compiled programs are kept in `<state_dir>/migraphx_cache` (`acceleration.migraphx_cache_dir`), so later starts take seconds. Overlapping runs on one MIGraphX session return wrong results, so Keystone runs one inference at a time per model. Keystone retries on CPU if MIGraphX initialization or inference fails, including non-finite outputs, and `acceleration.cpu_models` keeps individual models on the CPU. The related environment variables are `KEYSTONE_ACCEL_PROVIDER`, `KEYSTONE_ACCEL_MIGRAPHX_PRECISION` and `KEYSTONE_ACCEL_MIGRAPHX_CACHE_DIR`.
 
 ### Hardware acceleration (Apple Silicon)
 

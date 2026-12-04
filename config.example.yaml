@@ -102,7 +102,7 @@ vision:
 # Hardware acceleration for ONNX Runtime and AI Port FFmpeg decode.
 # Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).
 acceleration:
-  provider: auto                    # auto | cpu | openvino | coreml | cuda (CUDA requires an explicit selection)
+  provider: auto                    # auto | cpu | openvino | coreml | cuda | migraphx (CUDA and MIGraphX require an explicit selection)
   cpu_models: []                    # Optional model labels from /api/status inference, e.g. ["face:w600k_r50"]
   openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (use GPU directly on Intel xe GPUs with OpenVINO 2025.4)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
@@ -111,6 +111,8 @@ acceleration:
   coreml_compute_units: CPUAndNeuralEngine # CPUAndNeuralEngine | ALL | CPUAndGPU | CPUOnly
   coreml_model_format: MLProgram    # MLProgram | NeuralNetwork
   # coreml_cache_dir: /state/coreml_cache  # Persistent .mlmodelc cache, defaults to <state_dir>/coreml_cache
+  migraphx_precision: FP32          # FP32 | FP16 (AMD MIGraphX)
+  # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
   ffmpeg_hwaccel: none              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
   ffmpeg_device: /dev/dri/renderD128 # VA-API only
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until

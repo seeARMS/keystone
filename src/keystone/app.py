@@ -20,7 +20,13 @@ from .face import FaceRecognizer
 from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
-from .ort_runtime import GPU_WATCHDOG, coreml_available, inference_health, openvino_available
+from .ort_runtime import (
+    GPU_WATCHDOG,
+    coreml_available,
+    inference_health,
+    migraphx_available,
+    openvino_available,
+)
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -223,6 +229,9 @@ class KeystoneRuntime:
             "coremlComputeUnits": accel.coreml_compute_units,
             "coremlModelFormat": accel.coreml_model_format,
             "coremlCacheDir": accel.coreml_cache_dir,
+            "migraphxAvailable": migraphx_available(),
+            "migraphxPrecision": accel.migraphx_precision,
+            "migraphxCacheDir": accel.migraphx_cache_dir,
             "ffmpegHwaccel": accel.ffmpeg_hwaccel,
             "ffmpegDevice": accel.ffmpeg_device,
             "activeProviders": active,

@@ -172,6 +172,9 @@ const MODEL_LABELS: Record<string, string> = {
   sttDecoder: "Whisper decoder",
 }
 
+/** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
+const GPU_PROVIDERS = ["CUDA", "MIGraphX"]
+
 const COREML_UNITS: Record<string, string> = {
   CPUAndNeuralEngine: "ANE",
   ALL: "ALL",
@@ -226,17 +229,19 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
       loaded: str(provider).toLowerCase() !== "unloaded",
     }
   })
-  const cudaCount = models.filter((m) => m.provider === "CUDA").length
-  if (cudaCount) {
-    const loadedCount = models.filter((m) => m.loaded).length
-    const label = models.some((m) => m.provider === "CPU") ? "CUDA + CPU" : "CUDA · GPU"
-    return { models, label, detail: `CUDAExecutionProvider on ${cudaCount}/${loadedCount} loaded models`, hardware: true }
-  }
-  if (accel.provider === "cuda") {
-    if (models.some((m) => m.provider === "CPU")) {
-      return { models, label: "CPU", detail: "CPUExecutionProvider", hardware: false }
+  for (const gpu of GPU_PROVIDERS) {
+    const gpuCount = models.filter((m) => m.provider === gpu).length
+    if (gpuCount) {
+      const loadedCount = models.filter((m) => m.loaded).length
+      const label = models.some((m) => m.provider === "CPU") ? `${gpu} + CPU` : `${gpu} · GPU`
+      return { models, label, detail: `${gpu}ExecutionProvider on ${gpuCount}/${loadedCount} loaded models`, hardware: true }
     }
-    return { models, label: "Idle", detail: "No CUDA sessions loaded", hardware: false }
+    if (str(accel.provider).toLowerCase() === gpu.toLowerCase()) {
+      if (models.some((m) => m.provider === "CPU")) {
+        return { models, label: "CPU", detail: "CPUExecutionProvider", hardware: false }
+      }
+      return { models, label: "Idle", detail: `No ${gpu} sessions loaded`, hardware: false }
+    }
   }
   const coremlActive = models.some((m) => m.provider === "CoreML")
   const openvinoActive = models.some((m) => m.provider.startsWith("OpenVINO"))

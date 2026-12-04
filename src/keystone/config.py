@@ -107,7 +107,7 @@ class VisionConfig:
 class AccelerationConfig:
     """Hardware acceleration for ONNX inference and AI Port video decode."""
 
-    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda"
+    provider: str = "auto"  # "auto" | "cpu" | "openvino" | "coreml" | "cuda" | "migraphx"
     cpu_models: list[str] = field(default_factory=list)  # Per-model overrides by inference label
     openvino_device: str = "AUTO:GPU,CPU"  # "GPU" | "NPU" | "CPU" | "AUTO:GPU,CPU" | "AUTO:NPU,GPU,CPU"
     openvino_cache_dir: str = ""  # Defaults to <state_dir>/ov_cache
@@ -119,6 +119,8 @@ class AccelerationConfig:
     coreml_compute_units: str = "CPUAndNeuralEngine"
     coreml_model_format: str = "MLProgram"
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
+    migraphx_precision: str = "FP32"  # "FP16" | "FP32"
+    migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
     ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
     ffmpeg_device: str = "/dev/dri/renderD128"
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
@@ -631,6 +633,7 @@ class Config:
         from .ort_runtime import (
             COREML_COMPUTE_UNITS,
             COREML_MODEL_FORMATS,
+            MIGRAPHX_PRECISIONS,
             normalize_accel_provider,
             normalize_ffmpeg_hwaccel,
             normalize_openvino_precision,
@@ -653,16 +656,23 @@ class Config:
         for field_name, choices in (
             ("coreml_compute_units", COREML_COMPUTE_UNITS),
             ("coreml_model_format", COREML_MODEL_FORMATS),
+            ("migraphx_precision", MIGRAPHX_PRECISIONS),
         ):
             value = str(getattr(acc, field_name) or choices[0]).strip()
             normalized = next((choice for choice in choices if choice.lower() == value.lower()), None)
             if normalized is None:
                 raise ValueError(f"acceleration.{field_name} must be one of {choices} (got {value!r})")
             setattr(acc, field_name, normalized)
-        cache_dir = str(acc.coreml_cache_dir or "").strip()
-        acc.coreml_cache_dir = str(
-            Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / "coreml_cache"
-        )
+        for field_name, default_dir in (
+            ("coreml_cache_dir", "coreml_cache"),
+            ("migraphx_cache_dir", "migraphx_cache"),
+        ):
+            cache_dir = str(getattr(acc, field_name) or "").strip()
+            setattr(
+                acc,
+                field_name,
+                str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
+            )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
         acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
         acc.restart_on_gpu_loss = (
@@ -864,6 +874,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("ACCEL_COREML_COMPUTE_UNITS", cfg.acceleration, "coreml_compute_units", str),
         ("ACCEL_COREML_MODEL_FORMAT", cfg.acceleration, "coreml_model_format", str),
         ("ACCEL_COREML_CACHE_DIR", cfg.acceleration, "coreml_cache_dir", str),
+        ("ACCEL_MIGRAPHX_PRECISION", cfg.acceleration, "migraphx_precision", str),
+        ("ACCEL_MIGRAPHX_CACHE_DIR", cfg.acceleration, "migraphx_cache_dir", str),
         (
             "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
             cfg.acceleration,

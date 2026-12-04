@@ -71,6 +71,22 @@ describe("acceleration", () => {
     for (const providers of [cuda, cpu, lazy]) expect(view(providers).precision).toBeUndefined()
   })
 
+  it("reports loaded MIGraphX sessions, CPU fallback and idle models", () => {
+    const view = (activeProviders: Record<string, string>) => detectAcceleration({
+      acceleration: { provider: "migraphx", precision: "FP16", activeProviders },
+    })
+    const lazy = { embeddingsText: "unloaded" }
+    const mgx = { ...lazy, embeddingsVision: "MIGraphXExecutionProvider" }
+    expect(view(mgx)).toMatchObject({
+      label: "MIGraphX · GPU", detail: "MIGraphXExecutionProvider on 1/1 loaded models", hardware: true,
+      models: [{ provider: "Unloaded", loaded: false }, { provider: "MIGraphX", hardware: true }],
+    })
+    const cpu = { ...lazy, aiportDetector: "CPUExecutionProvider" }
+    expect(view({ ...mgx, ...cpu })).toMatchObject({ label: "MIGraphX + CPU", detail: "MIGraphXExecutionProvider on 1/2 loaded models" })
+    expect(view(cpu)).toMatchObject({ label: "CPU", hardware: false })
+    expect(view(lazy)).toMatchObject({ label: "Idle", detail: "No MIGraphX sessions loaded", hardware: false })
+  })
+
   it("shows active CoreML compute units and reflects CPU fallback", () => {
     const acceleration = {
       provider: "auto",

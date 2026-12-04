@@ -408,6 +408,7 @@ class FaceEnhancer:
                 acceleration=self.acceleration,
                 allow_openvino=True,
                 allow_cuda=True,
+                allow_migraphx=True,
                 allow_coreml=(
                     self.spec == GFPGAN_V14
                     and self.acceleration is not None

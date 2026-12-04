@@ -601,6 +601,7 @@ class LicensePlateRecognizer:
             acceleration=self.acceleration,
             allow_openvino=True,
             allow_cuda=True,
+            allow_migraphx=True,
             allow_coreml=allow_coreml,
             label=label,
         )

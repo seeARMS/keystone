@@ -302,6 +302,7 @@ class ClipOnnxEmbedder:
             threads=self.config.threads,
             acceleration=self.acceleration,
             allow_cuda=True,
+            allow_migraphx=True,
             label=f"clip:{encoder}",
         )
         if provider == CPU_EP:

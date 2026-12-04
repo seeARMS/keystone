@@ -24,15 +24,17 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda")
+ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda", "migraphx")
 OPENVINO_PRECISIONS = ("FP16", "FP32", "ACCURACY")
 COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
 COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
+MIGRAPHX_PRECISIONS = ("FP16", "FP32")
 FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi", "videotoolbox")
 
 OPENVINO_EP = "OpenVINOExecutionProvider"
 COREML_EP = "CoreMLExecutionProvider"
 CUDA_EP = "CUDAExecutionProvider"
+MIGRAPHX_EP = "MIGraphXExecutionProvider"
 CPU_EP = "CPUExecutionProvider"
 
 
@@ -80,6 +82,10 @@ def openvino_available() -> bool:
 
 def coreml_available() -> bool:
     return sys.platform == "darwin" and _provider_available(COREML_EP)
+
+
+def migraphx_available() -> bool:
+    return _provider_available(MIGRAPHX_EP)
 
 
 @lru_cache(maxsize=8)
@@ -582,6 +588,40 @@ def _coreml_options(path: Path, acceleration: AccelerationConfig, ort_version: s
     return options
 
 
+class _SerializedSession:
+    """Runs one session's inferences one at a time and forwards everything else.
+
+    Overlapping runs on one MIGraphX session return wrong results (separate sessions
+    are fine).
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self._lock = threading.Lock()
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return self._session.run(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _migraphx_options(acceleration: AccelerationConfig) -> dict[str, str]:
+    fp16 = acceleration.migraphx_precision == "FP16"
+    options = {"migraphx_fp16_enable": "1" if fp16 else "0"}
+    if acceleration.migraphx_cache_dir:
+        # Compiled programs are keyed by graph, GPU arch and input shapes, but not by
+        # precision, so each precision needs its own directory.
+        cache = Path(acceleration.migraphx_cache_dir) / acceleration.migraphx_precision.lower()
+        try:
+            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+            options["migraphx_model_cache_dir"] = str(cache)
+        except OSError as exc:
+            LOG.warning("Could not prepare MIGraphX cache %s: %s", cache, exc)
+    return options
+
+
 def create_onnx_session(
     model_path: str | Path,
     *,
@@ -590,6 +630,7 @@ def create_onnx_session(
     allow_openvino: bool = True,
     allow_coreml: bool = False,
     allow_cuda: bool = False,
+    allow_migraphx: bool = False,
     label: str = "",
 ) -> tuple[Any, str]:
     """Return a guarded ONNX session and its initial provider label."""
@@ -642,6 +683,8 @@ def create_onnx_session(
         active = session_provider_label(session)
         if active == ep:
             session.disable_fallback()
+            if ep == MIGRAPHX_EP:
+                session = _SerializedSession(session)
             return GuardedSession(session, label=tag, provider=active, cpu_fallback=create_cpu), active
         LOG.warning("%s session for %s initialized on %s", ep, tag, active)
         return guard_session(session, label=tag, provider=active), active
@@ -660,6 +703,17 @@ def create_onnx_session(
                 LOG.warning("CUDA session init failed for %s: %s; falling back to CPU", tag, exc)
         else:
             LOG.warning("CUDAExecutionProvider requested for %s but unavailable; using CPU", tag)
+
+    if allow_migraphx and provider_mode == "migraphx" and not GPU_WATCHDOG.suspended:
+        if MIGRAPHX_EP in available:
+            try:
+                # Compiles the model for the GPU on first use, which can take minutes
+                # without a cached program.
+                return create_with_cpu_fallback(MIGRAPHX_EP, _migraphx_options(acceleration))
+            except Exception as exc:
+                LOG.warning("MIGraphX session init failed for %s: %s; falling back to CPU", tag, exc)
+        else:
+            LOG.warning("MIGraphXExecutionProvider requested for %s but unavailable; using CPU", tag)
 
     want_coreml = allow_coreml and acceleration is not None and (
         provider_mode == "coreml"
