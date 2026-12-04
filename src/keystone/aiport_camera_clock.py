@@ -145,7 +145,8 @@ class CameraClock:
                 del tail[:-4096]
         return bytes(tail)
 
-    async def frame_wall_ms(self, read_wall_ms: int, protect_offset_ms: int) -> int:
+    async def frame_timestamp(self, read_wall_ms: int, protect_offset_ms: int) -> tuple[int, bool]:
+        """Return the timestamp and whether it came from the camera clock."""
         if not self.failed:
             try:
                 pts_ms = await asyncio.wait_for(self.frame_times.get(), timeout=0.5)
@@ -161,6 +162,6 @@ class CameraClock:
                 if pts_origin_ms is not None:
                     wall_ms = pts_origin_ms + pts_ms + protect_offset_ms
                     self.last_calibrated_wall_ms = max(self.last_calibrated_wall_ms, min(wall_ms, read_wall_ms))
-                    return self.last_calibrated_wall_ms
+                    return self.last_calibrated_wall_ms, True
         # Read timestamps can be far ahead of the camera timeline during a backlog.
-        return read_wall_ms
+        return read_wall_ms, False
