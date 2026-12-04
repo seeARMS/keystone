@@ -22,7 +22,9 @@ class CameraClock:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=64)
         self.origin_ms: int | None = None
         self.reference_at_zero_ms: int | None = None
-        self.previous_pts_origin_ms: int | None = None
+        self.epoch = object()
+        self.previous_calibration: tuple[int, object] | None = None
+        self.last_calibrated_epoch: object | None = None
         self.last_calibrated_wall_ms = 0
         self.failed = False
         self.samples = 0
@@ -82,7 +84,8 @@ class CameraClock:
         ):
             if self.calibrated:
                 assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                self.previous_pts_origin_ms = self.origin_ms + self.reference_at_zero_ms
+                self.previous_calibration = self.origin_ms + self.reference_at_zero_ms, self.epoch
+            self.epoch = object()
             self.reference_at_zero_ms = None
             self.origin_ms = None
             self.samples = 0
@@ -145,8 +148,8 @@ class CameraClock:
                 del tail[:-4096]
         return bytes(tail)
 
-    async def frame_timestamp(self, read_wall_ms: int, protect_offset_ms: int) -> tuple[int, bool]:
-        """Return the timestamp and whether it came from the camera clock."""
+    async def frame_timestamp(self, read_wall_ms: int, protect_offset_ms: int) -> tuple[int, object | None]:
+        """Return the timestamp and its calibration identity, or None for read time."""
         if not self.failed:
             try:
                 pts_ms = await asyncio.wait_for(self.frame_times.get(), timeout=0.5)
@@ -155,13 +158,17 @@ class CameraClock:
                 self.failed = True
             else:
                 # A queued frame can still belong to the previous clock epoch.
-                pts_origin_ms = self.previous_pts_origin_ms
-                if pts_ms >= self.calibration_pts_ms and (self.calibrated or pts_origin_ms is not None):
+                calibration = self.previous_calibration
+                if pts_ms >= self.calibration_pts_ms and (self.calibrated or calibration is not None):
                     assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                    pts_origin_ms = self.origin_ms + self.reference_at_zero_ms
-                if pts_origin_ms is not None:
-                    wall_ms = pts_origin_ms + pts_ms + protect_offset_ms
-                    self.last_calibrated_wall_ms = max(self.last_calibrated_wall_ms, min(wall_ms, read_wall_ms))
-                    return self.last_calibrated_wall_ms, True
+                    calibration = self.origin_ms + self.reference_at_zero_ms, self.epoch
+                if calibration is not None:
+                    pts_origin_ms, epoch = calibration
+                    wall_ms = min(pts_origin_ms + pts_ms + protect_offset_ms, read_wall_ms)
+                    if epoch is self.last_calibrated_epoch:
+                        wall_ms = max(self.last_calibrated_wall_ms, wall_ms)
+                    self.last_calibrated_epoch = epoch
+                    self.last_calibrated_wall_ms = wall_ms
+                    return wall_ms, epoch
         # Read timestamps can be far ahead of the camera timeline during a backlog.
-        return read_wall_ms, False
+        return read_wall_ms, None

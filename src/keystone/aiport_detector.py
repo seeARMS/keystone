@@ -848,7 +848,7 @@ class SmartDetectTracker:
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _last_moving_ms: int = 0
-    _last_frame_clocks: tuple[int, int, bool] | None = None
+    _last_frame_clocks: tuple[int, int, object | None] | None = None
     _last_frame_timeline_ms: int | None = None
     # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
     _line_counts: dict[int, dict[str, list[int]]] = field(default_factory=dict)
@@ -1259,7 +1259,7 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
-        uses_camera_clock: bool = False,
+        clock_epoch: object | None = None,
         frame_timeline_ms: int | None = None,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
@@ -1270,10 +1270,10 @@ class SmartDetectTracker:
         linked to the person track containing it and reported as an ``objectType: "face"`` track.
         """
         events: list[dict[str, Any]] = []
-        previous_wall_ms, previous_stream_ms, previous_uses_camera_clock = self._last_frame_clocks or (
-            wall_ms, stream_ms, uses_camera_clock,
+        previous_wall_ms, previous_stream_ms, previous_clock_epoch = self._last_frame_clocks or (
+            wall_ms, stream_ms, clock_epoch,
         )
-        if wall_ms < previous_wall_ms or uses_camera_clock != previous_uses_camera_clock:
+        if wall_ms < previous_wall_ms or clock_epoch is not previous_clock_epoch:
             # Finish the old event in its own clock domain before tracking this frame.
             if self._event_open:
                 events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
@@ -1285,7 +1285,7 @@ class SmartDetectTracker:
             clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
             for track in self._tracks.values():
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms)
-        self._last_frame_clocks = wall_ms, stream_ms, uses_camera_clock
+        self._last_frame_clocks = wall_ms, stream_ms, clock_epoch
         self._last_frame_timeline_ms = frame_timeline_ms
 
         filtered: list[tuple[Detection, list[int]]] = []

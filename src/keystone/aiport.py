@@ -2559,9 +2559,9 @@ class AiPortService:
                             wall_ms = int(time.time() * 1000) + self._clock_offset_ms
                             stream_ms = int((now_mono - self._started_at) * 1000)
                         read_wall_ms = wall_ms
-                        uses_camera_clock = False
+                        clock_epoch = None
                         if camera_clock is not None:
-                            wall_ms, uses_camera_clock = await camera_clock.frame_timestamp(wall_ms, self._clock_offset_ms)
+                            wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, self._clock_offset_ms)
                             stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
                             if frames_this_run == 10:
                                 LOG.info(
@@ -2623,7 +2623,7 @@ class AiPortService:
                                 frame,
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
-                                uses_camera_clock=uses_camera_clock,
+                                clock_epoch=clock_epoch,
                                 frame_timeline_ms=round(frame_timeline_ms),
                                 box_motion_fn=motion_gate.box_has_motion,
                                 faces=faces,
