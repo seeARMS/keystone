@@ -1214,13 +1214,10 @@ class ControlService:
                     proc.kill()
                 await proc.wait()
 
-    async def _sync_postgres_password(self, new_password: str) -> None:
-        """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
-        escaped = new_password.replace("'", "''")
-        sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
-        cmd, env = self._build_psql_command(
-            self.config.device.postgres_admin_url, self.config.device.psql_path
-        )
+    async def _run_psql_password_sql(
+        self, cmd: list[str], env: dict[str, str] | None, sql: str
+    ) -> tuple[int, str]:
+        """Run one password-sync statement through psql and return its exit code and stderr."""
         proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -1240,8 +1237,34 @@ class ControlService:
                 await self._terminate_process(proc)
             LOG.error("PostgreSQL password sync failed (%s)", type(exc).__name__)
             raise CommandError(1, f"PostgreSQL password sync failed ({type(exc).__name__})") from exc
-        if proc.returncode != 0:
-            err = stderr.decode("utf-8", errors="replace").strip()[:160]
-            LOG.error("PostgreSQL password sync exited %d: %s", proc.returncode, err)
-            raise CommandError(1, f"PostgreSQL password sync exited {proc.returncode}")
+        return proc.returncode or 0, stderr.decode("utf-8", errors="replace").strip()
+
+    async def _sync_postgres_password(self, new_password: str) -> None:
+        """Sync rotated Protect device password to PostgreSQL unifi-protect role.
+
+        Enter the role first and change its own password, which needs membership with
+        SET and no CREATEROLE or ADMIN privilege. An install created before that grant
+        still has ADMIN and SET disabled, so fall back to the direct ALTER ROLE that
+        those installs already allowed; the next installer or entrypoint run migrates it.
+        """
+        escaped = new_password.replace("'", "''")
+        set_role_sql = (
+            'SET ROLE "unifi-protect";\n'
+            f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
+            "RESET ROLE;\n"
+        )
+        direct_sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
+        cmd, env = self._build_psql_command(
+            self.config.device.postgres_admin_url, self.config.device.psql_path
+        )
+        returncode, err = await self._run_psql_password_sql(cmd, env, set_role_sql)
+        if returncode != 0:
+            LOG.warning(
+                "PostgreSQL password sync via SET ROLE failed (%s); retrying with direct ALTER ROLE",
+                err[:160],
+            )
+            returncode, err = await self._run_psql_password_sql(cmd, env, direct_sql)
+        if returncode != 0:
+            LOG.error("PostgreSQL password sync exited %d: %s", returncode, err[:160])
+            raise CommandError(1, f"PostgreSQL password sync exited {returncode}")
         LOG.info("Synced rotated password to PostgreSQL role unifi-protect")

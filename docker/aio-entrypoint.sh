@@ -61,16 +61,26 @@ done
 if [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'")" != 1 ]; then
   pg -f /app/docker/init-protect-db.sql
 fi
-# Keystone sets the password Protect rotates for unifi-protect. PostgreSQL only lets a
-# role with CREATEROLE and ADMIN on unifi-protect do that; it is not a superuser.
+# Keystone sets the password Protect rotates for unifi-protect by entering that role,
+# so the runtime role is a member with SET only: no CREATEROLE and no ADMIN.
 pg <<'EOF'
 SET client_min_messages = warning;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
-    CREATE ROLE keystone LOGIN CREATEROLE;
+    CREATE ROLE keystone LOGIN;
+  END IF;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_auth_members m
+      JOIN pg_roles r ON r.oid = m.roleid
+      JOIN pg_roles u ON u.oid = m.member
+     WHERE r.rolname = 'unifi-protect' AND u.rolname = 'keystone'
+  ) THEN
+    EXECUTE 'REVOKE "unifi-protect" FROM keystone CASCADE';
   END IF;
 END $$;
-GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+ALTER ROLE keystone NOCREATEROLE;
+GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
 EOF
 
 # Use the host's numeric device groups even if the container has no matching names.

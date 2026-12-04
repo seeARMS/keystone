@@ -224,11 +224,23 @@ host all unifi-protect all reject"""),
 
     sql(files("keystone").joinpath("data/init-protect-db.sql").read_text())
     sql(r"""
-        SELECT 'CREATE ROLE keystone LOGIN CREATEROLE'
-        WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keystone')
-        \gexec
-        ALTER ROLE keystone CREATEROLE;
-        GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+        SET client_min_messages = warning;
+        DO $$ BEGIN
+          IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
+            CREATE ROLE keystone LOGIN;
+          END IF;
+          IF EXISTS (
+            SELECT 1
+              FROM pg_auth_members m
+              JOIN pg_roles r ON r.oid = m.roleid
+              JOIN pg_roles u ON u.oid = m.member
+             WHERE r.rolname = 'unifi-protect' AND u.rolname = 'keystone'
+          ) THEN
+            EXECUTE 'REVOKE "unifi-protect" FROM keystone CASCADE';
+          END IF;
+        END $$;
+        ALTER ROLE keystone NOCREATEROLE;
+        GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
     """)
 
     previous = {path: path.read_bytes() if path.exists() else None for path in updates}

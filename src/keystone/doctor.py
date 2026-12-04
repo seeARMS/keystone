@@ -136,9 +136,21 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     tls = _postgres_tls(host, port)
 
     argv, env = ControlService._build_psql_command(dsn, psql)
+    # Probe the path the sync uses now, then the direct ALTER ROLE that installs
+    # created before the SET-only membership still rely on.
     role = _probe_process(
-        argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        argv,
+        env=env,
+        stdin=(
+            'BEGIN; SET ROLE "unifi-protect"; '
+            "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'keystone-doctor-probe'; "
+            'RESET ROLE; ROLLBACK;\n'
+        ),
     ) is not None
+    if not role:
+        role = _probe_process(
+            argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        ) is not None
 
     # The Homebrew peer role may connect only to postgres. Inspect the database
     # using the original cluster owner, without granting the rotation role more access.

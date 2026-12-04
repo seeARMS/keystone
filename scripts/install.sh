@@ -513,9 +513,9 @@ CONFIG=/etc/keystone/config.yaml
 UNIT=/etc/systemd/system/keystone.service
 # Keystone runs as the `keystone` user and connects over the local socket as the
 # `keystone` role to set the password Protect rotates for its search database
-# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
-# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
-# `unifi-protect`.
+# (device.sync_postgres_password). Instead of CREATEROLE and ADMIN on `unifi-protect`,
+# the role is a member with SET only: the sync enters the `unifi-protect` role to change
+# its own password, so the service cannot create roles or hand `unifi-protect` to others.
 ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
 
 if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
@@ -634,10 +634,20 @@ pg <<'EOF'
 SET client_min_messages = warning;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
-    CREATE ROLE keystone LOGIN CREATEROLE;
+    CREATE ROLE keystone LOGIN;
+  END IF;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_auth_members m
+      JOIN pg_roles r ON r.oid = m.roleid
+      JOIN pg_roles u ON u.oid = m.member
+     WHERE r.rolname = 'unifi-protect' AND u.rolname = 'keystone'
+  ) THEN
+    EXECUTE 'REVOKE "unifi-protect" FROM keystone CASCADE';
   END IF;
 END $$;
-GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+ALTER ROLE keystone NOCREATEROLE;
+GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
 EOF
 
 say "Starting Keystone (the first start downloads about 1.6 GB of models)"
