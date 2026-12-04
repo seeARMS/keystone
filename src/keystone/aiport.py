@@ -12,6 +12,7 @@ import hmac
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import ssl
@@ -44,6 +45,7 @@ from .aiport_audio import (
     parse_audio_events_settings,
     pcm_s16le_to_float32,
 )
+from .aiport_camera_clock import CameraClock
 from .aiport_detector import (
     Detection,
     MotionGate,
@@ -2454,12 +2456,19 @@ class AiPortService:
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
+        camera_clock_target = os.environ.get("KEYSTONE_EXPERIMENT_CAMERA_CLOCK", "").upper()
+        use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
             hwaccel = await self._analyzer_hwaccel(cam)
             frames_this_run = 0
             stderr_task = None
+            probe_task = None
+            probe_transport = None
+            camera_clock = None
+            probe_fds: tuple[int, ...] = ()
+            probe_read = None
             failure = ""
             network_timeout = False
             rc = None
@@ -2473,14 +2482,31 @@ class AiPortService:
                     hwaccel_backend=hwaccel,
                     videotoolbox_format=videotoolbox_format,
                 )
+                if use_camera_clock:
+                    camera_clock = CameraClock()
+                    read_fd, write_fd = os.pipe()
+                    probe_read = os.fdopen(read_fd, "rb", buffering=0)
+                    probe_fds = (write_fd,)
+                    args = camera_clock.ffmpeg_args(args, write_fd)
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **({"pass_fds": probe_fds} if probe_fds else {}),
                 )
+                if probe_fds:
+                    os.close(probe_fds[0])
+                    probe_fds = ()
+                if camera_clock is not None:
+                    probe_stream = asyncio.StreamReader()
+                    probe_transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                        lambda stream=probe_stream: asyncio.StreamReaderProtocol(stream), probe_read
+                    )
+                    probe_task = asyncio.create_task(camera_clock.read_probe(probe_stream, cam.device_id))
                 assert proc.stdout is not None
                 if (stderr := getattr(proc, "stderr", None)) is not None:
-                    stderr_task = asyncio.create_task(_stderr_tail(stderr))
+                    read_stderr = camera_clock.read_stderr if camera_clock else _stderr_tail
+                    stderr_task = asyncio.create_task(read_stderr(stderr))
                 buf = bytearray()
                 last_forced_infer = 0.0
 
@@ -2519,6 +2545,17 @@ class AiPortService:
                         else:
                             wall_ms = int(time.time() * 1000) + self._clock_offset_ms
                             stream_ms = int((now_mono - self._started_at) * 1000)
+                        read_wall_ms = wall_ms
+                        if camera_clock is not None:
+                            wall_ms = await camera_clock.frame_wall_ms(wall_ms, self._clock_offset_ms)
+                            stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                            if frames_this_run == 10:
+                                LOG.info(
+                                    "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMs=%s",
+                                    cam.device_id, camera_clock.samples,
+                                    camera_clock.calibrated,
+                                    read_wall_ms - wall_ms, camera_clock.origin_ms,
+                                )
                         has_motion = motion_gate.has_motion(frame)
                         if not baseline_seeded:
                             baseline_seeded = True
@@ -2577,6 +2614,14 @@ class AiPortService:
                             )
                             self._update_package_person_state(cam, dets, now_mono)
                             for ev_payload in events:
+                                if camera_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
+                                    LOG.info(
+                                        "AI Port camera clock event cam=%s edge=%s readWallMs=%d "
+                                        "eventWallMs=%d correctionMs=%d samples=%d valid=%s",
+                                        cam.device_id, ev_payload["edgeType"], read_wall_ms, wall_ms,
+                                        read_wall_ms - wall_ms, camera_clock.samples,
+                                        camera_clock.calibrated,
+                                    )
                                 await self._emit_smart_event(cam, ev_payload)
                             if (
                                 now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
@@ -2594,13 +2639,25 @@ class AiPortService:
                 )
             finally:
                 cam.hwaccel_backend = None
+                for fd in probe_fds:
+                    os.close(fd)
                 await terminate_process(proc)
+                if probe_task is not None:
+                    await probe_task
+                if probe_transport is not None:
+                    probe_transport.close()
+                elif probe_read is not None:
+                    probe_read.close()
                 if stderr_task is not None:
                     tail = await stderr_task
                     failure += " " + tail.decode(errors="replace")
 
             if self._cameras.get(cam.device_id) is not cam:
                 break
+            if use_camera_clock and frames_this_run == 0:
+                use_camera_clock = False
+                LOG.warning("AI Port camera clock could not start for %s; using frame read times", cam.device_id)
+                continue
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
             ffmpeg_failed = proc is None or rc not in (None, 0)
