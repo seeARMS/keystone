@@ -1401,9 +1401,16 @@ class _TensorSpec:
 
 
 class _FakeYamnetSession:
-    def __init__(self, *, input_rank: int = 1, active_idx: int = AUDIOSET_BARK) -> None:
+    def __init__(
+        self,
+        *,
+        input_rank: int = 1,
+        active_idx: int = AUDIOSET_BARK,
+        fixed_score: float | None = None,
+    ) -> None:
         self.input_rank = input_rank
         self.active_idx = active_idx
+        self.fixed_score = fixed_score
         self.calls: list[tuple[Any, dict[str, np.ndarray]]] = []
 
     def get_inputs(self) -> list[_TensorSpec]:
@@ -1424,7 +1431,9 @@ class _FakeYamnetSession:
         assert wav.dtype == np.float32
         assert float(np.abs(wav).max()) <= 1.0
         scores = np.zeros((1, YAMNET_NUM_CLASSES), dtype=np.float32)
-        if float(np.sqrt(np.mean(wav**2))) > 0.05:
+        if self.fixed_score is not None:
+            scores[0, self.active_idx] = self.fixed_score
+        elif float(np.sqrt(np.mean(wav**2))) > 0.05:
             scores[0, self.active_idx] = 0.88
         return [scores]
 
@@ -2494,6 +2503,15 @@ def test_tracker_rejects_sparse_intermittent_blips_via_duty_cycle():
         ev2 += f2.feed(0.35, 2 * FRAME_MS)  # 64 ms stop-consonant dip
     assert [e["alrmSpeak"] for e in ev2] == ["enter"]
 
+    # Alternating 64 ms voiced / 64 ms quiet (>= 50% duty cycle at default 600 ms minimum)
+    # must not get stuck below min_duration_ms by trimming leading gaps.
+    f3 = _Feeder(_tracker())
+    ev3: list[dict[str, Any]] = []
+    for _ in range(10):
+        ev3 += f3.feed(0.90, 2 * FRAME_MS)  # 64 ms voiced
+        ev3 += f3.feed(0.10, 2 * FRAME_MS)  # 64 ms quiet
+    assert [e["alrmSpeak"] for e in ev3] == ["enter"]
+
 
 def test_tracker_deferred_speech_enter_confirm_and_reject():
     tracker = AudioEventTracker(CAM, speak_min_speech_ms=128, heartbeat_interval_ms=60_000)
@@ -2554,17 +2572,6 @@ async def test_yamnet_verify_speech_accepts_quiet_speech_and_rejects_bird(tmp_pa
     model_dir = tmp_path / "yamnet_verify"
     sha = _write_yamnet_model(model_dir)
 
-    class _SpeechOrBirdSession(_FakeYamnetSession):
-        def __init__(self, idx: int, score: float) -> None:
-            super().__init__(input_rank=1, active_idx=idx)
-            self.score = score
-
-        def run(self, outputs: Any, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
-            self.calls.append((outputs, {k: np.array(v, copy=True) for k, v in feeds.items()}))
-            scores = np.zeros((1, YAMNET_NUM_CLASSES), dtype=np.float32)
-            scores[0, self.active_idx] = self.score
-            return [scores]
-
     # Quiet -44 dB speech (below audio_alarms_min_dbfs=-42.0) MUST still be verified by YAMNet
     quiet_speech_wav = np.full(YAMNET_WINDOW_SAMPLES, dbfs_to_rms(-44.0), dtype=np.float32)
     clf_speech = YamnetAudioClassifier(
@@ -2572,7 +2579,9 @@ async def test_yamnet_verify_speech_accepts_quiet_speech_and_rejects_bird(tmp_pa
         auto_download=False,
         min_dbfs=-42.0,
         sha256=sha,
-        session_factory=lambda _p: _SpeechOrBirdSession(AUDIOSET_SPEECH, 0.72),
+        session_factory=lambda _p: _FakeYamnetSession(
+            active_idx=AUDIOSET_SPEECH, fixed_score=0.72
+        ),
     )
     await clf_speech.prepare()
     ok, score, diag = await clf_speech.verify_speech(quiet_speech_wav, threshold=0.20)
@@ -2584,7 +2593,7 @@ async def test_yamnet_verify_speech_accepts_quiet_speech_and_rejects_bird(tmp_pa
         model_dir=model_dir,
         auto_download=False,
         sha256=sha,
-        session_factory=lambda _p: _SpeechOrBirdSession(AUDIOSET_OWL, 0.73),
+        session_factory=lambda _p: _FakeYamnetSession(active_idx=AUDIOSET_OWL, fixed_score=0.73),
     )
     await clf_bird.prepare()
     ok_b, score_b, diag_b = await clf_bird.verify_speech(
@@ -2632,19 +2641,27 @@ async def test_aiport_loop_yamnet_rejects_bird_and_fails_open_when_unavailable(
     await svc_fail._stop_camera_pipelines(cam_fail)
 
 
+class _GatedVerifyClassifier(_FakeClassifier):
+    def __init__(self, started: asyncio.Event, release: asyncio.Event) -> None:
+        super().__init__()
+        self._started = started
+        self._release = release
+
+    async def verify_speech(
+        self, waveform: np.ndarray, *, threshold: float = 0.20
+    ) -> tuple[bool, float, str]:
+        self._started.set()
+        await self._release.wait()
+        return True, 0.95, "peak=0.50 top=Speech:0.95"
+
+
 async def test_retired_tracker_does_not_open_across_suspended_yamnet_verify(tmp_path: Path):
     verify_started = asyncio.Event()
     release_verify = asyncio.Event()
-
-    class _GatedVerifyClassifier(_FakeClassifier):
-        async def verify_speech(
-            self, waveform: np.ndarray, *, threshold: float = 0.20
-        ) -> tuple[bool, float, str]:
-            verify_started.set()
-            await release_verify.wait()
-            return True, 0.95, "peak=0.50 top=Speech:0.95"
-
-    svc = _service(tmp_path / "retire_verify", fake_classifier=_GatedVerifyClassifier())
+    svc = _service(
+        tmp_path / "retire_verify",
+        fake_classifier=_GatedVerifyClassifier(verify_started, release_verify),
+    )
     _capture(svc)
     cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
     cam.enabled_audio_types = {"alrmSpeak"}
@@ -2662,3 +2679,54 @@ async def test_retired_tracker_does_not_open_across_suspended_yamnet_verify(tmp_
     release_verify.set()
     await asyncio.wait_for(task, timeout=5)
     assert tracker.event_id == 1 and not tracker.active
+
+
+async def test_yamnet_verify_runtime_error_fails_open_without_restarting_decoder(tmp_path: Path):
+    def _boom(_n: int, _wav: np.ndarray, _thr: float):
+        raise RuntimeError("onnx runtime failure")
+
+    clf = _FakeClassifier(verify_fn=_boom)
+    svc = _service(tmp_path / "verify_err", fake_classifier=clf)
+    sent = _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc._cameras[CAM] = cam
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1))
+    await _wait_for(lambda: len(_audio(sent)) >= 2)
+    assert [e["alrmSpeak"] for e in _audio(sent)[:2]] == ["enter", "leave"]
+    assert clf.verify_calls == 1
+    assert cam.audio_tracker is not None and not cam.audio_tracker.speech_candidate_ready
+    await svc._stop_camera_pipelines(cam)
+
+    # _flush_audio_leave also clears a pending (not-yet-active) candidate on teardown
+    tracker = svc._new_audio_tracker(cam)
+    cam.audio_tracker = tracker
+    t = 5000
+    for _ in range(20):
+        t += FRAME_MS
+        tracker.update_speech(0.95, 0.2, wall_ms=t, stream_ms=t, mono_ms=t, defer_enter=True)
+    assert tracker.speech_candidate_ready and not tracker.active
+    await svc._flush_audio_leave(cam)
+    assert not tracker.speech_candidate_ready
+
+
+async def test_disabling_speech_during_suspended_yamnet_verify_emits_no_speech_event(
+    tmp_path: Path,
+):
+    verify_started = asyncio.Event()
+    release_verify = asyncio.Event()
+    svc = _service(
+        tmp_path / "disable_during_verify",
+        fake_classifier=_GatedVerifyClassifier(verify_started, release_verify),
+    )
+    svc.config.aiport.audio_vad_min_speech_ms = 64  # short enough for remaining frames in one batch
+    sent = _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
+    svc._cameras[CAM] = cam
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=1, enableAlrmBark=1))
+    await asyncio.wait_for(verify_started.wait(), timeout=5)
+    # Disable speech while keeping alrmBark enabled so the shared audio decoder stays running
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(speak=0, enableAlrmBark=1))
+    release_verify.set()
+    await asyncio.sleep(0.1)
+    assert all(e.get("alrmSpeak") != "enter" for e in _audio(sent))
+    await svc._stop_camera_pipelines(cam)

@@ -2222,7 +2222,7 @@ class AiPortService:
 
     async def _flush_audio_leave(self, cam: PairedCameraState) -> None:
         tracker = cam.audio_tracker
-        if tracker is None or not tracker.active:
+        if tracker is None:
             return
         payload = tracker.flush_leave(*self._audio_clocks(cam))
         if payload is not None:
@@ -2279,6 +2279,7 @@ class AiPortService:
             window: Any, *, frame_wall: int, frame_stream: int, frame_mono: int
         ) -> bool:
             """Verify a deferred Silero speech candidate via YAMNet; returns False if camera retired."""
+            nonlocal yamnet_prepared, yamnet_retry_mono
             threshold = self.config.aiport.audio_vad_yamnet_threshold
             verify_ok = True
             verify_score: float | None = None
@@ -2286,11 +2287,24 @@ class AiPortService:
             if await _ensure_yamnet("speech verification"):
                 if not self._camera_active(cam):
                     return False
-                verify_ok, verify_score, verify_diag = await self.audio_classifier.verify_speech(
-                    window, threshold=threshold
-                )
+                try:
+                    verify_ok, verify_score, verify_diag = (
+                        await self.audio_classifier.verify_speech(window, threshold=threshold)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    yamnet_prepared = False
+                    yamnet_retry_mono = time.monotonic() + 60.0
+                    LOG.warning(
+                        "YAMNet speech verification failed (%s); failing open and retrying in 60s",
+                        exc,
+                    )
             if not self._camera_active(cam):
                 return False
+            if SPEAK_TYPE not in self._effective_audio_types(cam):
+                tracker.reject_speech_enter()
+                return True
             if verify_ok:
                 payload = tracker.confirm_speech_enter(
                     wall_ms=frame_wall, stream_ms=frame_stream, mono_ms=frame_mono
@@ -2398,6 +2412,10 @@ class AiPortService:
                             for i in range(n):
                                 if not self._camera_active(cam):
                                     return
+                                if SPEAK_TYPE not in self._effective_audio_types(cam):
+                                    vad_stream.reset()
+                                    speech_ring.reset()
+                                    break
                                 back = (n - 1 - i) * FRAME_MS
                                 frame_wall = wall_ms - back
                                 frame_stream = stream_ms - back

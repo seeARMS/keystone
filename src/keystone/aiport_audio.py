@@ -729,7 +729,6 @@ class _AlarmChannelState:
     candidate_ms: int = 0
     candidate_active_ms: int = 0
     candidate_gap: int = 0
-    candidate_gap_steps: list[int] = field(default_factory=list)
     candidate_history: deque[tuple[int, bool, float]] = field(default_factory=deque)
     candidate_windows: int = 0
     candidate_peak_rms: float = 0.0
@@ -743,7 +742,6 @@ class _AlarmChannelState:
         self.candidate_ms = 0
         self.candidate_active_ms = 0
         self.candidate_gap = 0
-        self.candidate_gap_steps.clear()
         self.candidate_history.clear()
         self.candidate_windows = 0
         self.candidate_peak_rms = 0.0
@@ -857,27 +855,31 @@ class AudioEventTracker:
                 return "none"
             if rule.min_duration_ms > 0:
                 if effective_score >= rule.threshold:
-                    if st.candidate_gap_steps:
-                        for gap_ms in st.candidate_gap_steps:
-                            st.candidate_history.append((gap_ms, False, 0.0))
-                        st.candidate_gap_steps.clear()
                     st.candidate_history.append((step_ms, True, rms))
                     st.candidate_ms += step_ms + st.candidate_gap
                     st.candidate_active_ms += step_ms
                     st.candidate_gap = 0
                     popped = False
-                    while (
-                        st.candidate_history
-                        and st.candidate_ms - st.candidate_history[0][0] >= rule.min_duration_ms
-                    ):
-                        old_ms, old_hit, _ = st.candidate_history.popleft()
-                        st.candidate_ms -= old_ms
-                        if old_hit:
-                            st.candidate_active_ms -= old_ms
-                            popped = True
-                    while st.candidate_history and not st.candidate_history[0][1]:
-                        old_ms, _, _ = st.candidate_history.popleft()
-                        st.candidate_ms -= old_ms
+                    while st.candidate_history:
+                        # Evict the oldest hit together with any quiet frames immediately
+                        # following it so trimming never leaves leading quiet frames or drops
+                        # candidate_ms below min_duration_ms.
+                        drop_count = 1
+                        drop_ms = st.candidate_history[0][0]
+                        while (
+                            drop_count < len(st.candidate_history)
+                            and not st.candidate_history[drop_count][1]
+                        ):
+                            drop_ms += st.candidate_history[drop_count][0]
+                            drop_count += 1
+                        if st.candidate_ms - drop_ms < rule.min_duration_ms:
+                            break
+                        for _ in range(drop_count):
+                            old_ms, old_hit, _ = st.candidate_history.popleft()
+                            st.candidate_ms -= old_ms
+                            if old_hit:
+                                st.candidate_active_ms -= old_ms
+                                popped = True
                     if popped:
                         st.candidate_peak_rms = max(
                             (frame_rms for _, is_hit, frame_rms in st.candidate_history if is_hit),
@@ -887,7 +889,7 @@ class AudioEventTracker:
                         st.candidate_peak_rms = max(st.candidate_peak_rms, rms)
                 elif st.candidate_ms > 0:
                     st.candidate_gap += step_ms
-                    st.candidate_gap_steps.append(step_ms)
+                    st.candidate_history.append((step_ms, False, 0.0))
                     if st.candidate_gap > rule.candidate_gap_ms:
                         st.reset_candidate()
                 if (

@@ -745,6 +745,43 @@ def test_parse_openai_segments():
         SttSegment(32_000, 34_500, "Leave it at the porch.")
     ]
 
+    # Out-of-clip copies (start >= duration_s) must not poison a valid in-clip cue
+    trailing_phantoms = {
+        "segments": [
+            {"start": 0.5, "end": 2.0, "text": "Please wait."},
+            {"start": 5.0, "end": 6.5, "text": "Please wait."},
+            {"start": 7.0, "end": 8.5, "text": "Please wait."},
+            {"start": 9.0, "end": 10.5, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(trailing_phantoms, 4.5) == [SttSegment(500, 2000, "Please wait.")]
+
+    # Repetition loop crossing a 30 s wall-clock boundary (e.g., window resumed at 25 s) must be
+    # rejected both with Whisper's seek metadata and without it, while preserving unrelated speech.
+    cross_boundary_no_seek = {
+        "segments": [
+            {"start": 0.0, "end": 3.0, "text": "Hello there."},
+            {"start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"start": 31.0, "end": 32.0, "text": "Please wait."},
+            {"start": 40.0, "end": 43.0, "text": "Leave it at the porch."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_no_seek, 45.0) == [
+        SttSegment(0, 3000, "Hello there."),
+        SttSegment(40_000, 43_000, "Leave it at the porch."),
+    ]
+    cross_boundary_with_seek = {
+        "segments": [
+            {"seek": 2500, "start": 27.0, "end": 28.0, "text": "Please wait."},
+            {"seek": 2500, "start": 28.0, "end": 29.0, "text": "Please wait."},
+            {"seek": 2500, "start": 30.0, "end": 31.0, "text": "Please wait."},
+            {"seek": 2500, "start": 31.0, "end": 32.0, "text": "Please wait."},
+        ]
+    }
+    assert parse_openai_segments(cross_boundary_with_seek, 40.0) == []
+
 
 async def test_openai_compatible_backend_posts_wav(tmp_path):
     received: dict = {}
