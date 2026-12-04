@@ -47,6 +47,8 @@ export interface ServiceView {
   people?: { name: string; refs: number }[]
   rejections?: Chip[]
   disabledHint?: string
+  notice?: string
+  noticeLabel?: string
   error?: string
   /** Heading for `error`: "Last error" (may predate a recovery) or the failing model. */
   errorLabel?: string
@@ -683,6 +685,8 @@ export function deriveServices(
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
   const visionFailing = streak >= JOB_FAILING_AFTER
+  const protectAiSummaryOff =
+    vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -703,7 +707,22 @@ export function deriveServices(
       : {}),
     headline: vOn ? vModel : undefined,
     headlineMono: true,
-    chips: vOn ? [{ label: vProvider, tone: "neutral" }, ...(layout ? [{ label: layout, tone: "info" as const }] : [])] : [],
+    chips: vOn
+      ? [
+          { label: vProvider, tone: "neutral" },
+          ...(layout ? [{ label: layout, tone: "info" as const }] : []),
+          ...(protectAiSummaryOff
+            ? [
+                {
+                  label: "Protect AI Summary off",
+                  tone: "neutral" as const,
+                  title:
+                    "Protect sent postVLM=false (AI Summary is off under Settings → Intelligence → Basic Understanding). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or toggle Basic Understanding Off then On and click Apply Changes.",
+                },
+              ]
+            : []),
+        ]
+      : [],
     rows: vOn ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }] : [],
     stats: vOn
       ? [
@@ -842,13 +861,17 @@ export function deriveServices(
 
   // Speech to text
   const sttDone = num(stt.completed || stt.transcriptions)
+  const sttOffInProtect =
+    Boolean(stt.enabled) && (stt.protectEnabled === false || ctrl.protectAiSettings?.stt === false)
   const speech: ServiceView = {
     id: "stt",
     title: "Speech to text",
     ...(!stt.enabled
       ? { tone: "off" as const, state: "Off" }
       : stt.ready
-        ? { tone: "ok" as const, state: "Ready" }
+        ? sttOffInProtect
+          ? { tone: "warn" as const, state: "Off in Protect" }
+          : { tone: "ok" as const, state: "Ready" }
         : stt.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Loading" }),
@@ -862,6 +885,13 @@ export function deriveServices(
         ]
       : [],
     disabledHint: stt.enabled ? undefined : "stt.enabled: true",
+    ...(sttOffInProtect
+      ? {
+          noticeLabel: "Disabled in UniFi Protect",
+          notice:
+            "Protect is not sending Speech-to-Text jobs. In Protect → Settings → Intelligence → Basic Understanding, toggle it Off then On and click Apply Changes (or choose Selected Only to enable Speech to Text per camera).",
+        }
+      : {}),
     error: errorText(stt.lastError),
     raw: status.stt ?? {},
   }

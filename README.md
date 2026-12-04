@@ -15,7 +15,7 @@ Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI K
 
 **Works with both UniFi and third-party cameras.** UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4/G5 cameras also get face and license plate recognition. Third-party ONVIF cameras (Reolink, Amcrest, or Nest through Scrypted) and older UniFi cameras without smart detections pair with the optional virtual AI Port to get all of that plus Protect's smart detections.
 
-> Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74 and 7.4.112**.
+> Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**.
 
 ![UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port](docs/images/protect-devices.png)
 
@@ -204,9 +204,9 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 
 | Feature | Default | Turn on in `config.yaml` | Turn on in UniFi Protect |
 | --- | --- | --- | --- |
-| **Find Anything search** | **On** | Already enabled (`embeddings.enabled: true`) | **Settings → Intelligence → Basic Object Recognition**, plus Smart Detections on each camera |
-| **Event descriptions** | **Needs vision model** *(off if URL left blank)* | Set `vision.provider`, `vision.base_url`, and `vision.model` | **Settings → Intelligence → AI Summary** |
-| **Speech-to-Text** *(event transcripts)* | Off | `stt.enabled: true` | **Settings → Intelligence → Speech-to-Text**, plus Speech audio detection on cameras with a mic |
+| **Find Anything search** | **On** | Already enabled (`embeddings.enabled: true`) | **Settings → Intelligence → Basic Understanding** *(7.3: Basic Object Recognition)*, plus Smart Detections on each camera |
+| **Event descriptions** | **Needs vision model** *(off if URL left blank)* | Set `vision.provider`, `vision.base_url`, and `vision.model` | **Settings → Intelligence → Basic Understanding** *(7.3: AI Summary; see Protect 7.4 note below)* |
+| **Speech-to-Text** *(event transcripts)* | Off | `stt.enabled: true` | **Settings → Intelligence → Basic Understanding** *(7.3: Speech-to-Text; see Protect 7.4 note below)*, plus Speech audio detection on cameras with a mic |
 | **Face recognition** | Off | `faces.enabled: true` | G4/G5 cameras: **Legacy Camera Enhancement → Face Recognition**<br>Paired ONVIF cameras: **Face** smart detection |
 | **License plates** | Off | `lpr.enabled: true` | G4/G5 cameras: **Legacy Camera Enhancement → License Plate Recognition**<br>Paired ONVIF cameras: **License Plate** smart detection |
 | **Enhance Face** | Off | `enhance.enabled: true` | **Enhance** button on face crops in Protect |
@@ -215,7 +215,9 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 
 After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` for a macOS system LaunchDaemon, `brew services restart keystone` for a Homebrew user service, or restart the Unraid container). For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
 
-> **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), or reporting an error. Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
+> **Protect 7.4+ (`Basic Understanding`):** UniFi Protect 7.4 combined **Object Indexing**, **AI Summary**, and **Speech to Text** into a single **Settings → Intelligence → Basic Understanding** (*"Basic Object Recognition"*) card — there are no separate AI Summary or Speech-to-Text toggles. On a fresh adoption, **Basic Understanding** can appear **On (All)** even though **AI Summary** and **Speech to Text** are still off underneath (Protect will not send `speechToText` jobs until Speech to Text is enabled). To turn all three on for all supported cameras, toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes** — or switch it to **Selected Only** to reveal and toggle the individual **Object Indexing**, **Speech to Text**, and **AI Summary** icons per camera.
+>
+> **Tip:** Not seeing descriptions or transcripts? Open the Keystone dashboard (`:8088`). Every service card shows whether it's **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect** (when Protect itself has Speech-to-Text turned off), or reporting an error. In Protect's event player, click the **NeXT AI Summary** sparkle icon in the player toolbar to open saved event descriptions (it starts collapsed until clicked once). Note also that **Speech-to-Text** transcribes spoken audio from camera microphones into text — Keystone does not generate spoken audio narration of descriptions.
 
 <details>
 <summary>Resetting adoption ("Connected to another console" / "Reassign this device")</summary>
@@ -249,7 +251,7 @@ Pass `--target aikey` or `--target aiport` to reset only one virtual device, or 
 
 ### Event descriptions (Ollama, LM Studio, oMLX, OpenAI, Anthropic)
 
-To turn on event descriptions, point `vision` in `config.yaml` at a vision-capable model, then turn on **AI Summary** under **Protect → Settings → Intelligence**.
+To turn on event descriptions, point `vision` in `config.yaml` at a vision-capable model, then enable **Basic Understanding** (toggle **Off → On** and **Apply Changes**, or enable the **AI Summary** icon under **Selected Only**; on Protect 7.3, enable **AI Summary**) under **Protect → Settings → Intelligence**. To read saved descriptions in Protect, open an event and click the **NeXT AI Summary** sparkle button in the player toolbar (Protect remembers it open afterward).
 
 - **Ollama (default provider):** keep `vision.provider: ollama` and set `vision.base_url` (for example `http://192.0.2.20:11434`) and `vision.model` (default `qwen3.5:9b`, or `qwen3.5:4b` for smaller GPUs).
 - **LM Studio, oMLX, llama.cpp, or vLLM:** set `provider: openai-compatible`, use the server's `/v1` base URL, and set `model` to the exact model ID it serves:
@@ -315,7 +317,7 @@ stt:
   model: whisper-base     # whisper-tiny | whisper-base | whisper-small
 ```
 
-Restart Keystone, then enable **Speech-to-Text** under **Protect → Settings → Intelligence** (and Speech audio detection on audio-capable cameras). Runs locally on CPU with no extra packages; cameras without a microphone return an empty transcript instead of stalling.
+Restart Keystone, then enable Speech-to-Text under **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or switch to **Selected Only** and toggle the **Speech to Text** icon per camera; on Protect 7.3, enable **Speech-to-Text**) plus **Speech** audio detection on audio-capable cameras. Runs locally on CPU with no extra packages; cameras without a microphone return an empty transcript instead of stalling.
 
 ### License plate recognition
 
@@ -547,7 +549,7 @@ Reasoning models count their thinking against `max_tokens`, so a short caption b
 
 ### Architecture & protocol compatibility
 
-- **AI Key (`UP-AI-KEY`, `0xa5f0`)**: Advertises via Ubiquiti UDP `10001` discovery, serves `/api/info`, `/api/adopt`, and `/api/readopt` over HTTPS (`:8080`), authenticates to Protect via mTLS with pinned controller SHA-256 certificates, handles UCP4 control commands (`:7442`), and syncs rotated passwords to PostgreSQL (`unifi-protect` role) for Protect 7.3+ `isSearchHost` vector search.
+- **AI Key (`UP-AI-KEY`, `0xa5f0`)**: Advertises via Ubiquiti UDP `10001` discovery, serves `/api/info`, `/api/adopt`, and `/api/readopt` over HTTPS (`:8080`), authenticates to Protect via mTLS with pinned controller SHA-256 certificates, handles UCP4 control commands (`:7442`), and syncs rotated passwords to PostgreSQL (`unifi-protect` role) for Protect 7.3+ `isSearchHost` vector search. Keystone intentionally stays in **Basic Understanding** (`supportDeepMode: false`, `supportVlm: false`, `aiMode: "basic"`, legacy dispatch without `aiSched`): Protect 7.4+'s **Deep Understanding** mode is restricted to internal Ubiquiti accounts and replaces `recognizeKeyFrames`/CLIP search with a separate session-describe pipeline.
 - **Vision pipeline**: Samples 3 chronological frames (`±1.0s` around each event's `keyMoment`, widened to `±2.0s` on clips `≥ 15s`, at `960px`) for motion-aware VLM captions and maps outputs plus class-filtered attributes onto Protect's 5,375-tag `ramTags` vocabulary. Optionally injects per-camera spatial hints (`cameras:` in `config.yaml`) and multi-view, episode-chained chronological cross-camera sightings (`vision.cross_camera_context_seconds`, default `90s`, strong similarity `0.62`, cross-view floor `0.35`, up to `3` sightings) so distant, rear, indoor, or IR angles benefit from earlier clearer cameras across vehicles, people, animals, and deliveries. Interactive on-demand summaries (`RequestAI` → `:7968/on_demand_inference`) narrow long exports to a 4-second window and run a fast 1-frame `640px` pass to stay inside Protect's UI timeout.
 - **Find Anything (`:7443`)**: Runs local **CLIP ViT-L/14** (768-dim ONNX) for object crop indexing, `NL_PARSE` text queries (with relative time-window parsing), `IMAGE_SEARCH`, and optional CLIP reverification. Protect 7.4's release notes say detection confidence verification has been removed, so expect reverification jobs only from Protect 7.3.
 - **Speech-to-Text (`speechToText`, featureFlags `supportTts` & `supportStt`)**: Fetches Protect's audio-only MP4 export (`skipVideo=true`, retrying transient `404`s), decodes 16 kHz mono audio with FFmpeg, transcribes with Whisper (log-mel + timestamp-constrained greedy decoding on onnxruntime, with no-speech and leading-silence gating), and POSTs `{camera, event, stt: [{startMs, endMs, text}]}` to `/internal/aiprocessors/speech-to-text`. Segment timestamps use Unix epoch milliseconds for synchronized event playback; queued/active jobs are reported to Protect as `UI_AUTO_STT`.

@@ -4,6 +4,15 @@
 
 export type Dict = Record<string, unknown>
 
+export interface ProtectAiSettings {
+  ram?: boolean
+  stt?: boolean
+  faceRecognition?: boolean
+  lpr?: boolean
+  faceEnhance?: boolean
+  aiSummary?: boolean
+}
+
 export interface ControlStatus {
   enabled?: boolean
   adopted?: boolean
@@ -12,6 +21,7 @@ export interface ControlStatus {
   lastError?: string | null
   consoleName?: string
   protectVersion?: string
+  protectAiSettings?: ProtectAiSettings
   commands?: Record<string, number>
 }
 
@@ -52,6 +62,7 @@ export interface VisionStatus {
   maxFrames?: number
   frameLayout?: string
   layout?: string
+  protectAiSummary?: boolean
 }
 
 export interface EmbeddingsStatus {
@@ -124,6 +135,7 @@ export interface LprStatus {
 export interface SttStatus {
   enabled?: boolean
   ready?: boolean
+  protectEnabled?: boolean
   model?: string
   quantization?: string
   completed?: number

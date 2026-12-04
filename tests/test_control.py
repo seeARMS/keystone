@@ -15,7 +15,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
 from keystone.config import Config
-from keystone.control import ControlService, DeviceStateStore
+from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
 from keystone.tls import (
     build_client_ssl_context,
@@ -744,3 +744,119 @@ async def test_adopt_accepts_hostname_resolved_peer_and_logs_rejections(
     assert resp_bad_proto.status == 400
     assert "invalid adoption payload" in caplog.text
     assert "secret-token-should-not-log" not in caplog.text
+
+
+async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    from keystone.app import KeystoneRuntime
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.controller.host = "127.0.0.1"
+    cfg.device.advertise_ip = "127.0.0.1"
+    cfg.stt.enabled = True
+    cfg.vision.provider = "ollama"
+    cfg.vision.model = "qwen3.5:9b"
+    cfg.resolve_defaults()
+
+    store = DeviceStateStore(cfg.state_dir)
+    dispatched: list[dict] = []
+
+    async def fake_job(job: dict) -> dict:
+        dispatched.append(job)
+        return {"status": "queued"}
+
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=fake_job,
+        queue_status=lambda: {},
+    )
+
+    # Unadopted device never surfaces stale Protect-side settings.
+    assert ctrl.protect_ai_settings == {}
+
+    store.state["adopted"] = True
+    store.save()
+
+    caplog.set_level("INFO", logger="keystone.control")
+
+    # Protect 7.4 pushes enableSTT=false on fresh adoption behind Basic Understanding (On/All).
+    push = {
+        "deepModeSupported": True,
+        "enableFaceEnhance": True,
+        "enableFaceRecognize": False,
+        "enableLprRecognize": False,
+        "enableRAM": True,
+        "enableSTT": False,
+        "region": "US",
+    }
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+    assert ctrl.protect_ai_settings == {
+        "ram": True,
+        "stt": False,
+        "faceRecognition": False,
+        "lpr": False,
+        "faceEnhance": True,
+    }
+    stt_warnings = [r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]
+    assert len(stt_warnings) == 1
+    assert "Basic Understanding" in stt_warnings[0].message
+
+    # Repeated enableSTT=false pushes do not spam the warning log.
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", push) == push
+    assert len([r for r in caplog.records if r.levelname == "WARNING" and "enableSTT=false" in r.message]) == 1
+
+    # Syncing modelMode="basic" is acknowledged and must not clobber enable* settings.
+    assert await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"}) == {
+        "modelMode": "basic"
+    }
+    assert ctrl.protect_ai_settings["stt"] is False
+    assert ctrl.protect_ai_settings["ram"] is True
+
+    # Deep mode is rejected cleanly because Keystone stays in Basic Understanding.
+    with pytest.raises(CommandError) as exc_info:
+        await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "deep"})
+    assert exc_info.value.code == 95
+    ff = ctrl.get_info()["featureFlags"]
+    assert ff["aiMode"] == "basic"
+    assert ff["supportDeepMode"] is False
+    assert ff["supportVlm"] is False
+
+    # recognizeKeyFrames with postVLM=false records aiSummary=False and still dispatches the job.
+    caplog.clear()
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev1", "ramType": "video", "postVLM": False},
+    )
+    assert len(dispatched) == 1
+    assert ctrl.protect_ai_settings["aiSummary"] is False
+    assert any("postVLM=false" in r.message for r in caplog.records)
+
+    # /api/status surfaces protectAiSettings, stt.protectEnabled, and vision.protectAiSummary.
+    fake_stt = SimpleNamespace(status=lambda: {"ready": True, "model": "whisper-base"})
+    runtime = KeystoneRuntime(cfg, stt=fake_stt)  # type: ignore[arg-type]
+    runtime.store = store
+    runtime.control = ctrl
+    status = runtime.get_status()
+    assert status["control"]["protectAiSettings"]["stt"] is False
+    assert status["control"]["protectAiSettings"]["aiSummary"] is False
+    assert status["stt"]["protectEnabled"] is False
+    assert status["vision"]["protectAiSummary"] is False
+
+    # Turning both on in Protect clears the disabled flags.
+    caplog.clear()
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": True})
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev2", "ramType": "video", "postVLM": True},
+    )
+    assert ctrl.protect_ai_settings["stt"] is True
+    assert ctrl.protect_ai_settings["aiSummary"] is True
+    assert any("enableSTT=true" in r.message for r in caplog.records)
+    assert any("postVLM=true" in r.message for r in caplog.records)
+    status_on = runtime.get_status()
+    assert status_on["stt"]["protectEnabled"] is True
+    assert status_on["vision"]["protectAiSummary"] is True

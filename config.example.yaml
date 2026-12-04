@@ -196,7 +196,7 @@ enhance:
   jpeg_quality: 92
   idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
 
-# Native Protect Speech-to-Text (event transcripts; Protect featureFlag "supportTts").
+# Native Protect Speech-to-Text (event transcripts; Protect featureFlags "supportTts" & "supportStt").
 # Off by default. The onnx backend runs OpenAI Whisper locally on CPU with the existing
 # onnxruntime/numpy/tokenizers deps; weights are pinned + SHA-256 verified on first use.
 stt:

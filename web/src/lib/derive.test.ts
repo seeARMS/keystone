@@ -305,6 +305,42 @@ describe("services", () => {
     })
   })
 
+  it("flags Speech to text when Protect disables enableSTT and notes postVLM=false on Vision", () => {
+    const sttOff: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: false, aiSummary: false } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: false },
+      vision: { ...status.vision, protectAiSummary: false },
+    }
+    const speech = service("stt", sttOff)
+    expect(speech).toMatchObject({
+      tone: "warn",
+      state: "Off in Protect",
+      noticeLabel: "Disabled in UniFi Protect",
+    })
+    expect(speech.notice).toContain("Basic Understanding")
+
+    const vision = service("vision", sttOff)
+    expect(vision).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(vision.chips.map((c) => c.label)).toContain("Protect AI Summary off")
+
+    const feed = mergeFeed(events, activity, sttOff.cameras)
+    const health = overallHealth(deriveServices(sttOff, events, feed))
+    expect(health).toMatchObject({ tone: "warn", title: "Speech to text needs attention" })
+    expect(health.attention.map((s) => s.id)).toEqual(["stt"])
+
+    const sttOn: KeystoneStatus = {
+      ...status,
+      control: { ...status.control, protectAiSettings: { ram: true, stt: true, aiSummary: true } },
+      stt: { ...status.stt, enabled: true, ready: true, protectEnabled: true },
+      vision: { ...status.vision, protectAiSummary: true },
+    }
+    const speechOn = service("stt", sttOn)
+    expect(speechOn).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(speechOn.notice).toBeUndefined()
+    expect(service("vision", sttOn).chips.map((c) => c.label)).not.toContain("Protect AI Summary off")
+  })
+
   it("rolls subsystem tones up into one headline", () => {
     const feed = mergeFeed(events, activity, status.cameras)
     expect(overallHealth(deriveServices(status, events, feed))).toMatchObject({

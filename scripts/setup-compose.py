@@ -563,6 +563,11 @@ def print_summary(
     if features.get("aiport"):
         print("     Also adopt the AI Port and pair your ONVIF / legacy UniFi cameras to it.")
     print(f"  3. In Protect → Settings → Intelligence, enable: {', '.join(intel)}.")
+    if vision_on or features.get("stt"):
+        print(
+            "     (On Protect 7.4+, these live inside Basic Understanding — toggle it Off then On "
+            "and click Apply Changes, or switch to Selected Only to pick features per camera.)"
+        )
     if not vision_on:
         print(
             "     (Event descriptions are disabled until you configure vision.* in config.yaml and enable AI Summary.)"
