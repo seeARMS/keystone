@@ -458,6 +458,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 - **`embeddings.quantization: int8`** (`KEYSTONE_EMBEDDINGS_QUANTIZATION`) is the biggest RAM saver (~65–74% less RAM than `fp32`). On ARM CPUs, search quality matches `fp32` closely (cosine ≥ 0.986); on x86 AVX2 CPUs there is a slight drop in ranking precision, so keep `fp32` if you have ≥ 4–6 GB RAM. Avoid `fp16` on CPU (slower and uses more RAM; GPU only) and `q4` (about 4× slower on CPU).
 - **`embeddings.lazy_text_model: true`** (default) only loads the search text encoder on your first Find Anything query. Set `embeddings.text_model_idle_unload_seconds: 300` to free it again when idle.
 - **`aiport.analyze_max_width: 640`** (default `960`, min `320`) lowers decode CPU on paired ONVIF cameras without affecting detection zone accuracy.
+- **`aiport.snapshot_max_width`** (default `1920`) is the resolution Protect's person and vehicle thumbnails are cropped from. ffmpeg encodes one extra JPEG per sampled frame at this width; `0` saves that and crops from the analyzer frame instead (lower-resolution thumbnails).
 - **Faster descriptions:** Set `vision.frame_layout: hybrid` or `strip` to cut vision latency roughly in half, or lower `vision.max_image_side` to `640`.
 
 ¹ `onnxruntime` CPU provider, 4 threads, per-process RSS. ² Whole-process estimate; actual usage depends on camera count and enabled features.

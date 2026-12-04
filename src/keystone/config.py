@@ -330,6 +330,9 @@ class AiPortConfig:
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
+    # Smart-detection snapshot frame width cap (never upscales). Above analyze_max_width, ffmpeg
+    # also emits frames at this width so snapshots are cropped from more pixels; 0 disables.
+    snapshot_max_width: int = 1920
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
@@ -571,6 +574,12 @@ class Config:
                 f"aiport.analyze_max_width must be >= {MIN_ANALYZE_WIDTH} (got {width})"
             )
         self.aiport.analyze_max_width = width - (width % 2)  # MJPEG/yuv420 needs even widths
+        snapshot_width = int(self.aiport.snapshot_max_width or 0)
+        if snapshot_width and snapshot_width < MIN_ANALYZE_WIDTH:
+            raise ValueError(
+                f"aiport.snapshot_max_width must be 0 or >= {MIN_ANALYZE_WIDTH} (got {snapshot_width})"
+            )
+        self.aiport.snapshot_max_width = snapshot_width - (snapshot_width % 2)
         self.validate_aiport_audio()
         self.validate_aiport_package()
         self.validate_enhance()
@@ -875,6 +884,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
+        ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
         ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),
         ("AIPORT_AUDIO_VAD_AUTO_DOWNLOAD", cfg.aiport, "audio_vad_auto_download", _as_bool),

@@ -206,6 +206,14 @@ _URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
 _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 
 
+def _analyzer_scale(max_width: int, *, vaapi: bool) -> str:
+    width = max(2, int(max_width))
+    width -= width % 2
+    if vaapi:
+        return f"scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,hwdownload,format=nv12"
+    return f"scale=w='trunc(min(iw,{width})/2)*2':h=-2"
+
+
 def analyzer_video_filter(
     detect_fps: float,
     max_width: int,
@@ -213,30 +221,34 @@ def analyzer_video_filter(
     vaapi: bool = False,
     hwaccel: str | None = None,
     videotoolbox_format: str = "nv12",
+    snapshot_max_width: int = 0,
 ) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
     Height is derived (-2 keeps aspect ratio and an even height). Detector boxes, zone tests and
     snapshot crops all work in normalized 0..1 / 0..1000 coordinates of whatever frame size this
-    produces, so lowering the cap only reduces decode/scale/JPEG CPU and snapshot resolution.
+    produces, so lowering the cap only reduces decode/scale/JPEG CPU (and snapshot resolution when
+    there is no separate snapshot output).
 
     When ``vaapi=True`` (or ``hwaccel="vaapi"``), frames stay on GPU surfaces through ``fps`` and
     ``scale_vaapi`` so only the downscaled ``detect_fps`` frames are copied to system RAM. When
     ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces through ``fps`` before
     ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output also makes FFmpeg
     fail instead of silently falling back to software decode while Keystone reports VideoToolbox.
+
+    With ``snapshot_max_width``, this is instead a -filter_complex graph that splits every sampled
+    frame into ``[det]`` (``max_width``) and ``[snap]`` (``snapshot_max_width``) outputs, so the
+    Nth snapshot frame is the Nth detector frame at higher resolution.
     """
-    width = max(2, int(max_width))
-    width -= width % 2
-    if vaapi or hwaccel == "vaapi":
-        return (
-            f"fps={detect_fps},scale_vaapi=w='trunc(min(iw,{width})/2)*2':h=-2:format=nv12,"
-            "hwdownload,format=nv12"
-        )
-    software_scale = f"scale=w='trunc(min(iw,{width})/2)*2':h=-2"
+    vaapi = vaapi or hwaccel == "vaapi"
+    sample = f"fps={detect_fps}"
     if hwaccel == "videotoolbox":
-        return f"fps={detect_fps},hwdownload,format={videotoolbox_format},{software_scale}"
-    return f"fps={detect_fps},{software_scale}"
+        sample += f",hwdownload,format={videotoolbox_format}"
+    detect = _analyzer_scale(max_width, vaapi=vaapi)
+    if not snapshot_max_width:
+        return f"{sample},{detect}"
+    snapshot = _analyzer_scale(snapshot_max_width, vaapi=vaapi)
+    return f"[0:v:0]{sample},split=2[d][s];[d]{detect}[det];[s]{snapshot}[snap]"
 
 
 def build_analyzer_ffmpeg_args(
@@ -248,8 +260,14 @@ def build_analyzer_ffmpeg_args(
     vaapi_device: str | None = None,
     hwaccel_backend: str | None = None,
     videotoolbox_format: str = "nv12",
+    snapshot_max_width: int = 0,
+    snapshot_fd: int | None = None,
 ) -> list[str]:
-    """Build the AI Port analyzer ffmpeg command (with optional hardware decode)."""
+    """Build the AI Port analyzer ffmpeg command (with optional hardware decode).
+
+    With ``snapshot_fd``, ffmpeg also writes ``snapshot_max_width`` JPEGs of the same frames to
+    that pipe (see ``analyzer_video_filter``); detector JPEGs stay on stdout as the last output.
+    """
     args = [
         ffmpeg_path,
         "-nostdin",
@@ -282,28 +300,115 @@ def build_analyzer_ffmpeg_args(
                 "vaapi",
             ]
         )
-    args.extend(
-        [
-            "-i",
-            stream_url,
-            "-an",
-            "-vf",
-            analyzer_video_filter(
-                detect_fps,
-                analyze_max_width,
-                hwaccel=filter_hwaccel,
-                videotoolbox_format=videotoolbox_format,
-            ),
-            "-q:v",
-            "4",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ]
+    video_filter = analyzer_video_filter(
+        detect_fps,
+        analyze_max_width,
+        hwaccel=filter_hwaccel,
+        videotoolbox_format=videotoolbox_format,
+        snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
     )
+    jpeg_pipe = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    args.extend(["-i", stream_url])
+    if snapshot_fd is None:
+        args.extend(["-an", "-vf", video_filter, "-q:v", "4", *jpeg_pipe, "pipe:1"])
+    else:
+        # CameraClock inserts its probe output before "-an" and its frame stats before the final
+        # "pipe:1", so the detector output must stay last.
+        args.extend([
+            "-filter_complex", video_filter,
+            "-map", "[snap]", "-q:v", "3", *jpeg_pipe, f"pipe:{snapshot_fd}",
+            "-an", "-map", "[det]", "-q:v", "4", *jpeg_pipe, "pipe:1",
+        ])
     return args
+
+
+def iter_jpeg_frames(buf: bytearray) -> Iterator[bytes]:
+    """Pop complete JPEGs off the front of an image2pipe buffer, leaving any partial frame."""
+    while True:
+        soi = buf.find(b"\xff\xd8")
+        if soi == -1:
+            if len(buf) > 2:
+                del buf[:-2]
+            return
+        eoi = buf.find(b"\xff\xd9", soi + 2)
+        if eoi == -1:
+            if soi > 0:
+                del buf[:soi]
+            return
+        frame = bytes(buf[soi : eoi + 2])
+        del buf[: eoi + 2]
+        yield frame
+
+
+class AnalyzerSnapshotFrames:
+    """Snapshot-resolution JPEGs from the analyzer's second ffmpeg output, paired by frame order.
+
+    ffmpeg splits each sampled frame into both outputs, so the Nth JPEG here is the Nth detector
+    frame. ffmpeg blocks on the detector pipe, so it never runs more than a few frames ahead.
+    """
+
+    KEEP = 8
+
+    def __init__(self) -> None:
+        read_fd, self.write_fd = os.pipe()
+        self._read_file = os.fdopen(read_fd, "rb", buffering=0)
+        self._frames: dict[int, bytes] = {}
+        self._count = 0
+        self._done = False
+        self._arrived = asyncio.Event()
+        self._transport: asyncio.ReadTransport | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        """Start reading once ffmpeg holds its own copy of the write end."""
+        self._close_writer()
+        stream = asyncio.StreamReader()
+        self._transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(stream), self._read_file
+        )
+        self._task = asyncio.create_task(self._read(stream))
+
+    async def frame(self, index: int, timeout: float = 1.0) -> bytes | None:
+        """The snapshot JPEG for 1-based detector frame ``index``, or None if it never arrives."""
+        try:
+            async with asyncio.timeout(timeout):
+                while self._count < index and not self._done:
+                    await self._arrived.wait()
+        except TimeoutError:
+            return None
+        return self._frames.get(index)
+
+    def close(self) -> None:
+        self._close_writer()
+        if self._task is not None:
+            self._task.cancel()
+        if self._transport is not None:
+            self._transport.close()
+        else:
+            self._read_file.close()
+
+    async def _read(self, stream: asyncio.StreamReader) -> None:
+        buf = bytearray()
+        try:
+            while chunk := await stream.read(262144):
+                buf.extend(chunk)
+                for frame in iter_jpeg_frames(buf):
+                    self._count += 1
+                    self._frames[self._count] = frame
+                    self._frames.pop(self._count - self.KEEP, None)
+                    self._wake()
+        finally:
+            self._done = True
+            self._wake()
+
+    def _wake(self) -> None:
+        self._arrived.set()
+        self._arrived = asyncio.Event()
+
+    def _close_writer(self) -> None:
+        if self.write_fd >= 0:
+            os.close(self.write_fd)
+            self.write_fd = -1
 
 
 class AiPortService:
@@ -2830,9 +2935,14 @@ class AiPortService:
         read_clock_epoch = object()
         read_clock_offset_ms = None
         detect_fps = self.config.aiport.detect_fps
+        analyze_width = self.config.aiport.analyze_max_width
+        snapshot_width = self.config.aiport.snapshot_max_width
+        if snapshot_width <= analyze_width:
+            snapshot_width = 0
 
         while self._cameras.get(cam.device_id) is cam:
             proc: asyncio.subprocess.Process | None = None
+            snapshot_frames: AnalyzerSnapshotFrames | None = None
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
             frames_this_run = 0
             stderr_task = None
@@ -2846,14 +2956,18 @@ class AiPortService:
             rc = None
             read_started_at = None
             try:
+                if snapshot_width:
+                    snapshot_frames = AnalyzerSnapshotFrames()
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url=cam.stream_url,
                     detect_fps=detect_fps,
-                    analyze_max_width=self.config.aiport.analyze_max_width,
+                    analyze_max_width=analyze_width,
                     vaapi_device=vaapi_device,
                     hwaccel_backend=hwaccel,
                     videotoolbox_format=videotoolbox_format,
+                    snapshot_max_width=snapshot_width,
+                    snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
                 )
                 if use_camera_clock:
                     camera_clock = CameraClock()
@@ -2861,15 +2975,18 @@ class AiPortService:
                     probe_read = os.fdopen(read_fd, "rb", buffering=0)
                     probe_fds = (write_fd,)
                     args = camera_clock.ffmpeg_args(args, write_fd)
+                pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    **({"pass_fds": probe_fds} if probe_fds else {}),
+                    **({"pass_fds": pass_fds} if pass_fds else {}),
                 )
                 if probe_fds:
                     os.close(probe_fds[0])
                     probe_fds = ()
+                if snapshot_frames is not None:
+                    await snapshot_frames.start()
                 if camera_clock is not None:
                     probe_stream = asyncio.StreamReader()
                     probe_transport, _ = await asyncio.get_running_loop().connect_read_pipe(
@@ -2894,20 +3011,7 @@ class AiPortService:
                     read_wait_ms += (time.monotonic() - read_started_at) * 1000
                     read_started_at = None
                     buf.extend(chunk)
-                    while True:
-                        soi = buf.find(b"\xff\xd8")
-                        if soi == -1:
-                            if len(buf) > 2:
-                                del buf[:-2]
-                            break
-                        eoi = buf.find(b"\xff\xd9", soi + 2)
-                        if eoi == -1:
-                            if soi > 0:
-                                del buf[:soi]
-                            break
-                        frame = bytes(buf[soi : eoi + 2])
-                        del buf[: eoi + 2]
-
+                    for frame in iter_jpeg_frames(buf):
                         if frames_this_run == 0:
                             cam.hwaccel_backend = hwaccel
                             retrying_videotoolbox_format = False
@@ -3000,9 +3104,13 @@ class AiPortService:
                                         all_dets.append(det)
                                         await self._record_plate(cam, plate)
 
+                            # Tracks keep their best frame for snapshots; crop those from more pixels.
+                            snapshot_frame = frame
+                            if snapshot_frames is not None and all_dets:
+                                snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
                             events = cam.tracker.update(
                                 all_dets,
-                                frame,
+                                snapshot_frame,
                                 wall_ms=wall_ms,
                                 stream_ms=stream_ms,
                                 clock_epoch=clock_epoch,
@@ -3047,6 +3155,8 @@ class AiPortService:
                 for fd in probe_fds:
                     os.close(fd)
                 await terminate_process(proc)
+                if snapshot_frames is not None:
+                    snapshot_frames.close()
                 if probe_task is not None:
                     await probe_task
                 if probe_transport is not None:

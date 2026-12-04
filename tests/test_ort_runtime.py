@@ -1217,9 +1217,9 @@ async def test_aiport_vaapi_auto_probing_and_zero_frame_fallback(
     assert captured_cmds[0][captured_cmds[0].index("-hwaccel") + 1] == "vaapi"
     assert captured_cmds[0].index("-hwaccel") < captured_cmds[0].index("-i")
     assert captured_cmds[0][captured_cmds[0].index("-hwaccel_device") + 1] == "/dev/dri/renderD129"
-    assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
+    assert "scale_vaapi" in captured_cmds[0][captured_cmds[0].index("-filter_complex") + 1]
     assert "-hwaccel" not in captured_cmds[1]
-    assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-vf") + 1]
+    assert "scale_vaapi" not in captured_cmds[1][captured_cmds[1].index("-filter_complex") + 1]
     assert cam.hwaccel_disabled is True
     assert cam.hwaccel_backend is None
     assert "disabling VA-API" in caplog.text

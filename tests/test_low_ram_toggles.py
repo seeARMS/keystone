@@ -19,7 +19,15 @@ import pytest
 from PIL import Image
 
 from keystone import embedder as embedder_mod
-from keystone.aiport import AiPortService, PairedCameraState, analyzer_video_filter
+from keystone.aiport import (
+    AiPortService,
+    AnalyzerSnapshotFrames,
+    PairedCameraState,
+    analyzer_video_filter,
+    build_analyzer_ffmpeg_args,
+    iter_jpeg_frames,
+)
+from keystone.aiport_camera_clock import CameraClock
 from keystone.aiport_detector import (
     SmartDetectTracker,
     SmartZone,
@@ -47,6 +55,7 @@ def test_resource_tuning_defaults_are_backward_compatible(tmp_path: Path):
     assert cfg.embeddings.lazy_text_model is True
     assert cfg.embeddings.text_model_idle_unload_seconds == 0
     assert cfg.aiport.analyze_max_width == 960  # identical to the old hardcoded scale=960
+    assert cfg.aiport.snapshot_max_width == 1920  # Full HD snapshots, as advertised to Protect
 
 
 def test_resource_tuning_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -62,6 +71,7 @@ embeddings:
   text_model_idle_unload_seconds: 600
 aiport:
   analyze_max_width: 641
+  snapshot_max_width: 1281
 """,
         encoding="utf-8",
     )
@@ -70,6 +80,7 @@ aiport:
         "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL",
         "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",
         "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH",
+        "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH",
     ):
         monkeypatch.delenv(name, raising=False)
     cfg = load_config(cfg_file)
@@ -77,16 +88,19 @@ aiport:
     assert cfg.embeddings.lazy_text_model is False
     assert cfg.embeddings.text_model_idle_unload_seconds == 600
     assert cfg.aiport.analyze_max_width == 640  # rounded down to an even width
+    assert cfg.aiport.snapshot_max_width == 1280
 
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_QUANTIZATION", "float16")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL", "yes")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS", "120")
     monkeypatch.setenv("KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH", "416")
+    monkeypatch.setenv("KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH", "0")
     cfg = load_config(cfg_file)
     assert cfg.embeddings.quantization == "fp16"
     assert cfg.embeddings.lazy_text_model is True
     assert cfg.embeddings.text_model_idle_unload_seconds == 120
     assert cfg.aiport.analyze_max_width == 416
+    assert cfg.aiport.snapshot_max_width == 0  # 0 turns the snapshot output off
 
 
 @pytest.mark.parametrize(
@@ -97,6 +111,8 @@ aiport:
         ("embeddings", "text_model_idle_unload_seconds", -1, "idle_unload"),
         ("aiport", "analyze_max_width", 319, "analyze_max_width"),
         ("aiport", "analyze_max_width", 0, "analyze_max_width"),
+        ("aiport", "snapshot_max_width", 319, "snapshot_max_width"),
+        ("aiport", "snapshot_max_width", -2, "snapshot_max_width"),
     ],
 )
 def test_resource_tuning_rejects_invalid_values(tmp_path: Path, section, attr, value, match):
@@ -392,6 +408,122 @@ def test_analyzer_video_filter_strings():
     )
 
 
+def test_analyzer_snapshot_filter_graphs():
+    det = "scale=w='trunc(min(iw,960)/2)*2':h=-2"
+    snap = "scale=w='trunc(min(iw,1920)/2)*2':h=-2"
+    assert analyzer_video_filter(1.0, 960, snapshot_max_width=1920) == (
+        f"[0:v:0]fps=1.0,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+    )
+    assert analyzer_video_filter(1.0, 960, hwaccel="videotoolbox", snapshot_max_width=1920) == (
+        f"[0:v:0]fps=1.0,hwdownload,format=nv12,split=2[d][s];[d]{det}[det];[s]{snap}[snap]"
+    )
+    # VA-API scales both branches on the GPU and downloads only the two scaled frames
+    assert analyzer_video_filter(1.0, 960, hwaccel="vaapi", snapshot_max_width=1920) == (
+        "[0:v:0]fps=1.0,split=2[d][s];"
+        "[d]scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[det];"
+        "[s]scale_vaapi=w='trunc(min(iw,1920)/2)*2':h=-2:format=nv12,hwdownload,format=nv12[snap]"
+    )
+
+
+def test_snapshot_output_keeps_detector_output_last_for_camera_clock():
+    args = build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg",
+        stream_url="rtsp://192.0.2.10/s1",
+        detect_fps=1.0,
+        analyze_max_width=960,
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+    )
+    jpeg = ["-f", "image2pipe", "-vcodec", "mjpeg"]
+    assert args[args.index("-i") :] == [
+        "-i", "rtsp://192.0.2.10/s1",
+        "-filter_complex", analyzer_video_filter(1.0, 960, snapshot_max_width=1920),
+        "-map", "[snap]", "-q:v", "3", *jpeg, "pipe:7",
+        "-an", "-map", "[det]", "-q:v", "4", *jpeg, "pipe:1",
+    ]
+
+    clocked = CameraClock.ffmpeg_args(args, 9)
+    # The probe output lands between the two JPEG outputs; frame stats stay on the detector output.
+    assert clocked.index("pipe:7") < clocked.index("pipe:9") < clocked.index("-an")
+    assert clocked[-3:] == ["-stats_mux_pre_fmt", "keystone_frame {pts} {tb}", "pipe:1"]
+
+
+def _encode(img: Image.Image) -> bytes:
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+async def test_snapshot_frames_pair_by_order_and_time_out():
+    frames = AnalyzerSnapshotFrames()
+    writer = os.dup(frames.write_fd)  # stands in for ffmpeg's inherited copy
+    await frames.start()
+    try:
+        jpegs = [_encode(Image.new("RGB", (64, 36), (i * 20, 0, 0))) for i in range(10)]
+        os.write(writer, jpegs[0] + jpegs[1][:50])  # second frame arrives split across writes
+        assert await frames.frame(1) == jpegs[0]
+        assert await frames.frame(2, timeout=0.05) is None  # incomplete: wait, then give up
+        os.write(writer, jpegs[1][50:] + b"".join(jpegs[2:9]))
+        assert await frames.frame(2) == jpegs[1]
+        os.write(writer, jpegs[9])
+        assert await frames.frame(10) == jpegs[9]
+        assert await frames.frame(2) is None  # pruned: only the latest KEEP frames stay
+    finally:
+        os.close(writer)
+    assert await frames.frame(11) is None  # EOF ends the wait without the timeout
+    frames.close()
+
+
+def test_iter_jpeg_frames_keeps_partial_tail():
+    a, b = _encode(Image.new("RGB", (8, 8))), _encode(Image.new("RGB", (8, 8), "white"))
+    buf = bytearray(b"junk" + a + b[:10])
+    assert list(iter_jpeg_frames(buf)) == [a]
+    assert bytes(buf) == b[:10]
+    buf.extend(b[10:])
+    assert list(iter_jpeg_frames(buf)) == [b]
+    assert buf == bytearray()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_snapshot_output_pairs_frames_with_real_ffmpeg(tmp_path: Path):
+    video = tmp_path / "src.mp4"
+    # Uniform frames whose brightness encodes the frame number, upscaled to 1080p.
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+         "color=c=black:s=16x9:r=4,geq=lum='mod(N*29\\,200)+20':cb=128:cr=128,scale=1920:1080",
+         "-t", "2", "-y", str(video)],
+        check=True,
+    )
+    snap_path = tmp_path / "snap.mjpeg"
+    snap_fd = os.open(snap_path, os.O_WRONLY | os.O_CREAT)
+    try:
+        args = build_analyzer_ffmpeg_args(
+            ffmpeg_path="ffmpeg",
+            stream_url=str(video),
+            detect_fps=4,
+            analyze_max_width=640,
+            snapshot_max_width=1920,
+            snapshot_fd=snap_fd,
+        )
+        i = args.index("-rtsp_transport")
+        del args[i : i + 2]  # RTSP-only input option
+        out = subprocess.run(args, capture_output=True, check=True, pass_fds=(snap_fd,))
+    finally:
+        os.close(snap_fd)
+    det = list(iter_jpeg_frames(bytearray(out.stdout)))
+    snap = list(iter_jpeg_frames(bytearray(snap_path.read_bytes())))
+    assert len(det) == len(snap) >= 6
+
+    def luma(data: bytes) -> float:
+        with Image.open(BytesIO(data)) as img:
+            return float(np.asarray(img.convert("L")).mean())
+
+    for d, s in zip(det, snap, strict=True):
+        assert _jpeg_size(d) == (640, 360)
+        assert _jpeg_size(s) == (1920, 1080)
+        assert abs(luma(d) - luma(s)) < 3  # same source frame
+
+
 def _jpeg_size(data: bytes) -> tuple[int, int]:
     with Image.open(BytesIO(data)) as img:
         return img.size
@@ -425,12 +557,16 @@ def test_analyzer_filter_with_real_ffmpeg(tmp_path: Path, src: str, max_width: i
     assert _jpeg_size(out.stdout) == expected
 
 
-async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("snapshot_width", [1920, 416, 0])
+async def test_analyzer_loop_uses_configured_width(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, snapshot_width: int
+):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.aiport.enabled = True
     cfg.acceleration.ffmpeg_hwaccel = "none"
     cfg.aiport.analyze_max_width = 416
+    cfg.aiport.snapshot_max_width = snapshot_width
     cfg.resolve_defaults()
 
     class _NoopDetector:
@@ -453,8 +589,16 @@ async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr("keystone.aiport.asyncio.create_subprocess_exec", fake_exec)
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
-    vf = captured[0][captured[0].index("-vf") + 1]
-    assert vf == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
+    cmd = captured[0]
+    if snapshot_width > 416:
+        assert "-vf" not in cmd
+        assert cmd[cmd.index("-filter_complex") + 1] == (
+            "[0:v:0]fps=1.0,split=2[d][s];[d]scale=w='trunc(min(iw,416)/2)*2':h=-2[det];"
+            "[s]scale=w='trunc(min(iw,1920)/2)*2':h=-2[snap]"
+        )
+    else:  # a snapshot cap at or under the analyzer width adds no second output
+        assert "-filter_complex" not in cmd
+        assert cmd[cmd.index("-vf") + 1] == "fps=1.0,scale=w='trunc(min(iw,416)/2)*2':h=-2"
 
 
 # ---------------------------------------------------------------------------
@@ -516,10 +660,10 @@ def test_detection_coordinates_and_zones_identical_across_widths(variant: str):
         results[width] = (d.box_1000, d.box_norm, tracker._matching_zones(d))
         crop, cw, ch = crop_detection_jpeg(_frame(width, height), d.box_norm)
         assert _jpeg_size(crop) == (cw, ch)
-        # Crop aspect tracks the normalized box aspect regardless of frame resolution
-        bw = (d.box_norm[2] - d.box_norm[0]) * width
+        # Square (Protect lays snapshots out as squares), sized from the box's long side
         bh = (d.box_norm[3] - d.box_norm[1]) * height
-        assert abs(cw / ch - bw / bh) < 0.08
+        assert cw == ch
+        assert abs(cw - min(512, round(bh * 1.3))) <= 2
 
     ref_box, ref_norm, ref_zones = results[960]
     assert ref_box == (412, 300, 125, 450)

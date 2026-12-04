@@ -21,7 +21,7 @@ from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
 from .brand import USER_AGENT
 from .color import classify_person_color, classify_vehicle_color
 from .config import AccelerationConfig
-from .face import DetectedFace
+from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
 from .ort_runtime import create_onnx_session, session_provider_label
@@ -476,24 +476,17 @@ class SnapshotRingBuffer:
 
 
 def crop_detection_jpeg(
-    frame_bytes: bytes, box_norm: tuple[float, float, float, float], *, margin: float = 0.15
+    frame_bytes: bytes, box_norm: tuple[float, float, float, float]
 ) -> tuple[bytes, int, int]:
-    """Crop padded object region from frame JPEG -> (jpeg_bytes, width, height)."""
+    """Square object snapshot from a frame JPEG -> (jpeg_bytes, width, height).
+
+    We advertise ``squareEventThumbnail``, so Protect lays these out as squares; a tall person
+    crop would be stretched sideways. The square spans the box's long side plus 15% each way.
+    """
     with Image.open(BytesIO(frame_bytes)) as img:
-        rgb = img.convert("RGB")
-        w, h = rgb.size
-        x1, y1, x2, y2 = box_norm
-        dx = (x2 - x1) * margin
-        dy = (y2 - y1) * margin
-        cx1 = max(0, int((x1 - dx) * w))
-        cy1 = max(0, int((y1 - dy) * h))
-        cx2 = min(w, max(cx1 + 16, int((x2 + dx) * w)))
-        cy2 = min(h, max(cy1 + 16, int((y2 + dy) * h)))
-        crop = rgb.crop((cx1, cy1, cx2, cy2))
-        crop.thumbnail((512, 512), Image.Resampling.LANCZOS)
-        buf = BytesIO()
-        crop.save(buf, format="JPEG", quality=85)
-        return buf.getvalue(), crop.size[0], crop.size[1]
+        w, h = img.size  # header only; crop_square_jpeg decodes once
+    x1, y1, x2, y2 = box_norm
+    return crop_square_jpeg(frame_bytes, (x1 * w, y1 * h, x2 * w, y2 * h), padding=1.3, max_side=512)
 
 
 @dataclass

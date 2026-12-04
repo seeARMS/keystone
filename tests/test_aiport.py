@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import socket
 import ssl
@@ -1591,8 +1592,8 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
         await svc._analyze_camera_loop(cam)
 
     commands = [call.args for call in launch.await_args_list]
-    assert "format=nv12" in commands[0][commands[0].index("-vf") + 1]
-    assert "format=p010le" in commands[1][commands[1].index("-vf") + 1]
+    assert "format=nv12" in commands[0][commands[0].index("-filter_complex") + 1]
+    assert "format=p010le" in commands[1][commands[1].index("-filter_complex") + 1]
     assert ("-hwaccel" in commands[2]) == alternate_works
     if alternate_works:
         assert commands[2] == commands[1]
@@ -1757,6 +1758,53 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         events = [call.args[1] for call in send.await_args_list]
         assert [event["edgeType"] for event in events[:3]] == ["enter", "leave", "enter"]
         assert events[0]["descriptors"][0]["trackerID"] == events[2]["descriptors"][0]["trackerID"]
+
+
+async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    small = [_make_jpeg((0, 0, 0)), _make_jpeg((255, 255, 255))]
+    big = []
+    for color in ("black", "white"):
+        buf = BytesIO()
+        Image.new("RGB", (1280, 720), color).save(buf, format="JPEG")
+        big.append(buf.getvalue())
+    frames = iter(zip(small, big, strict=True))
+    writer = None
+
+    async def next_frame(_size):
+        item = next(frames, None)
+        if item is None:
+            svc._cameras.clear()
+            return b""
+        os.write(writer, item[1])  # ffmpeg writes both outputs for every sampled frame
+        return item[0]
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame), stderr=None, returncode=0, wait=AsyncMock(return_value=0)
+    )
+
+    async def fake_exec(*args, **kwargs):
+        nonlocal writer
+        (fd,) = kwargs["pass_fds"]
+        assert f"pipe:{fd}" in args
+        writer = os.dup(fd)  # the analyzer closes its own copy once ffmpeg has started
+        return proc
+
+    async def detect(_frame):
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    update = Mock(wraps=cam.tracker.update)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    try:
+        await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
+    finally:
+        os.close(writer)
+    # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
+    assert [call.args[1] for call in update.call_args_list] == [big[1]]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
