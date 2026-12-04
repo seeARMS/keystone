@@ -513,7 +513,11 @@ The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROV
 
 ### AMD GPUs (MIGraphX)
 
-With an ONNX Runtime build that includes the MIGraphX execution provider (ROCm), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider`, and give Keystone access to `/dev/kfd` and `/dev/dri/renderD*`. On an integrated GPU, also set `ffmpeg_hwaccel: vaapi` to decode AI Port streams on the GPU.
+The standard `keystone` and `keystone-aio` Docker images include `mesa-va-drivers`. Pass `/dev/dri` through to the container for out-of-the-box AMD VA-API hardware decode of AI Port streams with `acceleration.ffmpeg_hwaccel: auto` (the default). Give the Keystone process read/write access to the render device. On multi-GPU hosts where the AMD GPU is not `/dev/dri/renderD128`, set `acceleration.ffmpeg_device` (or `KEYSTONE_ACCEL_FFMPEG_DEVICE`) to the AMD render node.
+
+The standard images ship CPU-only ONNX Runtime. With an ONNX Runtime build that bundles `MIGraphXExecutionProvider` directly on import (Keystone does not register standalone `onnxruntime-ep-migraphx` plugin libraries), `acceleration.provider: migraphx` runs the AI Port detector, the CLIP image encoder, the face detector and recognizer, the plate detector, and the GFPGAN face enhancer on an AMD GPU. MIGraphX compiles a separate program for each input shape, so the CLIP text encoder and plate OCR, whose inputs vary in size, stay on the CPU, and CLIP embeds one image at a time. Check that `python -c "import onnxruntime; print(onnxruntime.get_available_providers())"` lists `MIGraphXExecutionProvider` without extra registration calls, and give Keystone read/write access to `/dev/kfd` and the AMD `/dev/dri/renderD*` node.
+
+AMD's official prebuilt ROCm/MIGraphX wheels target supported GPUs such as RDNA 3/4 Radeon and Instinct models. Older RDNA 2 GPUs such as `gfx1036` fall outside that support. You can pass `HSA_OVERRIDE_GFX_VERSION` as an environment variable at your own risk. The override is experimental and unsupported. On low-compute-unit integrated GPUs such as the Radeon 610M (`gfx1036`), use VA-API for video decode and keep ONNX inference on CPU with `acceleration.provider: cpu`. See [AMD's ONNX Runtime GPU support matrix](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/inference/onnxruntime.html) for supported architectures (use a monolithic MIGraphX build rather than a plugin-only `onnxruntime-ep-migraphx` package).
 
 ```yaml
 acceleration:
@@ -672,10 +676,7 @@ You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_
 
 ### Development
 
-```bash
-ruff check src tests
-pytest -v
-```
+See the [contributor guide](CONTRIBUTING.md) to set up a checkout, run the checks, and open a pull request.
 
 <details>
 <summary>Status dashboard architecture, history storage, and frontend build</summary>

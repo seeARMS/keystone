@@ -21,6 +21,7 @@ from keystone.acceleration import acceleration_diagnostics
 from keystone.config import AccelerationConfig
 
 CPU = ort_runtime.CPU_EP
+MIGRAPHX = ort_runtime.MIGRAPHX_EP
 OPENVINO = ort_runtime.OPENVINO_EP
 
 
@@ -33,7 +34,7 @@ def linux_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(hw_probe, "_DRI", dri)
     monkeypatch.setattr(hw_probe, "_DRM_SYSFS", sysfs)
-    monkeypatch.setattr(hw_probe, "_KFD", dev / "kfd")
+    monkeypatch.setattr(hw_probe, "KFD_DEVICE", dev / "kfd")
     monkeypatch.setattr(hw_probe, "_NVIDIA", dev / "nvidia0")
     monkeypatch.setattr(hw_probe, "DEFAULT_VAAPI_DEVICE", str(dri / "renderD128"))
     hw_probe.probe_render_nodes.cache_clear()
@@ -86,10 +87,27 @@ def test_no_hardware_inventory_without_linux_devices(linux_devices, monkeypatch)
     assert hw_probe.probe_render_nodes() == ()
     assert hw_probe.probe_gpu_device_files() == ()
     _render_node(dev, sysfs, "renderD128", "0x8086")
+    (dev / "kfd").touch()
     hw_probe.probe_render_nodes.cache_clear()
     monkeypatch.setattr(sys, "platform", "darwin")
     assert hw_probe.probe_render_nodes() == ()
     assert hw_probe.probe_gpu_device_files() == ()
+
+
+@pytest.mark.parametrize("accessible", [True, False])
+def test_kfd_access_and_owning_group(linux_devices, monkeypatch, accessible):
+    dev, _ = linux_devices
+    kfd = dev / "kfd"
+    assert hw_probe.probe_device_access(kfd) is None
+    kfd.touch()
+
+    def access(path, mode):
+        assert path == kfd
+        assert mode == os.R_OK | os.W_OK
+        return accessible
+
+    monkeypatch.setattr(os, "access", access)
+    assert hw_probe.probe_device_access(kfd) == hw_probe.DeviceAccess(accessible, kfd.stat().st_gid)
 
 
 @pytest.mark.parametrize("failure", [None, "permission", "driver", "timeout", "executable"])
@@ -275,7 +293,7 @@ def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monke
 )
 def test_diagnostics_skips_openvino_probe_when_unused(linux_devices, monkeypatch, config, providers):
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: providers)
-    monkeypatch.setattr("keystone.acceleration.probe_video_decode", lambda *_: (None, None))
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
     monkeypatch.setattr(
         "keystone.acceleration.probe_openvino_status",
         lambda: pytest.fail("probe_openvino_status must not run when OpenVINO is unused"),
@@ -286,7 +304,7 @@ def test_diagnostics_skips_openvino_probe_when_unused(linux_devices, monkeypatch
 
 def test_diagnostics_reports_openvino_probe_crash(linux_devices, monkeypatch):
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (OPENVINO, CPU))
-    monkeypatch.setattr("keystone.acceleration.probe_video_decode", lambda *_: (None, None))
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
     monkeypatch.setattr(
         "keystone.acceleration.probe_openvino_status",
         lambda: ort_runtime.OpenVinoProbeResult(
@@ -298,10 +316,87 @@ def test_diagnostics_reports_openvino_probe_crash(linux_devices, monkeypatch):
     assert any("SIGABRT" in hint and "KEYSTONE_ACCEL=cpu" in hint for hint in report["diagnostics"])
 
 
+@pytest.mark.parametrize(
+    ("kfd_access", "render_access", "has_provider"),
+    [(None, True, False), (True, None, True), (False, False, True), (True, True, True)],
+)
+def test_migraphx_diagnostics(linux_devices, monkeypatch, kfd_access, render_access, has_provider):
+    dev, sysfs = linux_devices
+    kfd = dev / "kfd"
+    render = dev / "dri/renderD128"
+    if kfd_access is not None:
+        kfd.touch()
+    if render_access is not None:
+        _render_node(dev, sysfs, render.name, "0x1002")
+    access = {kfd: kfd_access, render: render_access}
+    monkeypatch.setattr(os, "access", lambda path, _: access[Path(path)])
+    monkeypatch.setattr(
+        "keystone.acceleration.available_providers", lambda: (MIGRAPHX, CPU) if has_provider else (CPU,),
+    )
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("probe_openvino_status must not run for migraphx"),
+    )
+
+    config = AccelerationConfig(provider="migraphx", ffmpeg_hwaccel="none")
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["hardware"]["gpuDeviceFiles"] == ([str(kfd)] if kfd_access is not None else [])
+    hints = "\n".join(report["diagnostics"])
+    assert (MIGRAPHX in hints and "CPU-only ONNX Runtime" in hints) is (not has_provider)
+    assert ("pass /dev/kfd and /dev/dri through to the container or VM" in hints) is (kfd_access is None)
+    assert ("No /dev/dri render nodes found" in hints) is (render_access is None)
+    assert ("/dev/kfd requires read/write access" in hints) is (kfd_access is False)
+    assert (f"{render} requires read/write access" in hints) is (render_access is False)
+    if kfd_access is False:
+        assert f"the device's owning group (GID {kfd.stat().st_gid})" in hints
+    if render_access is False:
+        assert f"the render node's owning group (GID {render.stat().st_gid})" in hints
+    if has_provider and kfd_access and render_access:
+        assert not hints
+
+
+def test_migraphx_diagnostics_filter_render_nodes_by_vendor(linux_devices, monkeypatch):
+    dev, sysfs = linux_devices
+    kfd = dev / "kfd"
+    kfd.touch()
+    intel = _render_node(dev, sysfs, "renderD128", "0x8086")
+    monkeypatch.setattr(os, "access", lambda path, _: Path(path) != intel)
+    monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (MIGRAPHX, CPU))
+    monkeypatch.setattr(
+        "keystone.acceleration.probe_openvino_status",
+        lambda: pytest.fail("probe_openvino_status must not run for migraphx"),
+    )
+
+    config = AccelerationConfig(provider="migraphx", ffmpeg_hwaccel="none")
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["diagnostics"] == [
+        "No AMD /dev/dri render node found. Pass the AMD GPU's render device through to the container or VM."
+    ]
+
+    amd = _render_node(dev, sysfs, "renderD129", "0x1002")
+    hw_probe.probe_render_nodes.cache_clear()
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert report["diagnostics"] == []
+
+    monkeypatch.setattr(os, "access", lambda path, _: Path(path) == kfd)
+    hw_probe.probe_render_nodes.cache_clear()
+    report = acceleration_diagnostics(config, "ffmpeg")
+    assert len(report["diagnostics"]) == 1
+    assert str(amd) in report["diagnostics"][0]
+    assert str(intel) not in report["diagnostics"][0]
+
+
 @pytest.mark.parametrize("explicit_vaapi", [True, False])
 def test_doctor_hardware_is_read_only_and_informational(
     linux_devices, tmp_path, monkeypatch, capsys, explicit_vaapi
 ):
+    dev, _ = linux_devices
+    kfd = dev / "kfd"
+    nvidia = dev / "nvidia0"
+    kfd.touch()
+    nvidia.touch()
+    real_access = os.access
+    monkeypatch.setattr(os, "access", lambda path, mode: path != kfd and real_access(path, mode))
     config = tmp_path / "config.yaml"
     before = (
         "controller:\n  host: 192.0.2.10\n"
@@ -328,4 +423,6 @@ def test_doctor_hardware_is_read_only_and_informational(
     assert "INFO  Video decode: software" in output
     assert f"INFO  ONNX Runtime providers: {CPU}" in output
     assert "INFO  OpenVINO devices: skipped (provider=cpu)" in output
+    assert f"INFO  AMD ROCm device detected at {kfd} (read/write unavailable, GID {kfd.stat().st_gid})" in output
+    assert f"INFO  NVIDIA device detected at {nvidia} (read/write, GID {nvidia.stat().st_gid})" in output
     assert ("WARN  No /dev/dri render nodes found" in output) is explicit_vaapi

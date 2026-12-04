@@ -24,6 +24,13 @@ def test_intel_image_is_opt_in(dockerfile):
         assert re.search(r"^USER keystone$", intel, re.MULTILINE)
 
 
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
+def test_runtime_installs_mesa_va_drivers(dockerfile):
+    runtime = (ROOT / dockerfile).read_text().split(" AS runtime\n", 1)[1].split("\nFROM ", 1)[0]
+    packages = runtime.split("apt-get install -y --no-install-recommends", 1)[1].split("&&", 1)[0]
+    assert "mesa-va-drivers" in packages.split()
+
+
 def test_intel_install_script_syntax():
     subprocess.run(["sh", "-n", ROOT / "docker/install-intel.sh"], check=True)
 

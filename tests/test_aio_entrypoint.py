@@ -94,7 +94,7 @@ def test_unraid_template_variables():
     assert aiport.text == "false"
 
     for target, default in {
-        "PROVIDER": "|auto|openvino|cpu",
+        "PROVIDER": "|auto|openvino|migraphx|cpu",
         "OPENVINO_DEVICE": "",
         "FFMPEG_HWACCEL": "|auto|vaapi|none",
     }.items():
@@ -131,9 +131,10 @@ def aio_start(tmp_path, aio_bash):
     pgdata.mkdir()
     (pgdata / "PG_VERSION").write_text("17\n")
     config_path = tmp_path / "config.yaml"
-    # Point the real startup script at test devices without touching the host's /dev/dri.
+    # Point the real startup script at test devices without touching host GPU devices.
     entrypoint = tmp_path / ENTRYPOINT.name
-    entrypoint.write_text(ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/"))
+    script = ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/")
+    entrypoint.write_text(script.replace("/dev/kfd", f"{tmp_path}/kfd"))
     stubs = {
         "install": 'if [ "$1" != "-d" ]; then cp "$EXAMPLE_CONFIG" "$KEYSTONE_CONFIG"; fi',
         "chown": "exit 0",
@@ -151,6 +152,8 @@ exec "$@"
         "stat": """case "${3##*/}" in
     renderD128|card1) echo 109 ;;
     card0) echo 107 ;;
+    kfd) echo 110 ;;
+    renderD129) echo 111 ;;
     *) exit 1 ;;
 esac
 """,
@@ -201,19 +204,28 @@ PY
     return start, config_path
 
 
-@pytest.mark.parametrize("has_dri", [False, True])
-def test_aio_keystone_supplementary_groups(aio_start, has_dri):
+@pytest.mark.parametrize(
+    ("has_dri", "has_kfd", "groups"),
+    [
+        (False, False, "--init-groups"),
+        (True, False, "--groups=78,107,109,10001"),
+        (False, True, "--groups=78,107,110,10001"),
+        (True, True, "--groups=78,107,109,110,10001"),
+    ],
+)
+def test_aio_keystone_supplementary_groups(aio_start, has_dri, has_kfd, groups):
     start, config_path = aio_start
-    dri = config_path.parent / "dri"
-    dri.mkdir()
-    (dri / "renderD129").touch()  # A regular file should never supply a group.
     if has_dri:
+        dri = config_path.parent / "dri"
+        dri.mkdir()
+        (dri / "renderD129").touch()  # A regular file should never supply a group.
         for name in ("renderD128", "card0", "card1"):
             (dri / name).symlink_to("/dev/null")
+    if has_kfd:
+        (config_path.parent / "kfd").symlink_to("/dev/null")
 
     start()
 
-    groups = "--groups=78,107,109,10001" if has_dri else "--init-groups"
     assert (config_path.parent / "setpriv.log").read_text().splitlines() == [
         "--reuid=keystone",
         "--regid=keystone",

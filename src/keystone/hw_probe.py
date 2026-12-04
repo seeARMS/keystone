@@ -12,14 +12,20 @@ from functools import lru_cache
 from pathlib import Path
 
 DEFAULT_VAAPI_DEVICE = "/dev/dri/renderD128"
+KFD_DEVICE = Path("/dev/kfd")
 _DRI = Path("/dev/dri")
 _DRM_SYSFS = Path("/sys/class/drm")
-_KFD = Path("/dev/kfd")
 _NVIDIA = Path("/dev/nvidia0")
 _VENDORS = {"0x8086": "Intel", "0x1002": "AMD", "0x10de": "NVIDIA"}
 _VAAPI_LOCK = threading.Lock()
 _VAAPI_FAILURE_TTL_S = 60.0
 _VAAPI_CACHE: dict[tuple[str, str], tuple[bool, float]] = {}
+
+
+@dataclass(frozen=True)
+class DeviceAccess:
+    accessible: bool
+    gid: int
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,15 @@ def _read_pci_id(path: Path) -> str | None:
         return None
 
 
+def probe_device_access(path: Path) -> DeviceAccess | None:
+    """Inspect read/write access and the numeric owning group of a device."""
+    try:
+        gid = path.stat().st_gid
+    except OSError:
+        return None
+    return DeviceAccess(accessible=os.access(path, os.R_OK | os.W_OK), gid=gid)
+
+
 @lru_cache(maxsize=1)
 def probe_render_nodes() -> tuple[RenderNode, ...]:
     if sys.platform != "linux":
@@ -52,13 +67,12 @@ def probe_render_nodes() -> tuple[RenderNode, ...]:
         return ()
     nodes = []
     for path in paths:
-        try:
-            gid = path.stat().st_gid
-        except OSError:
+        access = probe_device_access(path)
+        if access is None:
             continue
         pci = _DRM_SYSFS / path.name / "device"
         nodes.append(RenderNode(
-            str(path), os.access(path, os.R_OK | os.W_OK), gid,
+            str(path), access.accessible, access.gid,
             _read_pci_id(pci / "vendor"), _read_pci_id(pci / "device"),
         ))
     return tuple(nodes)
@@ -67,7 +81,7 @@ def probe_render_nodes() -> tuple[RenderNode, ...]:
 def probe_gpu_device_files() -> tuple[str, ...]:
     if sys.platform != "linux":
         return ()
-    return tuple(str(path) for path in (_KFD, _NVIDIA) if os.path.exists(path))
+    return tuple(str(path) for path in (KFD_DEVICE, _NVIDIA) if os.path.exists(path))
 
 
 def probe_vaapi_device(device: str) -> bool:

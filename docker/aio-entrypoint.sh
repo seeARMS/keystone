@@ -74,17 +74,17 @@ GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
 
 # Use the host's numeric device groups even if the container has no matching names.
-dri_gids=()
-for device in /dev/dri/renderD* /dev/dri/card*; do
+gpu_gids=()
+for device in /dev/dri/renderD* /dev/dri/card* /dev/kfd; do
   [ -c "$device" ] || continue
   if gid=$(stat -Lc '%g' "$device"); then
-    dri_gids+=("$gid")
+    gpu_gids+=("$gid")
   fi
 done
 keystone_groups=--init-groups
-if (( ${#dri_gids[@]} )); then
+if (( ${#gpu_gids[@]} )); then
   existing_gids=$(id -G keystone)
-  gids=$(printf '%s\n' "${dri_gids[@]}" "$existing_gids" | tr ' ' '\n' | sort -un | paste -sd, -)
+  gids=$(printf '%s\n' "${gpu_gids[@]}" "$existing_gids" | tr ' ' '\n' | sort -un | paste -sd, -)
   keystone_groups="--groups=$gids"
 fi
 
