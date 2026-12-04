@@ -7,6 +7,7 @@ import json
 import plistlib
 import pwd
 import socket
+import subprocess
 import sys
 from importlib.resources import files
 from pathlib import Path
@@ -242,7 +243,8 @@ def test_provision_hba_preserves_owner_tcp_and_rejects_auto_conf_override(tmp_pa
         macos_postgres._check_effective_settings(overridden)
 
 
-def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monkeypatch):
+def _install_env(tmp_path, monkeypatch, *, loaded: set[str], running: bool = False):
+    """Fake a Homebrew prefix and launchd; launchctl and pg_ctl calls are recorded, not run."""
     prefix = tmp_path / "brew"
     (prefix / "bin").mkdir(parents=True)
     (prefix / "bin/brew").write_text("")
@@ -266,16 +268,8 @@ def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monke
 
     daemons = tmp_path / "LaunchDaemons"
     daemons.mkdir()
-    old_pg_plist = daemons / f"{macos_cli.LABEL}.postgres.plist"
-    old_pg_bytes = b"<plist>old-pg</plist>"
-    old_pg_plist.write_bytes(old_pg_bytes)
-
     owner_home = tmp_path / "home"
-    agents = owner_home / "Library/LaunchAgents"
-    agents.mkdir(parents=True)
-    brew_agent = agents / "homebrew.mxcl.keystone.plist"
-    brew_agent.write_text("<plist>brew-agent</plist>")
-
+    (owner_home / "Library/LaunchAgents").mkdir(parents=True)
     owner = pwd.struct_passwd(("operator", "", 501, 20, "", str(owner_home), "/bin/zsh"))
     monkeypatch.setattr(macos_cli, "DAEMONS", daemons)
     monkeypatch.setattr(macos_cli.pwd, "getpwuid", lambda _uid: owner)
@@ -290,35 +284,140 @@ def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monke
 
     monkeypatch.setattr(Path, "stat", fake_stat)
 
-    calls: list[tuple[str, ...]] = []
-    bootstrapped_new = 0
+    env = argparse.Namespace(
+        prefix=prefix, daemons=daemons, agents=owner_home / "Library/LaunchAgents",
+        calls=[], kwargs={}, loaded=set(loaded), running=running, stoppable=True,
+        bootout_code=0, fail_bootstrap=False,
+    )
 
-    def fake_run(*argv, check=True, **_kwargs):
-        nonlocal bootstrapped_new
+    def fake_run(*argv, check=True, **kwargs):
         cmd = tuple(str(a) for a in argv)
-        calls.append(cmd)
+
+        def result(code: int = 0):
+            return subprocess.CompletedProcess(argv, code, "", "")
+
+        env.calls.append(cmd)
+        env.kwargs[cmd] = kwargs
         if cmd[:2] == (macos_cli.LAUNCHCTL, "print"):
-            loaded_targets = {
-                "gui/501/homebrew.mxcl.keystone",
-                f"system/{macos_cli.LABEL}.postgres",
-            }
-            return type("R", (), {"returncode": 0 if cmd[2] in loaded_targets else 1, "stdout": "", "stderr": ""})()
+            return result(0 if cmd[2] in env.loaded else 113)
+        if cmd[:2] == (macos_cli.LAUNCHCTL, "bootout"):
+            env.loaded.discard(cmd[2])
+            return result(env.bootout_code)
         if cmd[:3] == (macos_cli.LAUNCHCTL, "bootstrap", "system") and cmd[3].endswith(f"{macos_cli.LABEL}.plist"):
-            bootstrapped_new += 1
-            if check:
+            if env.fail_bootstrap and check:
                 raise RuntimeError("bootstrap failed")
-        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if Path(cmd[0]).name == "pg_ctl":
+            if "stop" in cmd:
+                env.running = env.running and not env.stoppable
+                return result()
+            return result(0 if env.running else 3)
+        return result()
 
     monkeypatch.setattr(macos_cli, "run", fake_run)
-    args = argparse.Namespace(config=cfg_path, with_ollama=False, configure_power=False)
+    monkeypatch.setattr(macos_postgres, "run", fake_run)
+    env.args = argparse.Namespace(config=cfg_path, with_ollama=False, configure_power=False)
+    return env
+
+
+def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monkeypatch):
+    env = _install_env(
+        tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.keystone", f"system/{macos_cli.LABEL}.postgres"},
+    )
+    env.fail_bootstrap = True
+    old_pg_plist = env.daemons / f"{macos_cli.LABEL}.postgres.plist"
+    old_pg_bytes = b"<plist>old-pg</plist>"
+    old_pg_plist.write_bytes(old_pg_bytes)
+    brew_agent = env.agents / "homebrew.mxcl.keystone.plist"
+    brew_agent.write_text("<plist>brew-agent</plist>")
+
     with pytest.raises(RuntimeError, match="bootstrap failed"):
-        macos_cli._install(args, prefix)
+        macos_cli._install(env.args, env.prefix)
 
     assert old_pg_plist.read_bytes() == old_pg_bytes
-    assert not (daemons / f"{macos_cli.LABEL}.plist").exists()
+    assert not (env.daemons / f"{macos_cli.LABEL}.plist").exists()
     assert brew_agent.is_file()
-    assert (macos_cli.LAUNCHCTL, "bootstrap", "system", str(old_pg_plist)) in calls
-    assert (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)) in calls
+    assert (macos_cli.LAUNCHCTL, "bootstrap", "system", str(old_pg_plist)) in env.calls
+    assert (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)) in env.calls
+
+
+def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, monkeypatch):
+    # Smart shutdown keeps a booted-out postmaster alive while Protect stays connected (#122).
+    brew_pg = "user/501/homebrew.mxcl.postgresql@18"
+    env = _install_env(tmp_path, monkeypatch, loaded={brew_pg}, running=True)
+    env.bootout_code = macos_cli.BOOTOUT_IN_PROGRESS
+    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
+    brew_agent.write_text("<plist>brew-postgres</plist>")
+
+    macos_cli._install(env.args, env.prefix)
+
+    pg_ctl = str(env.prefix / "opt/postgresql@18/bin/pg_ctl")
+    pg_data = str(env.prefix / "var/postgresql@18")
+    fast_stop = (pg_ctl, "-D", pg_data, "-m", "fast", "-w", "-t", str(macos_cli.STOP_TIMEOUT_S), "stop")
+    daemon_plist = env.daemons / f"{macos_cli.LABEL}.postgres.plist"
+    order = [
+        (macos_cli.LAUNCHCTL, "bootout", brew_pg),
+        fast_stop,
+        (macos_cli.LAUNCHCTL, "bootstrap", "system", str(daemon_plist)),
+    ]
+    assert [env.calls.index(cmd) for cmd in order] == sorted(env.calls.index(cmd) for cmd in order)
+    assert env.kwargs[fast_stop]["user"] == 501
+    assert ("/bin/rm", "-f", str(brew_agent)) in env.calls
+    assert plistlib.loads(daemon_plist.read_bytes())["EnvironmentVariables"]["LC_ALL"] == "en_US.UTF-8"
+
+
+def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch):
+    env = _install_env(tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.postgresql@18"}, running=True)
+    env.stoppable = False
+    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
+    brew_agent.write_text("<plist>brew-postgres</plist>")
+    with pytest.raises(RuntimeError, match="Could not stop the running postgresql@18"):
+        macos_cli._install(env.args, env.prefix)
+    assert [cmd for cmd in env.calls if cmd[1:2] == ("bootstrap",)] == [
+        (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)),
+    ]
+
+
+def test_install_daemons_refuses_cluster_started_outside_launchd(tmp_path, monkeypatch):
+    env = _install_env(tmp_path, monkeypatch, loaded=set(), running=True)
+    with pytest.raises(RuntimeError, match="running outside launchd"):
+        macos_cli._install(env.args, env.prefix)
+    assert env.running
+    assert not any(cmd[1:2] in (("bootout",), ("bootstrap",)) or "stop" in cmd for cmd in env.calls)
+
+
+def test_uninstall_waits_for_jobs_to_exit(tmp_path, monkeypatch):
+    target = f"system/{macos_cli.LABEL}.postgres"
+    plist = tmp_path / f"{macos_cli.LABEL}.postgres.plist"
+    plist.write_bytes(b"<plist/>")
+    state = {"booted_out": False, "polls_until_exit": 2}
+
+    def fake_run(*argv, check=True, **_kwargs):
+        if argv[1] == "bootout":
+            state["booted_out"] = True
+            return subprocess.CompletedProcess(argv, macos_cli.BOOTOUT_IN_PROGRESS, "", "")
+        loaded = argv[2] == target and not (state["booted_out"] and state["polls_until_exit"] == 0)
+        if loaded and state["booted_out"]:
+            state["polls_until_exit"] -= 1
+        return subprocess.CompletedProcess(argv, 0 if loaded else 113, "", "")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(macos_cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(macos_cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(macos_cli, "DAEMONS", tmp_path)
+    monkeypatch.setattr(macos_cli, "run", fake_run)
+    assert macos_cli.command(argparse.Namespace(macos_command="uninstall-daemons")) == 0
+    assert state["polls_until_exit"] == 0
+    assert not plist.exists()
+
+
+def test_bootout_rejects_unexpected_launchctl_errors(monkeypatch):
+    def fake_run(*argv, check=True, **_kwargs):
+        code = 0 if argv[1] == "print" else 5
+        return subprocess.CompletedProcess(argv, code, "", "Boot-out failed: 5: Input/output error")
+
+    monkeypatch.setattr(macos_cli, "run", fake_run)
+    with pytest.raises(RuntimeError, match="Input/output error"):
+        macos_cli._bootout("system/example")
 
 
 def test_doctor_postgres_dsn_targets_and_disabled_embeddings(tmp_path, monkeypatch):
@@ -383,6 +482,14 @@ def test_doctor_postgres_probes_permissions_without_persisting_changes(monkeypat
     ({"discovery": {"datagramsReceived": 2, "replyAttempts": 1, "socketErrors": 0}}, "INFO  UDP"),
     ({"discovery": {"datagramsReceived": 1, "replyAttempts": 1, "socketErrors": 1}}, "WARN"),
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "unicastAnnounces": 1, "socketErrors": 0}}, "INFO  UDP"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
+      "control": {"enabled": True, "adopted": True}, "aiport": {"enabled": False}}, "INFO  UDP"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
+      "control": {"enabled": True, "adopted": False}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
+      "control": {"enabled": True, "adopted": True}, "aiport": {"enabled": True, "adopted": False}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0}, "control": "invalid"},
+     "counters unavailable"),
     ({}, "counters unavailable"),
     ({"discovery": None}, "counters unavailable"),
 ])

@@ -156,7 +156,7 @@ The template's advanced acceleration fields use `config.yaml` when left blank. S
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it with the same cluster manager after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. `install-daemons` stops the `brew services` jobs for Keystone and PostgreSQL. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
 
 ```bash
 brew tap seearms/keystone
@@ -466,7 +466,7 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 On compatible Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API.
 
-The [Home Assistant OS app](#home-assistant-os) uses the Intel image on amd64 and gets GPU access without extra setup. The amd64 Intel images for Docker Compose and [Unraid](#unraid) also bundle Intel’s legacy compute drivers for Gen8, Gen9, and Gen11 graphics. A community member [ran seven Keystone ONNX models on a Coffee Lake UHD 630](https://github.com/seeARMS/keystone/issues/126) with these drivers. For legacy GPU inference, use `:edge-intel` until the first release after v0.1.6, then `:latest-intel`. See [Intel’s legacy platform matrix](https://github.com/intel/compute-runtime/blob/master/documentation/LEGACY_PLATFORMS.md) for driver coverage and the [native installer guidance](#proxmox-lxc-debian-or-ubuntu) for Linux and Proxmox hosts outside Docker.
+The [Home Assistant OS app](#home-assistant-os) uses the Intel image on amd64 and gets GPU access without extra setup. The amd64 Intel images for Docker Compose and [Unraid](#unraid) also bundle Intel’s legacy compute drivers for Gen8, Gen9, and Gen11 graphics. A community member [ran seven Keystone ONNX models on a Coffee Lake UHD 630](https://github.com/seeARMS/keystone/issues/126) with these drivers. The legacy drivers ship in `:latest-intel` from v0.1.7. See [Intel’s legacy platform matrix](https://github.com/intel/compute-runtime/blob/master/documentation/LEGACY_PLATFORMS.md) for driver coverage and the [native installer guidance](#proxmox-lxc-debian-or-ubuntu) for Linux and Proxmox hosts outside Docker.
 
 For **Docker Compose**, run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
 

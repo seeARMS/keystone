@@ -84,8 +84,8 @@ class Cluster:
     def data(self) -> Path:
         return self.prefix / "var" / self.formula
 
-    def ctl(self, *args: str | Path, check: bool = True):
-        return run(self.bin / "pg_ctl", "-D", self.data, *args, check=check)
+    def ctl(self, *args: str | Path, check: bool = True, **kwargs):
+        return run(self.bin / "pg_ctl", "-D", self.data, *args, check=check, **kwargs)
 
     def sql(self, statement: str, *, database: str = "postgres", directory: str = PG_SOCKET) -> str:
         env = {key: val for key, val in os.environ.items() if not key.startswith("PG")}
@@ -270,7 +270,8 @@ def provision(cluster: Cluster, controller: str, user: str) -> None:
     if cluster.ctl("status", check=False).returncode == 0:
         _provision(cluster, PG_SOCKET, controller, user)
         cluster.ctl("reload")
-        print(f"Restart the running {cluster.formula} service to apply any listen address changes.")
+        print(f"Restart the running {cluster.formula} server to apply listen address changes "
+              "(install-daemons does this).")
         print("If you started this cluster manually, stop it before running install-daemons.")
         return
 
