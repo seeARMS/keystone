@@ -235,24 +235,28 @@ def _report_discovery(cfg: Config) -> None:
             response = conn.getresponse()
             if response.status != 200:
                 raise ValueError
-            stats = json.load(response)["discovery"]
+            status = json.load(response)
+            stats = status["discovery"]
             received = stats["datagramsReceived"]
             replies = stats["replyAttempts"]
             errors = stats["socketErrors"]
             announces = stats.get("unicastAnnounces", 0)
             if not all(type(n) is int and n >= 0 for n in (received, replies, errors, announces)):
                 raise ValueError
-    except (OSError, HTTPException, KeyError, TypeError, ValueError):
+            adopted = (status.get("control") or {}).get("adopted") is True
+    except (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError):
         print("INFO  Discovery counters unavailable from the running daemon")
         return
 
     quiet = replies == 0 and announces == 0
-    level = "WARN" if quiet or errors else "INFO"
+    level = "WARN" if (quiet and not adopted) or errors else "INFO"
     print(
         f"{level}  UDP discovery since startup: {received} datagrams received, "
         f"{replies} reply attempts, {announces} direct unicast announces submitted, {errors} socket errors"
     )
-    if quiet:
+    if quiet and adopted:
+        print("      Keystone is already adopted; Protect reaches it directly without UDP discovery.")
+    elif quiet:
         print(f"      Open UniFi Devices in Protect and check for probes on UDP {cfg.device.discovery_port}.")
         if sys.platform == "darwin" and cfg.device.enabled:
             print("      With brew services, check Local Network access for Python or switch to "

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -31,6 +32,9 @@ DAEMONS = Path("/Library/LaunchDaemons")
 LAUNCHCTL = "/bin/launchctl"
 PMSET = "/usr/bin/pmset"
 POWER_OPTIONS = ("-a", "sleep", "0", "autorestart", "1", "womp", "1")
+# launchctl bootout exits with EINPROGRESS (Darwin errno 36) while the job is still exiting.
+BOOTOUT_IN_PROGRESS = 36
+STOP_TIMEOUT_S = 60
 
 
 def config_path(prefix: Path) -> Path:
@@ -179,6 +183,10 @@ def _plists(
             "StandardOutPath": str(log_dir / f"{log_name}.log"),
             "StandardErrorPath": str(log_dir / f"{log_name}.log"),
         }
+    # With no locale variable set, macOS libintl calls CFLocaleCopyCurrent(), which starts a
+    # thread, and postgres exits with "postmaster became multithreaded during startup".
+    # Homebrew's own postgresql service sets the same value.
+    plists[f"{LABEL}.postgres"]["EnvironmentVariables"]["LC_ALL"] = "en_US.UTF-8"
     if cfg.aiport.enabled and cfg.aiport.mgmt_port == 443:
         plists[LABEL]["Sockets"] = {
             AIPORT_SOCKET: {
@@ -196,9 +204,36 @@ def _is_loaded(target: str) -> bool:
     return run(LAUNCHCTL, "print", target, check=False).returncode == 0
 
 
-def _bootout(target: str) -> None:
-    if _is_loaded(target):
-        run(LAUNCHCTL, "bootout", target)
+def _bootout(target: str) -> bool:
+    """Unload a job if launchd has it. The process may still be exiting when this returns."""
+    if not _is_loaded(target):
+        return False
+    result = run(LAUNCHCTL, "bootout", target, check=False)
+    if result.returncode not in (0, BOOTOUT_IN_PROGRESS):
+        raise RuntimeError(f"launchctl bootout {target} failed: {result.stderr.strip() or result.stdout.strip()}")
+    return True
+
+
+def _wait_unloaded(targets: list[str]) -> None:
+    deadline = time.monotonic() + STOP_TIMEOUT_S
+    for target in targets:
+        while _is_loaded(target):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"{target} did not stop within {STOP_TIMEOUT_S} seconds.")
+            time.sleep(0.5)
+
+
+def _stop_cluster(cluster: Cluster, owner: pwd.struct_passwd) -> None:
+    """Fast-stop the cluster so the LaunchDaemon can lock its data directory.
+
+    launchd stops jobs with SIGTERM. For PostgreSQL that is a smart shutdown, which waits for
+    clients such as Protect to disconnect, so a booted-out postmaster can keep running. This also
+    stops a cluster started by hand with pg_ctl.
+    """
+    as_owner = {"user": owner.pw_uid, "group": owner.pw_gid, "extra_groups": [], "cwd": owner.pw_dir}
+    cluster.ctl("-m", "fast", "-w", "-t", str(STOP_TIMEOUT_S), "stop", check=False, **as_owner)
+    if cluster.ctl("status", check=False, **as_owner).returncode == 0:
+        raise RuntimeError(f"Could not stop the running {cluster.formula} server in {cluster.data}.")
 
 
 def _stop_brew_agents(
@@ -212,11 +247,8 @@ def _stop_brew_agents(
         plist = Path(owner.pw_dir) / "Library/LaunchAgents" / f"{label}.plist"
         agent_plists.append(plist)
         for domain in ("gui", "user"):
-            target = f"{domain}/{owner.pw_uid}/{label}"
-            if _is_loaded(target):
-                run(LAUNCHCTL, "bootout", target)
-                if plist.is_file():
-                    stopped.append((f"{domain}/{owner.pw_uid}", plist))
+            if _bootout(f"{domain}/{owner.pw_uid}/{label}") and plist.is_file():
+                stopped.append((f"{domain}/{owner.pw_uid}", plist))
     return stopped, agent_plists
 
 
@@ -261,9 +293,12 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     loaded: list[str] = []
     try:
         stopped_agents, agent_plists = _stop_brew_agents(owner, formulas)
+        stopping = [f"{domain}/{plist.stem}" for domain, plist in stopped_agents]
         for label in LABELS:
-            if previous_daemons[label][1]:
-                run(LAUNCHCTL, "bootout", f"system/{label}")
+            if previous_daemons[label][1] and _bootout(f"system/{label}"):
+                stopping.append(f"system/{label}")
+        _stop_cluster(cluster, owner)
+        _wait_unloaded(stopping)
         for label, plist in plists.items():
             target = DAEMONS / f"{label}.plist"
             write_file(target, plistlib.dumps(plist), 0o644)
