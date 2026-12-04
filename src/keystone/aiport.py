@@ -2654,16 +2654,19 @@ class AiPortService:
 
             if self._cameras.get(cam.device_id) is not cam:
                 break
-            if use_camera_clock and frames_this_run == 0:
-                use_camera_clock = False
-                LOG.warning("AI Port camera clock could not start for %s; using frame read times", cam.device_id)
-                continue
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
             ffmpeg_failed = proc is None or rc not in (None, 0)
             network_error = _NETWORK_FAILURE.search(diagnostic)
             local_error = ffmpeg_failed and diagnostic and not network_timeout
             hardware_failure = hwaccel and _HARDWARE_FAILURE.search(diagnostic)
+            if (
+                use_camera_clock and frames_this_run == 0
+                and local_error and not network_error and not hardware_failure
+            ):
+                use_camera_clock = False
+                LOG.warning("AI Port camera clock could not start for %s; using frame read times", cam.device_id)
+                continue
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
             if hwaccel and not network_error and (local_error or stalled_hardware):

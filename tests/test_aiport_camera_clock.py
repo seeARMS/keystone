@@ -35,10 +35,22 @@ async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock.observe(_probe_packet(1, 12), 1_017_000)
     assert clock.resets == 1
     assert clock.samples == 1
-    clock.frame_times.put_nowait(12_000)
-    assert await clock.frame_wall_ms(1_017_300, 0) == 1_017_300
-
+    clock.frame_times.put_nowait(11_000)
+    assert await clock.frame_wall_ms(1_040_000, 0) == 1_016_000
     clock.observe(_probe_packet(2, 13), 1_017_800)
     clock.observe(_probe_packet(3, 14), 1_018_800)
     clock.frame_times.put_nowait(14_000)
-    assert await clock.frame_wall_ms(1_025_000, 0) == 1_018_800
+    assert await clock.frame_wall_ms(1_041_000, 0) == 1_018_800
+    clock.frame_times.put_nowait(15_000)
+    assert await clock.frame_wall_ms(1_042_000, 0) == 1_019_800
+
+
+async def test_late_read_time_does_not_pin_calibrated_frames():
+    clock = CameraClock()
+    clock.frame_times.put_nowait(0)
+    assert await clock.frame_wall_ms(1_040_000, 0) == 1_040_000
+
+    for pts in range(3):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+    clock.frame_times.put_nowait(3_000)
+    assert await clock.frame_wall_ms(1_041_000, 0) == 1_008_000

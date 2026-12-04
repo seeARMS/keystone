@@ -22,7 +22,8 @@ class CameraClock:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=64)
         self.origin_ms: int | None = None
         self.reference_at_zero_ms: int | None = None
-        self.last_wall_ms = 0
+        self.previous_pts_origin_ms: int | None = None
+        self.last_calibrated_wall_ms = 0
         self.failed = False
         self.samples = 0
         self.last_reference_ms: int | None = None
@@ -72,6 +73,11 @@ class CameraClock:
         if reference_shift or (
             self.last_reference_ms is not None and reference_ms < self.last_reference_ms
         ):
+            if self.last_pts_ms is not None and pts_ms <= self.last_pts_ms:
+                self.previous_pts_origin_ms = None
+            elif self.calibrated:
+                assert self.origin_ms is not None and self.reference_at_zero_ms is not None
+                self.previous_pts_origin_ms = self.origin_ms + self.reference_at_zero_ms
             self.reference_at_zero_ms = None
             self.origin_ms = None
             self.samples = 0
@@ -142,10 +148,14 @@ class CameraClock:
                 # Losing one PTS makes the remaining FIFO association unsafe.
                 self.failed = True
             else:
-                if self.calibrated and pts_ms >= self.calibration_pts_ms:
+                # A queued frame can still belong to the previous clock epoch.
+                pts_origin_ms = self.previous_pts_origin_ms
+                if pts_ms >= self.calibration_pts_ms and (self.calibrated or pts_origin_ms is not None):
                     assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                    wall_ms = self.origin_ms + self.reference_at_zero_ms + pts_ms + protect_offset_ms
-                    self.last_wall_ms = max(self.last_wall_ms, min(wall_ms, read_wall_ms))
-                    return self.last_wall_ms
-        self.last_wall_ms = read_wall_ms
+                    pts_origin_ms = self.origin_ms + self.reference_at_zero_ms
+                if pts_origin_ms is not None:
+                    wall_ms = pts_origin_ms + pts_ms + protect_offset_ms
+                    self.last_calibrated_wall_ms = max(self.last_calibrated_wall_ms, min(wall_ms, read_wall_ms))
+                    return self.last_calibrated_wall_ms
+        # Read timestamps can be far ahead of the camera timeline during a backlog.
         return read_wall_ms

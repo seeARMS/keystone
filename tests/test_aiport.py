@@ -1040,6 +1040,33 @@ def _analyzer_camera(tmp_path, lpr=None):
     return svc, cam
 
 
+async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setenv("KEYSTONE_EXPERIMENT_CAMERA_CLOCK", "ALL")
+    launch = asyncio.create_subprocess_exec
+    used_probe = []
+
+    async def fake_exec(*args, **kwargs):
+        used_probe.append("-write_prft" in args)
+        if len(used_probe) == 1:
+            raise TimeoutError
+        if len(used_probe) == 2:
+            return await launch(
+                sys.executable, "-c", "import sys; sys.exit('Connection refused')", **kwargs
+            )
+        if len(used_probe) == 3:
+            return await launch(
+                sys.executable, "-c", "import sys; sys.exit('Unrecognized option stats_mux_pre')", **kwargs
+            )
+        svc._cameras.clear()
+        raise OSError("test finished")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
+    assert used_probe == [True, True, True, False]
+
+
 async def test_stderr_retains_only_last_4k():
     stream = asyncio.StreamReader()
     stream.feed_data(b"a" * 12000 + b"end")
