@@ -132,14 +132,23 @@ The Proxmox installer maps the Intel render node and its card node when availabl
 
 ### Unraid
 
-Add the template from the Unraid terminal (until it's in Community Applications):
+In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Install**. [View Keystone in Unraid Community Apps](https://ca.unraid.net/apps/keystone-00kvmzc0p9mclg).
+
+Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Template fields override the matching settings in `config.yaml`.
+
+<details>
+<summary>Manual install</summary>
+
+If you don't use Community Apps, download the template from the Unraid terminal:
 
 ```bash
 wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
   https://raw.githubusercontent.com/seeARMS/keystone/main/unraid/keystone.xml
 ```
 
-Then go to **Docker → Add Container** and choose **Keystone**. Set **Network Type** to `br0` with a fixed IP, enter your Protect controller's IP (and optionally a vision provider/URL for descriptions), and apply. Everything is stored in `/mnt/user/appdata/keystone`; template fields override the matching settings in `config.yaml`.
+Go to **Docker → Add Container**, choose **Keystone**, and use the same network and controller settings above.
+
+</details>
 
 For Intel GPU acceleration on an amd64 host with `/dev/dri`, switch **Repository** to `ghcr.io/seearms/keystone-aio:latest-intel` (or `:edge-intel` before the next versioned release is tagged). Choose **Add another Path, Port, Variable, Label or Device**, select **Device**, and map `/dev/dri` to `/dev/dri`. At startup, the container grants the Keystone user the numeric groups of the mapped render and card devices automatically.
 
