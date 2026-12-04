@@ -57,9 +57,9 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Home Assistant OS → Protect | `7442–7444/TCP` | Protect control, search and media connections |
 | Home Assistant OS → Protect | `7550–7551/TCP` | AI Port video ingest, when **AI Port** is on |
 | Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
-| Home Assistant Ingress → Keystone | `8088/TCP` on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |
+| Home Assistant Ingress → Keystone | A free TCP port in `62000–65500` that Supervisor assigns, on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |
 
-Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on Supervisor's internal `172.30.32.1` address and only answers Home Assistant's Ingress proxy.
+Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on Supervisor's internal `172.30.32.1` address, on the port Supervisor assigned, and only answers Home Assistant's Ingress proxy. If Keystone can't read that port from Supervisor, it logs `Dashboard off` and keeps running without the dashboard.
 
 - **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or a reverse proxy on `8080/TCP` can prevent startup.
 - **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.

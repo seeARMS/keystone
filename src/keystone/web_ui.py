@@ -247,7 +247,9 @@ def create_status_app(
     @web.middleware
     async def only_allowed_clients(request: web.Request, handler: Handler) -> web.StreamResponse:
         remote = normalize_ip(request.remote)
-        if remote is None or not any(ip_address(remote) in network for network in networks):
+        allowed = remote is not None and any(ip_address(remote) in network for network in networks)
+        # Liveness probes, such as the Linux installer's, may come from outside the list.
+        if not allowed and request.path != "/healthz":
             raise web.HTTPForbidden(text="This client is not allowed to open the dashboard")
         return await handler(request)
 

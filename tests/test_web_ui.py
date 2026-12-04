@@ -523,8 +523,9 @@ def test_demo_dashboard_renderer_sanitized_and_cli_output(tmp_path: Path) -> Non
 async def test_status_app_serves_only_allowed_clients(allowed_clients, status) -> None:
     app = create_status_app(lambda: {}, list, allowed_clients=allowed_clients)
     async with TestClient(TestServer(app, host="127.0.0.1")) as client:
-        for path in ("/", "/api/status", "/healthz"):
+        for path in ("/", "/api/status"):
             assert (await client.get(path)).status == status
+        assert (await client.get("/healthz")).status == 200
 
 
 def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
