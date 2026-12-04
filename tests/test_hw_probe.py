@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
 import signal
+import site
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -174,6 +177,7 @@ def test_openvino_probe_names_and_optional_runtime(linux_devices, monkeypatch):
         home = Path(kwargs["env"]["HOME"])
         assert (home / "intel" / "openvino_telemetry").read_text(encoding="ascii").strip() == "0"
         assert kwargs["env"]["DO_NOT_TRACK"] == "1"
+        assert kwargs["env"]["PYTHONUSERBASE"] == (os.environ.get("PYTHONUSERBASE") or site.getuserbase())
         assert argv[0] == sys.executable and argv[1] == "-c"
         payload = json.dumps([["CPU", "Intel CPU"], ["GPU.0", "Intel UHD Graphics 770"], ["NPU", "NPU"]])
         return subprocess.CompletedProcess(argv, 0, stdout=f"driver notice\n{payload}\n", stderr="")
@@ -225,6 +229,16 @@ def test_openvino_probe_isolates_native_crash_and_timeout(linux_devices, monkeyp
         ),
     )
     assert ort_runtime.probe_openvino_status() == ort_runtime.OpenVinoProbeResult(None)
+
+    ort_runtime.probe_openvino_status.cache_clear()
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")),
+    )
+    io_err = ort_runtime.probe_openvino_status()
+    assert io_err.devices is None and io_err.crashed is False
+    assert io_err.error and "No space left on device" in io_err.error
 
 
 def test_linux_diagnostics_identify_permissions_and_drivers(linux_devices, monkeypatch):

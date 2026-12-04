@@ -10,6 +10,7 @@ import os
 import platform
 import re
 import signal
+import site
 import subprocess
 import sys
 import tempfile
@@ -166,17 +167,19 @@ def _probe_openvino_status_cached() -> OpenVinoProbeResult:
     # Isolate native OpenVINO device enumeration in a short-lived child process so a
     # driver/library heap corruption (SIGABRT/SIGSEGV) or dual-runtime collision never
     # kills the Keystone daemon, and opt out of OpenVINO's GA4 telemetry in the child.
-    with tempfile.TemporaryDirectory(prefix="keystone-ov-probe-") as tmp_dir:
-        telemetry_dir = Path(tmp_dir) / "intel"
-        telemetry_dir.mkdir()
-        (telemetry_dir / "openvino_telemetry").write_text("0\n", encoding="ascii")
-        env = {
-            **os.environ,
-            "HOME": tmp_dir,
-            "XDG_CONFIG_HOME": tmp_dir,
-            "DO_NOT_TRACK": "1",
-        }
-        try:
+    try:
+        with tempfile.TemporaryDirectory(prefix="keystone-ov-probe-") as tmp_dir:
+            telemetry_dir = Path(tmp_dir) / "intel"
+            telemetry_dir.mkdir()
+            (telemetry_dir / "openvino_telemetry").write_text("0\n", encoding="ascii")
+            env = {
+                **os.environ,
+                "HOME": tmp_dir,
+                "XDG_CONFIG_HOME": tmp_dir,
+                "DO_NOT_TRACK": "1",
+            }
+            if not env.get("PYTHONUSERBASE") and (user_base := site.getuserbase()):
+                env["PYTHONUSERBASE"] = user_base
             result = subprocess.run(
                 [sys.executable, "-c", _OPENVINO_PROBE_SCRIPT],
                 capture_output=True,
@@ -186,14 +189,14 @@ def _probe_openvino_status_cached() -> OpenVinoProbeResult:
                 env=env,
                 check=False,
             )
-        except subprocess.TimeoutExpired:
-            msg = f"OpenVINO device probe timed out after {_OPENVINO_PROBE_TIMEOUT_S}s"
-            LOG.warning("%s; disabling OpenVINO for this run", msg)
-            return OpenVinoProbeResult(None, error=msg, crashed=True)
-        except OSError as exc:
-            msg = f"OpenVINO device probe could not start: {exc}"
-            LOG.warning("%s", msg)
-            return OpenVinoProbeResult(None, error=msg, crashed=False)
+    except subprocess.TimeoutExpired:
+        msg = f"OpenVINO device probe timed out after {_OPENVINO_PROBE_TIMEOUT_S}s"
+        LOG.warning("%s; disabling OpenVINO for this run", msg)
+        return OpenVinoProbeResult(None, error=msg, crashed=True)
+    except OSError as exc:
+        msg = f"OpenVINO device probe could not start: {exc}"
+        LOG.warning("%s", msg)
+        return OpenVinoProbeResult(None, error=msg, crashed=False)
 
     if result.returncode != 0:
         outcome = _classify_openvino_probe_failure(result.returncode, result.stderr)

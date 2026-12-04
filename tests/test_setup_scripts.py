@@ -480,6 +480,8 @@ apt-cache() {
 }
 apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
 getent() { [ "$1" = group ]; }
+install() { mkdir -p "${@: -1}"; }
+runuser() { shift 3; "$@"; }
 usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
 write_if_changed() { cat >"$1"; }
 ''' + start + body + end],
@@ -574,9 +576,32 @@ def test_native_install_cpu_cleans_up_lingering_openvino_packages(tmp_path):
         check=True,
     )
     assert trace.read_text(encoding="utf-8").splitlines() == [
-        "pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry",
+        "pip uninstall -y openvino openvino-telemetry",
         f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]",
     ]
+
+
+def test_disable_openvino_telemetry_ignores_symlinks(tmp_path):
+    state_dir = tmp_path / "state"
+    outside = tmp_path / "outside"
+    state_dir.mkdir()
+    outside.mkdir()
+    (state_dir / "intel").symlink_to(outside)
+    subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            _source_install_lib()
+            + '\ninstall() { mkdir -p "${@: -1}"; }\nrunuser() { shift 3; "$@"; }\ndisable_openvino_telemetry\n',
+        ],
+        env={**os.environ, "STATE_DIR": str(state_dir)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert not (outside / "openvino_telemetry").exists()
 
 
 def test_install_startup_failure_reports_signal_crash(tmp_path):

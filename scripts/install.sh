@@ -422,10 +422,13 @@ with open(sys.argv[1], "rb") as file:
 PY
     )
     while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
-  elif [ "$has_openvino" = true ] || "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+  elif [ "$has_openvino" = true ]; then
     # Either onnxruntime wheel's uninstall can remove files owned by the other;
     # also remove standalone OpenVINO packages so stale probes/telemetry don't linger.
     "$pip" uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry
+  elif "$pip" show openvino openvino-telemetry >/dev/null 2>&1; then
+    # Remove lingering standalone OpenVINO packages without touching a working CPU onnxruntime.
+    "$pip" uninstall -y openvino openvino-telemetry
   fi
   "$pip" install --quiet --disable-pip-version-check --upgrade "${SRC_DIR}[mqtt]"
   if [ "$accel_mode" = intel ]; then
@@ -464,14 +467,17 @@ disable_openvino_telemetry() {
   local state_dir=${STATE_DIR:-/var/lib/keystone}
   local consent_dir="$state_dir/intel"
   local consent_file="$consent_dir/openvino_telemetry"
-  [ -f "$consent_file" ] && return 0
-  if [ "$(id -u)" -eq 0 ] && id keystone >/dev/null 2>&1; then
-    install -d -m 0700 -o keystone -g keystone "$state_dir"
-    install -d -m 0750 -o keystone -g keystone "$consent_dir"
-  else
-    mkdir -p "$consent_dir"
-  fi
-  printf '0\n' | write_if_changed "$consent_file" 0640 keystone:keystone || true
+  [ -L "$state_dir" ] && return 0
+  [ -d "$state_dir" ] || install -d -m 0700 -o keystone -g keystone "$state_dir"
+  (cd / && runuser -u keystone -- sh -euC -c '
+    consent_dir=$1
+    consent_file=$2
+    [ -L "$consent_dir" ] && exit 0
+    [ -e "$consent_file" ] || [ -L "$consent_file" ] && exit 0
+    mkdir -p -m 0750 "$consent_dir"
+    printf "0\n" >"$consent_file"
+    chmod 0640 "$consent_file"
+  ' sh "$consent_dir" "$consent_file") || true
 }
 
 write_unit() {
