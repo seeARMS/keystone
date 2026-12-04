@@ -1348,7 +1348,11 @@ class SmartDetectTracker:
         previous_wall_ms, previous_stream_ms, previous_clock_epoch = self._last_frame_clocks or (
             wall_ms, stream_ms, clock_epoch,
         )
-        if previous_wall_ms - wall_ms > CLOCK_STEP_TOLERANCE_MS or clock_epoch is not previous_clock_epoch:
+        if (
+            clock_epoch is not previous_clock_epoch
+            or previous_wall_ms - wall_ms > CLOCK_STEP_TOLERANCE_MS
+            or previous_stream_ms - stream_ms > CLOCK_STEP_TOLERANCE_MS
+        ):
             # Finish the old event in its own clock domain before tracking this frame.
             if self._event_open:
                 events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
@@ -1360,8 +1364,8 @@ class SmartDetectTracker:
             clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
             for track in self._tracks.values():
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms)
-        elif wall_ms < previous_wall_ms:
-            wall_ms = previous_wall_ms
+        else:
+            wall_ms = max(wall_ms, previous_wall_ms)
             stream_ms = max(stream_ms, previous_stream_ms)
         self._last_frame_clocks = wall_ms, stream_ms, clock_epoch
         self._last_frame_timeline_ms = frame_timeline_ms

@@ -45,7 +45,7 @@ from .aiport_audio import (
     parse_audio_events_settings,
     pcm_s16le_to_float32,
 )
-from .aiport_camera_clock import CameraClock
+from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS, CameraClock
 from .aiport_detector import (
     Detection,
     MotionGate,
@@ -2730,6 +2730,8 @@ class AiPortService:
         camera_clock_target = str(self.config.aiport.camera_clock or "").strip().upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
         frame_timeline_ms = 0.0
+        read_clock_epoch = object()
+        read_clock_offset_ms = None
         disconnected_at = None
         detect_fps = self.config.aiport.detect_fps
 
@@ -2846,6 +2848,14 @@ class AiPortService:
                                     camera_clock.calibrated,
                                     read_wall_ms - wall_ms, camera_clock.origin_mono_ms,
                                 )
+                        if clock_epoch is None:
+                            wall_offset_ms = read_wall_ms - int(now_mono * 1000)
+                            if read_clock_offset_ms is None:
+                                read_clock_offset_ms = wall_offset_ms
+                            elif abs(wall_offset_ms - read_clock_offset_ms) > CLOCK_STEP_TOLERANCE_MS:
+                                read_clock_epoch = object()
+                                read_clock_offset_ms = wall_offset_ms
+                            clock_epoch = read_clock_epoch
                         has_motion = motion_gate.has_motion(frame)
                         if not baseline_seeded:
                             baseline_seeded = True

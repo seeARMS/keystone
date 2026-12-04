@@ -177,6 +177,17 @@ def test_tracker_ignores_small_backward_wall_clock_adjustment():
     assert (leave["clockWall"], leave["clockStream"]) == (1_000_000, 1000)
 
 
+def test_tracker_clamps_small_stream_regression_when_wall_time_advances():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update([person], frame, wall_ms=1_000_000, stream_ms=1000)
+    (moving,) = tracker.update([person], frame, wall_ms=1_000_500, stream_ms=995)
+    assert moving["edgeType"] == "moving"
+    assert moving["clockWall"] == 1_000_500
+    assert moving["clockStream"] == enter["clockStream"] == 1000
+
+
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
     gate = MotionGate(threshold=3.0)
     dark = _make_jpeg((10, 10, 10))
@@ -1634,7 +1645,7 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
     if with_relay:
         cam.relay = SimpleNamespace(
-            current_clocks=lambda: (int(now * 1000) + 250, int((now - 80) * 1000)),
+            current_clocks=lambda: (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000)),
         )
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(svc, "_send_msg", send)
@@ -1660,6 +1671,8 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         if now == 100.0:
             now += 20
             return []
+        if input_stall_s and now == 120 + input_stall_s:
+            svc._clock_offset_ms += 32_000
         now += 20
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
@@ -1685,6 +1698,12 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     assert now == 120.0 + input_stall_s + 20 * burst_frames
     assert event["clockWall"] == 120_250 + input_stall_s * 1000
     assert event["clockStream"] == (40_000 if with_relay else 30_000) + input_stall_s * 1000
+    if input_stall_s:
+        old, corrected = [call.kwargs["clock_epoch"] for call in update.call_args_list[:2]]
+        assert corrected is not old
+        events = [call.args[1] for call in send.await_args_list]
+        assert [event["edgeType"] for event in events[:3]] == ["enter", "leave", "enter"]
+        assert events[0]["descriptors"][0]["trackerID"] == events[2]["descriptors"][0]["trackerID"]
 
 
 @pytest.mark.parametrize("enabled", [False, True])
