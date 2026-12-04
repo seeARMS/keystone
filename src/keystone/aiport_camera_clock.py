@@ -17,6 +17,7 @@ ORIGIN_SLEW_PER_MS = 0.001
 MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
+CLOCK_STEP_TOLERANCE_MS = 1000
 
 
 class CameraClock:
@@ -29,8 +30,10 @@ class CameraClock:
         self.reference_at_zero_ms: int | None = None
         self.epoch = object()
         self.calibration_history: deque[tuple[int, int, int, object]] = deque(maxlen=MAX_PENDING_FRAMES)
-        self.last_calibrated_epoch: object | None = None
-        self.last_calibrated_wall_ms = 0
+        self._output_calibration_epoch: object | None = None
+        self._output_epoch = object()
+        self._output_offset_ms = 0
+        self._output_wall_ms = 0
         self.failed = False
         self.samples = 0
         self.last_reference_ms: int | None = None
@@ -188,13 +191,24 @@ class CameraClock:
                 if calibration is not None:
                     pts_origin_ms, epoch = calibration
                     wall_ms = min(pts_origin_ms + pts_ms + protect_offset_ms, read_wall_ms)
-                    if epoch is self.last_calibrated_epoch:
-                        wall_ms = max(self.last_calibrated_wall_ms, wall_ms)
-                    self.last_calibrated_epoch = epoch
-                    self.last_calibrated_wall_ms = wall_ms
-                    return wall_ms, epoch
+                    return self._timestamp_in_protect_clock(wall_ms, epoch, protect_offset_ms)
         # Read timestamps can be far ahead of the camera timeline during a backlog.
         return read_wall_ms, None
+
+    def _timestamp_in_protect_clock(
+        self, wall_ms: int, calibration_epoch: object, protect_offset_ms: int,
+    ) -> tuple[int, object]:
+        if (
+            calibration_epoch is not self._output_calibration_epoch
+            or abs(protect_offset_ms - self._output_offset_ms) > CLOCK_STEP_TOLERANCE_MS
+        ):
+            self._output_calibration_epoch = calibration_epoch
+            self._output_epoch = object()
+            self._output_offset_ms = protect_offset_ms
+        else:
+            wall_ms = max(self._output_wall_ms, wall_ms)
+        self._output_wall_ms = wall_ms
+        return wall_ms, self._output_epoch
 
     def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
         if pts_ms >= self.calibration_pts_ms:

@@ -166,8 +166,12 @@ def test_tracker_ignores_small_backward_wall_clock_adjustment():
     person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
     (enter,) = tracker.update([person], frame, wall_ms=1_000_000, stream_ms=1000)
     assert enter["edgeType"] == "enter"
-    assert tracker.update([person], frame, wall_ms=999_995, stream_ms=1333) == []
+    assert tracker.update([person], frame, wall_ms=999_995, stream_ms=995) == []
     assert tracker.active
+    # A subsequent forced leave must still use the original clock floor.
+    tracker._tracks.clear()
+    (leave,) = tracker.update([], frame, wall_ms=999_996, stream_ms=996)
+    assert (leave["clockWall"], leave["clockStream"]) == (1_000_000, 1000)
 
 
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
@@ -1617,7 +1621,8 @@ async def test_max_snapshot_upload_preserves_source_resolution(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("with_relay", [False, True])
-async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay):
+@pytest.mark.parametrize("input_stall_s", [0, 15])
+async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):
     svc, cam = _analyzer_camera(tmp_path)
     svc._started_at = 90.0
     svc._clock_offset_ms = 250
@@ -1637,7 +1642,10 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     frames = iter([_make_jpeg((0, 0, 0)), frame.getvalue()])
 
     async def next_frame(_size):
+        nonlocal now
         frame = next(frames, b"")
+        if frame and now == 120.0:
+            now += input_stall_s
         if not frame:
             svc._cameras.clear()
         return frame
@@ -1663,14 +1671,14 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     monkeypatch.setattr(cam.tracker, "update", update)
     await svc._analyze_camera_loop(cam)
 
-    assert update.call_args.kwargs["frame_timeline_ms"] == 1000
+    assert update.call_args.kwargs["frame_timeline_ms"] == max(1000, input_stall_s * 1000)
     send.assert_awaited_once()
     fn, event = send.await_args.args
     assert fn == "EventSmartDetect"
     assert event["edgeType"] == "enter"
-    assert now == 140.0
-    assert event["clockWall"] == 120_250
-    assert event["clockStream"] == (40_000 if with_relay else 30_000)
+    assert now == 140.0 + input_stall_s
+    assert event["clockWall"] == 120_250 + input_stall_s * 1000
+    assert event["clockStream"] == (40_000 if with_relay else 30_000) + input_stall_s * 1000
 
 
 @pytest.mark.parametrize("enabled", [False, True])

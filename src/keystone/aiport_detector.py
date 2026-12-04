@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS
 from .brand import USER_AGENT
 from .color import classify_person_color, classify_vehicle_color
 from .config import AccelerationConfig
@@ -26,7 +27,6 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
-CLOCK_STEP_TOLERANCE_MS = 1000
 
 YOLOX_URLS: dict[str, tuple[str, int]] = {
     "yolox_tiny": (
@@ -1356,6 +1356,9 @@ class SmartDetectTracker:
             clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
             for track in self._tracks.values():
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms)
+        elif wall_ms < previous_wall_ms:
+            wall_ms = previous_wall_ms
+            stream_ms = max(stream_ms, previous_stream_ms)
         self._last_frame_clocks = wall_ms, stream_ms, clock_epoch
         self._last_frame_timeline_ms = frame_timeline_ms
 

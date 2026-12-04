@@ -2727,7 +2727,7 @@ class AiPortService:
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
-        camera_clock_target = self.config.aiport.camera_clock.strip().upper()
+        camera_clock_target = str(self.config.aiport.camera_clock or "").strip().upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
         frame_timeline_ms = 0.0
         disconnected_at = None
@@ -2784,6 +2784,7 @@ class AiPortService:
                     stderr_task = asyncio.create_task(read_stderr(stderr))
                 buf = bytearray()
                 last_forced_infer = 0.0
+                read_wait_ms = 0.0
 
                 while self._cameras.get(cam.device_id) is cam:
                     read_started_at = time.monotonic()
@@ -2791,6 +2792,7 @@ class AiPortService:
                     if not chunk:
                         rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
+                    read_wait_ms += (time.monotonic() - read_started_at) * 1000
                     read_started_at = None
                     buf.extend(chunk)
                     while True:
@@ -2816,13 +2818,14 @@ class AiPortService:
                         cam.frames_analyzed += 1
 
                         now_mono = time.monotonic()
-                        # The fps filter supplies a fixed frame cadence. Only actual
-                        # time spent waiting for a reconnect goes on top of that cadence.
+                        # Use sampler cadence for queued frames. Waiting on input
+                        # can extend that interval; inference runs outside that wait.
                         if disconnected_at is not None:
                             frame_timeline_ms += (now_mono - disconnected_at) * 1000
                             disconnected_at = None
                         elif frames_this_run > 1:
-                            frame_timeline_ms += 1000 / detect_fps
+                            frame_timeline_ms += max(1000 / detect_fps, read_wait_ms)
+                        read_wait_ms = 0.0
                         # Stamp this frame before inference can advance the relay clock.
                         if cam.relay is not None:
                             wall_ms, stream_ms = cam.relay.current_clocks()

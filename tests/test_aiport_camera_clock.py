@@ -110,3 +110,20 @@ async def test_probe_drains_after_malformed_box():
     await clock.read_probe(stream, "GATE")
     assert clock.failed
     assert stream.at_eof()
+
+
+async def test_camera_clock_propagates_material_protect_offset_correction():
+    clock = CameraClock()
+    for pts in range(3):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+    for pts_ms in (3_000, 4_000, 5_000, 6_000):
+        clock.frame_times.put_nowait(pts_ms)
+
+    wall_ms, epoch = await clock.frame_timestamp(1_050_000, 30_000)
+    assert wall_ms == 1_038_000
+    assert await clock.frame_timestamp(1_050_000, 29_995) == (1_038_995, epoch)
+
+    corrected_ms, corrected_epoch = await clock.frame_timestamp(1_020_000, 0)
+    assert corrected_ms == 1_010_000
+    assert corrected_epoch is not epoch
+    assert await clock.frame_timestamp(1_021_000, 0) == (1_011_000, corrected_epoch)
