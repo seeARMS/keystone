@@ -602,6 +602,8 @@ if intel:
             "     (On Protect 7.4+, these live inside Basic Understanding — toggle it Off then On "
             "and click Apply Changes, or switch to Selected Only to pick features per camera.)"
         )
+    else:
+        print("     (On Protect 7.4+, this lives inside Basic Understanding → Object Indexing.)")
     if not vision_on:
         print(f"     (Event descriptions are disabled until you configure vision.* in {config_path} and enable AI Summary.)")
     step += 1

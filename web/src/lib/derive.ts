@@ -574,6 +574,14 @@ export function captionFailureStreak(worker: WorkerStatus): number {
   return num(worker.completed) === 0 ? Math.trunc(num(worker.failed)) : 0
 }
 
+function isPre74Protect(version: string | undefined): boolean {
+  const match = (version ?? "").trim().match(/^(\d+)\.(\d+)/)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  return major < 7 || (major === 7 && minor < 4)
+}
+
 export function deriveServices(
   status: KeystoneStatus,
   events: FeedEvent[],
@@ -685,6 +693,7 @@ export function deriveServices(
   const layout = str(vis.frameLayout || vis.layout) || (num(vis.maxFrames) > 0 ? `${num(vis.maxFrames)}-frame` : "")
   const streak = captionFailureStreak(wrk)
   const visionFailing = streak >= JOB_FAILING_AFTER
+  const legacyProtect = isPre74Protect(ctrl.protectVersion)
   const protectAiSummaryOff =
     vOn && (vis.protectAiSummary === false || ctrl.protectAiSettings?.aiSummary === false)
   const vision: ServiceView = {
@@ -716,8 +725,9 @@ export function deriveServices(
                 {
                   label: "Protect AI Summary off",
                   tone: "neutral" as const,
-                  title:
-                    "Protect sent postVLM=false (AI Summary is off under Settings → Intelligence → Basic Understanding). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or toggle Basic Understanding Off then On and click Apply Changes.",
+                  title: legacyProtect
+                    ? "Protect sent postVLM=false (AI Summary is off in Protect → Settings → Intelligence). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or enable AI Summary in Protect."
+                    : "Protect sent postVLM=false (AI Summary is off under Settings → Intelligence → Basic Understanding). Keystone still uploads captions; click the NeXT AI Summary icon in Protect's event player to view them, or toggle Basic Understanding Off then On and click Apply Changes.",
                 },
               ]
             : []),
@@ -888,8 +898,9 @@ export function deriveServices(
     ...(sttOffInProtect
       ? {
           noticeLabel: "Disabled in UniFi Protect",
-          notice:
-            "Protect is not sending Speech-to-Text jobs. In Protect → Settings → Intelligence → Basic Understanding, toggle it Off then On and click Apply Changes (or choose Selected Only to enable Speech to Text per camera).",
+          notice: legacyProtect
+            ? "Protect is not sending Speech-to-Text jobs. Enable Speech-to-Text under Protect → Settings → Intelligence."
+            : "Protect is not sending Speech-to-Text jobs. In Protect → Settings → Intelligence → Basic Understanding, toggle it Off then On and click Apply Changes (or choose Selected Only to enable Speech to Text per camera).",
         }
       : {}),
     error: errorText(stt.lastError),

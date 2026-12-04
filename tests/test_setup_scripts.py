@@ -225,13 +225,19 @@ def test_compose_rerun_preserves_existing_files(setup_compose, tmp_path):
 
 @pytest.mark.parametrize(("vision_env", "provider", "base_url"), VISION_ENV_CASES)
 def test_compose_setup_from_env(
-    setup_compose, tmp_path, monkeypatch, vision_env, provider, base_url
+    setup_compose, tmp_path, monkeypatch, capsys, vision_env, provider, base_url
 ):
     with monkeypatch.context() as setup_vars:
         setup_vars.setenv("KEYSTONE_CONTROLLER_IP", CONTROLLER)
         for name, value in vision_env.items():
             setup_vars.setenv(name, value)
         setup_compose.main()
+
+    output = capsys.readouterr().out
+    if provider == "disabled":
+        assert "Basic Understanding → Object Indexing" in output
+    else:
+        assert "Basic Understanding — toggle it Off then On" in output
 
     # Read the generated YAML without load_config's runtime environment override.
     config = load_config(tmp_path / "config.yaml")
@@ -758,8 +764,33 @@ def test_install_post_start_summary_reflects_config(tmp_path):
     assert "✗ Face recognition" in result.stdout
     assert "✗ Virtual AI Port" in result.stdout
     assert "Basic Object Recognition, Speech-to-Text" in result.stdout
+    assert "Basic Understanding — toggle it Off then On" in result.stdout
     assert "Legacy Camera Enhancement → License Plate Recognition" in result.stdout
     assert "ssh -L 8088:127.0.0.1:8088 root@192.0.2.50" in result.stdout
+
+    # Find Anything-only install still surfaces the Protect 7.4 Basic Understanding path.
+    config_path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        f'controller:\n  host: "{CONTROLLER}"\n'
+        'device:\n  advertise_ip: "192.0.2.11"\n'
+        "vision:\n  provider: disabled\n"
+        "stt:\n  enabled: false\n",
+        encoding="utf-8",
+    )
+    result_fa = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", f"{start}{tail}"],
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO / "src"),
+            "VENV": str(fake_venv),
+            "CONFIG": str(config_path),
+            "ip": "192.0.2.50",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Basic Understanding → Object Indexing" in result_fa.stdout
 
     # C6: existing install with embeddings disabled, native_protect disabled, and LAN dashboard.
     config_path.write_text(

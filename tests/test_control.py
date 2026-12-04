@@ -860,3 +860,60 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     status_on = runtime.get_status()
     assert status_on["stt"]["protectEnabled"] is True
     assert status_on["vision"]["protectAiSummary"] is True
+
+    # In Selected Only mode, an event from another camera with postVLM=false must not flip
+    # console-wide aiSummary back to False or log a misleading transition while cam1 has it on.
+    caplog.clear()
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam2", "event": "ev3", "ramType": "video", "postVLM": False},
+    )
+    assert ctrl.protect_ai_settings["aiSummary"] is True
+    assert not caplog.records
+
+    # If the enabled camera itself switches to postVLM=false, aiSummary transitions to False once.
+    await ctrl._dispatch_command(
+        "recognizeKeyFrames",
+        {"camera": "cam1", "event": "ev4", "ramType": "video", "postVLM": False},
+    )
+    assert ctrl.protect_ai_settings["aiSummary"] is False
+    assert any("postVLM=false" in r.message for r in caplog.records)
+
+    # Re-adoption clears prior Protect settings so timeSync and a mode-only update do not
+    # republish stale flags from the previous adoption.
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {**push, "enableSTT": False})
+    assert ctrl.protect_ai_settings["stt"] is False
+    ctrl._set_password(cfg.device.username, "rotated-pw")
+
+    class _Transport:
+        def get_extra_info(self, key: str, default=None):
+            return ("127.0.0.1", 54321) if key == "peername" else default
+
+    readopt_req = make_mocked_request(
+        "POST",
+        "/api/readopt",
+        headers={"Content-Type": "application/json"},
+        transport=_Transport(),  # type: ignore[arg-type]
+    )
+    readopt_req.json = lambda: asyncio.sleep(  # type: ignore[method-assign]
+        0,
+        result={
+            "username": cfg.device.username,
+            "password": "rotated-pw",
+            "protocol": "wss",
+            "token": "new-tok",
+            "hosts": ["127.0.0.1:7442"],
+        },
+    )
+
+    resp = await ctrl._http_adopt(readopt_req)
+    assert resp.status == 200
+    assert ctrl.protect_ai_settings == {}
+
+    ctrl._time_sync_id = "ts-readopt"
+    ctrl._pending_token = "new-tok"
+    await ctrl._handle_response({"id": "ts-readopt", "errorCode": 0}, {})
+    assert store.adopted is True
+    assert ctrl.protect_ai_settings == {}
+    await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
+    assert ctrl.protect_ai_settings == {}

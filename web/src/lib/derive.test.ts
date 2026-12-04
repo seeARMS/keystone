@@ -339,6 +339,18 @@ describe("services", () => {
     expect(speechOn).toMatchObject({ tone: "ok", state: "Ready" })
     expect(speechOn.notice).toBeUndefined()
     expect(service("vision", sttOn).chips.map((c) => c.label)).not.toContain("Protect AI Summary off")
+
+    // Protect 7.3 consoles have separate AI Summary / Speech-to-Text toggles, not Basic Understanding.
+    const legacyOff: KeystoneStatus = {
+      ...sttOff,
+      control: { ...sttOff.control, protectVersion: "7.3.74" },
+    }
+    const legacySpeech = service("stt", legacyOff)
+    expect(legacySpeech.notice).toContain("Settings → Intelligence")
+    expect(legacySpeech.notice).not.toContain("Basic Understanding")
+    const legacyChip = service("vision", legacyOff).chips.find((c) => c.label === "Protect AI Summary off")
+    expect(legacyChip?.title).toContain("Settings → Intelligence")
+    expect(legacyChip?.title).not.toContain("Basic Understanding")
   })
 
   it("rolls subsystem tones up into one headline", () => {

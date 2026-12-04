@@ -181,7 +181,7 @@ class ControlService:
         self.connections = 0
         self.command_counts: dict[str, int] = {}
         self._last_protect_stt_enabled: bool | None = None
-        self._last_post_vlm: bool | None = None
+        self._post_vlm_by_camera: dict[str, bool] = {}
 
     @property
     def control_url(self) -> str:
@@ -219,20 +219,26 @@ class ControlService:
         return self.config.vision.provider.lower() != "disabled" and bool(self.config.vision.model)
 
     @property
+    def _post_vlm_summary(self) -> bool | None:
+        if not self._post_vlm_by_camera:
+            return None
+        return any(self._post_vlm_by_camera.values())
+
+    @property
     def protect_ai_settings(self) -> dict[str, bool]:
         """Sanitized snapshot of Protect-side AI feature toggles reported to this AI Key."""
         if not self.store.adopted:
             return {}
         out: dict[str, bool] = {}
-        state = getattr(self.store, "state", None)
-        raw = state.get("changeAiInferAgentSettings") if isinstance(state, dict) else None
+        raw = self.store.state.get("changeAiInferAgentSettings")
         if isinstance(raw, dict):
             for protect_key, out_key in _PROTECT_AI_SETTING_KEYS:
                 val = raw.get(protect_key)
                 if isinstance(val, bool):
                     out[out_key] = val
-        if self._last_post_vlm is not None:
-            out["aiSummary"] = self._last_post_vlm
+        post_vlm = self._post_vlm_summary
+        if post_vlm is not None:
+            out["aiSummary"] = post_vlm
         return out
 
     def get_info(self) -> dict[str, Any]:
@@ -409,6 +415,9 @@ class ControlService:
 
             if is_readopt:
                 self.store.state["adopted"] = False
+            self.store.state.pop("changeAiInferAgentSettings", None)
+            self._last_protect_stt_enabled = None
+            self._post_vlm_by_camera.clear()
             self.store.state["management"] = {
                 "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
                 "protocol": "wss",
@@ -824,7 +833,10 @@ class ControlService:
         if action == "recognizeKeyFrames":
             post_vlm = body.get("postVLM")
             if isinstance(post_vlm, bool):
-                if self._vision_enabled and not post_vlm and self._last_post_vlm is not False:
+                prev_summary = self._post_vlm_summary
+                self._post_vlm_by_camera[str(body.get("camera") or "")] = post_vlm
+                new_summary = self._post_vlm_summary
+                if self._vision_enabled and new_summary is False and prev_summary is not False:
                     LOG.info(
                         "Protect sent recognizeKeyFrames with postVLM=false (AI Summary is off "
                         "in Protect); Keystone still captions and uploads descriptions (click "
@@ -832,9 +844,8 @@ class ControlService:
                         "Protect 7.4+, toggle Settings → Intelligence → Basic Understanding Off "
                         "then On and click Apply Changes (or use Selected Only) to enable AI Summary"
                     )
-                elif self._vision_enabled and post_vlm and self._last_post_vlm is False:
-                    LOG.info("Protect enabled AI Summary on recognizeKeyFrames (postVLM=true)")
-                self._last_post_vlm = post_vlm
+                elif self._vision_enabled and new_summary is True and prev_summary is False:
+                    LOG.info("Protect sent recognizeKeyFrames with postVLM=true (AI Summary enabled)")
             return await self.job_handler({"command": "recognizeKeyFrames", "payload": body})
 
         if action == "speechToText":

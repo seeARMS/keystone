@@ -267,12 +267,10 @@ class KeystoneRuntime:
             "aiKeyUploads": worker.get("lprUploads", 0),
         }
 
-    def _stt_status(self, protect_ai: dict[str, bool] | None = None) -> dict[str, Any]:
+    def _stt_status(self, protect_ai: dict[str, bool]) -> dict[str, Any]:
         if self.stt is None:
             return {"enabled": False}
         worker = self.worker.status() if self.worker else {}
-        if protect_ai is None:
-            protect_ai = self.control.protect_ai_settings if self.control else {}
         return {
             "enabled": True,
             **self.stt.status(),
