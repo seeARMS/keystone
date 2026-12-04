@@ -223,16 +223,20 @@ def _wait_unloaded(targets: list[str]) -> None:
             time.sleep(0.5)
 
 
+def _cluster_ctl(cluster: Cluster, owner: pwd.struct_passwd, *args: str):
+    return cluster.ctl(
+        *args, check=False, user=owner.pw_uid, group=owner.pw_gid, extra_groups=[], cwd=owner.pw_dir
+    )
+
+
 def _stop_cluster(cluster: Cluster, owner: pwd.struct_passwd) -> None:
     """Fast-stop the cluster so the LaunchDaemon can lock its data directory.
 
     launchd stops jobs with SIGTERM. For PostgreSQL that is a smart shutdown, which waits for
-    clients such as Protect to disconnect, so a booted-out postmaster can keep running. This also
-    stops a cluster started by hand with pg_ctl.
+    clients such as Protect to disconnect, so a booted-out postmaster can keep running.
     """
-    as_owner = {"user": owner.pw_uid, "group": owner.pw_gid, "extra_groups": [], "cwd": owner.pw_dir}
-    cluster.ctl("-m", "fast", "-w", "-t", str(STOP_TIMEOUT_S), "stop", check=False, **as_owner)
-    if cluster.ctl("status", check=False, **as_owner).returncode == 0:
+    _cluster_ctl(cluster, owner, "-m", "fast", "-w", "-t", str(STOP_TIMEOUT_S), "stop")
+    if _cluster_ctl(cluster, owner, "status").returncode == 0:
         raise RuntimeError(f"Could not stop the running {cluster.formula} server in {cluster.data}.")
 
 
@@ -275,6 +279,14 @@ def _install(args: argparse.Namespace, prefix: Path) -> None:
     for plist in plists.values():
         if not shutil.which(plist["ProgramArguments"][0]):
             raise RuntimeError(f"Missing executable {plist['ProgramArguments'][0]}")
+    # Rollback restarts the cluster only through the launchd jobs it restores.
+    brew_label = f"homebrew.mxcl.{cluster.formula}"
+    postgres_jobs = (f"system/{LABEL}.postgres", f"gui/{uid}/{brew_label}", f"user/{uid}/{brew_label}")
+    if _cluster_ctl(cluster, owner, "status").returncode == 0 and not any(map(_is_loaded, postgres_jobs)):
+        raise RuntimeError(
+            f"{cluster.formula} is running outside launchd. Stop it with "
+            f"{cluster.bin / 'pg_ctl'} -D {cluster.data} stop, then rerun install-daemons."
+        )
     log_dir = prefix / "var/log/keystone"
     run("/bin/mkdir", "-p", log_dir, user=uid, group=owner.pw_gid, extra_groups=[])
 
@@ -352,8 +364,8 @@ def command(args: argparse.Namespace) -> int:
             if action == "install-daemons":
                 _install(args, installed_prefix())
             else:
+                _wait_unloaded([f"system/{label}" for label in LABELS if _bootout(f"system/{label}")])
                 for label in LABELS:
-                    _bootout(f"system/{label}")
                     (DAEMONS / f"{label}.plist").unlink(missing_ok=True)
                 print("Removed Keystone system services. Configuration, database and state are preserved.")
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError, EOFError, subprocess.SubprocessError, yaml.YAMLError) as exc:

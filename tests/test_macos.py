@@ -7,6 +7,7 @@ import json
 import plistlib
 import pwd
 import socket
+import subprocess
 import sys
 from importlib.resources import files
 from pathlib import Path
@@ -289,11 +290,12 @@ def _install_env(tmp_path, monkeypatch, *, loaded: set[str], running: bool = Fal
         bootout_code=0, fail_bootstrap=False,
     )
 
-    def result(code: int = 0):
-        return type("R", (), {"returncode": code, "stdout": "", "stderr": ""})()
-
     def fake_run(*argv, check=True, **kwargs):
         cmd = tuple(str(a) for a in argv)
+
+        def result(code: int = 0):
+            return subprocess.CompletedProcess(argv, code, "", "")
+
         env.calls.append(cmd)
         env.kwargs[cmd] = kwargs
         if cmd[:2] == (macos_cli.LAUNCHCTL, "print"):
@@ -364,17 +366,54 @@ def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, mon
 
 
 def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch):
-    env = _install_env(tmp_path, monkeypatch, loaded=set(), running=True)
+    env = _install_env(tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.postgresql@18"}, running=True)
     env.stoppable = False
+    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
+    brew_agent.write_text("<plist>brew-postgres</plist>")
     with pytest.raises(RuntimeError, match="Could not stop the running postgresql@18"):
         macos_cli._install(env.args, env.prefix)
-    assert not any(cmd[1:2] == ("bootstrap",) for cmd in env.calls)
+    assert [cmd for cmd in env.calls if cmd[1:2] == ("bootstrap",)] == [
+        (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)),
+    ]
+
+
+def test_install_daemons_refuses_cluster_started_outside_launchd(tmp_path, monkeypatch):
+    env = _install_env(tmp_path, monkeypatch, loaded=set(), running=True)
+    with pytest.raises(RuntimeError, match="running outside launchd"):
+        macos_cli._install(env.args, env.prefix)
+    assert env.running
+    assert not any(cmd[1:2] in (("bootout",), ("bootstrap",)) or "stop" in cmd for cmd in env.calls)
+
+
+def test_uninstall_waits_for_jobs_to_exit(tmp_path, monkeypatch):
+    target = f"system/{macos_cli.LABEL}.postgres"
+    plist = tmp_path / f"{macos_cli.LABEL}.postgres.plist"
+    plist.write_bytes(b"<plist/>")
+    state = {"booted_out": False, "polls_until_exit": 2}
+
+    def fake_run(*argv, check=True, **_kwargs):
+        if argv[1] == "bootout":
+            state["booted_out"] = True
+            return subprocess.CompletedProcess(argv, macos_cli.BOOTOUT_IN_PROGRESS, "", "")
+        loaded = argv[2] == target and not (state["booted_out"] and state["polls_until_exit"] == 0)
+        if loaded and state["booted_out"]:
+            state["polls_until_exit"] -= 1
+        return subprocess.CompletedProcess(argv, 0 if loaded else 113, "", "")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(macos_cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(macos_cli.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(macos_cli, "DAEMONS", tmp_path)
+    monkeypatch.setattr(macos_cli, "run", fake_run)
+    assert macos_cli.command(argparse.Namespace(macos_command="uninstall-daemons")) == 0
+    assert state["polls_until_exit"] == 0
+    assert not plist.exists()
 
 
 def test_bootout_rejects_unexpected_launchctl_errors(monkeypatch):
     def fake_run(*argv, check=True, **_kwargs):
         code = 0 if argv[1] == "print" else 5
-        return type("R", (), {"returncode": code, "stdout": "", "stderr": "Boot-out failed: 5: Input/output error"})()
+        return subprocess.CompletedProcess(argv, code, "", "Boot-out failed: 5: Input/output error")
 
     monkeypatch.setattr(macos_cli, "run", fake_run)
     with pytest.raises(RuntimeError, match="Input/output error"):
@@ -444,9 +483,11 @@ def test_doctor_postgres_probes_permissions_without_persisting_changes(monkeypat
     ({"discovery": {"datagramsReceived": 1, "replyAttempts": 1, "socketErrors": 1}}, "WARN"),
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "unicastAnnounces": 1, "socketErrors": 0}}, "INFO  UDP"),
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
-      "control": {"adopted": True}}, "INFO  UDP"),
+      "control": {"enabled": True, "adopted": True}, "aiport": {"enabled": False}}, "INFO  UDP"),
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
-      "control": {"adopted": False}}, "WARN"),
+      "control": {"enabled": True, "adopted": False}}, "WARN"),
+    ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0},
+      "control": {"enabled": True, "adopted": True}, "aiport": {"enabled": True, "adopted": False}}, "WARN"),
     ({"discovery": {"datagramsReceived": 0, "replyAttempts": 0, "socketErrors": 0}, "control": "invalid"},
      "counters unavailable"),
     ({}, "counters unavailable"),

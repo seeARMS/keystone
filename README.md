@@ -156,7 +156,7 @@ The template's advanced acceleration fields use `config.yaml` when left blank. S
 
 ### macOS / Apple Silicon (Homebrew)
 
-Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. `install-daemons` stops the `brew services` jobs for Keystone and PostgreSQL and any other running copy of the selected cluster, such as one started with `pg_ctl`. The LaunchDaemon then starts the cluster with its updated listen address:
+Use macOS Sequoia (15) or newer on an Apple Silicon or Intel Mac on the same LAN as UniFi Protect. Keystone runs natively on macOS so Protect can discover it over UDP without a Docker VM (Docker Desktop does not support LAN host networking). Run these commands as the Homebrew owner. `install-daemons` stops the `brew services` jobs for Keystone and PostgreSQL. If you started the selected PostgreSQL cluster manually with `pg_ctl`, stop it after setup and before `install-daemons`. The LaunchDaemon then starts the cluster with its updated listen address:
 
 ```bash
 brew tap seearms/keystone

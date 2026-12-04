@@ -272,6 +272,7 @@ def provision(cluster: Cluster, controller: str, user: str) -> None:
         cluster.ctl("reload")
         print(f"Restart the running {cluster.formula} server to apply listen address changes "
               "(install-daemons does this).")
+        print("If you started this cluster manually, stop it before running install-daemons.")
         return
 
     # Bootstrap a stopped cluster in isolation. Its first regular start loads TLS and HBA.

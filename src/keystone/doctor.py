@@ -243,7 +243,8 @@ def _report_discovery(cfg: Config) -> None:
             announces = stats.get("unicastAnnounces", 0)
             if not all(type(n) is int and n >= 0 for n in (received, replies, errors, announces)):
                 raise ValueError
-            adopted = (status.get("control") or {}).get("adopted") is True
+            devices = [d for d in (status.get("control") or {}, status.get("aiport") or {}) if d.get("enabled")]
+            adopted = bool(devices) and all(d.get("adopted") is True for d in devices)
     except (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError):
         print("INFO  Discovery counters unavailable from the running daemon")
         return
@@ -255,7 +256,7 @@ def _report_discovery(cfg: Config) -> None:
         f"{replies} reply attempts, {announces} direct unicast announces submitted, {errors} socket errors"
     )
     if quiet and adopted:
-        print("      Keystone is already adopted; Protect reaches it directly without UDP discovery.")
+        print("      Every Keystone device is adopted; Protect reaches them directly without UDP discovery.")
     elif quiet:
         print(f"      Open UniFi Devices in Protect and check for probes on UDP {cfg.device.discovery_port}.")
         if sys.platform == "darwin" and cfg.device.enabled:
