@@ -14,6 +14,8 @@
 3. Start Keystone from **Info** and watch the **Log** tab for startup and model downloads. In **UniFi Protect → UniFi Devices**, find the **AI Key** at your Home Assistant OS host's IP and select **Adopt**. Initial credentials are `ubnt` / `ubnt` if prompted. Protect rotates them during adoption.
 4. In Protect, enable **Settings → Intelligence → Basic Understanding** *(Protect 7.3: Basic Object Recognition)* and Smart Detections on the camera you want to search. On Protect 7.4+, **Basic Understanding** bundles Object Indexing, AI Summary, and Speech to Text in one card and can appear **On (All)** right after adoption while AI Summary and Speech to Text are still off underneath — toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes** (or switch to **Selected Only** to pick features per camera). Trigger a new smart detection, then search for it with **Find Anything**. The first query may take longer while the text model loads. Older events are outside this initial test because historical indexing is off by default.
 
+To check Keystone's status, select **Open Web UI** on the app's **Info** tab, or turn on **Show in sidebar** there. The dashboard opens inside Home Assistant through Ingress, so it uses your Home Assistant login and also works remotely. It is not published on a LAN port, so `http://<host-ip>:8088` does not open it.
+
 If you use Home Assistant Container, run Keystone separately using [Docker Compose](https://github.com/seeARMS/keystone#docker-compose).
 
 ## Configuration
@@ -55,9 +57,9 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Home Assistant OS → Protect | `7442–7444/TCP` | Protect control, search and media connections |
 | Home Assistant OS → Protect | `7550–7551/TCP` | AI Port video ingest, when **AI Port** is on |
 | Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
-| Home Assistant OS loopback | `8088/TCP` | Local Keystone status dashboard |
+| Home Assistant Ingress → Keystone | A free TCP port in `62000–65500` that Supervisor assigns, on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |
 
-Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on `127.0.0.1` and stays on the host.
+Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on Supervisor's internal `172.30.32.1` address, on the port Supervisor assigned, and only answers Home Assistant's Ingress proxy. If Keystone can't read that port from Supervisor, it logs `Dashboard off` and keeps running without the dashboard.
 
 - **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or a reverse proxy on `8080/TCP` can prevent startup.
 - **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.

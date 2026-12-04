@@ -127,6 +127,7 @@ def test_github_ref_validation(monkeypatch: pytest.MonkeyPatch):
 def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     mod = _load_setup_module()
     calls = _stub_privileged_cmds(monkeypatch)
+    monkeypatch.setattr(mod, "DRI_DIR", tmp_path / "absent-dri")
 
     existing_compose = "services:\n  # custom\n"
     (tmp_path / "docker-compose.yml").write_text(existing_compose, encoding="utf-8")
@@ -152,6 +153,7 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     env_text = (tmp_path / ".env").read_text(encoding="utf-8")
     assert "KEYSTONE_CONTROLLER_IP=192.0.2.10\n" in env_text
     assert f"KEYSTONE_CONFIG_GID={os.getgid() or '10001'}\n" in env_text
+    assert "KEYSTONE_RENDER_GID" not in env_text
     assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) == 0o600
     config_text = (tmp_path / "config.yaml").read_text(encoding="utf-8")
     assert '  host: "192.0.2.10"' in config_text
@@ -172,6 +174,47 @@ def test_clone_free_setup_with_existing_compose_file(tmp_path: Path, monkeypatch
     assert fetched_urls == []
     assert (tmp_path / ".env").read_text(encoding="utf-8") == env_text
     assert (tmp_path / "config.yaml").read_text(encoding="utf-8") == config_text
+
+
+def test_render_device_gid_uses_first_character_device(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_setup_module()
+    monkeypatch.setattr(mod, "DRI_DIR", tmp_path)
+    (tmp_path / "card0").symlink_to("/dev/null")
+    (tmp_path / "renderD128").touch()
+    (tmp_path / "renderD129").symlink_to("/dev/zero")
+    assert mod.render_device_gid() == Path("/dev/zero").stat().st_gid
+
+
+@pytest.mark.parametrize("existing_env", [False, True])
+def test_setup_records_render_gid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_env: bool):
+    mod = _load_setup_module()
+    _stub_privileged_cmds(monkeypatch)
+    monkeypatch.setattr(mod, "render_device_gid", lambda: 109)
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_IP", "192.0.2.10")
+    (tmp_path / "docker-compose.yml").write_text(COMPOSE_YAML)
+    (tmp_path / "config.yaml").write_text(EXAMPLE_YAML)
+    env_file = tmp_path / ".env"
+    previous = "KEYSTONE_CONFIG_GID=1000\n# Retain the existing password and settings\nKEYSTONE_PG_ADMIN_PASSWORD=test"
+    if existing_env:
+        env_file.write_text(previous)
+
+    mod.main(target=tmp_path)
+    contents = env_file.read_text()
+    assert contents.endswith("\nKEYSTONE_RENDER_GID=109\n")
+    if existing_env:
+        assert contents == f"{previous}\nKEYSTONE_RENDER_GID=109\n"
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+    # Preserve an established GID on later runs, including operator overrides.
+    monkeypatch.setattr(mod, "render_device_gid", lambda: 110)
+    mod.main(target=tmp_path)
+    assert env_file.read_text() == contents
+
+    # Also preserve Compose's `export KEY=VALUE` dotenv syntax.
+    exported = "KEYSTONE_CONFIG_GID=1000\nexport KEYSTONE_RENDER_GID=450\nKEYSTONE_PG_ADMIN_PASSWORD=test\n"
+    env_file.write_text(exported)
+    mod.main(target=tmp_path)
+    assert env_file.read_text() == exported
 
 
 def test_clone_free_setup_fetches_missing_compose_file_and_uses_env_ip(

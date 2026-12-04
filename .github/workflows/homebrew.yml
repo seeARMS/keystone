@@ -108,37 +108,35 @@ jobs:
     needs: smoke-test
     runs-on: ubuntu-latest
     concurrency:
-      group: homebrew-tap-${{ github.ref }}
+      group: homebrew-tap
+      queue: max
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
-      - name: Open a release PR in the tap
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          repository: seeARMS/homebrew-keystone
+          ref: main
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }} # Contents write on the tap
+      - name: Compare release with the published formula
+        id: version
+        shell: ruby {0}
         run: |
-          : "${GH_TOKEN:?Set HOMEBREW_TAP_TOKEN with Contents and Pull requests write access to the tap}"
-          tap=seeARMS/homebrew-keystone
-          branch="keystone-$GITHUB_REF_NAME"
-          gh auth setup-git
-          gh repo clone "$tap" tap -- --branch main
-          if git -C tap show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-            git -C tap switch --track "origin/$branch"
-          else
-            git -C tap switch -c "$branch"
-          fi
-          install -D -m 0644 Formula/keystone.rb tap/Formula/keystone.rb
-          cd tap
+          formula = File.read("tap/Formula/keystone.rb")
+          published = formula[%r{^  url "https://github\.com/seeARMS/keystone/archive/refs/tags/v([^"/]+)\.tar\.gz"$}, 1]
+          abort "Cannot determine the published Keystone version" unless published
+          release = ENV.fetch("GITHUB_REF_NAME").delete_prefix("v")
+          newer = Gem::Version.new(release) > Gem::Version.new(published)
+          puts "Published v#{published}, requested v#{release}, publishing: #{newer}"
+          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") { |out| out.puts "newer=#{newer}" }
+      - name: Publish the tested formula
+        if: steps.version.outputs.newer == 'true'
+        working-directory: tap
+        run: |
+          cp ../Formula/keystone.rb Formula/keystone.rb
           git add Formula/keystone.rb
-          if ! git diff --cached --quiet; then
-            git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
-              commit -m "Keystone $GITHUB_REF_NAME"
-            git push -u origin "$branch"
-          fi
-          if ! git diff --quiet origin/main HEAD -- Formula/keystone.rb &&
-             [[ -z "$(gh pr list --repo "$tap" --state open --head "$branch" --json number --jq '.[0].number')" ]]; then
-            gh pr create --repo "$tap" --base main --head "$branch" \
-              --title "Keystone $GITHUB_REF_NAME" \
-              --body "Update the Keystone formula for https://github.com/seeARMS/keystone/releases/tag/$GITHUB_REF_NAME."
-          fi
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "Keystone $GITHUB_REF_NAME"
+          git push origin HEAD:main

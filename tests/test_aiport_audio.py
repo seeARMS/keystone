@@ -9,6 +9,7 @@ import os
 import stat
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -630,11 +631,12 @@ async def test_aiport_status_is_audio_event_ready(
 ):
     svc = _service(tmp_path, vad_enabled=vad_enabled, alarms_enabled=alarms_enabled)
     sent = _capture(svc)
-    svc._cameras[CAM] = PairedCameraState(device_id=CAM, stream_url="rtsp://x", audio=audio)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://x", audio=audio)
+    svc._cameras[CAM] = cam
     real_sleep = asyncio.sleep
     monkeypatch.setattr(aiport_mod.asyncio, "sleep", lambda _s: real_sleep(0))
     svc.connected = True
-    await svc._emit_camera_ready(CAM)
+    await svc._emit_camera_ready(cam)
     status = [p for fn, p in sent if fn == "EventAIPortStatus"]
     assert status and status[0]["isAudioEventReady"] is expected_ready
     flags = [p for fn, p in sent if fn == "EventFeatureFlagsUpdated"]
@@ -2221,3 +2223,142 @@ async def test_emit_audio_event_logs_diagnostics_only_on_enter(
     assert len(msgs) == 2
     assert "(alrmGlassBreak=0.72 peak=0.45 top=Shatter:0.72,Glass:0.58)" in msgs[0]
     assert "peak=" not in msgs[1]
+
+
+async def test_retired_tracker_does_not_open_events_across_replacement(tmp_path: Path):
+    inference_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _GatedVad:
+        async def prepare(self) -> None:
+            return None
+
+        async def process(self, stream: Any, samples: Any) -> tuple[list[float], list[float]]:
+            inference_started.set()
+            await release.wait()
+            return [0.9], [1000.0]
+
+    svc = _service(
+        tmp_path, vad_enabled=True, alarms_enabled=False, fake_vad=_GatedVad()
+    )
+    _capture(svc)
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/speech-eof", audio=True
+    )
+    cam.enabled_audio_types = {"alrmSpeak"}
+    tracker = svc._new_audio_tracker(cam)
+    # Put the retired tracker one qualifying frame away from opening event 2.
+    tracker.event_id = 1
+    state = tracker._states["alrmSpeak"]
+    state.active = False
+    state.candidate_ms = max(0, tracker.rules["alrmSpeak"].min_duration_ms - FRAME_MS)
+    state.candidate_gap = 0
+    state.candidate_peak_rms = 1000.0
+    state.cooldown_until = 0
+    cam.audio_tracker = tracker
+    svc._cameras[CAM] = cam
+
+    task = asyncio.create_task(svc._audio_vad_camera_loop(cam))
+    await asyncio.wait_for(inference_started.wait(), timeout=5)
+    # Seed the replacement while the old inference is still blocked.
+    svc._retiring_cameras[id(cam)] = cam
+    replacement = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/new", audio=True
+    )
+    replacement_tracker = svc._new_audio_tracker(replacement)
+    assert replacement_tracker.event_id == 1
+    svc._cameras[CAM] = replacement
+    release.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The guard must keep the retired tracker from opening event 2.
+    assert tracker.event_id == 1
+    seed = replacement_tracker.event_id
+    for i in range(30):
+        replacement_tracker.update_speech(
+            1.0, 1000.0, wall_ms=i * 100, stream_ms=i * 100, mono_ms=i * 100
+        )
+        if replacement_tracker.event_id > seed:
+            break
+    assert replacement_tracker.event_id == 2
+
+
+async def test_retired_tracker_does_not_open_between_batch_results(tmp_path: Path):
+    inference_started = asyncio.Event()
+    release_inference = asyncio.Event()
+    first_emit_started = asyncio.Event()
+    release_emit = asyncio.Event()
+
+    class _GatedVad:
+        async def prepare(self) -> None:
+            return None
+
+        async def process(self, stream: Any, samples: Any) -> tuple[list[float], list[float]]:
+            inference_started.set()
+            await release_inference.wait()
+            return [0.0, 0.9], [1000.0, 1000.0]
+
+    svc = _service(
+        tmp_path, vad_enabled=True, alarms_enabled=False, fake_vad=_GatedVad()
+    )
+    sent: list[tuple[str, dict[str, Any]]] = []
+    emits = 0
+
+    async def gated_send(fn: str, payload: dict[str, Any] | None = None, **_kw: Any) -> int:
+        nonlocal emits
+        emits += 1
+        if fn == "EventSmartAudio" and emits == 1:
+            first_emit_started.set()
+            await release_emit.wait()
+        sent.append((fn, dict(payload or {})))
+        return len(sent)
+
+    svc._send_msg = gated_send  # type: ignore[method-assign]
+
+    cam = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/speech-eof", audio=True
+    )
+    cam.enabled_audio_types = {"alrmSpeak"}
+    tracker = svc._new_audio_tracker(cam)
+    tracker.event_id = 1
+    tracker.rules["alrmSpeak"] = replace(
+        tracker.rules["alrmSpeak"],
+        hangover_ms=0,
+        cooldown_ms=0,
+        min_duration_ms=0,
+    )
+    state = tracker._states["alrmSpeak"]
+    state.active = True
+    state.last_hit_mono = -1
+    state.start_mono = -1
+    state.peak_rms = 1000.0
+    state.cooldown_until = 0
+    cam.audio_tracker = tracker
+    svc._cameras[CAM] = cam
+
+    task = asyncio.create_task(svc._audio_vad_camera_loop(cam))
+    await asyncio.wait_for(inference_started.wait(), timeout=5)
+    release_inference.set()
+    await asyncio.wait_for(first_emit_started.wait(), timeout=5)
+
+    # Replace while the first result's leave is suspended in the emit.
+    svc._retiring_cameras[id(cam)] = cam
+    replacement = PairedCameraState(
+        device_id=CAM, stream_url="rtsp://x/new", audio=True
+    )
+    replacement_tracker = svc._new_audio_tracker(replacement)
+    assert replacement_tracker.event_id == 1
+    svc._cameras[CAM] = replacement
+    release_emit.set()
+    await asyncio.wait_for(task, timeout=5)
+
+    # The second batch result must not open event 2 on the retired tracker.
+    assert tracker.event_id == 1
+    seed = replacement_tracker.event_id
+    for i in range(30):
+        replacement_tracker.update_speech(
+            1.0, 1000.0, wall_ms=i * 100, stream_ms=i * 100, mono_ms=i * 100
+        )
+        if replacement_tracker.event_id > seed:
+            break
+    assert replacement_tracker.event_id == 2

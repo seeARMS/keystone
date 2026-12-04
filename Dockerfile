@@ -1,7 +1,8 @@
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.12-slim-trixie AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ffmpeg \
+        mesa-va-drivers \
         ca-certificates \
         libcap2-bin \
         postgresql-client \
@@ -38,6 +39,12 @@ RUN --mount=type=bind,source=docker/cuda-requirements.txt,target=/tmp/cuda-requi
     && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
     && ldconfig
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER keystone
+
+FROM runtime AS intel
+USER root
+RUN --mount=type=bind,source=docker/install-intel.sh,target=/tmp/install-intel.sh \
+    sh /tmp/install-intel.sh
 USER keystone
 
 # Keep the published multi-architecture image CPU-only.

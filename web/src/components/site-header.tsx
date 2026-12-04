@@ -126,7 +126,7 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           {accel.label}
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-80 p-0">
+      <PopoverContent align="end" className="max-h-[var(--radix-popover-content-available-height)] w-80 overflow-y-auto p-0">
         <div className="flex items-start justify-between gap-3 border-b px-4 py-3">
           <div>
             <p className="text-sm font-medium tracking-tight">Inference acceleration</p>
@@ -144,8 +144,24 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
             {accel.warning ?? accel.note}
           </p>
         )}
+        {(accel.devices.length > 0 || accel.videoDecode) && (
+          <dl className="space-y-2 border-b px-4 py-3 text-xs">
+            {accel.devices.length > 0 && (
+              <div>
+                <dt className="font-medium">Detected hardware</dt>
+                <dd className="text-muted-foreground">{accel.devices.join(", ")}</dd>
+              </div>
+            )}
+            {accel.videoDecode && (
+              <div>
+                <dt className="font-medium">Video decode</dt>
+                <dd className="text-muted-foreground">{accel.videoDecode}</dd>
+              </div>
+            )}
+          </dl>
+        )}
         {accel.models.length ? (
-          <ul className="max-h-80 overflow-y-auto p-1.5">
+          <ul className="p-1.5">
             {accel.models.map((m) => (
               <li
                 key={m.key}
@@ -162,6 +178,21 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           <p className="px-4 py-3 text-sm text-muted-foreground">
             This runtime doesn’t report per-model execution providers.
           </p>
+        )}
+        {accel.fallbacks.length > 0 && (
+          <ul aria-label="CPU fallbacks" className="space-y-2 border-t px-4 py-3 text-xs">
+            {accel.fallbacks.map(({ model, requestedProvider, reason }) => (
+              <li key={model} className="break-words">
+                <p className="font-medium">{model} <SoftBadge tone="warn">CPU fallback</SoftBadge></p>
+                <p className="mt-1 text-muted-foreground">{requestedProvider}. {reason}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+        {!!accel.diagnostics?.length && (
+          <ul aria-label="Acceleration diagnostics" className="space-y-2 border-t px-4 py-3 text-xs leading-relaxed text-warning">
+            {accel.diagnostics.map((hint) => <li key={hint}>{hint}</li>)}
+          </ul>
         )}
       </PopoverContent>
     </Popover>

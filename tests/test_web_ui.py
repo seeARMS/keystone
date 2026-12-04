@@ -27,7 +27,7 @@ from PIL import Image
 
 from keystone import web_ui
 from keystone.app import KeystoneRuntime
-from keystone.config import CameraContextConfig, Config
+from keystone.config import CameraContextConfig, Config, load_config
 from keystone.face import FaceDetection, FaceRecognizer
 from keystone.web_ui import _render_dashboard, create_status_app
 from keystone.worker import (
@@ -176,7 +176,7 @@ def test_content_security_policy_hashes_every_inline_script() -> None:
     assert template is not None
     csp = web_ui._content_security_policy()
     assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0]
-    assert "connect-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert "connect-src 'self'" in csp and "frame-ancestors 'self'" in csp
     inline = web_ui._extract_inline_scripts(template)
     assert len(inline) >= 2  # theme bootstrap + app bundle
     for body in inline:
@@ -517,3 +517,23 @@ def test_demo_dashboard_renderer_sanitized_and_cli_output(tmp_path: Path) -> Non
     assert len(status["aiport"]["pairedCameras"]) == 7
     assert status["control"]["protectVersion"] == "7.4.112"
     assert status["acceleration"]["device"] == "GPU"
+
+
+@pytest.mark.parametrize(("allowed_clients", "status"), [([], 200), (["127.0.0.0/8"], 200), (["192.0.2.2"], 403)])
+async def test_status_app_serves_only_allowed_clients(allowed_clients, status) -> None:
+    app = create_status_app(lambda: {}, list, allowed_clients=allowed_clients)
+    async with TestClient(TestServer(app, host="127.0.0.1")) as client:
+        for path in ("/", "/api/status"):
+            assert (await client.get(path)).status == status
+        assert (await client.get("/healthz")).status == 200
+
+
+def test_dashboard_allowed_clients_env(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("web:\n  allowed_clients: [192.0.2.9]\n")
+    monkeypatch.setenv("KEYSTONE_WEB_ALLOWED_CLIENTS", " 172.30.32.2, ")
+    assert load_config(path).web.allowed_clients == ["172.30.32.2/32"]
+
+    monkeypatch.setenv("KEYSTONE_WEB_ALLOWED_CLIENTS", "hassio")
+    with pytest.raises(ValueError, match=r"web\.allowed_clients: invalid entry"):
+        load_config(path)

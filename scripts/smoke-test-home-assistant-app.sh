@@ -24,7 +24,13 @@ for feature in ("stt", "lpr", "enhance", "faces", "aiport"):
 ' <"$manifest"
 
 volume=$(docker volume create)
+api_volume=$(docker volume create)
 app=
+supervisor=
+# Recreate Supervisor's network: Ingress connects from 172.30.32.2 to a
+# host-network app at the 172.30.32.1 gateway. --internal blocks model downloads.
+network=keystone-ha-smoke-$$
+docker network create --internal --subnet 172.30.32.0/23 --gateway 172.30.33.254 "$network" >/dev/null
 
 cleanup() {
   local status=$?
@@ -32,9 +38,42 @@ cleanup() {
     if ((status != 0)); then docker logs "$app" >&2 || true; fi
     docker rm -f "$app" >/dev/null || true
   fi
-  docker volume rm "$volume" >/dev/null
+  if [[ -n "$supervisor" ]]; then docker rm -f "$supervisor" >/dev/null || true; fi
+  docker network rm "$network" >/dev/null || true
+  docker volume rm "$volume" "$api_volume" >/dev/null
 }
 trap cleanup EXIT
+
+# Stand in for Supervisor at 172.30.32.2. It answers the app's API socket with
+# an Ingress port from its dynamic range, as it does for ingress_port: 0.
+ingress_port=62123
+api_mount="type=volume,source=$api_volume,target=/run/supervisor/api"
+supervisor=$(docker run -d --network "$network" --ip 172.30.32.2 --mount "$api_mount" \
+  -e "INGRESS_PORT=$ingress_port" --entrypoint python3 "$image" -c '
+import json
+import os
+import socketserver
+from http.server import BaseHTTPRequestHandler
+
+
+class SelfInfo(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"result": "ok", "data": {"ingress_port": int(os.environ["INGRESS_PORT"])}}).encode()
+        self.send_response(200 if self.path == "/addons/self/info" else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def address_string(self):
+        return "app"
+
+
+socketserver.UnixStreamServer("/run/supervisor/api/supervisor.sock", SelfInfo).serve_forever()
+')
+for ((attempt = 0; attempt < 50; attempt++)); do
+  docker exec "$supervisor" test -S /run/supervisor/api/supervisor.sock && break
+  sleep 0.2
+done
 
 data_mount="type=volume,source=$volume,target=/data"
 edit_data() {
@@ -43,14 +82,16 @@ edit_data() {
 }
 
 start() {
-  app=$(docker run -d --network none --mount "$data_mount" \
+  app=$(docker run -d --network "$network" --ip 172.30.32.1 --mount "$data_mount" \
+    --mount "$api_mount" -e SUPERVISOR_SOCKET=/run/supervisor/api/supervisor.sock \
     --cap-drop AUDIT_WRITE --cap-drop MKNOD --cap-drop NET_RAW --cap-drop SETFCAP \
     -e KEYSTONE_EMBEDDINGS_BACKEND=ollama "$image")
   for ((attempt = 0; attempt < 45; attempt++)); do
-    if status=$(docker exec "$app" python3 -c '
+    if status=$(docker exec "$supervisor" python3 -c '
+import sys
 from urllib.request import urlopen
-print(urlopen("http://127.0.0.1:8088/api/status", timeout=1).read().decode())
-' 2>/dev/null); then
+print(urlopen(sys.argv[1], timeout=1).read().decode())
+' "http://172.30.32.1:$ingress_port/api/status" 2>/dev/null); then
       jq -e '[.stt, .lpr, .enhance, .faces, .aiport] | all(.enabled == false)' \
         <<<"$status" >/dev/null
       return

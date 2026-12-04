@@ -103,6 +103,16 @@ class CommandError(Exception):
         self.message = message
 
 
+async def join_cancelled_task(task: asyncio.Task[Any]) -> None:
+    """Await a canceled child task; re-raise only when the caller itself is cancelling."""
+    try:
+        await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
+
+
 class DeviceStateStore:
     """Atomic JSON persistence for MAC identity, adoption status, and rotated credentials."""
 
@@ -129,12 +139,26 @@ class DeviceStateStore:
     def timezone(self) -> str:
         return str(self.state.get("timezone") or "UTC")
 
+    def clear_adoption(self) -> None:
+        """Forget the controller link and rotated credential, keeping the device identity."""
+        new_state = dict(self.state)
+        new_state["adopted"] = False
+        new_state.pop("management", None)
+        new_state.pop("credential", None)
+        # Persist before publishing: a failed write must not leave RAM unadopted while disk
+        # still holds the adopted identity.
+        self._save_state(new_state)
+        self.state = new_state
+
     def save(self) -> None:
+        self._save_state(self.state)
+
+    def _save_state(self, state: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(self.state, handle, indent=2)
+            json.dump(state, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, self.path)
@@ -153,6 +177,8 @@ class ControlService:
         job_handler: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]],
         queue_status: Callable[[], dict[str, int]],
         on_adopted: Callable[[], Awaitable[None]] | None = None,
+        on_reset: Callable[[], Awaitable[None]] | None = None,
+        on_reset_notify: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -161,11 +187,15 @@ class ControlService:
         self.job_handler = job_handler
         self.queue_status = queue_status
         self.on_adopted = on_adopted
+        self.on_reset = on_reset
+        self.on_reset_notify = on_reset_notify
 
         self._started_at = time.monotonic()
         self._lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._reset_cleanup_task: asyncio.Task[None] | None = None
+        self._adoption_task: asyncio.Task[None] | None = None
         self._pg_sync_task: asyncio.Task[None] | None = None
         self._pending_pg_password: str | None = None
         self._auth_limiter = AuthRateLimiter()
@@ -175,6 +205,10 @@ class ControlService:
         self._time_sync_t0: int | None = None
         self._pending_token: str | None = None
         self._adoption_generation = 0
+        self._state_epoch = 0
+        self._resetting = False
+        self._stopping = False
+        self._reannounce = False
 
         self.connected = False
         self.last_error: str | None = None
@@ -323,6 +357,7 @@ class ControlService:
 
         async with self._lock:
             stored_cred, adopted = self._credential_snapshot()
+            epoch = self._state_epoch
         matched, retry_after = await self._auth_limiter.verify_password(
             request.remote,
             body.get("username"),
@@ -342,6 +377,21 @@ class ControlService:
         if not matched:
             LOG.warning("Rejected %s from %s: invalid credentials", request.path, request.remote)
             return None, web.json_response({"error": "Invalid credentials"}, status=401)
+        async with self._lock:
+            if self._resetting:
+                LOG.warning(
+                    "Rejected %s from %s: device reset in progress",
+                    request.path,
+                    request.remote,
+                )
+                return None, web.json_response({"error": "Device reset in progress"}, status=409)
+            if epoch != self._state_epoch:
+                LOG.warning(
+                    "Rejected %s from %s: device reset during authentication",
+                    request.path,
+                    request.remote,
+                )
+                return None, web.json_response({"error": "Device reset"}, status=409)
         return body, None
 
     async def _http_info(self, request: web.Request) -> web.Response:
@@ -368,12 +418,20 @@ class ControlService:
             )
             return web.json_response({"error": "Controller host not allowed"}, status=403)
 
+        async with self._lock:
+            epoch = self._state_epoch
         body, err_resp = await self._parse_and_authenticate(request)
         if err_resp is not None:
             return err_resp
         assert body is not None
 
         async with self._lock:
+            if self._resetting:
+                LOG.warning("Rejected %s from %s: device reset in progress", request.path, request.remote)
+                return web.json_response({"error": "Device reset in progress"}, status=409)
+            if epoch != self._state_epoch:
+                LOG.warning("Rejected %s from %s: device reset during adoption", request.path, request.remote)
+                return web.json_response({"error": "Device reset"}, status=409)
             is_readopt = request.path.rstrip("/").endswith("/readopt")
             if self.store.adopted and not is_readopt:
                 LOG.warning("Rejected %s from %s: device is already adopted", request.path, request.remote)
@@ -449,6 +507,8 @@ class ControlService:
     async def start(self) -> None:
         if self._task is not None:
             return
+        self._stopping = False
+        self._reannounce = False
         connector = PinnedTCPConnector(
             ssl_context=self.client_ssl_context,
             expected_fingerprint=self.expected_fingerprint,
@@ -460,17 +520,29 @@ class ControlService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-control")
 
     async def stop(self) -> None:
-        if self._pg_sync_task is not None:
-            self._pg_sync_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._pg_sync_task
-            self._pg_sync_task = None
-        self._pending_pg_password = None
+        # Invalidate in-flight command mutations before canceling their handlers: a password
+        # rotation awaiting hashing/verification must not write or schedule a retry afterwards.
+        self._stopping = True
+        self._reannounce = False
+        async with self._lock:
+            self._state_epoch += 1
+        self._wake.set()
         if self._task is not None:
             self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
+            await join_cancelled_task(self._task)
             self._task = None
+        if self._reset_cleanup_task is not None:
+            self._reset_cleanup_task.cancel()
+            await join_cancelled_task(self._reset_cleanup_task)
+            self._reset_cleanup_task = None
+        if self._adoption_task is not None:
+            self._adoption_task.cancel()
+            try:
+                await join_cancelled_task(self._adoption_task)
+            except Exception:
+                LOG.exception("Adoption callback failed during shutdown")
+            self._adoption_task = None
+        await self._cancel_pending_pg_sync()
         if self._ws is not None and not self._ws.closed:
             await self._ws.close()
         self._ws = None
@@ -478,6 +550,19 @@ class ControlService:
             await self._session.close()
         self._session = None
         self.connected = False
+
+    async def _cancel_pending_pg_sync(self) -> None:
+        """Stop a queued PostgreSQL password sync and forget the password it carried."""
+        async with self._lock:
+            self._pending_pg_password = None
+            task = self._pg_sync_task
+            self._pg_sync_task = None
+        if task is not None:
+            task.cancel()
+            try:
+                await join_cancelled_task(task)
+            except Exception:
+                LOG.exception("PostgreSQL retry task failed during cancellation")
 
     async def _run_until_wake(self, coro: Coroutine[Any, Any, None]) -> bool:
         """Run a control-socket attempt until it exits or ``_wake`` signals an adoption change."""
@@ -510,7 +595,7 @@ class ControlService:
 
     async def _run_loop(self) -> None:
         backoff = 1.0
-        while True:
+        while not self._stopping:
             async with self._lock:
                 self._wake.clear()
                 ready = self.store.adopted or bool(
@@ -536,6 +621,11 @@ class ControlService:
             try:
                 interrupted = await self._run_until_wake(self._connect_once())
                 if interrupted:
+                    self._reannounce = False
+                    backoff = 1.0
+                    continue
+                if self._reannounce:
+                    self._reannounce = False
                     backoff = 1.0
                     continue
                 backoff = 1.0
@@ -564,6 +654,7 @@ class ControlService:
             headers = self._ws_headers()
             self._pending_token = headers.get("x-token")
             generation = self._adoption_generation
+            epoch = self._state_epoch
 
         profile = self.config.controller.control_profile
         handlers: set[asyncio.Task[None]] = set()
@@ -585,6 +676,7 @@ class ControlService:
                 f"Control WSS handshake timed out after {_WS_HANDSHAKE_TIMEOUT_S:.0f}s"
             ) from None
         async with ws:
+
             resp = getattr(ws, "_response", None)
             raw_proto = resp.headers.get("Sec-WebSocket-Protocol") if resp is not None else None
             accepted_ds = (
@@ -605,7 +697,7 @@ class ControlService:
 
             superseded = False
             async with self._lock:
-                if generation != self._adoption_generation:
+                if generation != self._adoption_generation or epoch != self._state_epoch:
                     superseded = True
                 else:
                     self._ws = ws
@@ -629,7 +721,25 @@ class ControlService:
 
                 async for frame in ws:
                     if frame.type == aiohttp.WSMsgType.BINARY:
-                        task = asyncio.create_task(self._handle_frame(ws, frame.data))
+                        try:
+                            msg = decode_message(frame.data)
+                        except UCP4Error as exc:
+                            LOG.warning("Invalid UCP4 frame: %s", exc)
+                            await ws.close(code=1002, message=b"Invalid UCP4 frame")
+                            break
+                        if (
+                            msg.header.get("type") == "request"
+                            and msg.header.get("action") == "factoryReset"
+                        ):
+                            # Commit the reset inline: a following CLOSE must not cancel the
+                            # handler before it persists the unadopted state. A failed or
+                            # superseded reset leaves the connection alive.
+                            if await self._handle_message(ws, msg, epoch, generation):
+                                break
+                            continue
+                        task = asyncio.create_task(
+                            self._handle_message(ws, msg, epoch, generation)
+                        )
                         handlers.add(task)
                         task.add_done_callback(handlers.discard)
                     elif frame.type == aiohttp.WSMsgType.TEXT:
@@ -640,49 +750,64 @@ class ControlService:
                 if ws.close_code not in (None, 1000, 1001):
                     raise ConnectionError(f"Control WSS closed (close_code={ws.close_code})")
             finally:
-                for task in handlers:
-                    task.cancel()
-                if handlers:
-                    await asyncio.gather(*handlers, return_exceptions=True)
-                if self._ws is ws:
-                    self._ws = None
-                self.connected = False
+                try:
+                    for task in handlers:
+                        task.cancel()
+                    if handlers:
+                        await asyncio.gather(*handlers, return_exceptions=True)
+                finally:
+                    if self._ws is ws:
+                        self._ws = None
+                    self.connected = False
 
-    async def _handle_frame(self, ws: aiohttp.ClientWebSocketResponse, data: bytes) -> None:
-        try:
-            msg = decode_message(data)
-        except UCP4Error as exc:
-            LOG.warning("Invalid UCP4 frame: %s", exc)
-            await ws.close(code=1002, message=b"Invalid UCP4 frame")
-            return
-
+    async def _handle_message(
+        self, ws: aiohttp.ClientWebSocketResponse, msg: Any, epoch: int, generation: int
+    ) -> bool:
         msg_type = msg.header.get("type")
         if msg_type == "response":
-            await self._handle_response(msg.header, msg.body)
-            return
+            await self._handle_response(msg.header, msg.body, epoch)
+            return False
         if msg_type != "request":
             LOG.debug("Ignoring UCP4 message type=%r", msg_type)
-            return
+            return False
 
         req_id = str(msg.header.get("id") or "")
         action = str(msg.header.get("action") or "")
         self.command_counts[action] = self.command_counts.get(action, 0) + 1
         LOG.debug("Control command: %s (id=%s)", action, req_id)
 
+        reset_committed = False
         try:
-            result = await self._dispatch_command(action, msg.body)
-            reply = make_response(req_id, result, error=None, error_code=0)
-        except CommandError as exc:
-            LOG.warning("Command %s rejected (%d): %s", action, exc.code, exc.message)
-            reply = make_response(req_id, {}, error=exc.message, error_code=exc.code)
-        except Exception as exc:
-            LOG.exception("Command %s failed: %s", action, exc)
-            reply = make_response(req_id, {}, error=str(exc), error_code=5)
+            try:
+                result = await self._dispatch_command(action, msg.body, epoch, generation)
+                reply = make_response(req_id, result, error=None, error_code=0)
+                reset_committed = action == "factoryReset"
+            except CommandError as exc:
+                LOG.warning("Command %s rejected (%d): %s", action, exc.code, exc.message)
+                reply = make_response(req_id, {}, error=exc.message, error_code=exc.code)
+            except Exception as exc:
+                LOG.exception("Command %s failed: %s", action, exc)
+                reply = make_response(req_id, {}, error=str(exc), error_code=5)
 
-        if not ws.closed:
-            await ws.send_bytes(reply)
+            try:
+                if not ws.closed:
+                    await ws.send_bytes(reply)
+            except (aiohttp.ClientError, ConnectionError):
+                LOG.debug("Control reply not delivered: peer closed")
+        finally:
+            if action == "factoryReset":
+                # Hold the enrollment barrier through the reply attempt; a failed or
+                # superseded reset never reaches this commit flag.
+                self._resetting = False
+            if reset_committed:
+                self._restart_after_factory_reset()
+        return reset_committed
 
-    async def _handle_response(self, header: dict[str, Any], body: dict[str, Any]) -> None:
+    async def _handle_response(
+        self, header: dict[str, Any], body: dict[str, Any], epoch: int | None = None
+    ) -> None:
+        if epoch is None:
+            epoch = self._state_epoch
         if header.get("id") != self._time_sync_id:
             return
         if header.get("errorCode", 0) != 0:
@@ -690,6 +815,8 @@ class ControlService:
             return
         newly_adopted = False
         async with self._lock:
+            if epoch != self._state_epoch:
+                return
             mgmt = self.store.state.get("management")
             if (
                 not self.store.adopted
@@ -703,10 +830,43 @@ class ControlService:
                 self._pending_token = None
                 newly_adopted = True
                 LOG.info("Adoption confirmed by Protect timeSync response!")
-        if newly_adopted and self.on_adopted is not None:
-            await self.on_adopted()
+        if newly_adopted:
+            old = self._adoption_task
+            if old is not None and not old.done():
+                old.cancel()
+            self._adoption_task = asyncio.create_task(
+                self._run_adoption_callback(epoch), name="keystone-adoption"
+            )
 
-    async def _dispatch_command(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _run_adoption_callback(self, epoch: int) -> None:
+        cleanup = self._reset_cleanup_task
+        if cleanup is not None and not cleanup.done():
+            await asyncio.shield(cleanup)
+        async with self._lock:
+            if epoch != self._state_epoch or not self.store.adopted:
+                return
+        if self.on_adopted is not None:
+            try:
+                await self.on_adopted()
+            except Exception:
+                LOG.exception("Adoption callback failed")
+
+    def _ensure_current(self, epoch: int) -> None:
+        """Reject a command whose connection predates an adoption reset."""
+        if epoch != self._state_epoch:
+            raise CommandError(409, "Device reset; command discarded")
+
+    async def _dispatch_command(
+        self,
+        action: str,
+        body: dict[str, Any],
+        epoch: int | None = None,
+        generation: int | None = None,
+    ) -> dict[str, Any]:
+        if epoch is None:
+            epoch = self._state_epoch
+        if generation is None:
+            generation = self._adoption_generation
         if action == "getInfo":
             return self.get_info()
 
@@ -719,6 +879,7 @@ class ControlService:
             controller_info = body.get("controller")
             if isinstance(controller_info, dict):
                 async with self._lock:
+                    self._ensure_current(epoch)
                     self.store.state["console_info"] = controller_info
                     self.store.save()
                 LOG.info(
@@ -732,6 +893,7 @@ class ControlService:
             hostname = body.get("hostname")
             if isinstance(hostname, str) and hostname:
                 async with self._lock:
+                    self._ensure_current(epoch)
                     self.store.state["name"] = hostname
                     self.store.save()
             return body
@@ -740,6 +902,7 @@ class ControlService:
             tz = body.get("timezone")
             if isinstance(tz, str) and tz:
                 async with self._lock:
+                    self._ensure_current(epoch)
                     self.store.state["timezone"] = tz
                     self.store.save()
             return body
@@ -757,6 +920,7 @@ class ControlService:
             if "modelMode" in body and body.get("modelMode") != "basic":
                 raise CommandError(95, f"Unsupported AI mode: {body.get('modelMode')!r}")
             async with self._lock:
+                self._ensure_current(epoch)
                 existing = self.store.state.get(action)
                 merged = dict(existing) if isinstance(existing, dict) else {}
                 merged.update(body)
@@ -780,6 +944,7 @@ class ControlService:
 
         if action in {"updateLcmSettings", "networkStatus"}:
             async with self._lock:
+                self._ensure_current(epoch)
                 self.store.state[action] = body
                 self.store.save()
             return body
@@ -791,6 +956,7 @@ class ControlService:
             if not all(isinstance(v, str) and v for v in (username, old_pw, new_pw)):
                 raise CommandError(22, "Missing username/password fields")
             async with self._lock:
+                self._ensure_current(epoch)
                 stored_cred, adopted = self._credential_snapshot()
             # Protect invokes changeUserPassword immediately after timeSync marks adopted=True,
             # while still presenting the factory password for the first rotation. Allow the
@@ -811,6 +977,7 @@ class ControlService:
             async with self._lock:
                 # Always persist the rotated device credential first so factory credentials
                 # can never outlive adoption even if PostgreSQL is temporarily unreachable.
+                self._ensure_current(epoch)
                 self.store.state["credential"] = new_cred
                 self.store.save()
             LOG.info("Rotated management password for user %s", username)
@@ -819,14 +986,24 @@ class ControlService:
                     await self._sync_postgres_password(new_pw)
                     self._pending_pg_password = None
                 except CommandError as exc:
+                    async with self._lock:
+                        stale = epoch != self._state_epoch
+                    if stale:
+                        LOG.info("Password rotation superseded by reset; not scheduling PostgreSQL retry")
+                        return body
                     LOG.warning(
                         "Device password rotated, but PostgreSQL sync failed (%s); scheduling retry",
                         exc.message,
                     )
-                    self._schedule_pg_sync_retry(new_pw)
+                    await self._schedule_pg_sync_retry(new_pw, epoch)
             return body
 
+        if action == "factoryReset":
+            await self._factory_reset(generation)
+            return {}
+
         if action == "recognizeKeyFrames":
+            self._ensure_current(epoch)
             post_vlm = body.get("postVLM")
             if isinstance(post_vlm, bool):
                 prev_summary = self._post_vlm_summary
@@ -848,18 +1025,79 @@ class ControlService:
         if action == "speechToText":
             if not self.config.stt.enabled:
                 raise CommandError(95, "Speech-to-text is disabled")
+            self._ensure_current(epoch)
             return await self.job_handler({"command": "speechToText", "payload": body})
 
         if action == "RequestAI":
+            self._ensure_current(epoch)
             return await self.job_handler({"command": "RequestAI", "payload": body})
 
         if action == "enhanceImage":
             if not self.config.enhance.enabled:
                 raise CommandError(95, "Face enhancement is disabled")
+            self._ensure_current(epoch)
             return await self.job_handler({"command": "enhanceImage", "payload": body})
 
         LOG.info("Unhandled Protect control action=%s (returning code 95)", action)
         raise CommandError(95, f"Unsupported command: {action}")
+
+    async def _factory_reset(self, generation: int | None = None) -> None:
+        """Clear adoption state so Protect can adopt this AI Key again after Remove.
+
+        Protect sends ``factoryReset`` when the operator removes the device. A real
+        AI Key wipes its adoption state and reboots; Keystone forgets the controller
+        link and rotated credential in place, then returns to the adoption wait. The
+        MAC is deliberately kept: Protect matches the device record by MAC, so
+        re-adoption reuses the same identity instead of leaving a stale entry behind.
+        """
+        try:
+            async with self._lock:
+                if generation is not None and generation != self._adoption_generation:
+                    raise CommandError(409, "Connection superseded; reset ignored")
+                self._resetting = True
+                # Publish only after the synchronous save succeeds. A failed write keeps the
+                # existing epoch/connection valid so the reader can continue on this socket.
+                self.store.clear_adoption()
+                self._state_epoch += 1
+                self._pending_token = None
+                self._started_at = time.monotonic()
+        except BaseException:
+            self._resetting = False
+            raise
+        try:
+            await self._cancel_pending_pg_sync()
+        except Exception:
+            LOG.exception("Post-reset PostgreSQL cleanup failed; retained for shutdown")
+        except BaseException:
+            self._resetting = False
+            raise
+        LOG.info(
+            "Factory reset requested by Protect: cleared adoption state; waiting for Protect to re-adopt"
+        )
+
+    def _restart_after_factory_reset(self) -> None:
+        """Request an immediate control-loop restart and run post-reset cleanup."""
+        self._adoption_generation += 1
+        self._reannounce = True
+        if self.on_reset_notify is not None:
+            try:
+                self.on_reset_notify()
+            except Exception:
+                LOG.exception("Reset notification failed")
+        if self.on_reset is not None and (
+            self._reset_cleanup_task is None or self._reset_cleanup_task.done()
+        ):
+            self._reset_cleanup_task = asyncio.create_task(
+                self._run_reset_cleanup(), name="keystone-reset-cleanup"
+            )
+
+    async def _run_reset_cleanup(self) -> None:
+        if self.on_reset is None:
+            return
+        try:
+            await self.on_reset()
+        except Exception:
+            LOG.exception("Post-reset cleanup failed")
 
     def _collect_system_metrics(self) -> dict[str, Any]:
         """Return lightweight host/container metrics for Protect's systemMetrics poll."""
@@ -897,12 +1135,15 @@ class ControlService:
             ]
         }
 
-    def _schedule_pg_sync_retry(self, new_password: str) -> None:
-        self._pending_pg_password = new_password
-        if self._pg_sync_task is None or self._pg_sync_task.done():
-            self._pg_sync_task = asyncio.create_task(
-                self._retry_postgres_sync_loop(), name="keystone-pg-sync-retry"
-            )
+    async def _schedule_pg_sync_retry(self, new_password: str, epoch: int) -> None:
+        async with self._lock:
+            if epoch != self._state_epoch:
+                return
+            self._pending_pg_password = new_password
+            if self._pg_sync_task is None or self._pg_sync_task.done():
+                self._pg_sync_task = asyncio.create_task(
+                    self._retry_postgres_sync_loop(), name="keystone-pg-sync-retry"
+                )
 
     async def _retry_postgres_sync_loop(self) -> None:
         backoff = 5.0
@@ -955,6 +1196,24 @@ class ControlService:
 
         return [psql, cleaned, *flags], None
 
+    @staticmethod
+    async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
+        """Terminate and reap a psql client left running by cancellation or timeout."""
+        if proc.returncode is not None:
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except TimeoutError:
+            pass
+        finally:
+            # Cancellation during the TERM grace must still KILL and reap the client.
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+
     async def _sync_postgres_password(self, new_password: str) -> None:
         """Sync rotated Protect device password to PostgreSQL unifi-protect role."""
         escaped = new_password.replace("'", "''")
@@ -962,6 +1221,7 @@ class ControlService:
         cmd, env = self._build_psql_command(
             self.config.device.postgres_admin_url, self.config.device.psql_path
         )
+        proc: asyncio.subprocess.Process | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -971,7 +1231,13 @@ class ControlService:
                 env=env,
             )
             _, stderr = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=10)
+        except asyncio.CancelledError:
+            if proc is not None:
+                await self._terminate_process(proc)
+            raise
         except Exception as exc:
+            if proc is not None:
+                await self._terminate_process(proc)
             LOG.error("PostgreSQL password sync failed (%s)", type(exc).__name__)
             raise CommandError(1, f"PostgreSQL password sync failed ({type(exc).__name__})") from exc
         if proc.returncode != 0:

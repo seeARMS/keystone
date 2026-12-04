@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import socket
@@ -11,14 +12,16 @@ import sys
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
 from PIL import Image
 
-from keystone import aiport
+from keystone import aiport, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import (
     Detection,
@@ -783,6 +786,284 @@ def test_weak_person_moving_between_samples_confirms_on_second_hit():
     assert [event["edgeType"] for event in events] == ["enter"]
 
 
+def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
+    from PIL import ImageDraw
+
+    def _scene(
+        *,
+        bg: int = 35,
+        streak_x: int | None = None,
+        person_rect: tuple[int, int, int, int] | None = None,
+        lit_right: bool = False,
+    ) -> bytes:
+        img = Image.new("RGB", (320, 180), (bg, bg, bg))
+        draw = ImageDraw.Draw(img)
+        if lit_right:
+            draw.rectangle((140, 0, 319, 179), fill=(120, 120, 120))
+        # Static object permanently present in the bottom-right corner
+        draw.rectangle((276, 134, 316, 178), fill=(150, 150, 150))
+        if streak_x is not None:
+            # Diagonal IR spiderweb strand across the scene clipping the top-right edge of the static patch
+            draw.line((streak_x - 180, 0, streak_x + 15, 165), fill=(245, 245, 245), width=5)
+        if person_rect is not None:
+            draw.rectangle(person_rect, fill=(215, 215, 215))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    static_box = (0.86, 0.74, 0.99, 0.99)
+    person_box = (0.20, 0.25, 0.40, 0.85)
+    gate = MotionGate(threshold=1.8)
+    base = _scene()
+    for _ in range(6):
+        gate.has_motion(base)
+
+    # Oscillating bright streak crosses the static object -> motion fires, foreground stays False
+    for streak_x in (304, 310, 304, 310):
+        assert gate.has_motion(_scene(streak_x=streak_x)) is True
+        assert gate.box_has_motion(static_box) is True
+        assert gate.box_has_foreground(static_box) is False
+
+    # Newly arrived person passes foreground even after pausing motionless
+    with_person = _scene(person_rect=(64, 45, 128, 153))
+    assert gate.has_motion(with_person) is True
+    assert gate.box_has_foreground(person_box) is True
+    assert gate.has_motion(with_person) is False
+    assert gate.box_has_motion(person_box) is False
+    assert gate.box_has_foreground(person_box) is True
+
+    # Non-uniform lighting switch that settles fast-adapts the background model
+    lit = _scene(lit_right=True)
+    gate.has_motion(lit)
+    for _ in range(8):
+        gate.has_motion(lit)
+    assert gate.box_has_foreground(static_box) is False
+
+    # Close object covering >50% of the frame must not cancel its own foreground contrast,
+    # while a uniform global exposure shift still reports False.
+    close_gate = MotionGate(threshold=1.8)
+    empty = _scene(bg=40)
+    for _ in range(6):
+        close_gate.has_motion(empty)
+    uniform_shift = _scene(bg=75)
+    close_gate.has_motion(uniform_shift)
+    assert close_gate.box_has_foreground((0.10, 0.10, 0.85, 0.90)) is False
+
+    close_gate = MotionGate(threshold=1.8)
+    for _ in range(6):
+        close_gate.has_motion(empty)
+    close_box = (0.05, 0.05, 0.90, 0.95)  # ~76% of the frame
+    close_person_frame = _scene(bg=40, person_rect=(16, 9, 288, 171))
+    assert close_gate.has_motion(close_person_frame) is True
+    assert close_gate.box_has_foreground(close_box) is True
+    assert close_gate.box_has_foreground((0.0, 0.0, 1.0, 1.0)) is True
+
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    close_det = Detection("person", 0.90, (50, 50, 850, 900), close_box)
+    ev = tracker.update(
+        [close_det],
+        close_person_frame,
+        wall_ms=1000,
+        stream_ms=0,
+        box_motion_fn=lambda _: True,
+        box_foreground_fn=close_gate.box_has_foreground,
+    )
+    assert [e["edgeType"] for e in ev] == ["enter"]
+    # Pausing motionless after confirmation keeps the track active
+    close_gate.has_motion(close_person_frame)
+    ev_pause = tracker.update(
+        [close_det],
+        close_person_frame,
+        wall_ms=1500,
+        stream_ms=500,
+        box_motion_fn=close_gate.box_has_motion,
+        box_foreground_fn=close_gate.box_has_foreground,
+    )
+    assert [e["edgeType"] for e in ev_pause] == ["moving"]
+
+
+def test_static_background_patch_never_confirms_without_foreground_or_translation():
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    boxes = [
+        (0.876, 0.783, 0.999, 0.995),
+        (0.876, 0.752, 0.998, 0.995),  # slight top-edge jitter (IoU ~0.86, shift < 0.02)
+        (0.875, 0.771, 0.998, 0.996),
+    ]
+    # Sustained consecutive hits, including a spike above instant_confirm_conf, stay unconfirmed
+    for i in range(10):
+        box = boxes[i % len(boxes)]
+        conf = 0.88 if i == 4 else 0.62
+        det = Detection("person", conf, (876, 760, 122, 235), box)
+        events = tracker.update(
+            [det],
+            frame,
+            wall_ms=1000 + i * 500,
+            stream_ms=i * 500,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: False,
+        )
+        assert events == []
+
+    # Intermittent foreground glitches separated by background-matching frames must reset
+    # the confirmation streak rather than accumulating into an enter event.
+    for offset, fg in enumerate((True, False, False, True, True, False, True, True)):
+        transient = Detection("person", 0.64, (876, 760, 122, 235), boxes[0])
+        assert (
+            tracker.update(
+                [transient],
+                frame,
+                wall_ms=6000 + offset * 500,
+                stream_ms=5000 + offset * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _, ok=fg: ok,
+            )
+            == []
+        )
+
+    # Separate single-frame foreground glitches (even separated by motionless frames)
+    # cannot confirm a stationary vehicle, and motionless unconfirmed tracks clear active state.
+    veh_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    veh = Detection("vehicle", 0.62, (100, 300, 300, 300), (0.1, 0.3, 0.4, 0.6), "car")
+    for offset, (motion, fg) in enumerate(
+        (
+            (True, False),
+            (True, True),
+            (True, False),
+            (True, True),
+            (True, False),
+            (False, False),
+            (True, True),
+        )
+    ):
+        assert (
+            veh_tracker.update(
+                [veh],
+                frame,
+                wall_ms=1000 + offset * 500,
+                stream_ms=offset * 500,
+                box_motion_fn=lambda _, m=motion: m,
+                box_foreground_fn=lambda _, ok=fg: ok,
+            )
+            == []
+        )
+        if not motion:
+            assert veh_tracker.active is False
+
+    # Foreground-rejected unconfirmed tracks must never transition to stationary after
+    # stationary_timeout_ms and bypass foreground checks on minor box-resize jitter.
+    timeout_tracker = SmartDetectTracker(
+        device_id="camera", snapshots=SnapshotRingBuffer(), stationary_timeout_ms=2_000
+    )
+    anchor_det = Detection("person", 0.70, (200, 200, 200, 200), (0.20, 0.20, 0.40, 0.40))
+    # Resize to IoU ~0.70, center shift 0.03 (triggers wake_iou < 0.72, but below clear_move)
+    jitter_det = Detection("person", 0.70, (200, 200, 200, 286), (0.20, 0.20, 0.40, 0.486))
+    for i in range(6):
+        assert (
+            timeout_tracker.update(
+                [anchor_det],
+                frame,
+                wall_ms=1000 + i * 500,
+                stream_ms=i * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _: False,
+            )
+            == []
+        )
+    for j in range(3):
+        assert (
+            timeout_tracker.update(
+                [jitter_det],
+                frame,
+                wall_ms=4000 + j * 500,
+                stream_ms=3000 + j * 500,
+                box_motion_fn=lambda _: True,
+                box_foreground_fn=lambda _: False,
+            )
+            == []
+        )
+
+
+@pytest.mark.parametrize("conf", [0.65, 0.85])
+def test_low_contrast_moving_person_confirms_once_box_translates(conf):
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    # Both weak and high-confidence dark-on-dark detections wait for translation before
+    # confirming, preserving their initial anchor across sub-threshold steps.
+    steps = [
+        Detection("person", conf, (100, 480, 200, 480), (0.10, 0.48, 0.30, 0.96)),
+        Detection("person", conf, (130, 480, 200, 480), (0.13, 0.48, 0.33, 0.96)),
+        Detection("person", conf, (160, 480, 200, 480), (0.16, 0.48, 0.36, 0.96)),
+    ]
+    assert (
+        tracker.update(
+            [steps[0]], frame, wall_ms=1000, stream_ms=0,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+        )
+        == []
+    )
+    assert (
+        tracker.update(
+            [steps[1]], frame, wall_ms=1500, stream_ms=500,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+        )
+        == []
+    )
+    events = tracker.update(
+        [steps[2]], frame, wall_ms=2000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: False,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
+def test_stationary_person_with_foreground_and_exempt_types_still_confirm():
+    frame = _make_jpeg()
+    # Weak stationary person WITH real foreground confirms on the 3rd consecutive hit
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    person = Detection("person", 0.68, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    for i in range(2):
+        assert (
+            tracker.update(
+                [person], frame, wall_ms=1000 + i * 500, stream_ms=i * 500,
+                box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+            )
+            == []
+        )
+    events = tracker.update(
+        [person], frame, wall_ms=2000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+    # High-confidence person WITH real foreground still instant-confirms on hit 1
+    instant_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    strong = Detection("person", 0.85, (300, 300, 200, 500), (0.3, 0.3, 0.5, 0.8))
+    instant_events = instant_tracker.update(
+        [strong], frame, wall_ms=1000, stream_ms=0,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [event["edgeType"] for event in instant_events] == ["enter"]
+
+    # Packages and license-plate detections bypass foreground gating
+    exempt_tracker = SmartDetectTracker(
+        device_id="camera",
+        snapshots=SnapshotRingBuffer(),
+        allowed_types={"package", "vehicle", "licensePlate"},
+    )
+    pkg = Detection("package", 0.60, (400, 700, 120, 120), (0.4, 0.7, 0.52, 0.82))
+    plate = PlateDetection(
+        text="ABC1234", confidence=0.9, det_score=0.9,
+        box_norm=(0.2, 0.5, 0.3, 0.55), box_1000=(200, 500, 100, 50),
+    )
+    veh = Detection("vehicle", 0.62, (100, 300, 300, 300), (0.1, 0.3, 0.4, 0.6), "car", plate=plate)
+    exempt_events = exempt_tracker.update(
+        [pkg, veh], frame, wall_ms=1000, stream_ms=0,
+        box_motion_fn=lambda _: False, box_foreground_fn=lambda _: False,
+    )
+    assert [event["edgeType"] for event in exempt_events] == ["enter"]
+    assert {d["objectType"] for d in exempt_events[0]["descriptors"]} == {"package", "vehicle"}
+
+
 async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(tmp_path: Path):
     import sys
 
@@ -1163,7 +1444,10 @@ async def test_analyzer_hardware_reconnect_policy(tmp_path, monkeypatch, backend
     svc.config.acceleration.ffmpeg_hwaccel = backend
     if backend == "videotoolbox":
         monkeypatch.setattr(aiport.sys, "platform", "darwin")
-        monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+        monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
+    else:
+        monkeypatch.setattr(aiport.sys, "platform", "linux")
+        monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
     launch = asyncio.create_subprocess_exec
     hw = []
     script = (
@@ -1203,11 +1487,11 @@ async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
     svc.config.acceleration.ffmpeg_hwaccel = "auto"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
     probe = Mock(return_value=True)
-    monkeypatch.setattr(aiport, "probe_videotoolbox", probe)
-    assert await svc._analyzer_hwaccel(cam) == "videotoolbox"
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", probe)
+    assert await svc._analyzer_hwaccel(cam) == ("videotoolbox", None)
     probe.assert_called_once_with(svc.config.ffmpeg_path)
     probe.return_value = False
-    assert await svc._analyzer_hwaccel(cam) is None
+    assert await svc._analyzer_hwaccel(cam) == (None, None)
     cam.hwaccel_backend = "videotoolbox"
     status = svc.status()["pairedCameras"][0]
     assert status["hwaccelBackend"] == "videotoolbox"
@@ -1222,7 +1506,7 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
-    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
     stderr = asyncio.StreamReader()
     stderr.feed_data(b"VideoToolbox hardware accelerator failed to decode picture\n")
     stderr.feed_eof()
@@ -1250,7 +1534,7 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
     monkeypatch.setattr(aiport.sys, "platform", "darwin")
-    monkeypatch.setattr(aiport, "probe_videotoolbox", lambda _path: True)
+    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
 
     def decoder(*, pixel_format=None):
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
@@ -1891,3 +2175,973 @@ async def test_aiport_macos_privileged_port_reports_launchd_guidance(tmp_path, m
     with pytest.raises(PermissionError, match="macos install-daemons"):
         await svc.start()
     assert not svc._mgmt_runner.sites
+
+
+async def test_factory_reset_rpc_clears_adoption_pairings_and_sessions(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+
+    svc.store.state.update(
+        {
+            "adopted": True,
+            "management": {
+                "token": "tok",
+                "hosts": ["192.0.2.10:7442"],
+                "protocol": "wss",
+            },
+            "credential": {"username": "ui", "scheme": "sha512-crypt", "crypt_hash": "$6$abc"},
+        }
+    )
+    svc.store.save()
+    svc._sessions["session-id"] = 0.0
+    svc.authenticated = True
+
+    analyzer = asyncio.create_task(asyncio.sleep(3600))
+    svc._cameras["CAM1"] = PairedCameraState(
+        device_id="CAM1", stream_url="rtsp://192.0.2.5/stream"
+    )
+    svc._cameras["CAM1"].analyzer_task = analyzer
+
+    reply = await svc._dispatch_rpc("factoryReset", {})
+    assert reply.pop("_resetCommitted") is True
+    assert reply == {"status": "ok"}
+    assert svc.store.adopted is False
+    assert "management" not in svc.store.state
+    assert "credential" not in svc.store.state
+    assert svc._cameras == {}
+    assert analyzer.cancelled()
+    assert svc._sessions == {}
+    assert svc.authenticated is False
+    await svc.stop()
+
+
+async def test_factory_reset_reply_wire_shape_and_wake(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+
+    sent: list[dict[str, Any]] = []
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _GatedWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            send_started.set()
+            await release_send.wait()
+            sent.append(json.loads(data))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._ws = _GatedWS()  # type: ignore[assignment]
+    task = asyncio.create_task(
+        svc._handle_msg(
+            {
+                "functionName": "factoryReset",
+                "messageId": 7,
+                "responseExpected": True,
+                "payload": {},
+            },
+            svc._state_epoch,
+            svc._adoption_generation,
+        )
+    )
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+    # State is committed before the reply is attempted.
+    assert svc.store.adopted is False
+    release_send.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert len(sent) == 1
+    frame = sent[0]
+    assert frame["functionName"] == "factoryReset"
+    assert frame["inResponseTo"] == 7
+    assert frame["responseExpected"] is False
+    assert frame["payload"] == {"status": "ok"}
+    assert svc._wake.is_set()
+    await svc.stop()
+
+
+async def test_factory_reset_without_response_or_failed_send_still_wakes(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+
+    class _QuietWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            raise AssertionError("unexpected send")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    svc._ws = _QuietWS()  # type: ignore[assignment]
+    await svc._handle_msg(
+        {"functionName": "factoryReset", "messageId": 7, "responseExpected": False, "payload": {}},
+        svc._state_epoch,
+        svc._adoption_generation,
+    )
+    assert svc.store.adopted is False
+    assert svc._wake.is_set()
+
+    class _FailingWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            raise ConnectionResetError("closed")
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    svc._wake.clear()
+    svc._ws = _FailingWS()  # type: ignore[assignment]
+    await svc._handle_msg(
+        {"functionName": "factoryReset", "messageId": 7, "responseExpected": True, "payload": {}},
+        svc._state_epoch,
+        svc._adoption_generation,
+    )
+    assert svc.store.adopted is False
+    assert svc._wake.is_set()
+    await svc.stop()
+
+
+async def test_factory_reset_notifies_on_reset_callback(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    called = 0
+
+    def on_reset() -> None:
+        nonlocal called
+        called += 1
+
+    svc = AiPortService(
+        cfg,
+        expected_fingerprint="0" * 64,
+        detector=_FakeDetector(),  # type: ignore[arg-type]
+        on_reset=on_reset,
+    )
+
+    class _QuietWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    svc._ws = _QuietWS()  # type: ignore[assignment]
+    await svc._handle_msg(
+        {"functionName": "factoryReset", "messageId": 7, "responseExpected": False, "payload": {}},
+        svc._state_epoch,
+        svc._adoption_generation,
+    )
+    assert called == 1
+    await svc.stop()
+
+
+async def test_factory_reset_reader_commits_before_close(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _FrameWS:
+        def __init__(self, frames: list[Any]) -> None:
+            self.frames = list(frames)
+            self.closed = False
+            self.protocol = "secure_transfer"
+            self.sent: list[dict[str, Any]] = []
+            self.peer_eof = asyncio.Event()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc: Any) -> None:
+            self.closed = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.frames:
+                return self.frames.pop(0)
+            await self.peer_eof.wait()
+            raise StopAsyncIteration
+
+        async def send_str(self, data: str) -> None:
+            frame = json.loads(data)
+            self.sent.append(frame)
+            if frame.get("functionName") == "factoryReset":
+                send_started.set()
+                await release_send.wait()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    frame = SimpleNamespace(
+        type=aiohttp.WSMsgType.TEXT,
+        data=json.dumps(
+            {
+                "functionName": "factoryReset",
+                "messageId": 7,
+                "responseExpected": True,
+                "payload": {},
+            }
+        ),
+    )
+    ws = _FrameWS([frame])
+
+    class _FakeSession:
+        closed = False
+
+        def ws_connect(self, *args: Any, **kwargs: Any) -> _FrameWS:
+            return ws
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _FakeSession()  # type: ignore[assignment]
+    task = asyncio.create_task(svc._connect_once())
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+    # The reader is blocked on the reply send, not on peer EOF.
+    assert not task.done()
+    assert svc.store.adopted is False
+    release_send.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    assert ws.closed is True
+    replies = [frame for frame in ws.sent if frame.get("inResponseTo") == 7]
+    assert replies and replies[0]["payload"] == {"status": "ok"}
+    await svc.stop()
+
+
+async def test_factory_reset_rejects_stale_rpc_mutations(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok", "hosts": ["192.0.2.10:7442"], "protocol": "wss"},
+            "credential": {"username": "ui", "scheme": "sha512-crypt", "crypt_hash": "$6$abc"},
+        }
+    )
+    svc.store.save()
+    stale_epoch = svc._state_epoch
+    await svc._factory_reset()
+    assert svc.store.adopted is False
+
+    reply = await svc._dispatch_rpc("ubnt_avclient_paramAgreement", {}, stale_epoch)
+    assert reply == {"status": "error", "description": "device reset"}
+    assert svc.store.adopted is False
+
+    reply = await svc._dispatch_rpc(
+        "OnvifStreamControl",
+        {"deviceID": "CAM1", "streaming": True, "streamUrl": "rtsp://192.0.2.5/live"},
+        stale_epoch,
+    )
+    assert reply == {"status": "error", "description": "device reset"}
+    assert svc._cameras == {}
+
+    reply = await svc._dispatch_rpc(
+        "UpdateUsernamePassword",
+        {"username": "ui", "password": "Stale#123"},
+        stale_epoch,
+    )
+    assert reply == {"status": "error", "description": "device reset"}
+    assert "credential" not in svc.store.state
+    await svc.stop()
+
+
+async def test_factory_reset_cleanup_retains_cameras_until_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    task = asyncio.create_task(svc._factory_reset())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert "CAM1" not in svc._cameras
+    assert svc._retiring_cameras[id(cam)] is cam
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "CAM1" not in svc._cameras
+    assert svc._retiring_cameras[id(cam)] is cam
+    assert svc._resetting is False
+    release.set()
+    await svc.stop()
+    assert svc._retiring_cameras == {}
+    assert "CAM1" not in svc._cameras
+
+
+async def test_factory_reset_cleanup_keeps_fresh_pairing_for_same_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    old = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/old")
+    svc._cameras["CAM1"] = old
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    task = asyncio.create_task(svc._factory_reset())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert "CAM1" not in svc._cameras
+    assert svc._retiring_cameras[id(old)] is old
+
+    fresh = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/new")
+    svc._cameras["CAM1"] = fresh
+    release.set()
+    await asyncio.wait_for(task, timeout=2)
+    assert svc._cameras["CAM1"] is fresh
+    assert id(old) not in svc._retiring_cameras
+    await svc.stop()
+    assert svc._retiring_cameras == {}
+    assert svc._cameras == {}
+
+
+async def test_aiport_login_rejects_epoch_change_during_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    req = make_mocked_request(
+        "POST", "/api/1.2/login", headers={"Content-Type": "application/json"}
+    )
+    req.json = lambda: asyncio.sleep(0, result={"username": "ubnt", "password": "ubnt"})  # type: ignore[method-assign]
+
+    async def stale_verify(*args: Any, **kwargs: Any) -> tuple[bool, int]:
+        svc._state_epoch += 1
+        return True, 0
+
+    monkeypatch.setattr(svc._auth_limiter, "verify_password", stale_verify)
+    resp = await svc._http_login(req)
+    assert resp.status == 409
+    assert svc._sessions == {}
+    await svc.stop()
+
+
+async def test_aiport_login_rejects_while_reset_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    req = make_mocked_request(
+        "POST", "/api/1.2/login", headers={"Content-Type": "application/json"}
+    )
+    req.json = lambda: asyncio.sleep(0, result={"username": "ubnt", "password": "ubnt"})  # type: ignore[method-assign]
+
+    async def valid_verify(*args: Any, **kwargs: Any) -> tuple[bool, int]:
+        return True, 0
+
+    monkeypatch.setattr(svc._auth_limiter, "verify_password", valid_verify)
+    svc._resetting = True
+    resp = await svc._http_login(req)
+    assert resp.status == 409
+    assert svc._sessions == {}
+    await svc.stop()
+
+
+async def test_failed_port_reset_keeps_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    epoch = svc._state_epoch
+    generation = svc._adoption_generation
+    sent: list[dict[str, Any]] = []
+
+    class _WS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            sent.append(json.loads(data))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(svc.store, "_save_state", fail)
+    svc._ws = _WS()  # type: ignore[assignment]
+    committed = await svc._handle_msg(
+        {
+            "functionName": "factoryReset",
+            "messageId": 7,
+            "responseExpected": True,
+            "payload": {},
+        },
+        epoch,
+        generation,
+    )
+    assert committed is False
+    assert svc._state_epoch == epoch
+    assert svc._adoption_generation == generation
+    assert svc._resetting is False
+    assert not svc._wake.is_set()
+    assert sent
+    assert sent[0]["payload"]["status"] == "error"
+    await svc.stop()
+
+
+async def test_camera_cleanup_attempts_all_after_one_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam1 = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/one")
+    cam2 = PairedCameraState(device_id="CAM2", stream_url="rtsp://192.0.2.5/two")
+    svc._cameras["CAM1"] = cam1
+    svc._cameras["CAM2"] = cam2
+    calls: list[str] = []
+
+    async def failing_stop(camera: PairedCameraState) -> None:
+        calls.append(camera.device_id)
+        if camera.device_id == "CAM1":
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", failing_stop)
+    assert await svc._clear_camera_pipelines() is False
+    assert sorted(calls) == ["CAM1", "CAM2"]
+    # CAM1 failed and remains registered for retry; CAM2 succeeded and was removed.
+    assert svc._retiring_cameras.get(id(cam1)) is cam1
+    assert id(cam2) not in svc._retiring_cameras
+    assert svc._retiring_tasks.get(id(cam1)) is not None
+
+    async def working_stop(camera: PairedCameraState) -> None:
+        calls.append(camera.device_id)
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", working_stop)
+    await svc._clear_camera_pipelines()
+    assert svc._retiring_cameras == {}
+    assert svc._retiring_tasks == {}
+    await svc.stop()
+
+
+async def test_unpair_cancellation_retains_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    task = asyncio.create_task(
+        svc._dispatch_rpc("OnvifStreamControl", {"deviceID": "CAM1", "streaming": False})
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert "CAM1" not in svc._cameras
+    assert svc._retiring_cameras[id(cam)] is cam
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The service-owned retirement survives the canceled RPC.
+    assert svc._retiring_cameras[id(cam)] is cam
+    release.set()
+    await svc.stop()
+    assert svc._retiring_cameras == {}
+    assert svc._retiring_tasks == {}
+
+
+async def test_ready_emitter_skips_replaced_pairing(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    old = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/old")
+    replacement = PairedCameraState(
+        device_id="CAM1", stream_url="rtsp://192.0.2.5/new", audio=False
+    )
+    svc._cameras["CAM1"] = old
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_send(fn: str, payload: dict[str, Any] | None = None, **_kw: Any) -> int:
+        sent.append((fn, dict(payload or {})))
+        return 1
+
+    svc._send_msg = fake_send  # type: ignore[method-assign]
+    task = asyncio.create_task(svc._emit_camera_ready(old))
+    svc._cameras["CAM1"] = replacement
+    await task
+    assert sent == []
+
+
+async def test_superseded_param_agreement_keeps_replacement_token(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state.update(
+        {
+            "adopted": False,
+            "management": {
+                "token": "replacement",
+                "hosts": ["192.0.2.10:7442"],
+                "protocol": "wss",
+            },
+        }
+    )
+    svc.store.save()
+    old_generation = svc._adoption_generation
+    svc._adoption_generation += 1
+    reply = await svc._dispatch_rpc(
+        "ubnt_avclient_paramAgreement", {}, svc._state_epoch, old_generation
+    )
+    assert reply == {"status": "error", "description": "connection superseded"}
+    assert svc.store.adopted is False
+    assert svc.store.state["management"]["token"] == "replacement"
+    assert svc.authenticated is False
+    await svc.stop()
+
+
+async def test_superseded_port_reset_is_ignored(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    old_generation = svc._adoption_generation
+    svc._adoption_generation += 1
+    reply = await svc._dispatch_rpc("factoryReset", {}, svc._state_epoch, old_generation)
+    assert reply == {"status": "error", "description": "connection superseded"}
+    assert svc.store.adopted is True
+    assert svc._state_epoch == 0
+    assert svc._resetting is False
+    await svc.stop()
+
+
+async def test_concurrent_camera_cleanups_share_one_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc._cameras["CAM1"] = PairedCameraState(
+        device_id="CAM1", stream_url="rtsp://192.0.2.5/live"
+    )
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    first = asyncio.create_task(svc._clear_camera_pipelines())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    second = asyncio.create_task(svc._clear_camera_pipelines())
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.gather(first, second)
+    assert calls == 1
+    assert svc._retiring_cameras == {}
+    assert svc._retiring_tasks == {}
+    await svc.stop()
+
+
+async def test_stop_flushes_cameras_before_closing_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc._cameras["CAM1"] = PairedCameraState(
+        device_id="CAM1", stream_url="rtsp://192.0.2.5/live"
+    )
+    seen_open: list[bool] = []
+
+    async def record_stop(camera: PairedCameraState) -> None:
+        seen_open.append(svc._ws is not None and not svc._ws.closed)
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", record_stop)
+
+    class _FakeWS:
+        closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._ws = _FakeWS()  # type: ignore[assignment]
+    await svc.stop()
+    assert seen_open == [True]
+    assert svc._cameras == {}
+    assert svc._retiring_cameras == {}
+
+
+async def test_camera_stop_propagates_caller_cancellation(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    started = asyncio.Event()
+
+    async def child() -> None:
+        started.set()
+        await asyncio.sleep(3600)
+
+    cam.analyzer_task = asyncio.create_task(child())
+    task = asyncio.create_task(svc._stop_camera_pipelines(cam))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cam.analyzer_task is None
+
+
+async def test_port_reset_barrier_held_through_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+
+    class _GatedWS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            frame = json.loads(data)
+            if frame.get("functionName") == "factoryReset":
+                send_started.set()
+                await release_send.wait()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._ws = _GatedWS()  # type: ignore[assignment]
+    task = asyncio.create_task(
+        svc._handle_msg(
+            {
+                "functionName": "factoryReset",
+                "messageId": 7,
+                "responseExpected": True,
+                "payload": {},
+            },
+            svc._state_epoch,
+            svc._adoption_generation,
+        )
+    )
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+    assert svc._resetting is True
+
+    req = make_mocked_request(
+        "POST", "/api/1.2/login", headers={"Content-Type": "application/json"}
+    )
+    req.json = lambda: asyncio.sleep(0, result={"username": "ubnt", "password": "ubnt"})  # type: ignore[method-assign]
+
+    async def valid_verify(*args: Any, **kwargs: Any) -> tuple[bool, int]:
+        return True, 0
+
+    monkeypatch.setattr(svc._auth_limiter, "verify_password", valid_verify)
+    resp = await svc._http_login(req)
+    assert resp.status == 409
+    assert svc._sessions == {}
+
+    release_send.set()
+    assert await asyncio.wait_for(task, timeout=2) is True
+    assert svc._resetting is False
+    await svc.stop()
+
+
+async def test_reset_airport_streams_reports_teardown_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+
+    async def failing_stop(camera: PairedCameraState) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", failing_stop)
+    reply = await svc._dispatch_rpc("ResetAIPortStreams", {}, svc._state_epoch)
+    assert reply == {"status": "error", "description": "camera teardown failed"}
+    assert svc._retiring_cameras.get(id(cam)) is cam
+    await svc.stop()
+
+
+async def test_factory_reset_cleanup_failure_reports_error_but_retires_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc.store.state["adopted"] = True
+    svc.store.save()
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+    sent: list[dict[str, Any]] = []
+
+    class _WS:
+        closed = False
+
+        async def send_str(self, data: str) -> None:
+            sent.append(json.loads(data))
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def failing_stop(camera: PairedCameraState) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", failing_stop)
+    svc._ws = _WS()  # type: ignore[assignment]
+    committed = await svc._handle_msg(
+        {
+            "functionName": "factoryReset",
+            "messageId": 7,
+            "responseExpected": True,
+            "payload": {},
+        },
+        svc._state_epoch,
+        svc._adoption_generation,
+    )
+    assert committed is True
+    assert svc.store.adopted is False
+    assert sent[0]["payload"] == {
+        "status": "error",
+        "description": "camera teardown failed",
+    }
+    assert "_resetCommitted" not in sent[0]["payload"]
+    await svc.stop()
+
+
+async def test_repeated_unpair_joins_pending_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    first = asyncio.create_task(
+        svc._dispatch_rpc("OnvifStreamControl", {"deviceID": "CAM1", "streaming": False})
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    second = asyncio.create_task(
+        svc._dispatch_rpc("OnvifStreamControl", {"deviceID": "CAM1", "streaming": False})
+    )
+    await asyncio.sleep(0)
+    assert not second.done()
+    release.set()
+    first_reply, second_reply = await asyncio.gather(first, second)
+    assert first_reply["status"] == "stopped"
+    assert second_reply["status"] == "stopped"
+    assert calls == 1
+    assert svc._retiring_cameras == {}
+    await svc.stop()
+
+
+def test_replacement_audio_tracker_skips_retired_event_ids(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    old = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/old")
+    old.audio_tracker = svc._new_audio_tracker(old)
+    old.audio_tracker.event_id = 5
+    svc._retiring_cameras[id(old)] = old
+    replacement = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/new")
+    tracker = svc._new_audio_tracker(replacement)
+    assert tracker.event_id == 5
+
+
+async def test_unpair_waits_for_all_retirements_for_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    old = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/old")
+    active = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/active")
+    svc._cameras["CAM1"] = active
+    started_old = asyncio.Event()
+    started_active = asyncio.Event()
+    release_old = asyncio.Event()
+    release_active = asyncio.Event()
+    calls: list[PairedCameraState] = []
+
+    async def slow_stop(camera: PairedCameraState) -> None:
+        calls.append(camera)
+        if camera is old:
+            started_old.set()
+            await release_old.wait()
+            raise RuntimeError("old teardown failed")
+        started_active.set()
+        await release_active.wait()
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", slow_stop)
+    async with svc._cameras_lock:
+        svc._retiring_cameras[id(old)] = old
+        svc._ensure_retirement_task_locked(old)
+
+    task = asyncio.create_task(svc._retire_camera("CAM1", svc._state_epoch))
+    await asyncio.wait_for(started_old.wait(), timeout=2)
+    await asyncio.wait_for(started_active.wait(), timeout=2)
+    assert not task.done()
+    release_active.set()
+    await asyncio.sleep(0)
+    assert not task.done()
+    release_old.set()
+    result = await asyncio.wait_for(task, timeout=2)
+    assert result is False
+    assert len(calls) == 2
+    assert svc._retiring_cameras.get(id(old)) is old
+    assert "CAM1" not in svc._cameras
+    assert await svc.stop() is False
+
+
+async def test_stop_reports_incomplete_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    svc._cameras["CAM1"] = cam
+
+    async def failing_stop(camera: PairedCameraState) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(svc, "_stop_camera_pipelines", failing_stop)
+    assert await svc.stop() is False
+    assert svc._retiring_cameras.get(id(cam)) is cam
+
+
+async def test_stop_invalidates_epoch_before_camera_name_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    svc._camera_names_task = asyncio.create_task(asyncio.sleep(3600))
+    observed: dict[str, object] = {}
+
+    async def fake_join(task: asyncio.Task[None]) -> None:
+        observed["stopping"] = svc._stopping
+        observed["epoch"] = svc._state_epoch
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    monkeypatch.setattr(aiport, "join_cancelled_task", fake_join)
+    assert await svc.stop() is True
+    assert observed == {"stopping": True, "epoch": 1}
+
+
+async def test_stop_reports_success_after_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    calls = 0
+
+    async def flaky_cleanup(epoch: int | None = None) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls > 1
+
+    monkeypatch.setattr(svc, "_clear_camera_pipelines", flaky_cleanup)
+    assert await svc.stop() is True
+    assert calls == 2

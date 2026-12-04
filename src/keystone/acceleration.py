@@ -1,0 +1,122 @@
+"""Shared hardware diagnostics for the daemon and doctor."""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import TYPE_CHECKING, Any
+
+from . import hw_probe
+from .ort_runtime import (
+    MIGRAPHX_EP,
+    OPENVINO_EP,
+    available_providers,
+    openvino_targets_gpu,
+    probe_openvino_devices,
+)
+
+if TYPE_CHECKING:
+    from .config import AccelerationConfig
+
+
+def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dict[str, Any]:
+    nodes = hw_probe.probe_render_nodes()
+    gpu_nodes = hw_probe.probe_gpu_device_files()
+    devices = probe_openvino_devices()
+    providers = available_providers()
+    hints = []
+    if not accel.enabled:
+        backend, device = None, None
+    else:
+        mode = accel.ffmpeg_hwaccel
+        backend, device = hw_probe.probe_video_decode(ffmpeg_path, mode, accel.ffmpeg_device)
+
+        spec = accel.openvino_device.upper()
+        wants_migraphx = accel.provider == "migraphx"
+        wants_openvino = accel.provider == "openvino" or (accel.provider == "auto" and OPENVINO_EP in providers)
+        wants_openvino_gpu = wants_openvino and (spec == "AUTO" or openvino_targets_gpu(spec))
+        if accel.provider == "openvino" and OPENVINO_EP not in providers:
+            hints.append("Install Keystone's OpenVINO extra in the runtime environment to enable the ONNX Runtime provider.")
+        elif wants_openvino and devices is None:
+            hints.append("Keystone could not enumerate OpenVINO devices. Check that the OpenVINO Python package can load in the runtime environment.")
+        if wants_migraphx and MIGRAPHX_EP not in providers:
+            hints.append(
+                f"MIGraphX requires an ONNX Runtime build with {MIGRAPHX_EP}. "
+                "The standard Docker image ships CPU-only ONNX Runtime. "
+                "Install a compatible ROCm/MIGraphX build or set acceleration.provider to cpu."
+            )
+
+        if sys.platform == "linux":
+            if wants_migraphx:
+                kfd = hw_probe.probe_device_access(hw_probe.KFD_DEVICE)
+                if kfd is None:
+                    hints.append(
+                        "No /dev/kfd device found. Check the AMD GPU driver and pass /dev/kfd "
+                        "and /dev/dri through to the container or VM."
+                    )
+                elif not kfd.accessible:
+                    hints.append(
+                        "/dev/kfd requires read/write access. Give the Keystone process access via "
+                        f"the device's owning group (GID {kfd.gid})."
+                    )
+            amd_nodes = (
+                {node for node in nodes if node.vendor == "AMD" or node.vendor_id is None}
+                if wants_migraphx
+                else set()
+            )
+            needs_dri = mode == "vaapi" or (accel.provider == "openvino" and wants_openvino_gpu)
+            if not nodes and (
+                wants_migraphx or (needs_dri and not hw_probe.probe_vaapi_device(accel.ffmpeg_device))
+            ):
+                hints.append("No /dev/dri render nodes found. Check the host GPU driver and pass the render device through to the container or VM.")
+            elif wants_migraphx and not amd_nodes:
+                hints.append("No AMD /dev/dri render node found. Pass the AMD GPU's render device through to the container or VM.")
+
+            candidates = hw_probe.vaapi_candidates(mode, accel.ffmpeg_device)
+            for node in nodes:
+                decode_needs_node = not backend and (node.path in candidates or (mode == "auto" and not candidates))
+                if not node.accessible and (node in amd_nodes or wants_openvino_gpu or decode_needs_node):
+                    hints.append(
+                        f"{node.path} requires read/write access. Give the Keystone process access via "
+                        f"the render node's owning group (GID {node.gid})."
+                    )
+
+            if (
+                wants_openvino_gpu and devices and all(device_id == "CPU" for device_id, _ in devices)
+                and any(node.accessible and node.vendor == "Intel" for node in nodes)
+            ):
+                hints.append(
+                    "OpenVINO sees only CPU despite an accessible Intel render node. "
+                    "Check for intel-opencl-icd or libze-intel-gpu1 in Keystone's runtime environment."
+                )
+
+            if not backend:
+                if any(hw_probe.probe_vaapi_device(path) for path in candidates):
+                    hints.append(
+                        "FFmpeg could not initialize VA-API on an accessible render node. "
+                        "Check FFmpeg's VA-API support and install the matching userspace driver "
+                        "(intel-media-va-driver for recent Intel GPUs or mesa-va-drivers for AMD)."
+                    )
+                elif candidates and nodes and not os.path.exists(accel.ffmpeg_device):
+                    hints.append(f"{accel.ffmpeg_device} is missing. Set acceleration.ffmpeg_device to an accessible render node.")
+        elif mode == "vaapi":
+            hints.append("Keystone's VA-API decode requires Linux. Set acceleration.ffmpeg_hwaccel to auto to select the platform backend.")
+
+        if (mode == "videotoolbox" or (mode == "auto" and sys.platform == "darwin")) and not backend:
+            hints.append("VideoToolbox requires macOS and an FFmpeg build that lists videotoolbox in ffmpeg -hwaccels.")
+
+    return {
+        "openvinoDevices": [{"id": device_id, "name": name} for device_id, name in devices or ()],
+        "hardware": {
+            "renderNodes": [
+                {
+                    "path": node.path, "accessible": node.accessible, "gid": node.gid,
+                    "vendor": node.vendor, "vendorId": node.vendor_id, "deviceId": node.device_id,
+                }
+                for node in nodes
+            ],
+            "gpuDeviceFiles": list(gpu_nodes),
+            "videoDecode": {"ready": backend is not None, "backend": backend or "software", "device": device},
+        },
+        "diagnostics": hints,
+    }

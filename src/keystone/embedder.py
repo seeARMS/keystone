@@ -229,7 +229,10 @@ class ClipOnnxEmbedder:
         self._unload_task: asyncio.Task[None] | None = None
         self.text_model_loads = 0
         self.text_model_unloads = 0
-        self._openvino_device: str | None = None
+
+    @property
+    def _openvino_device(self) -> str | None:
+        return extract_openvino_device(self.active_provider)
 
     @property
     def ready(self) -> bool:
@@ -322,21 +325,27 @@ class ClipOnnxEmbedder:
                 feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
             if outputs_are_finite(sess.run(None, feed)):
                 return sess, session_provider_label(sess)
+            reason = "CLIP sanity check produced non-finite output."
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
         except Exception as exc:
+            reason = f"CLIP sanity check failed: {exc}"
             LOG.warning("CLIP %s sanity check failed on %s: %s", encoder, provider, exc)
-        return create_onnx_session(
+        cpu, active = create_onnx_session(
             path,
             threads=self.config.threads,
             acceleration=self.acceleration,
             allow_openvino=False,
             label=f"clip:{encoder}",
         )
+        cpu.record_cpu_fallback(sess.requested_provider or provider, reason)
+        return cpu, active
 
     def _load_vision_session(self) -> GuardedSession:
         if not self.config.coreai_vision_model or (
             self.acceleration is not None and (
-                self.acceleration.provider != "auto" or "clip:vision" in self.acceleration.cpu_models
+                not self.acceleration.enabled
+                or self.acceleration.provider != "auto"
+                or "clip:vision" in self.acceleration.cpu_models
             )
         ):
             return self._load_clip_session(self._vision_path, encoder="vision")[0]
@@ -353,7 +362,9 @@ class ClipOnnxEmbedder:
             session = CoreAIVisionSession(Path(self.config.coreai_vision_model), self.config.coreai_python)
         except Exception as exc:
             LOG.warning("Could not start Core AI CLIP vision: %s; using CPU", exc)
-            return load_cpu()
+            cpu = load_cpu()
+            cpu.record_cpu_fallback(COREAI_PROVIDER, f"Core AI initialization failed: {exc}")
+            return cpu
 
         return GuardedSession(
             session, label="clip:vision", provider=COREAI_PROVIDER, cpu_fallback=lambda: load_cpu().wrapped
@@ -376,7 +387,6 @@ class ClipOnnxEmbedder:
                 vision.close()
             raise
         self._vision_sess = vision
-        self._openvino_device = extract_openvino_device(self.active_provider)
         LOG.info(
             "Loaded CLIP ViT-L/14 (ONNX cache=%s, quantization=%s, vision=%s, text=%s, "
             "provider=%s, threads=%d)",
@@ -564,7 +574,6 @@ class ClipOnnxEmbedder:
         self._vision_sess = None
         self._tokenizer = None
         self._ready = False
-        self._openvino_device = None
 
 
 class OllamaTextEmbedder:

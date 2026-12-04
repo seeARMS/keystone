@@ -241,6 +241,19 @@ class DiscoveryService:
                 name="keystone-discovery-unicast",
             )
 
+    def ensure_unicast_announce_loop(self) -> None:
+        """Restart unicast discovery if configured and the previous loop exited."""
+        if self._transport is None:
+            return
+        if not (self._unicast_host and 1 <= self._unicast_port <= 65535):
+            return
+        if self._unicast_task is not None and not self._unicast_task.done():
+            return
+        self._unicast_task = asyncio.create_task(
+            self._unicast_announce_loop(),
+            name="keystone-discovery-unicast",
+        )
+
     async def _unicast_announce_loop(self) -> None:
         """Periodically unicast v1 discovery packets to Protect's UDP socket until adopted."""
         logged = False

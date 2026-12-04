@@ -16,17 +16,21 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from html.parser import HTMLParser
 from importlib import resources
+from ipaddress import ip_address
 from typing import Any
 
 from aiohttp import web
+from aiohttp.typedefs import Handler
 
+from .auth import normalize_ip
 from .brand import APP_NAME
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
+from .peer_networks import parse_peer_network
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -182,7 +186,8 @@ def _content_security_policy() -> str:
         "img-src 'self' data:; "
         "font-src data:; "
         "connect-src 'self'; "
-        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        # Home Assistant Ingress frames the page from the same origin.
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     )
 
 
@@ -235,8 +240,20 @@ def create_status_app(
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
     history: HistoryStore | None = None,
+    allowed_clients: Iterable[str] = (),
 ) -> web.Application:
-    app = web.Application()
+    networks = [parse_peer_network(entry) for entry in allowed_clients]
+
+    @web.middleware
+    async def only_allowed_clients(request: web.Request, handler: Handler) -> web.StreamResponse:
+        remote = normalize_ip(request.remote)
+        allowed = remote is not None and any(ip_address(remote) in network for network in networks)
+        # Liveness probes, such as the Linux installer's, may come from outside the list.
+        if not allowed and request.path != "/healthz":
+            raise web.HTTPForbidden(text="This client is not allowed to open the dashboard")
+        return await handler(request)
+
+    app = web.Application(middlewares=[only_allowed_clients] if networks else [])
 
     if history is None and events_provider is None:
         raise ValueError("A history store or events provider is required")

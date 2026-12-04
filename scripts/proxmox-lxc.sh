@@ -29,6 +29,8 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
+#                             Unset: offer Intel if detected interactively, otherwise use CPU.
 #   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
 #   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
 #   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
@@ -43,6 +45,43 @@ first_storage() {  # first_storage CONTENT PREFERRED: an active storage for CONT
   local all
   all=$(pvesm status --content "$1" | awk 'NR > 1 && $3 == "active" {print $1}')
   grep -x "$2" <<<"$all" || head -n1 <<<"$all"
+}
+
+container_group_gid() {
+  local group=$1 entry
+  if ! entry=$(pct exec "$ctid" -- getent group "$group"); then
+    pct exec "$ctid" -- groupadd --force --system "$group" || return
+    entry=$(pct exec "$ctid" -- getent group "$group") || return
+  fi
+  cut -d: -f3 <<<"$entry"
+}
+
+configure_intel_passthrough() {
+  local render=$1 render_gid card_gid card card_path=""
+  # Pick the card belonging to this render node on multi-GPU hosts.
+  for card in /sys/class/drm/"${render##*/}"/device/drm/card[0-9]*; do
+    if [ -e "/dev/dri/${card##*/}" ]; then
+      card_path="/dev/dri/${card##*/}"
+      break
+    fi
+  done
+
+  # Look up GIDs inside the running Debian guest, then configure while stopped.
+  render_gid=$(container_group_gid render)
+  if [ -n "$card_path" ]; then
+    card_gid=$(container_group_gid video)
+  fi
+  pct shutdown "$ctid" --timeout 30
+  if ! pct set "$ctid" --dev0 "$render,gid=$render_gid,mode=0660"; then
+    printf 'Could not pass %s through to CT %s with pct set --dev0.\n' "$render" "$ctid" >&2
+    printf 'Keystone will install with Intel support and can fall back to CPU/software decoding.\n' >&2
+    printf 'Upgrade Proxmox VE for Device Passthrough or configure an unprivileged LXC device mapping for %s with guest render GID %s and mode 0660.\n' "$render" "$render_gid" >&2
+    printf 'On supported versions, stop the container and run: pct set %s --dev0 %s,gid=%s,mode=0660\n' "$ctid" "$render" "$render_gid" >&2
+  elif [ -n "$card_path" ]; then
+    pct set "$ctid" --dev1 "$card_path,gid=$card_gid,mode=0660" ||
+      printf 'Could not pass through optional node %s. Continuing with %s.\n' "$card_path" "$render" >&2
+  fi
+  pct start "$ctid"
 }
 
 command -v pct >/dev/null || die "Run this on a Proxmox VE host. Inside a container or VM, use install.sh instead."
@@ -83,6 +122,8 @@ KEYSTONE_INSTALL_LIB_ONLY=1
 # shellcheck source=scripts/install.sh
 source "$installer"
 unset KEYSTONE_INSTALL_LIB_ONLY
+declare -F keystone_resolve_accel >/dev/null ||
+  die "Downloaded install.sh does not support KEYSTONE_ACCEL. Use a matching install.sh."
 keystone_collect_setup python3
 
 default_memory=4096
@@ -110,6 +151,14 @@ pct create "$ctid" "$template_storage:vztmpl/$template" \
   --tags keystone --description "Keystone, a virtual AI Key and AI Port for UniFi Protect: https://github.com/seeARMS/keystone" >/dev/null
 created_ct=1
 pct start "$ctid"
+if [ "$accel_mode" = intel ]; then
+  if [ -n "$accel_render_node" ]; then
+    say "Mapping the Intel GPU into container $ctid"
+    configure_intel_passthrough "$accel_render_node"
+  else
+    printf 'No Intel GPU render node detected on the Proxmox host. Enable the host GPU driver and configure device passthrough for GPU acceleration.\n' >&2
+  fi
+fi
 for _ in $(seq 30); do
   pct exec "$ctid" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
   sleep 2
@@ -132,6 +181,10 @@ setup_env=$(umask 077 && mktemp)
   printf 'export KEYSTONE_ENHANCE_ENABLED=%q\n' "$enhance_enabled"
   printf 'export KEYSTONE_FACES_ENABLED=%q\n' "$faces_enabled"
   printf 'export KEYSTONE_AIPORT_ENABLED=%q\n' "$aiport_enabled"
+  printf 'export KEYSTONE_ACCEL=%q\n' "$accel_mode"
+  if [ "$accel_mode" = intel ] && [ -n "$accel_render_node" ]; then
+    printf 'export KEYSTONE_ACCEL_FFMPEG_DEVICE=%q\n' "$accel_render_node"
+  fi
   if [ -n "${web_bind_host:-}" ]; then
     printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"
   fi

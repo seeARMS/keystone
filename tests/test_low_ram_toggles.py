@@ -429,6 +429,7 @@ async def test_analyzer_loop_uses_configured_width(tmp_path: Path, monkeypatch: 
     cfg = Config(state_dir=tmp_path / "state")
     cfg.device.advertise_ip = "127.0.0.1"
     cfg.aiport.enabled = True
+    cfg.acceleration.ffmpeg_hwaccel = "none"
     cfg.aiport.analyze_max_width = 416
     cfg.resolve_defaults()
 

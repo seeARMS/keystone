@@ -1,5 +1,6 @@
 import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
+  AccelerationStatus,
   AiPortStatus,
   DetectorInfo,
   InferenceHealth,
@@ -142,6 +143,7 @@ export function providerLabel(raw: unknown): string {
 export function providerIsHardware(raw: unknown): boolean {
   const s = str(raw).toLowerCase()
   if (!s || s === "unloaded" || s === "coreai" || s.startsWith("cpu")) return false
+  if (s.startsWith("openvino")) return /\((?:gpu|npu)(?:[._][\w.]+)?\)$/.test(s)
   return !s.includes("(cpu)")
 }
 
@@ -158,6 +160,10 @@ export interface AccelView {
   /** Informational: recent automatic restarts after GPU losses. */
   note?: string
   precision?: string
+  devices: string[]
+  videoDecode?: string
+  fallbacks: { model: string; requestedProvider: string; reason: string }[]
+  diagnostics?: string[]
   models: { key: string; label: string; provider: string; hardware: boolean; loaded: boolean }[]
 }
 
@@ -184,8 +190,43 @@ const COREML_UNITS: Record<string, string> = {
   CPUOnly: "CPU",
 }
 
+function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus) {
+  const accelerators = accel.openvinoDevices?.filter(({ id }) => /^(?:GPU|NPU)(?:\.|$)/i.test(id)) ?? []
+  const openvinoGpuCount = accelerators.filter(({ id }) => /^GPU(?:\.|$)/i.test(id)).length
+  const intelRenderCount = (accel.hardware?.renderNodes ?? []).filter((node) => node.vendor === "Intel").length
+  const suppressIntelRenderNodes = openvinoGpuCount > 0 && openvinoGpuCount >= intelRenderCount
+  const devices = new Set(accelerators.map(({ name }) => name))
+  for (const node of accel.hardware?.renderNodes ?? []) {
+    if (node.vendor === "Intel" && suppressIntelRenderNodes) continue
+    devices.add([node.vendor, node.deviceId].filter(Boolean).join(" ") || node.path)
+  }
+  for (const path of accel.hardware?.gpuDeviceFiles ?? []) {
+    const vendor = path === "/dev/kfd" ? "AMD" : "NVIDIA"
+    if (!accel.hardware?.renderNodes.some((node) => node.vendor === vendor)) devices.add(vendor)
+  }
+  const video = accel.hardware?.videoDecode
+  let videoDecode
+  if (video?.ready) {
+    const backend = video.backend === "vaapi" ? "VA-API" : "VideoToolbox"
+    const active = status.aiport?.pairedCameras?.filter((cam) => cam.hwaccelBackend === video.backend).length ?? 0
+    videoDecode = active > 0 ? `${backend} · active on ${active} ${active === 1 ? "camera" : "cameras"}` : `${backend} · available`
+  } else if (video) {
+    videoDecode = accel.enabled === false || accel.ffmpegHwaccel === "none" ? "Software · hardware decode disabled" : "Software"
+  }
+  return {
+    devices: [...devices],
+    videoDecode,
+    fallbacks: Object.entries(accel.fallbacks ?? {}).map(([model, fallback]) => ({
+      model,
+      requestedProvider: providerLabel(fallback.requestedProvider),
+      reason: fallback.reason,
+    })),
+    diagnostics: accel.diagnostics,
+  }
+}
+
 export function detectAcceleration(status: KeystoneStatus): AccelView {
-  const view = detectAccelerationBase(status)
+  const view = { ...detectAccelerationBase(status), ...accelerationHardware(status, status.acceleration ?? {}) }
   const wd = obj<NonNullable<NonNullable<KeystoneStatus["acceleration"]>["gpuWatchdog"]>>(
     status.acceleration?.gpuWatchdog,
   )
@@ -217,20 +258,27 @@ export function detectAcceleration(status: KeystoneStatus): AccelView {
   return view
 }
 
-function detectAccelerationBase(status: KeystoneStatus): AccelView {
+function detectAccelerationBase(status: KeystoneStatus): Omit<AccelView, "devices" | "videoDecode" | "fallbacks" | "diagnostics"> {
   const accel = obj<NonNullable<KeystoneStatus["acceleration"]>>(status.acceleration)
   const emb = obj<NonNullable<KeystoneStatus["embeddings"]>>(status.embeddings)
   const coremlCpuOnly = accel.coremlComputeUnits === "CPUOnly"
   const models = Object.entries(obj<Record<string, string>>(accel.activeProviders)).map(([key, provider]) => {
     const label = providerLabel(provider)
+    const target = /^OpenVINO · ((?:GPU|NPU)(?:[._][\w.]+)?)$/.exec(label)?.[1].split("_")[0]
+    const verified = !target || !accel.openvinoDevices || accel.openvinoDevices.some(({ id }) =>
+      id === target || id.split(".")[0] === target,
+    )
     return {
       key,
       label: MODEL_LABELS[key] ?? key,
       provider: label,
-      hardware: providerIsHardware(provider) && !(label === "CoreML" && coremlCpuOnly),
+      hardware: verified && providerIsHardware(provider) && !(label === "CoreML" && coremlCpuOnly),
       loaded: str(provider).toLowerCase() !== "unloaded",
     }
   })
+  if (accel.enabled === false) {
+    return { models, label: "CPU", detail: "Hardware acceleration disabled", hardware: false }
+  }
   for (const gpu of GPU_PROVIDERS) {
     const gpuCount = models.filter((m) => m.provider === gpu).length
     if (gpuCount) {
@@ -246,7 +294,8 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
     }
   }
   const coremlActive = models.some((m) => m.provider === "CoreML")
-  const openvinoActive = models.some((m) => m.provider.startsWith("OpenVINO"))
+  const openvinoModels = models.filter((m) => m.provider.startsWith("OpenVINO"))
+  const openvinoActive = openvinoModels.find((m) => m.hardware) ?? openvinoModels[0]
   const precision = str(coremlActive ? accel.coremlModelFormat : accel.precision) || undefined
   const base = { models, precision }
 
@@ -270,9 +319,17 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
         hardware: !coremlCpuOnly,
       }
     }
-    if (openvinoActive || lb.includes("openvino") || accel.openvino) {
+    if (openvinoActive) {
+      const label = openvinoActive.provider
+      const target = label.split(" · ")[1]
+      let detail = "OpenVINO execution device unverified"
+      if (target?.startsWith("AUTO")) detail = `OpenVINO automatic device selection (${target})`
+      if (target === "CPU" || openvinoActive.hardware) detail = `OpenVINO on ${target}`
+      return { ...base, label, detail, hardware: openvinoActive.hardware, precision: target === "CPU" ? undefined : precision }
+    }
+    if (!accel.activeProviders && (lb.includes("openvino") || accel.openvino)) {
       const d = (device || "AUTO").toUpperCase()
-      return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: d !== "CPU" }
+      return { ...base, label: `OpenVINO · ${d}`, detail: `OpenVINO on ${d}`, hardware: providerIsHardware(`OpenVINO(${d})`) }
     }
     if (models.some((m) => m.provider === "Core AI")) {
       return { ...base, label: "Core AI", detail: "CLIP vision encoder with GPU preference", hardware: false }
@@ -290,7 +347,7 @@ function detectAccelerationBase(status: KeystoneStatus): AccelView {
   const lp = prov.toLowerCase()
   if (lp.includes("openvino")) {
     const d = (dev || "GPU").toUpperCase()
-    return { ...base, label: `OpenVINO · ${d}`, detail: `${prov} (${d})`, hardware: d !== "CPU" }
+    return { ...base, label: `OpenVINO · ${d}`, detail: `${prov} (${d})`, hardware: providerIsHardware(`OpenVINO(${d})`) }
   }
   if (lp.includes("cuda")) return { ...base, label: "CUDA · GPU", detail: prov, hardware: true }
   if (lp.includes("coreml")) return { ...base, label: "CoreML", detail: prov, hardware: true }

@@ -79,7 +79,13 @@ export interface EmbeddingsStatus {
   [key: string]: unknown
 }
 
+export interface AccelerationFallback {
+  requestedProvider: string
+  reason: string
+}
+
 export interface AccelerationStatus {
+  enabled?: boolean
   label?: string
   active?: string
   backend?: string
@@ -87,7 +93,24 @@ export interface AccelerationStatus {
   executionProvider?: string
   device?: string
   openvinoDevice?: string
+  openvinoDevices?: { id: string; name: string }[]
   openvino?: boolean
+  cudaAvailable?: boolean
+  ffmpegHwaccel?: string
+  hardware?: {
+    renderNodes: {
+      path: string
+      accessible: boolean
+      gid: number
+      vendor: string | null
+      vendorId: string | null
+      deviceId: string | null
+    }[]
+    gpuDeviceFiles: string[]
+    videoDecode: { ready: boolean; backend: "vaapi" | "videotoolbox" | "software"; device: string | null }
+  }
+  fallbacks?: Record<string, AccelerationFallback>
+  diagnostics?: string[]
   precision?: string
   coremlAvailable?: boolean
   coremlComputeUnits?: string
@@ -229,6 +252,9 @@ export interface AiPortStatus {
 /** Run health of one ONNX model, keyed by session label (e.g. "face:scrfd_2.5g"). */
 export interface InferenceHealth {
   provider?: string
+  requestedProvider?: string
+  fellBack?: boolean
+  fallbackReason?: string | null
   runs?: number
   failures?: number
   consecutiveFailures?: number

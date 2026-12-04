@@ -59,6 +59,17 @@ jobs:
           test "$(jq -r '[.services[] | has("build")] | any' <<<"$compose_json")" = false
           build_json=$(docker compose -f docker-compose.yml -f docker-compose.build.yml config --format json)
           test "$(jq -r '[.services[] | has("build")] | all' <<<"$build_json")" = true
+          intel_json=$(KEYSTONE_RENDER_GID=109 KEYSTONE_IMAGE_TAG=edge KEYSTONE_ACCEL_FFMPEG_HWACCEL=none \
+            docker compose -f docker-compose.yml -f docker-compose.intel.yml config --format json)
+          jq -e --arg gid "$gid" '
+            .services.keystone as $ks |
+            $ks.image == "ghcr.io/seearms/keystone:edge-intel" and
+            ($ks.group_add | sort) == ([$gid, "109"] | sort) and
+            ($ks.devices == ["/dev/dri:/dev/dri"] or
+              ($ks.devices | map([.source, .target])) == [["/dev/dri", "/dev/dri"]]) and
+            $ks.environment.KEYSTONE_ACCEL_FFMPEG_HWACCEL == "none" and
+            .services.postgres.image == "ghcr.io/seearms/keystone-postgres:edge"
+          ' <<<"$intel_json"
 
           echo '# Operator settings survive a rerun' >> config.yaml
           original=$(sha256sum .env config.yaml)

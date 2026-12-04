@@ -328,8 +328,20 @@ class YoloxDetector:
         return out
 
 
+def _roi_bounds(
+    shape: tuple[int, int], box_norm: tuple[float, float, float, float]
+) -> tuple[int, int, int, int]:
+    """Clamp normalized [x1, y1, x2, y2] box to non-empty pixel indices on a (h, w) map."""
+    h, w = shape
+    x1 = max(0, min(w - 1, int(box_norm[0] * w)))
+    y1 = max(0, min(h - 1, int(box_norm[1] * h)))
+    x2 = max(x1 + 1, min(w, int(math.ceil(box_norm[2] * w))))
+    y2 = max(y1 + 1, min(h, int(math.ceil(box_norm[3] * h))))
+    return x1, y1, x2, y2
+
+
 class MotionGate:
-    """Sub-millisecond grayscale frame differencing to skip YOLO on static frames."""
+    """Sub-millisecond grayscale frame differencing and background model for motion/foreground gating."""
 
     def __init__(
         self,
@@ -342,7 +354,10 @@ class MotionGate:
         self.pixel_delta = pixel_delta
         self.active_fraction = active_fraction
         self._prev: np.ndarray | None = None
+        self._bg: np.ndarray | None = None
+        self._bg_frames: int = 0
         self._last_local_diff: np.ndarray | None = None
+        self._last_bg_delta: np.ndarray | None = None
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
@@ -350,15 +365,41 @@ class MotionGate:
                 img.convert("L").resize((160, 90), Image.Resampling.BILINEAR),
                 dtype=np.float32,
             )
-        if self._prev is None:
+        if self._prev is None or self._bg is None:
             self._prev = gray
+            self._bg = gray.copy()
+            self._bg_frames = 1
             self._last_local_diff = None
+            self._last_bg_delta = None
             return True
         delta = gray - self._prev
         self._prev = gray
         diff = np.abs(delta)
         # Exposure/IR-compensated local motion map for per-detection gating
-        self._last_local_diff = np.abs(delta - float(np.median(delta)))
+        local_diff = np.abs(delta - float(np.median(delta)))
+        self._last_local_diff = local_diff
+
+        # Exposure-compensated difference against the slow-adapting scene background
+        bg_delta = gray - self._bg
+        self._last_bg_delta = bg_delta
+        bg_diff = np.abs(bg_delta - float(np.median(bg_delta)))
+
+        if self._bg_frames < 5:
+            # Blend quickly during startup warmup to flush any transient frame-0 artifact.
+            alpha: np.float32 | np.ndarray = np.where(
+                bg_diff < 10.0, np.float32(0.25), np.float32(0.10)
+            )
+        elif (
+            float(np.mean(local_diff)) < self.threshold
+            and float(np.mean(bg_diff >= 8.0)) >= 0.35
+        ):
+            # Scene settled after a lighting or IR cut-filter switch; fast-adapt the background.
+            alpha = np.float32(0.35)
+        else:
+            alpha = np.where(bg_diff < 10.0, np.float32(0.03), np.float32(0.002))
+        self._bg += alpha * bg_delta
+        self._bg_frames += 1
+
         if float(np.mean(diff)) >= self.threshold:
             return True
         return float(np.mean(diff >= self.pixel_delta)) >= self.active_fraction
@@ -375,17 +416,45 @@ class MotionGate:
         diff = self._last_local_diff
         if diff is None:
             return True
-        h, w = diff.shape
-        x1 = max(0, min(w - 1, int(box_norm[0] * w)))
-        y1 = max(0, min(h - 1, int(box_norm[1] * h)))
-        x2 = max(x1 + 1, min(w, int(math.ceil(box_norm[2] * w))))
-        y2 = max(y1 + 1, min(h, int(math.ceil(box_norm[3] * h))))
+        x1, y1, x2, y2 = _roi_bounds(diff.shape, box_norm)
         roi = diff[y1:y2, x1:x2]
         if roi.size == 0:
             return False
         if float(np.mean(roi)) >= min_mean:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
+
+    def box_has_foreground(
+        self,
+        box_norm: tuple[float, float, float, float],
+        *,
+        pixel_delta: float = 14.0,
+        min_core_fraction: float = 0.35,
+        min_core_median: float = 8.0,
+    ) -> bool:
+        """Return True if the interior core of box_norm differs materially from the static background."""
+        delta = self._last_bg_delta
+        if delta is None:
+            return True
+        x1, y1, x2, y2 = _roi_bounds(delta.shape, box_norm)
+        mx = int((x2 - x1) * 0.2)
+        my = int((y2 - y1) * 0.2)
+        core = delta[y1 + my : max(y1 + my + 1, y2 - my), x1 + mx : max(x1 + mx + 1, x2 - mx)]
+        if core.size == 0:
+            return False
+        box_area = (y2 - y1) * (x2 - x1)
+        if delta.size - box_area >= int(delta.size * 0.05):
+            # Estimate global exposure/IR shift outside the candidate box so an object
+            # covering >50% of the frame does not cancel its own foreground contrast.
+            outside_mask = np.ones(delta.shape, dtype=bool)
+            outside_mask[y1:y2, x1:x2] = False
+            bg_shift = float(np.median(delta[outside_mask]))
+        else:
+            bg_shift = 0.0
+        core_diff = np.abs(core - bg_shift)
+        if float(np.median(core_diff)) >= min_core_median:
+            return True
+        return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
 
 
 class SnapshotRingBuffer:
@@ -1262,6 +1331,7 @@ class SmartDetectTracker:
         clock_epoch: object | None = None,
         frame_timeline_ms: int | None = None,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
+        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
@@ -1296,6 +1366,7 @@ class SmartDetectTracker:
         matched_tids: set[int] = set()
 
         for det, zids in filtered:
+            exempt = det.object_type == "package" or det.plate is not None
             best_tid: int | None = None
             best_iou = 0.25
             for tid, tr in self._tracks.items():
@@ -1360,34 +1431,44 @@ class SmartDetectTracker:
 
                 self._observe_geometry(tr, wall_ms)
                 moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                anchor_locked = False
                 if not tr.confirmed:
-                    if (
-                        det.object_type == "package"
-                        or box_motion_fn is None
-                        or box_motion_fn(det.box_norm)
-                    ):
+                    has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
+                    if not has_motion:
+                        del self._tracks[best_tid]
+                        continue
+                    has_fg = (
+                        exempt
+                        or box_foreground_fn is None
+                        or box_foreground_fn(det.box_norm)
+                    )
+                    clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
+                    if not has_fg and not clear_move:
+                        # Interior still matches the static background and the box has not
+                        # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
+                        tr.hits = 0
+                        anchor_locked = True
+                    else:
+                        if not has_fg:
+                            # Clear translation proves at least two distinct positions (anchor -> now).
+                            tr.hits = max(tr.hits, 2)
                         required_hits = self.confirm_hits
                         if det.object_type == "person" and not moved and not tr.pending_crossings:
                             # Two brief classifications of a fixed patch can coincide with IR noise.
                             required_hits = max(3, required_hits)
                         if (
-                            det.object_type == "package"
+                            exempt
                             or tr.hits >= required_hits
                             or det.confidence >= self.instant_confirm_conf
                         ):
                             tr.confirmed = True
-                    elif det.object_type == "person":
-                        del self._tracks[best_tid]
-                        continue
-                    else:
-                        # Static background artifact (e.g. IR shed wall / tree trunk): do not confirm
-                        tr.hits = max(1, tr.hits - 1)
 
-                if moved:
+                if moved and not anchor_locked:
                     tr.anchor_box_norm = det.box_norm
                     tr.last_moved_ms = wall_ms
                 elif (
-                    self.stationary_timeout_ms > 0
+                    tr.confirmed
+                    and self.stationary_timeout_ms > 0
                     and (wall_ms - tr.last_moved_ms) >= self.stationary_timeout_ms
                     and self._may_go_stationary(tr, wall_ms)
                 ):
@@ -1411,20 +1492,18 @@ class SmartDetectTracker:
                 matched_tids.add(best_tid)
             else:
                 if (
-                    det.object_type != "package"
-                    and det.plate is None
+                    not exempt
                     and box_motion_fn is not None
                     and not box_motion_fn(det.box_norm)
                 ):
                     # Ignore static background false positives that show no local pixel motion
                     continue
+                has_fg = exempt or box_foreground_fn is None or box_foreground_fn(det.box_norm)
                 tid = self._next_id
                 self._next_id += 1
-                confirmed = (
-                    det.object_type == "package"
-                    or det.plate is not None
-                    or det.confidence >= self.instant_confirm_conf
-                    or self.confirm_hits <= 1
+                confirmed = exempt or (
+                    has_fg
+                    and (det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1)
                 )
                 tr = _Track(
                     tracker_id=tid,
@@ -1436,7 +1515,7 @@ class SmartDetectTracker:
                     first_seen_ms=wall_ms,
                     last_seen_ms=wall_ms,
                     zones=zids,
-                    hits=1,
+                    hits=1 if has_fg else 0,
                     confirmed=confirmed,
                     best_conf=det.confidence,
                     best_wall_ms=wall_ms,

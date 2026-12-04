@@ -14,6 +14,7 @@ import yaml
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
+from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 
@@ -144,14 +145,15 @@ class AccelerationConfig:
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
     migraphx_precision: str = "FP32"  # "FP16" | "FP32"
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
-    ffmpeg_hwaccel: str = "none"  # "none" | "auto" | "vaapi" | "videotoolbox"
-    ffmpeg_device: str = "/dev/dri/renderD128"
+    ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
+    ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
     # When the GPU context is lost (e.g. an Intel xe engine reset), exit so systemd/Docker
     # restart Keystone with a fresh one. After gpu_loss_max_restarts such restarts within
     # gpu_loss_window_minutes, start on the CPU instead to avoid a restart loop.
     restart_on_gpu_loss: bool = True
     gpu_loss_max_restarts: int = 3
     gpu_loss_window_minutes: int = 30
+    enabled: bool = True
 
 
 @dataclass
@@ -289,6 +291,7 @@ class WebConfig:
     enabled: bool = True
     bind_host: str = "127.0.0.1"
     port: int = 8088
+    allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -435,6 +438,7 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
         self.validate_resource_tuning()
@@ -459,6 +463,13 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_web(self) -> None:
+        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        try:
+            self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
+        except ValueError as exc:
+            raise ValueError(f"web.allowed_clients: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -663,6 +674,7 @@ class Config:
         )
 
         acc = self.acceleration
+        acc.enabled = _as_bool(acc.enabled) if isinstance(acc.enabled, str) else bool(acc.enabled)
         acc.provider = normalize_accel_provider(acc.provider)
         if not isinstance(acc.cpu_models, list) or any(
             not isinstance(label, str) or not label.strip() for label in acc.cpu_models
@@ -697,7 +709,7 @@ class Config:
                 str(Path(cache_dir).expanduser().resolve() if cache_dir else self.state_dir / default_dir),
             )
         acc.ffmpeg_hwaccel = normalize_ffmpeg_hwaccel(acc.ffmpeg_hwaccel)
-        acc.ffmpeg_device = (acc.ffmpeg_device or "/dev/dri/renderD128").strip() or "/dev/dri/renderD128"
+        acc.ffmpeg_device = (acc.ffmpeg_device or "").strip() or DEFAULT_VAAPI_DEVICE
         acc.restart_on_gpu_loss = (
             _as_bool(acc.restart_on_gpu_loss)
             if isinstance(acc.restart_on_gpu_loss, str)
@@ -896,6 +908,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
             float,
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
+        ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),
         ("ACCEL_OPENVINO_DEVICE", cfg.acceleration, "openvino_device", str),
@@ -1002,6 +1015,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
+        ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))

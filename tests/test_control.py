@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import socket
 import ssl
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import aiohttp
 import pytest
@@ -14,6 +16,8 @@ from aiohttp.test_utils import make_mocked_request
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 
+from keystone.app import KeystoneRuntime
+from keystone.auth import hash_password_sync
 from keystone.config import Config
 from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
@@ -23,7 +27,7 @@ from keystone.tls import (
     cert_fingerprint_sha256,
     ensure_device_certificate,
 )
-from keystone.ucp4 import decode_message, make_response
+from keystone.ucp4 import decode_message, make_request, make_response
 
 
 async def _wait_until(predicate, *, timeout: float = 3.0) -> None:
@@ -917,3 +921,744 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     assert ctrl.protect_ai_settings == {}
     await ctrl._dispatch_command("changeAiInferAgentSettings", {"modelMode": "basic"})
     assert ctrl.protect_ai_settings == {}
+
+
+async def test_factory_reset_command_clears_adoption_state(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    mac = store.mac
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {
+                "hosts": ["192.0.2.10:7442"],
+                "protocol": "wss",
+                "mode": 0,
+                "token": "pending-token",
+            },
+            "credential": hash_password_sync("ui", "Rotated#123"),
+            "timezone": "Europe/Bucharest",
+            "console_info": {"consoleName": "Cloud Gateway Fiber"},
+        }
+    )
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    ctrl._pending_token = "pending-token"
+
+    pg_started = asyncio.Event()
+
+    async def _pending_pg_sync() -> None:
+        pg_started.set()
+        await asyncio.sleep(3600)
+
+    pg_task = asyncio.create_task(_pending_pg_sync())
+    ctrl._pg_sync_task = pg_task
+    ctrl._pending_pg_password = "Rotated#123"
+    await pg_started.wait()
+
+    assert await ctrl._dispatch_command("factoryReset", {}) == {}
+
+    assert store.mac == mac
+    assert store.adopted is False
+    assert "management" not in store.state
+    assert "credential" not in store.state
+    assert store.state["timezone"] == "Europe/Bucharest"
+    assert store.state["console_info"]["consoleName"] == "Cloud Gateway Fiber"
+    assert ctrl._pending_token is None
+    assert pg_task.cancelled()
+    assert ctrl._pg_sync_task is None
+    assert ctrl._pending_pg_password is None
+
+    reloaded = DeviceStateStore(cfg.state_dir)
+    assert reloaded.mac == mac
+    assert reloaded.adopted is False
+    assert "management" not in reloaded.state
+    assert "credential" not in reloaded.state
+
+    # A second factoryReset is a clean no-op.
+    assert await ctrl._dispatch_command("factoryReset", {}) == {}
+    assert store.adopted is False
+
+async def test_factory_reset_replies_then_waits_for_readoption(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    reset_reply = asyncio.Event()
+    readopted = asyncio.Event()
+    attempts: list[dict[str, str]] = []
+    reply_header: dict = {}
+    reply_body: dict = {}
+
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        headers = dict(request.headers)
+        attempts.append(headers)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if headers.get("x-token"):
+            await _answer_timesync(ws)
+            readopted.set()
+            async for _ in ws:
+                pass
+            return ws
+        if headers.get("x-adopted") == "true":
+            await _answer_timesync(ws)
+            req_id, wire = make_request("factoryReset", {})
+            await ws.send_bytes(wire)
+            async for frame in ws:
+                if frame.type != aiohttp.WSMsgType.BINARY:
+                    continue
+                msg = decode_message(frame.data)
+                if msg.header.get("type") == "response" and msg.header.get("id") == req_id:
+                    reply_header.update(msg.header)
+                    reply_body.update(msg.body)
+                    reset_reply.set()
+            return ws
+        # Token-free unadopted connections are exactly what upstream's gate avoids.
+        await ws.close()
+        return ws
+
+    caplog.set_level("INFO", logger="keystone.control")
+    async with _control_fixture(tmp_path, ws_handler, adopted=True) as (ctrl, cfg):
+        ctrl.store.state["management"] = {
+            "hosts": [f"127.0.0.1:{ctrl.config.controller.control_port}"],
+            "protocol": "wss",
+            "mode": 0,
+        }
+        ctrl.store.state["credential"] = hash_password_sync("ui", "Rotated#123")
+        ctrl.store.save()
+
+        await ctrl.start()
+        await asyncio.wait_for(reset_reply.wait(), timeout=3)
+        assert reply_header.get("errorCode") == 0
+        assert reply_body == {}
+        assert ctrl.store.adopted is False
+        assert "management" not in ctrl.store.state
+        assert "credential" not in ctrl.store.state
+
+        await _wait_until(lambda: not ctrl.connected)
+        await _wait_until(lambda: "Waiting for Protect adoption" in caplog.text)
+        assert len(attempts) == 1
+        assert ctrl.connections == 1
+        assert ctrl.last_error is None
+        assert "Factory reset requested by Protect" in caplog.text
+
+        assert await _post_adopt(cfg, token="fresh-token") == 200
+        await asyncio.wait_for(readopted.wait(), timeout=3)
+        assert len(attempts) == 2
+        assert attempts[1].get("x-token") == "fresh-token"
+        assert attempts[1].get("x-adopted") == "false"
+        assert ctrl.connections == 2
+
+async def test_factory_reset_rejects_stale_control_mutations(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok", "hosts": ["192.0.2.10:7442"], "protocol": "wss"},
+            "credential": hash_password_sync("ui", "Old#123"),
+        }
+    )
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    stale_epoch = ctrl._state_epoch
+    await ctrl._dispatch_command("factoryReset", {})
+    assert store.adopted is False
+
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeUserPassword",
+            {"username": "ui", "passwordOld": "Old#123", "passwordNew": "New#123"},
+            stale_epoch,
+        )
+    assert exc.value.code == 409
+    assert "credential" not in store.state
+
+    with pytest.raises(CommandError):
+        await ctrl._dispatch_command("setInfo", {"hostname": "stale"}, stale_epoch)
+    assert "name" not in store.state
+
+    with pytest.raises(CommandError) as exc:
+        await ctrl._dispatch_command(
+            "changeAiInferAgentSettings",
+            {"enableSTT": True, "enableRAM": True},
+            stale_epoch,
+        )
+    assert exc.value.code == 409
+    assert "changeAiInferAgentSettings" not in store.state
+
+async def test_factory_reset_commits_when_peer_closes_immediately(tmp_path: Path):
+    async def ws_handler(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await _answer_timesync(ws)
+        _, wire = make_request("factoryReset", {})
+        await ws.send_bytes(wire)
+        await ws.close()
+        return ws
+
+    async with _control_fixture(tmp_path, ws_handler, adopted=True) as (ctrl, _cfg):
+        await ctrl.start()
+        await _wait_until(lambda: not ctrl.store.adopted)
+        assert "management" not in ctrl.store.state
+        assert "credential" not in ctrl.store.state
+
+async def test_factory_reset_runs_post_reset_cleanup(tmp_path: Path):
+    called = asyncio.Event()
+
+    async def on_reset() -> None:
+        called.set()
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_reset=on_reset,
+    )
+    await ctrl._dispatch_command("factoryReset", {})
+    ctrl._restart_after_factory_reset()
+    assert ctrl._reset_cleanup_task is not None
+    await ctrl._reset_cleanup_task
+    assert called.is_set()
+
+class _FakeDiscoveryTransport:
+    def __init__(self) -> None:
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.packet = asyncio.Event()
+
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.sent.append((data, addr))
+        self.packet.set()
+
+    def close(self) -> None:
+        pass
+
+
+async def test_key_reset_notifies_discovery_while_cleanup_pending(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok", "hosts": ["192.0.2.10:7442"], "protocol": "wss"},
+        }
+    )
+    store.save()
+
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def on_reset() -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    target = DiscoveryTarget(
+        mac=store.mac,
+        advertise_ip="192.0.2.10",
+        hostname="keystone",
+        info_provider=lambda: {"mac": store.mac},
+        adopted_provider=lambda: store.adopted,
+    )
+    discovery = DiscoveryService(
+        port=0,
+        targets=[target],
+        unicast_controller_host="192.0.2.1",
+        unicast_controller_port=10001,
+        unicast_interval_s=0.01,
+    )
+    transport = _FakeDiscoveryTransport()
+    discovery._transport = transport  # type: ignore[assignment]
+
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_reset=on_reset,
+        on_reset_notify=discovery.ensure_unicast_announce_loop,
+    )
+    try:
+        await ctrl._dispatch_command("factoryReset", {})
+        ctrl._restart_after_factory_reset()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+        await asyncio.wait_for(transport.packet.wait(), timeout=2)
+        first_count = len(transport.sent)
+        assert first_count >= 1
+
+        # Re-adopt while cleanup is blocked; the announcer exits once all targets are adopted.
+        store.state["adopted"] = True
+        store.save()
+        await _wait_until(
+            lambda: discovery._unicast_task is not None and discovery._unicast_task.done()
+        )
+
+        transport.packet.clear()
+        await ctrl._dispatch_command("factoryReset", {})
+        ctrl._restart_after_factory_reset()
+        await asyncio.wait_for(transport.packet.wait(), timeout=2)
+        assert len(transport.sent) > first_count
+        assert ctrl._reset_cleanup_task is not None
+        assert not ctrl._reset_cleanup_task.done()
+    finally:
+        release_cleanup.set()
+        if ctrl._reset_cleanup_task is not None:
+            await ctrl._reset_cleanup_task
+        await discovery.stop()
+
+
+def test_clear_adoption_keeps_memory_when_save_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = DeviceStateStore(tmp_path / "state")
+    store.state.update(
+        {
+            "adopted": True,
+            "management": {"token": "tok"},
+            "credential": {"username": "ui"},
+        }
+    )
+    store.save()
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    with pytest.raises(OSError):
+        store.clear_adoption()
+    assert store.adopted is True
+    assert "management" in store.state
+    assert "credential" in store.state
+
+async def test_cancelled_pg_sync_terminates_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    script = tmp_path / "slow_psql.py"
+    script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ctrl, "_build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
+    )
+    procs: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def recording_exec(*args: Any, **kwargs: Any):
+        proc = await real_exec(*args, **kwargs)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_exec)
+    task = asyncio.create_task(ctrl._sync_postgres_password("pw"))
+    await _wait_until(lambda: bool(procs), timeout=3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert procs[0].returncode is not None
+
+async def test_factory_reset_clears_resetting_flag_on_save_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+    epoch = ctrl._state_epoch
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    with pytest.raises(OSError):
+        await ctrl._factory_reset()
+    assert ctrl._resetting is False
+    assert ctrl._state_epoch == epoch
+    assert store.adopted is True
+
+async def test_pg_retry_not_scheduled_after_reset(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    await ctrl._schedule_pg_sync_retry("pw", -1)
+    assert ctrl._pg_sync_task is None
+    assert ctrl._pending_pg_password is None
+
+async def test_adopt_rejects_epoch_change_during_authentication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    monkeypatch.setattr("keystone.control.is_controller_peer", lambda *a, **kw: True)
+
+    async def stale_auth(_request: web.Request):
+        ctrl._state_epoch += 1
+        return {
+            "protocol": "wss",
+            "token": "tok",
+            "hosts": ["192.0.2.10:7442"],
+        }, None
+
+    monkeypatch.setattr(ctrl, "_parse_and_authenticate", stale_auth)
+    req = make_mocked_request("POST", "/api/adopt", headers={"Content-Type": "application/json"})
+    resp = await ctrl._http_adopt(req)
+    assert resp.status == 409
+    assert "management" not in store.state
+
+async def test_adopt_rejects_while_reset_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    monkeypatch.setattr("keystone.control.is_controller_peer", lambda *a, **kw: True)
+    ctrl._resetting = True
+    req = make_mocked_request("POST", "/api/adopt", headers={"Content-Type": "application/json"})
+    req.json = lambda: asyncio.sleep(0, result={"username": "ubnt", "password": "ubnt"})  # type: ignore[method-assign]
+    resp = await ctrl._http_adopt(req)
+    assert resp.status == 409
+    assert "management" not in store.state
+
+async def test_superseded_control_reset_is_ignored(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    old_generation = ctrl._adoption_generation
+    ctrl._adoption_generation += 1
+    with pytest.raises(CommandError) as exc:
+        await ctrl._factory_reset(old_generation)
+    assert exc.value.code == 409
+    assert store.adopted is True
+    assert ctrl._state_epoch == 0
+    assert ctrl._resetting is False
+
+async def test_failed_reset_keeps_connection_and_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    epoch = ctrl._state_epoch
+    generation = ctrl._adoption_generation
+    sent: list[bytes] = []
+
+    class _WS:
+        closed = False
+
+        async def send_bytes(self, data: bytes) -> None:
+            sent.append(data)
+
+        async def close(self, **_kw: Any) -> None:
+            self.closed = True
+
+    def fail(_state: dict) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "_save_state", fail)
+    ctrl._ws = _WS()  # type: ignore[assignment]
+    _, wire = make_request("factoryReset", {})
+    msg = decode_message(wire)
+    committed = await ctrl._handle_message(ctrl._ws, msg, epoch, generation)
+    assert committed is False
+    assert ctrl._state_epoch == epoch
+    assert ctrl._adoption_generation == generation
+    assert ctrl._resetting is False
+    assert ctrl._reannounce is False
+    assert sent
+    reply = decode_message(sent[0])
+    assert reply.header.get("errorCode") == 5
+    await ctrl.stop()
+
+async def test_factory_reset_requests_reannounce_without_wake(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+    ctrl._reannounce = False
+    ctrl._wake.clear()
+    ctrl._restart_after_factory_reset()
+    assert ctrl._reannounce is True
+    assert not ctrl._wake.is_set()
+
+async def test_reset_barrier_held_through_reply(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+    )
+
+    class _GatedWS:
+        closed = False
+
+        async def send_bytes(self, data: bytes) -> None:
+            send_started.set()
+            await release_send.wait()
+
+        async def close(self, **_kw: Any) -> None:
+            self.closed = True
+
+    send_started = asyncio.Event()
+    release_send = asyncio.Event()
+    ctrl._ws = _GatedWS()  # type: ignore[assignment]
+    _, wire = make_request("factoryReset", {})
+    msg = decode_message(wire)
+    task = asyncio.create_task(
+        ctrl._handle_message(ctrl._ws, msg, ctrl._state_epoch, ctrl._adoption_generation)
+    )
+    await asyncio.wait_for(send_started.wait(), timeout=2)
+    assert ctrl._resetting is True
+    release_send.set()
+    assert await asyncio.wait_for(task, timeout=2) is True
+    assert ctrl._resetting is False
+    await ctrl.stop()
+
+async def test_adoption_callback_skipped_after_reset(tmp_path: Path):
+    called = asyncio.Event()
+
+    async def on_adopted() -> None:
+        called.set()
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["management"] = {"token": "tok"}
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_adopted=on_adopted,
+    )
+    ctrl._time_sync_id = "ts"
+    ctrl._pending_token = "tok"
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def slow_cleanup() -> None:
+        cleanup_started.set()
+        await release_cleanup.wait()
+
+    ctrl._reset_cleanup_task = asyncio.create_task(slow_cleanup())
+    task = asyncio.create_task(
+        ctrl._handle_response({"id": "ts", "errorCode": 0}, {}, ctrl._state_epoch)
+    )
+    await cleanup_started.wait()
+    ctrl._state_epoch += 1
+    ctrl.store.state["adopted"] = False
+    release_cleanup.set()
+    await task
+    assert ctrl._adoption_task is not None
+    await ctrl._adoption_task
+    assert not called.is_set()
+
+async def test_terminate_process_kills_after_caller_cancellation():
+    class _FakeProc:
+        returncode: int | None = None
+        killed = False
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.killed = True
+
+        async def wait(self) -> int:
+            if self.killed:
+                self.returncode = -9
+                return -9
+            await asyncio.sleep(3600)
+            return 0
+
+    proc = _FakeProc()
+    task = asyncio.create_task(ControlService._terminate_process(proc))  # type: ignore[arg-type]
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed is True
+
+async def test_adoption_callback_failure_does_not_abort_shutdown(tmp_path: Path):
+    async def on_adopted() -> None:
+        raise RuntimeError("search unavailable")
+
+    cfg = Config(state_dir=tmp_path / "state")
+    store = DeviceStateStore(cfg.state_dir)
+    store.state["adopted"] = True
+    store.save()
+    ctrl = ControlService(
+        cfg,
+        store,
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=lambda: {},
+        on_adopted=on_adopted,
+    )
+    ctrl._adoption_task = asyncio.create_task(
+        ctrl._run_adoption_callback(ctrl._state_epoch)
+    )
+    await ctrl._adoption_task
+    await ctrl.stop()
+    assert ctrl._adoption_task is None
+
+async def test_app_stop_orders_control_before_search():
+    order: list[str] = []
+
+    class _Closable:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def stop(self) -> None:
+            order.append(self.name)
+
+        async def close(self) -> None:
+            order.append(self.name)
+
+    class _History:
+        def close(self) -> None:
+            order.append("history")
+
+    fake = SimpleNamespace(
+        discovery=None,
+        aiport=None,
+        control=_Closable("control"),
+        search=_Closable("search"),
+        worker=None,
+        _mgmt_runner=None,
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=None,
+        stt=None,
+        notifier=_Closable("notifier"),
+        history=_History(),
+    )
+    await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
+    assert order.index("control") < order.index("search")
+
+async def test_app_stop_retains_aiport_on_incomplete_retirement():
+    order: list[str] = []
+
+    class _AiPort:
+        async def stop(self) -> bool:
+            order.append("aiport")
+            return False
+
+    class _Closable:
+        async def close(self) -> None:
+            order.append("closed")
+
+    class _History:
+        def close(self) -> None:
+            order.append("history")
+
+    fake = SimpleNamespace(
+        discovery=None,
+        aiport=_AiPort(),
+        control=None,
+        search=None,
+        worker=None,
+        _mgmt_runner=None,
+        _web_runner=None,
+        enhancer=None,
+        vision=None,
+        embedder=None,
+        stt=None,
+        notifier=_Closable(),
+        history=_History(),
+    )
+    await KeystoneRuntime.stop(fake)  # type: ignore[arg-type]
+    assert fake.aiport is not None
+    assert order[0] == "aiport"

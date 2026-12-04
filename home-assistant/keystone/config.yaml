@@ -1,12 +1,16 @@
 name: Keystone
 slug: keystone
-version: "0.1.1"
+version: "0.1.2"
 description: Local AI Key, AI Port, and Find Anything search for UniFi Protect
 url: https://github.com/seeARMS/keystone/tree/main/home-assistant/keystone
 arch:
   - amd64
   - aarch64
 host_network: true
+ingress: true
+ingress_port: 0
+panel_icon: mdi:cctv
+panel_title: Keystone
 init: false
 timeout: 60
 backup: cold

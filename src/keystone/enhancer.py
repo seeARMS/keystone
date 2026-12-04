@@ -355,7 +355,6 @@ class FaceEnhancer:
         self.plate_sr = plate_sr
         self._sr_session: Any | None = None
         self._sr_failed_at: float | None = None
-        self.sr_provider = "unloaded"
         self.model_dir = Path(config.model_dir).expanduser() if config.model_dir else Path(".")
         self.max_side = int(config.max_output_side)
         self.quality = int(config.jpeg_quality)
@@ -393,6 +392,11 @@ class FaceEnhancer:
         if session is not None:
             return session_provider_label(session)
         return "pillow" if self.backend == "pillow" else "unloaded"
+
+    @property
+    def sr_provider(self) -> str:
+        session = self._sr_session
+        return session_provider_label(session) if session is not None else "unloaded"
 
     def _load_locked(self) -> Any:
         if self._session is not None:
@@ -456,7 +460,6 @@ class FaceEnhancer:
     def _unload_locked(self) -> bool:
         count = int(self._session is not None) + int(self._sr_session is not None)
         self._session = self._sr_session = None
-        self.sr_provider = "unloaded"
         self.unloads += count
         return bool(count)
 
@@ -486,7 +489,7 @@ class FaceEnhancer:
             PLATE_SR_X4, self.model_dir / PLATE_SR_X4.name,
             auto_download=bool(self.config.auto_download),
         )
-        self._sr_session, self.sr_provider = create_onnx_session(
+        self._sr_session, _ = create_onnx_session(
             path, threads=self.config.threads, acceleration=self.acceleration,
             allow_openvino=allow_openvino, label="enhance:realesr-general-x4v3",
         )
@@ -499,12 +502,14 @@ class FaceEnhancer:
         feeds = {"input": np.ascontiguousarray(tensor)}
         try:
             output = self._sr_session.run(None, feeds)[0]
-        except Exception:
+        except Exception as exc:
             # Some OpenVINO devices compile dynamic shapes only on their first run.
             if not self.sr_provider.startswith(OPENVINO_EP):
                 raise
             LOG.warning("OpenVINO plate SR inference failed; retrying on CPU", exc_info=True)
+            requested = self._sr_session.requested_provider
             self._load_plate_sr_locked(allow_openvino=False)
+            self._sr_session.record_cpu_fallback(requested, f"Inference failed: {exc}")
             output = self._sr_session.run(None, feeds)[0]
         if output.shape != (1, 3, img.height * 4, img.width * 4) or not np.isfinite(output).all():
             raise ValueError("Invalid plate super-resolution output")
@@ -538,7 +543,6 @@ class FaceEnhancer:
                         self._sr_failed_at = None
                     except Exception as exc:
                         self._sr_session = None
-                        self.sr_provider = "unloaded"
                         self._sr_failed_at = time.monotonic()
                         self.last_error = f"{type(exc).__name__}: {exc}"
                         LOG.warning("Plate SR failed (%s); using Pillow", self.last_error)
