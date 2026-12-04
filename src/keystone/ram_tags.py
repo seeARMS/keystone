@@ -149,6 +149,7 @@ class RamTagVocabulary:
         object_class: str | None = None,
         max_tags: int = 20,
         exclude_tags: tuple[str, ...] = (),
+        mine_description: bool = True,
     ) -> list[dict[str, Any]]:
         """Build Protect-compatible ``[{tag, confScore}, ...]`` list validated against ramTags."""
         scored: dict[str, float] = {}
@@ -179,7 +180,7 @@ class RamTagVocabulary:
                 for resolved in self.resolve_single(raw_tag):
                     add(resolved, 0.92)
 
-        if description:
+        if mine_description and description:
             tokens = tokenize_words(description)
             max_n = min(self.max_ngram, len(tokens))
             for n in range(max_n, 1, -1):

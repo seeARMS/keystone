@@ -3551,6 +3551,7 @@ class WorkerService:
         # Run VLM for rich description + tags + attributes.
         # Build context hint and record sightings inside _vlm_sem so back-to-back queued
         # events across cameras immediately see each other's completed descriptions.
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
@@ -3768,6 +3769,7 @@ class WorkerService:
                     vocab=self.vocab,
                     vlm_animals=vlm_result.animals,
                     vlm_subjects=vlm_result.subjects,
+                    append_species_to_caption=description_is_english,
                 )
                 for species in reconciled_wildlife.append_species:
                     vlm_result.description = (
@@ -3803,6 +3805,7 @@ class WorkerService:
                 vision_enabled=False,
                 has_animal_detection=has_animal_detection,
                 vocab=self.vocab,
+                append_species_to_caption=description_is_english,
             )
             for species in reconciled_wildlife.append_species:
                 vlm_result.description = (
@@ -3830,6 +3833,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
 
         for match in wildlife_species.values():
@@ -3873,6 +3877,7 @@ class WorkerService:
                         attributes=obj_attrs,
                         description=vlm_result.description if single_class_scene else "",
                         object_class=kind,
+                        mine_description=description_is_english,
                     )
                     if match := wildlife_by_crop.get((tracker, ts)):
                         _add_wildlife_tags(obj_tags, match)
@@ -4073,6 +4078,7 @@ class WorkerService:
             face_result.identities if face_result else [],
         )
         self._remember_event_identities(event_id, identities)
+        description_is_english = not self.config.vision.localized_description_language
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
@@ -4155,6 +4161,7 @@ class WorkerService:
                         vocab=self.vocab,
                         vlm_animals=vlm_result.animals,
                         vlm_subjects=vlm_result.subjects,
+                        append_species_to_caption=description_is_english,
                     )
                     if vlm_result.animals
                     else None
@@ -4185,6 +4192,7 @@ class WorkerService:
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
+            mine_description=description_is_english,
         )
         if self.vision.enabled and describe_wildlife is not None:
             for match in describe_wildlife.species.values():

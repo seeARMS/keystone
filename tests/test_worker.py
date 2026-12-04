@@ -552,6 +552,50 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
 
 
+@pytest.mark.parametrize("ram_type", ["video", "image"])
+async def test_localized_description_uses_structured_ram_tags(worker, ram_type):
+    worker.config.vision.language = "  French "
+    worker.wildlife.classify = AsyncMock(return_value=None)
+    description = "Un cerf longe une voiture brune car la voie est fermée pour travaux."
+    worker.vision.describe.return_value = VisionResult(
+        description=description,
+        tags=["driveway"],
+        attributes={"vehicle_color": "brown"},
+        subjects=["animal", "vehicle"],
+        animals=["deer"],
+    )
+    await execute(
+        worker,
+        "recognizeKeyFrames",
+        {
+            "ramType": ram_type,
+            "reqUrl": "/media",
+            "resUrl": "/result",
+            "camera": "cam",
+            "event": "evt",
+            "start": 1000,
+            "end": 5000,
+            "keyMoments": [3000],
+            "thumbnailMeta": [
+                {
+                    "ts": 3000,
+                    "roi": {"trackerId": 1, "coord": [600, 200, 150, 180], "objectType": "animal"},
+                }
+            ],
+        },
+    )
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == description
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    assert {"driveway", "brown", "deer"} <= scene_tags
+    assert {"car", "pour"}.isdisjoint(scene_tags)
+    if ram_type == "video":
+        thumbnail_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+        assert {"driveway", "deer"} <= thumbnail_tags
+        assert {"car", "pour"}.isdisjoint(thumbnail_tags)
+
+
 @asynccontextmanager
 async def running(worker):
     await worker.start()

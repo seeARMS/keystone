@@ -569,6 +569,13 @@ class VisionClient:
                         )
                 else:
                     user_prompt = "Analyze this security camera event and return the JSON object."
+        if language := self.config.localized_description_language:
+            system_prompt += f"\nWrite the description value in {language}."
+            if not summary_only:
+                system_prompt += (
+                    " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
+                    "and attribute values in lowercase English."
+                )
         b64_images = [base64.b64encode(img).decode("ascii") for img in prepared]
         people_line = build_people_line(people)
         if people_line:

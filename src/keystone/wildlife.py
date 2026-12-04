@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -492,19 +492,22 @@ def reconcile_wildlife_with_vlm(
     vocab: RamTagVocabulary,
     vlm_animals: Sequence[str] | None = None,
     vlm_subjects: Sequence[str] | None = None,
+    append_species_to_caption: bool = True,
 ) -> ReconciledWildlife:
     """Reconcile zero-shot CLIP wildlife guesses against the VLM's multi-frame output.
 
     Prefers structured ``vlm_animals`` / ``vlm_subjects`` from the VLM JSON schema, falling back
     to token extraction only when a custom prompt or plain-text response omits structured fields.
     """
+    def caption_species(candidates: Iterable[str]) -> tuple[str, ...]:
+        return tuple(candidates) if append_species_to_caption else ()
+
     if not vision_enabled:
         extracted = extract_vlm_animals(description, ())
-        append = tuple(sp for sp in clip_species if sp not in extracted.canonical)
         return ReconciledWildlife(
             species=dict(clip_species),
             by_crop=dict(by_crop),
-            append_species=append,
+            append_species=caption_species(sp for sp in clip_species if sp not in extracted.canonical),
             overridden_clip=(),
         )
 
@@ -552,13 +555,12 @@ def reconcile_wildlife_with_vlm(
         if (has_animal_detection or clip_species) and not desc_animals.has_specific_animal:
             desc_tokens = tokenize_words(description)
             desc_singulars = {c for tok in desc_tokens for c in singular_candidates(tok)}
-            missing = tuple(
+            append_species = caption_species(
                 sp
                 for sp in vlm_species
                 if not contains_token_sequence(desc_tokens, tokenize_words(sp))
                 and not (len(sp.split()) == 1 and sp in desc_singulars)
             )
-            append_species = missing
         else:
             append_species = ()
         return ReconciledWildlife(
@@ -587,7 +589,7 @@ def reconcile_wildlife_with_vlm(
     return ReconciledWildlife(
         species=kept_species,
         by_crop=kept_crops,
-        append_species=tuple(kept_species),
+        append_species=caption_species(kept_species),
         overridden_clip=overridden,
     )
 

@@ -92,6 +92,29 @@ def test_consolidate_wildlife_crops_votes_per_tracker():
 
 
 @pytest.mark.parametrize(
+    ("vision_enabled", "vlm_animals"),
+    [(True, ["deer"]), (True, []), (False, None)],
+)
+def test_reconcile_wildlife_without_english_caption_suffix(vision_enabled, vlm_animals):
+    deer = WildlifeResult("deer", 0.4, False, ("deer",))
+    reconciled = reconcile_wildlife_with_vlm(
+        clip_species={"deer": deer},
+        by_crop={(1, 3000): deer},
+        description="Un cerf traverse l'allée." if vision_enabled else "",
+        vlm_tags=[],
+        vision_enabled=vision_enabled,
+        has_animal_detection=True,
+        vocab=RamTagVocabulary(),
+        vlm_animals=vlm_animals,
+        vlm_subjects=["animal"] if vision_enabled else None,
+        append_species_to_caption=False,
+    )
+
+    assert reconciled.append_species == ()
+    assert reconciled.species["deer"].ram_tags == ("deer",)
+
+
+@pytest.mark.parametrize(
     ("desc", "tags", "expected_canonical", "expected_other", "expected_denies"),
     [
         ("Deer stands still on right side of driveway.", ["deer", "driveway"], ("deer",), (), False),

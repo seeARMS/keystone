@@ -84,6 +84,8 @@ vision:
   provider: ollama                  # ollama | openai | openai-compatible | anthropic | disabled
   base_url: http://192.0.2.20:11434 # Address of your Ollama server (or http://127.0.0.1:11434 if local)
   model: qwen3.5:9b                 # Any vision-capable model (e.g. qwen3.5:9b, qwen3.5:4b, gpt-4o)
+  language: ""                      # Caption and AI Summary language (e.g. French). Empty, English, or en uses the default.
+                                    # Override with KEYSTONE_VISION_LANGUAGE. Structured fields stay English.
   # For oMLX, LM Studio, or another OpenAI-compatible server, set provider to openai-compatible,
   # use its API base URL (e.g. http://192.0.2.20:1234/v1), and set model to the served model ID.
   # api_key: "${MY_VISION_KEY}"       # Supply this variable in the service environment if auth is required
