@@ -98,6 +98,13 @@ def test_vision_language_config_and_env(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setenv("KEYSTONE_VISION_LANGUAGE", "Spanish")
     assert load_config(yml).vision.language == "Spanish"
 
+    yml.write_text(
+        "device:\n  advertise_ip: 192.0.2.10\nvision:\n  language: no\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="vision.language must be text"):
+        load_config(yml, use_env=False)
+
 
 @pytest.mark.parametrize("value", ["[]", "false", "0", "'invalid'", "null"])
 def test_vision_extra_body_requires_mapping(tmp_path: Path, value: str):

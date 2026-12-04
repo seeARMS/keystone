@@ -569,6 +569,22 @@ def test_localized_mixed_class_sightings_use_structured_subjects(worker):
     assert all(s.event_classes == {"person", "vehicle"} for s in worker._recent_sightings)
 
 
+def test_localized_sightings_without_subjects_ignore_prose_class_words(worker):
+    worker.config.vision.language = "French"
+    worker._record_sightings(
+        camera_id="cam",
+        start_ms=1000,
+        end_ms=5000,
+        # French "car" means "because"; it must not mark the caption as a vehicle sighting.
+        description="Une femme marche vers la porte car il pleut.",
+        queries=[("person", VECTOR), ("vehicle", VECTOR)],
+        tags=["person"],
+        attributes={"clothing": "red coat"},
+    )
+
+    assert {s.object_class for s in worker._recent_sightings} == {"person"}
+
+
 @pytest.mark.parametrize("ram_type", ["video", "image"])
 async def test_localized_description_uses_structured_ram_tags(worker, ram_type):
     worker.config.vision.language = "  French "

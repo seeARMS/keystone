@@ -100,14 +100,15 @@ def test_reconcile_wildlife_without_english_caption_suffix(vision_enabled, vlm_a
     reconciled = reconcile_wildlife_with_vlm(
         clip_species={"deer": deer},
         by_crop={(1, 3000): deer},
-        description="Un cerf traverse l'allée." if vision_enabled else "",
+        # "mare" (French for pond) must not be read as the English horse alias.
+        description="Un animal traverse la cour près de la mare." if vision_enabled else "",
         vlm_tags=[],
         vision_enabled=vision_enabled,
         has_animal_detection=True,
         vocab=RamTagVocabulary(),
         vlm_animals=vlm_animals,
         vlm_subjects=["animal"] if vision_enabled else None,
-        append_species_to_caption=False,
+        description_is_english=False,
     )
 
     assert reconciled.append_species == ()

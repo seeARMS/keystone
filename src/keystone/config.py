@@ -746,6 +746,9 @@ class Config:
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
+        if self.vision.language is not None and not isinstance(self.vision.language, str):
+            raise ValueError('vision.language must be text; quote YAML values such as "no"')
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
         self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)

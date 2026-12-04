@@ -1668,9 +1668,12 @@ class WorkerService:
         localized = bool(self.config.vision.localized_description_language)
 
         def mentions_class(object_class: str) -> bool:
-            if localized and subjects is not None:
+            if not localized:
+                return _description_mentions_class(desc, tags, attributes, object_class, subjects=subjects)
+            if subjects is not None:
                 return object_class in subjects
-            return _description_mentions_class(desc, tags, attributes, object_class, subjects=subjects)
+            # Localized prose can't be matched against English class words (French "car" = because).
+            return _description_mentions_class("", tags, attributes, object_class)
 
         person_mentioned = mentions_class("person")
         event_classes_set = {c for c in distinct_classes if mentions_class(c)}
@@ -3764,7 +3767,7 @@ class WorkerService:
                     vocab=self.vocab,
                     vlm_animals=vlm_result.animals,
                     vlm_subjects=vlm_result.subjects,
-                    append_species_to_caption=description_is_english,
+                    description_is_english=description_is_english,
                 )
                 for species in reconciled_wildlife.append_species:
                     vlm_result.description = (
@@ -3800,7 +3803,7 @@ class WorkerService:
                 vision_enabled=False,
                 has_animal_detection=has_animal_detection,
                 vocab=self.vocab,
-                append_species_to_caption=description_is_english,
+                description_is_english=description_is_english,
             )
             for species in reconciled_wildlife.append_species:
                 vlm_result.description = (
@@ -4156,7 +4159,7 @@ class WorkerService:
                         vocab=self.vocab,
                         vlm_animals=vlm_result.animals,
                         vlm_subjects=vlm_result.subjects,
-                        append_species_to_caption=description_is_english,
+                        description_is_english=description_is_english,
                     )
                     if vlm_result.animals
                     else None
