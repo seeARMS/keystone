@@ -504,16 +504,12 @@ class KeystoneRuntime:
                         adopted_provider=lambda: aiport.adopted,
                     )
                 )
-            discovery_kwargs: dict[str, Any] = {
-                "port": self.config.device.discovery_port,
-                "targets": targets,
-            }
-            if self.config.device.discovery_controller_port > 0:
-                discovery_kwargs["unicast_controller_host"] = self.config.controller.host
-                discovery_kwargs["unicast_controller_port"] = (
-                    self.config.device.discovery_controller_port
-                )
-            self.discovery = DiscoveryService(**discovery_kwargs)
+            self.discovery = DiscoveryService(
+                port=self.config.device.discovery_port,
+                targets=targets,
+                unicast_controller_host=self.config.controller.host,
+                unicast_controller_port=self.config.device.discovery_controller_port,
+            )
             await self.discovery.start()
 
         if self.control is not None:

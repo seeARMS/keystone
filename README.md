@@ -81,7 +81,7 @@ During setup, enter your UniFi Protect controller's IP address. If you want even
 
 > **Docker Desktop on macOS/Windows and OrbStack on macOS:** Prefer [native Homebrew on macOS](#macos--apple-silicon-homebrew) or a Linux VM bridged to Protect's LAN. These Docker runtimes can rewrite inbound LAN source addresses, so adoption and PostgreSQL's `pg_hba.conf` see a VM gateway (for example, `192.0.2.1`) or `127.0.0.1` (OrbStack host mode) in place of Protect's IP. LAN UDP `10001` broadcasts do not reach the VM through published ports.
 >
-> If NAT is unavoidable, keep the controller setting pointed at Protect. Set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to the observed gateway IP or a comma-separated list of source IPs/CIDRs and `KEYSTONE_DEVICE_ADVERTISE_IP` to the address Protect can reach. Set both in Compose's `.env` or in the `keystone-aio` container environment. Every host behind the same gateway can pass the source-IP check, so restrict access to the published ports to Protect before NAT. Protect can discover AI Key through Keystone's outbound TCP `7442` announcement. AI Port still needs UDP `10001` discovery or adoption by IP.
+> If NAT is unavoidable, keep the controller setting pointed at Protect. Set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` to the observed gateway IP or a comma-separated list of source IPs/CIDRs and `KEYSTONE_DEVICE_ADVERTISE_IP` to the address Protect can reach. Set both in Compose's `.env` or in the `keystone-aio` container environment. Every host behind the same gateway can pass the source-IP check, so restrict access to the published ports to Protect before NAT. For initial discovery when LAN UDP `10001` broadcasts cannot reach the container, use one of the [cross-VLAN / routed adoption](#adopting-across-vlans) options (UDP `10001` relay or `keystone announce --port <PROTECT_UDP_PORT>`).
 
 <details>
 <summary>Updating, shared Docker hosts (OMV / TrueNAS / Synology), and why host networking?</summary>
@@ -546,6 +546,7 @@ Reasoning models count their thinking against `max_tokens`, so a short caption b
 | Protect → Keystone | `TCP 443` | AI Port adoption management HTTPS (`/api/1.2/login`, `/api/1.2/manage`, when AI Port enabled) |
 | Protect → Keystone | `TCP 5432` | PostgreSQL + `pgvector` over TLS for Protect 7.3+ Find Anything (`isSearchHost`) |
 | Protect ↔ Keystone | `UDP 10001` | Ubiquiti v1 LAN discovery (required for initial AI Key adoption; Protect probes from an ephemeral UDP port) |
+| Keystone → Protect | `UDP <Protect ephemeral port>` | Optional unicast cross-VLAN discovery (`keystone announce` / `device.discovery_controller_port`, initial adoption only) |
 
 #### Adopting across VLANs
 

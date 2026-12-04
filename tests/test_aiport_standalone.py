@@ -97,8 +97,17 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
     captured_targets = []
 
     class _FakeDiscovery:
-        def __init__(self, *, port: int, targets):
+        def __init__(
+            self,
+            *,
+            port: int,
+            targets,
+            unicast_controller_host: str = "",
+            unicast_controller_port: int = 0,
+        ):
             self.port = port
+            self.unicast_controller_host = unicast_controller_host
+            self.unicast_controller_port = unicast_controller_port
             captured_targets.extend(targets)
 
         async def start(self) -> None:

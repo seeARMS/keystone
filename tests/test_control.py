@@ -285,6 +285,19 @@ async def test_discovery_unicast_announce_loop_sends_0x2f_and_stops_when_adopted
     recv_port = receiver.getsockname()[1]
 
     adopted_flag = False
+    bad_target = DiscoveryTarget(
+        mac="020000000001",
+        advertise_ip="2001:db8::1",  # IPv6 is invalid for v1 IPv4 discovery; must not block siblings
+        hostname="keystone-ipv6",
+        info_provider=lambda: {
+            "mac": "020000000001",
+            "type": "UP-AI-KEY",
+            "sysid": "0xa5f0",
+            "version": "2.2.8",
+            "uptime": 5,
+        },
+        adopted_provider=lambda: adopted_flag,
+    )
     target = DiscoveryTarget(
         mac="021122334455",
         advertise_ip="192.0.2.50",
@@ -300,7 +313,7 @@ async def test_discovery_unicast_announce_loop_sends_0x2f_and_stops_when_adopted
     )
     svc = DiscoveryService(
         port=0,
-        targets=[target],
+        targets=[bad_target, target],
         unicast_controller_host="127.0.0.1",
         unicast_controller_port=recv_port,
         unicast_interval_s=0.05,
@@ -364,6 +377,32 @@ async def test_cli_announce_sends_unicast_v1_packet_and_validates_config(
         expected_primary = b"\x2f\x00\x0a" + bytes.fromhex("0266778899AA") + bytes([192, 0, 2, 77])
         assert expected_primary in pkt
         assert b"UP-AI-KEY" in pkt
+
+        # Persisted daemon MAC wins over an un-restarted config MAC edit, and a broken AI Key
+        # target (e.g. IPv6 advertise_ip) does not prevent announcing a valid AI Port sibling.
+        DeviceStateStore(state_dir / "aiport", "02123456789A")
+        cfg_path.write_text(
+            f"state_dir: {state_dir}\n"
+            "controller:\n"
+            "  host: 127.0.0.1\n"
+            "device:\n"
+            "  hostname: keystone-cli\n"
+            "  mac: 02FFFFFF0001\n"
+            "  advertise_ip: 2001:db8::1\n"
+            "aiport:\n"
+            "  enabled: true\n"
+            "  hostname: keystone-aiport\n"
+            "  advertise_ip: 192.0.2.88\n",
+            encoding="utf-8",
+        )
+        assert cli_main(["announce", "-c", str(cfg_path), "--port", str(recv_port)]) == 1
+        io = capsys.readouterr()
+        assert "0266778899AA" in io.err
+        assert "02FFFFFF0001" not in io.err
+        assert "02123456789A" in io.out
+        pkt_ap, _addr = receiver.recvfrom(4096)
+        expected_ap = b"\x2f\x00\x0a" + bytes.fromhex("02123456789A") + bytes([192, 0, 2, 88])
+        assert expected_ap in pkt_ap
     finally:
         receiver.close()
 

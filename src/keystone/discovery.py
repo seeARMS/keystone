@@ -229,10 +229,21 @@ class DiscoveryService:
                 return
             try:
                 dest_ip = await asyncio.to_thread(resolve_ipv4, self._unicast_host)
-                sent = 0
-                for target in pending:
-                    if target.adopted_provider() or self._transport is None:
-                        continue
+            except Exception as exc:
+                LOG.warning(
+                    "Unicast discovery announce to %s:%d failed: %s",
+                    self._unicast_host,
+                    self._unicast_port,
+                    exc,
+                )
+                await asyncio.sleep(self._unicast_interval_s)
+                continue
+
+            sent = 0
+            for target in pending:
+                if target.adopted_provider():
+                    continue
+                try:
                     pkt = build_discovery_response(
                         target.info_provider(),
                         ip=target.advertise_ip,
@@ -242,23 +253,23 @@ class DiscoveryService:
                     )
                     self._transport.sendto(pkt, (dest_ip, self._unicast_port))
                     sent += 1
-                if sent and not logged:
-                    LOG.info(
-                        "Sent unicast v1 discovery announce to %s:%d for %d unadopted target(s)",
+                except Exception as exc:
+                    LOG.warning(
+                        "Unicast discovery announce for %s (%s) to %s:%d failed: %s",
+                        target.hostname,
+                        target.mac,
                         dest_ip,
                         self._unicast_port,
-                        sent,
+                        exc,
                     )
-                    logged = True
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOG.warning(
-                    "Unicast discovery announce to %s:%d failed: %s",
-                    self._unicast_host,
+            if sent and not logged:
+                LOG.info(
+                    "Sent unicast v1 discovery announce to %s:%d for %d unadopted target(s)",
+                    dest_ip,
                     self._unicast_port,
-                    exc,
+                    sent,
                 )
+                logged = True
             await asyncio.sleep(self._unicast_interval_s)
 
     def _join_multicast(self, sock: socket.socket) -> None:

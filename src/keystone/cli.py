@@ -19,7 +19,7 @@ import yaml
 from . import doctor, macos_cli
 from .app import KeystoneRuntime
 from .brand import APP_NAME, APP_SLUG, APP_VERSION, env_var
-from .config import Config, load_config
+from .config import AiPortConfig, Config, DeviceConfig, load_config
 from .discovery import DiscoveryTarget, send_discovery_announce
 from .macos_power import prevent_idle_sleep
 from .ort_runtime import GPU_WATCHDOG, exit_for_restart
@@ -488,7 +488,8 @@ def _read_persisted_device_state(state_dir: Path, configured_mac: str) -> tuple[
         raw = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             state = raw
-    mac = (configured_mac or str(state.get("mac") or "")).strip().upper()
+    persisted_mac = str(state.get("mac") or "").strip().upper()
+    mac = persisted_mac or configured_mac.strip().upper()
     if not mac:
         return None
     return mac, bool(state.get("adopted", False))
@@ -524,51 +525,35 @@ def _cmd_announce(args: argparse.Namespace) -> int:
         print("announce: AI Port is disabled in config (aiport.enabled: false)", file=sys.stderr)
         return 1
 
-    specs: list[tuple[str, Path, str, str, str, str, str, str]] = []
+    specs: list[tuple[str, Path, DeviceConfig | AiPortConfig, str]] = []
     if args.target in ("all", "aikey") and cfg.device.enabled:
-        specs.append(
-            (
-                "AI Key",
-                cfg.state_dir,
-                cfg.device.mac,
-                cfg.device.advertise_ip,
-                cfg.device.hostname,
-                cfg.device.model,
-                cfg.device.sysid,
-                cfg.device.firmware_version,
-            )
-        )
+        specs.append(("AI Key", cfg.state_dir, cfg.device, cfg.device.advertise_ip))
     if args.target in ("all", "aiport") and cfg.aiport.enabled:
-        specs.append(
-            (
-                "AI Port",
-                cfg.state_dir / "aiport",
-                cfg.aiport.mac,
-                cfg.effective_aiport_advertise_ip,
-                cfg.aiport.hostname,
-                cfg.aiport.model,
-                cfg.aiport.sysid,
-                cfg.aiport.firmware_version,
-            )
-        )
+        specs.append(("AI Port", cfg.state_dir / "aiport", cfg.aiport, cfg.effective_aiport_advertise_ip))
 
     targets: list[tuple[str, DiscoveryTarget]] = []
     missing: list[str] = []
     try:
-        for label, state_dir, conf_mac, adv_ip, hostname, model, sysid, fw in specs:
-            persisted = _read_persisted_device_state(state_dir, conf_mac)
+        for label, state_dir, dev_cfg, adv_ip in specs:
+            persisted = _read_persisted_device_state(state_dir, dev_cfg.mac)
             if persisted is None:
                 missing.append(f"{label} ({state_dir / 'device-state.json'})")
                 continue
             mac, adopted = persisted
-            info = {"mac": mac, "type": model, "sysid": sysid, "version": fw, "uptime": 1}
+            info = {
+                "mac": mac,
+                "type": dev_cfg.model,
+                "sysid": dev_cfg.sysid,
+                "version": dev_cfg.firmware_version,
+                "uptime": 1,
+            }
             targets.append(
                 (
-                    model,
+                    dev_cfg.model,
                     DiscoveryTarget(
                         mac=mac,
                         advertise_ip=adv_ip,
-                        hostname=hostname,
+                        hostname=dev_cfg.hostname,
                         info_provider=lambda info=info: info,
                         adopted_provider=lambda adopted=adopted: adopted,
                     ),
@@ -590,18 +575,23 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     if missing:
         print(f"announce: skipping uninitialized target(s): {', '.join(missing)}", file=sys.stderr)
 
-    try:
-        for model, target in targets:
+    failed = False
+    for model, target in targets:
+        try:
             dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+        except (OSError, ValueError) as exc:
             print(
-                f"Sent v1 discovery announce for {target.hostname} "
-                f"({model}, MAC={target.mac}, IP={target.advertise_ip}, "
-                f"adopted={target.adopted_provider()}) to {dest_ip}:{dest_port}"
+                f"announce: failed to send discovery packet for {target.hostname} ({target.mac}): {exc}",
+                file=sys.stderr,
             )
-    except (OSError, ValueError) as exc:
-        print(f"announce: failed to send discovery packet: {exc}", file=sys.stderr)
-        return 1
-    return 0
+            failed = True
+            continue
+        print(
+            f"Sent v1 discovery announce for {target.hostname} "
+            f"({model}, MAC={target.mac}, IP={target.advertise_ip}, "
+            f"adopted={target.adopted_provider()}) to {dest_ip}:{dest_port}"
+        )
+    return 1 if failed else 0
 
 
 def main(argv: list[str] | None = None) -> int:
