@@ -344,16 +344,16 @@ class AnalyzerSnapshotFrames:
     """Snapshot-resolution JPEGs from the analyzer's second ffmpeg output, paired by frame order.
 
     ffmpeg splits each sampled frame into both outputs, so the Nth JPEG here is the Nth detector
-    frame. ffmpeg blocks on the detector pipe, so it never runs more than a few frames ahead.
+    frame. Frames stay until the analyzer moves past them (``advance``); ffmpeg blocks on the
+    detector pipe, which bounds how many can pile up.
     """
-
-    KEEP = 8
 
     def __init__(self) -> None:
         read_fd, self.write_fd = os.pipe()
         self._read_file = os.fdopen(read_fd, "rb", buffering=0)
         self._frames: dict[int, bytes] = {}
         self._count = 0
+        self._next = 1  # oldest detector frame the analyzer may still ask for
         self._done = False
         self._arrived = asyncio.Event()
         self._transport: asyncio.ReadTransport | None = None
@@ -373,10 +373,17 @@ class AnalyzerSnapshotFrames:
         try:
             async with asyncio.timeout(timeout):
                 while self._count < index and not self._done:
+                    self._arrived.clear()
                     await self._arrived.wait()
         except TimeoutError:
             return None
         return self._frames.get(index)
+
+    def advance(self, index: int) -> None:
+        """Drop frames before 1-based detector frame ``index``; the analyzer never looks back."""
+        while self._next < index:
+            self._frames.pop(self._next, None)
+            self._next += 1
 
     def close(self) -> None:
         self._close_writer()
@@ -394,16 +401,12 @@ class AnalyzerSnapshotFrames:
                 buf.extend(chunk)
                 for frame in iter_jpeg_frames(buf):
                     self._count += 1
-                    self._frames[self._count] = frame
-                    self._frames.pop(self._count - self.KEEP, None)
-                    self._wake()
+                    if self._count >= self._next:
+                        self._frames[self._count] = frame
+                    self._arrived.set()
         finally:
             self._done = True
-            self._wake()
-
-    def _wake(self) -> None:
-        self._arrived.set()
-        self._arrived = asyncio.Event()
+            self._arrived.set()
 
     def _close_writer(self) -> None:
         if self.write_fd >= 0:
@@ -3016,6 +3019,8 @@ class AiPortService:
                             cam.hwaccel_backend = hwaccel
                             retrying_videotoolbox_format = False
                         frames_this_run += 1
+                        if snapshot_frames is not None:
+                            snapshot_frames.advance(frames_this_run)
                         backoff = 1.0
                         cam.latest_frame = frame
                         cam.frames_analyzed += 1

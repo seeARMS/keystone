@@ -463,14 +463,20 @@ async def test_snapshot_frames_pair_by_order_and_time_out():
         os.write(writer, jpegs[0] + jpegs[1][:50])  # second frame arrives split across writes
         assert await frames.frame(1) == jpegs[0]
         assert await frames.frame(2, timeout=0.05) is None  # incomplete: wait, then give up
-        os.write(writer, jpegs[1][50:] + b"".join(jpegs[2:9]))
+        os.write(writer, jpegs[1][50:] + b"".join(jpegs[2:]))
+        # ffmpeg may run well ahead of a slow detector; earlier frames must survive until used.
         assert await frames.frame(2) == jpegs[1]
-        os.write(writer, jpegs[9])
         assert await frames.frame(10) == jpegs[9]
-        assert await frames.frame(2) is None  # pruned: only the latest KEEP frames stay
+        frames.advance(5)
+        assert await frames.frame(4) is None  # the analyzer moved past it
+        assert await frames.frame(5) == jpegs[4]
+        frames.advance(12)
+        os.write(writer, jpegs[0] + jpegs[1])  # frames 11 and 12
+        assert await frames.frame(12) == jpegs[1]
+        assert await frames.frame(11) is None  # arrived after the analyzer had moved on
     finally:
         os.close(writer)
-    assert await frames.frame(11) is None  # EOF ends the wait without the timeout
+    assert await frames.frame(13) is None  # EOF ends the wait without the timeout
     frames.close()
 
 

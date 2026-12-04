@@ -484,9 +484,9 @@ def crop_detection_jpeg(
     crop would be stretched sideways. The square spans the box's long side plus 15% each way.
     """
     with Image.open(BytesIO(frame_bytes)) as img:
-        w, h = img.size  # header only; crop_square_jpeg decodes once
-    x1, y1, x2, y2 = box_norm
-    return crop_square_jpeg(frame_bytes, (x1 * w, y1 * h, x2 * w, y2 * h), padding=1.3, max_side=512)
+        w, h = img.size
+        x1, y1, x2, y2 = box_norm
+        return crop_square_jpeg(img, (x1 * w, y1 * h, x2 * w, y2 * h), padding=1.3, max_side=512)
 
 
 @dataclass

@@ -330,8 +330,9 @@ class AiPortConfig:
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
-    # Smart-detection snapshot frame width cap (never upscales). Above analyze_max_width, ffmpeg
-    # also emits frames at this width so snapshots are cropped from more pixels; 0 disables.
+    # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
+    # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
+    # use the analyzer frames.
     snapshot_max_width: int = 1920
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55

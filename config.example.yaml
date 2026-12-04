@@ -36,7 +36,7 @@ aiport:
   detect_fps: 1.0
   # camera_clock: ALL                # Experimental: ALL or one camera device ID
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
-  snapshot_max_width: 1920          # Smart-detection snapshot width cap (never upscales); 0 crops snapshots from analyzer frames
+  snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds
   # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
