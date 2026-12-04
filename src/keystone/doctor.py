@@ -50,15 +50,9 @@ def ollama_reachable(base_url: str) -> bool:
         return False
 
 
-def _postgres_tls(host: str, port: int) -> bool | None:
-    """Return None when TCP cannot connect, or whether the server supports TLS."""
+def _postgres_tls(host: str, port: int) -> bool:
     try:
-        sock = socket.create_connection((host, port), timeout=2)
-    except OSError:
-        return None
-
-    try:
-        with sock:
+        with socket.create_connection((host, port), timeout=2) as sock:
             sock.sendall(struct.pack("!II", 8, 80877103))  # PostgreSQL SSLRequest
             if sock.recv(1) != b"S":
                 return False
@@ -70,6 +64,11 @@ def _postgres_tls(host: str, port: int) -> bool | None:
                 return tls.version() in {"TLSv1.2", "TLSv1.3"}
     except OSError:
         return False
+
+
+def _postgres_accepting(host: str, port: int) -> bool:
+    """Whether the server accepts sessions. It still completes TLS while starting up."""
+    return _probe_process(["pg_isready", "-q", "-h", host, "-p", str(port), "-t", "2"]) is not None
 
 
 def _probe_process(argv: list[str], *, stdin: str | None = None, env=None) -> str | None:
@@ -143,7 +142,7 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     # The server advertised to Protect is local except when a TCP admin URL is
     # configured (for example a sidecar). Unix-socket setups still need TCP TLS.
     host, port = _postgres_tcp_target(dsn)
-    tls = bool(_postgres_tls(host, port))
+    tls = _postgres_tls(host, port)
     role, extensions = _postgres_permissions(dsn, psql)
     return tls, role, extensions
 
@@ -167,36 +166,37 @@ def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     return role, extensions
 
 
-def external_postgres_admin_url(env: Mapping[str, str]) -> str:
-    """Validate the AIO external PostgreSQL settings and return Keystone's admin URL.
+def external_postgres_url(env: Mapping[str, str]) -> str:
+    """Return keystone-aio's admin URL for an external server. psql reads the password from PGPASSWORD."""
+    upstream = ForwardConfig.from_env(env).upstream
+    user = quote(env.get("KEYSTONE_POSTGRES_USER") or "keystone", safe="")
+    return f"postgresql://{user}@{upstream}/postgres?sslmode=require"
 
-    The URL never includes the password; the entrypoint passes it via PGPASSWORD.
-    """
-    config = ForwardConfig.from_env(env)
-    user = quote(env["KEYSTONE_POSTGRES_USER"], safe="")
-    print(f"Using external PostgreSQL at {config.upstream}.", file=sys.stderr)
-    dsn = f"postgresql://{user}@{config.upstream}/postgres?sslmode=require"
+
+def external_postgres_admin_url(env: Mapping[str, str]) -> str:
+    """Validate the AIO external PostgreSQL settings and return Keystone's admin URL."""
+    print(f"Using external PostgreSQL at {ForwardConfig.from_env(env).upstream}.", file=sys.stderr)
+    dsn = external_postgres_url(env)
     check_external_postgres(dsn)
     return dsn
 
 
 def check_external_postgres(dsn: str) -> None:
-    """Validate an AIO upstream, allowing startup if it is still unreachable."""
+    """Validate an AIO upstream, allowing startup if it is not accepting sessions yet."""
     host, port = _postgres_tcp_target(dsn)
     for attempt in range(10):
         if attempt:
             time.sleep(1)
-        tls = _postgres_tls(host, port)
-        if tls is not None:
+        if _postgres_accepting(host, port):
             break
     else:
         print(
-            "ERROR: External PostgreSQL is unreachable after 10 attempts. "
+            "ERROR: External PostgreSQL is not accepting connections after 10 attempts. "
             "Starting Keystone anyway. Password sync will retry.",
             file=sys.stderr,
         )
         return
-    if not tls:
+    if not _postgres_tls(host, port):
         raise ValueError("External PostgreSQL needs TLS 1.2 or newer. Enable ssl = on and configure a certificate.")
 
     role, extensions = _postgres_permissions(dsn, "psql")
@@ -386,6 +386,10 @@ def command(path: str | None) -> int:
             if _probe_process([psql, "--version"]) is not None:
                 check("psql executable", True)
                 try:
+                    if os.environ.get("KEYSTONE_POSTGRES_HOST"):
+                        # keystone-aio external mode passes this URL and password to the daemon only.
+                        cfg.device.postgres_admin_url = external_postgres_url(os.environ)
+                        os.environ.setdefault("PGPASSWORD", os.environ.get("KEYSTONE_POSTGRES_PASSWORD", ""))
                     tls, role, extensions = _postgres_checks(cfg, psql)
                 except ValueError:
                     tls, role, extensions = False, False, False

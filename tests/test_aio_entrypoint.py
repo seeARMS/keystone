@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from keystone import doctor
 from keystone.brand import env_var
 from keystone.config import load_config
 
@@ -193,12 +194,16 @@ import os
 import sys
 from keystone import doctor
 
-def tls(host, port):
-    with open(os.environ["ARGV_LOG"], "a") as log:
-        log.write(f"TLS probe {host} {port}\\n")
-    return {"ready": True, "unreachable": None, "unavailable": False}[os.environ["TEST_PG_TLS"]]
+def probe(name, result):
+    def check(host, port):
+        with open(os.environ["ARGV_LOG"], "a") as log:
+            log.write(f"{name} probe {host} {port}\\n")
+        return result
+    return check
 
-doctor._postgres_tls = tls
+state = os.environ["TEST_PG_TLS"]
+doctor._postgres_accepting = probe("Ready", state != "unreachable")
+doctor._postgres_tls = probe("TLS", state == "ready")
 doctor.time.sleep = lambda _: None
 exec(sys.stdin.read())
 '
@@ -363,7 +368,7 @@ def test_aio_external_postgres_rejects_unsafe_endpoint(aio_run, host, port, sett
     )
     assert result.returncode != 0
     assert f"ERROR: {setting}: " in result.stderr
-    assert "TLS probe" not in config_path.with_name("argv.log").read_text()
+    assert " probe " not in config_path.with_name("argv.log").read_text()
     assert not config_path.exists()
 
 
@@ -400,13 +405,64 @@ def test_aio_external_postgres_starts_after_bounded_retry(aio_run):
         TEST_PG_TLS="unreachable",
     )
     assert result.returncode == 0, result.stderr
-    assert "External PostgreSQL is unreachable after 10 attempts" in result.stderr
+    assert "External PostgreSQL is not accepting connections after 10 attempts" in result.stderr
     args = config_path.with_name("argv.log").read_text()
-    assert args.count("TLS probe") == 10
+    assert args.count("Ready probe") == 10
+    assert "TLS probe" not in args
     assert "psql " not in args
     assert "pg_forward" in args
     assert not config_path.with_name("unused-postgres").exists()
 
+
+
+def test_external_postgres_check_waits_for_a_server_that_is_starting(monkeypatch):
+    # PostgreSQL completes TLS while still rejecting sessions during startup.
+    accepting = iter([False, False, True])
+    calls = []
+    monkeypatch.setattr(doctor, "_postgres_accepting", lambda *_: calls.append("ready") or next(accepting))
+    monkeypatch.setattr(doctor, "_postgres_tls", lambda *_: True)
+    monkeypatch.setattr(doctor, "_postgres_permissions", lambda *_: calls.append("permissions") or (True, True))
+    monkeypatch.setattr(doctor.time, "sleep", lambda _: None)
+    doctor.check_external_postgres("postgresql://keystone@192.0.2.20:5432/postgres?sslmode=require")
+    assert calls == ["ready", "ready", "ready", "permissions"]
+
+
+def test_doctor_checks_the_external_postgres_server(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "state_dir": str(tmp_path / "state"),
+        "controller": {"host": "192.0.2.10"},
+        "device": {
+            "sync_postgres_password": True,
+            "discovery_enabled": False,
+            "postgres_admin_url": "postgresql:///postgres?host=/run/postgresql",
+        },
+        "embeddings": {"enabled": False},
+        "vision": {"provider": "disabled"},
+        "web": {"enabled": False},
+    }))
+    monkeypatch.setenv("KEYSTONE_POSTGRES_HOST", "postgres.example.invalid")
+    monkeypatch.setenv("KEYSTONE_POSTGRES_PASSWORD", TEST_PG_PASSWORD)
+    monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", "192.0.2.10")
+    for var in ("PGPASSWORD", "KEYSTONE_POSTGRES_USER", "KEYSTONE_POSTGRES_PORT"):
+        monkeypatch.setenv(var, "")  # Restored on teardown, including PGPASSWORD set by doctor.
+        monkeypatch.delenv(var)
+    seen = {}
+
+    def checks(cfg, _psql):
+        seen.update(url=cfg.device.postgres_admin_url, password=os.environ.get("PGPASSWORD"))
+        return True, True, True
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_postgres_checks", checks)
+    monkeypatch.setattr(doctor, "_probe_process", lambda *_a, **_kw: "ok")
+    monkeypatch.setattr(doctor, "_tcp_open", lambda *_a: True)
+    monkeypatch.setattr(doctor, "_listener", lambda *_a: None)
+    doctor.command(str(cfg_path))
+    assert seen == {
+        "url": "postgresql://keystone@postgres.example.invalid:5432/postgres?sslmode=require",
+        "password": TEST_PG_PASSWORD,
+    }
 
 def test_postgres_setup_sql_is_shared_and_safe_to_rerun():
     sql = POSTGRES_SETUP.read_text()

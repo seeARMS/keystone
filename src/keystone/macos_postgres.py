@@ -223,13 +223,8 @@ host all unifi-protect all reject"""),
     }
 
     sql(files("keystone").joinpath("data/init-protect-db.sql").read_text())
-    sql(r"""
-        SELECT 'CREATE ROLE keystone LOGIN CREATEROLE'
-        WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keystone')
-        \gexec
-        ALTER ROLE keystone CREATEROLE;
-        GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-    """)
+    # The bootstrap creates the role and grant. An existing role may still lack CREATEROLE.
+    sql("ALTER ROLE keystone CREATEROLE;")
 
     previous = {path: path.read_bytes() if path.exists() else None for path in updates}
     try:

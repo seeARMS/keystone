@@ -706,11 +706,12 @@ Use PostgreSQL 16+ with `pgvector`, `pg_trgm`, and `intarray` available. Enable 
    psql -X -U postgres -d postgres -c "SET password_encryption = 'scram-sha-256'" -c '\password keystone'
    ```
 
-3. Use `docker network inspect <database-network>` to find Keystone's address on that network. Add these rules to the server's `pg_hba.conf` before any matching broader rules, replacing `192.0.2.20/32` with that address as a single-host CIDR (`/32` for IPv4, `/128` for IPv6). Reload PostgreSQL. If the address changes after container recreation, update the rules and reload again.
+3. Use `docker network inspect <database-network>` to find Keystone's address on that network. Add these rules to the server's `pg_hba.conf` above any broader rules, replacing `192.0.2.20/32` with that address as a single-host CIDR (`/32` for IPv4, `/128` for IPv6). The last line rejects these roles from every other address and over plain TCP, even if a later rule allows all users. Reload PostgreSQL. If the address changes after container recreation, update the rules and reload again.
 
    ```text
-   hostssl  unifi-protect           unifi-protect  192.0.2.20/32  scram-sha-256
-   hostssl  postgres,unifi-protect  keystone       192.0.2.20/32  scram-sha-256
+   hostssl  unifi-protect           unifi-protect           192.0.2.20/32  scram-sha-256
+   hostssl  postgres,unifi-protect  keystone                192.0.2.20/32  scram-sha-256
+   host     all                     unifi-protect,keystone  all            reject
    ```
 
    The forwarder accepts connections on Keystone's port 5432 from the controller and any `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. It passes TLS through to PostgreSQL, which sees Keystone's address on the shared network. Restrict access for these two roles to that address.
