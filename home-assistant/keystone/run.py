@@ -14,6 +14,13 @@ FEATURE_ENV = {
     "face_recognition": "KEYSTONE_FACES_ENABLED",
     "ai_port": "KEYSTONE_AIPORT_ENABLED",
 }
+# Supervisor proxies Ingress from 172.30.32.2 to a host-network app at the
+# hassio gateway address. Keep the dashboard off the LAN and match ingress_port.
+INGRESS_ENV = {
+    "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
+    "KEYSTONE_WEB_PORT": "8088",
+    "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
+}
 
 
 def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
@@ -26,6 +33,7 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
         raise ValueError("Set controller_ip to your Protect console's LAN IPv4 address.") from None
 
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
+    env |= INGRESS_ENV
     env["KEYSTONE_CONTROLLER_HOST"] = str(address)
     provider = option("vision_provider") or "ollama"
     url = option("vision_base_url")

@@ -4,6 +4,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from keystone.config import load_config
+
 APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
 app_environment = runpy.run_path(str(APP_DIR / "run.py"))["app_environment"]
 CONSOLE_IP = "192.0.2.10"
@@ -15,6 +17,11 @@ FEATURE_ENV = {
     "ai_port": "KEYSTONE_AIPORT_ENABLED",
 }
 ENABLED_FEATURES = dict.fromkeys(FEATURE_ENV.values(), "true")
+INGRESS_ENV = {
+    "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
+    "KEYSTONE_WEB_PORT": "8088",
+    "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
+}
 
 
 @pytest.mark.parametrize("address", ["", "192.0.2.300", "192.0.2.10/24", "protect.example.com"])
@@ -26,9 +33,20 @@ def test_console_address_must_be_one_ipv4_address(address):
 def test_vision_is_disabled_until_an_endpoint_is_configured():
     assert app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None}) == {
         **ENABLED_FEATURES,
+        **INGRESS_ENV,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": "disabled",
     }
+
+
+def test_dashboard_is_served_through_ingress(monkeypatch):
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["host_network"] and manifest["ingress"]
+    for name, value in app_environment({"controller_ip": CONSOLE_IP}).items():
+        monkeypatch.setenv(name, value)
+    web = load_config(use_env=True).web
+    assert web.enabled and web.port == manifest["ingress_port"]
+    assert (web.bind_host, web.allowed_clients) == ("172.30.32.1", ["172.30.32.2/32"])
 
 
 @pytest.mark.parametrize(("option", "variable"), FEATURE_ENV.items())
@@ -64,6 +82,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
     )
     expected = {
         **ENABLED_FEATURES,
+        **INGRESS_ENV,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,
     }

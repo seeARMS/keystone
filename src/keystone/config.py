@@ -291,6 +291,7 @@ class WebConfig:
     enabled: bool = True
     bind_host: str = "127.0.0.1"
     port: int = 8088
+    allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -437,6 +438,7 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
         self.validate_resource_tuning()
@@ -461,6 +463,13 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_web(self) -> None:
+        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        try:
+            self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
+        except ValueError as exc:
+            raise ValueError(f"web.allowed_clients: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -1006,6 +1015,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
+        ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))

@@ -25,6 +25,11 @@ for feature in ("stt", "lpr", "enhance", "faces", "aiport"):
 
 volume=$(docker volume create)
 app=
+probe=
+# Recreate Supervisor's network: Ingress connects from 172.30.32.2 to a
+# host-network app at the 172.30.32.1 gateway. --internal blocks model downloads.
+network=keystone-ha-smoke-$$
+docker network create --internal --subnet 172.30.32.0/23 --gateway 172.30.33.254 "$network" >/dev/null
 
 cleanup() {
   local status=$?
@@ -32,9 +37,12 @@ cleanup() {
     if ((status != 0)); then docker logs "$app" >&2 || true; fi
     docker rm -f "$app" >/dev/null || true
   fi
+  if [[ -n "$probe" ]]; then docker rm -f "$probe" >/dev/null || true; fi
+  docker network rm "$network" >/dev/null || true
   docker volume rm "$volume" >/dev/null
 }
 trap cleanup EXIT
+probe=$(docker run -d --network "$network" --ip 172.30.32.2 --entrypoint sleep "$image" infinity)
 
 data_mount="type=volume,source=$volume,target=/data"
 edit_data() {
@@ -43,13 +51,13 @@ edit_data() {
 }
 
 start() {
-  app=$(docker run -d --network none --mount "$data_mount" \
+  app=$(docker run -d --network "$network" --ip 172.30.32.1 --mount "$data_mount" \
     --cap-drop AUDIT_WRITE --cap-drop MKNOD --cap-drop NET_RAW --cap-drop SETFCAP \
     -e KEYSTONE_EMBEDDINGS_BACKEND=ollama "$image")
   for ((attempt = 0; attempt < 45; attempt++)); do
-    if status=$(docker exec "$app" python3 -c '
+    if status=$(docker exec "$probe" python3 -c '
 from urllib.request import urlopen
-print(urlopen("http://127.0.0.1:8088/api/status", timeout=1).read().decode())
+print(urlopen("http://172.30.32.1:8088/api/status", timeout=1).read().decode())
 ' 2>/dev/null); then
       jq -e '[.stt, .lpr, .enhance, .faces, .aiport] | all(.enabled == false)' \
         <<<"$status" >/dev/null
