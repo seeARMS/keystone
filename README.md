@@ -464,7 +464,9 @@ Off by default so existing installs don't kick off a multi-hour backfill unexpec
 
 ### Optional Intel GPU / NPU acceleration (OpenVINO & VA-API)
 
-On compatible Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API. Older Intel integrated GPUs (such as Gen 9 / 9.5 UHD 630 on Skylake through Comet Lake) are not supported by the current Intel compute-runtime packages bundled in the `-intel` images and newer Linux distributions; on those systems, use the standard CPU image (`:latest`), set `KEYSTONE_ACCEL_PROVIDER=cpu` (or `acceleration.enabled: false`), or pass `KEYSTONE_ACCEL=cpu` to the native installers. The amd64 `:latest-intel` images (or `:edge-intel` from `main` before the next versioned release is tagged) include both runtimes, [Unraid setup](#unraid) uses the all-in-one image, and the [Linux and Proxmox installers](#proxmox-lxc-debian-or-ubuntu) can install the Intel runtime natively.
+On compatible Intel GPUs (such as Alder Lake, Raptor Lake, N100, Core Ultra, or Arc), Keystone can offload supported ONNX models to OpenVINO and AI Port video decode to VA-API.
+
+The amd64 Intel images for Docker Compose and [Unraid](#unraid) also bundle Intel’s legacy compute drivers for Gen8, Gen9, and Gen11 graphics. A community member [tested all seven Keystone ONNX models on a Coffee Lake UHD 630](https://github.com/seeARMS/keystone/issues/126) with these drivers. For legacy GPU inference, use `:edge-intel` until the first release after v0.1.6, then `:latest-intel`. See [Intel’s legacy platform matrix](https://github.com/intel/compute-runtime/blob/master/documentation/LEGACY_PLATFORMS.md) for driver coverage and the [native installer guidance](#proxmox-lxc-debian-or-ubuntu) for Linux and Proxmox hosts outside Docker.
 
 For **Docker Compose**, run these commands in your Keystone Compose directory on a Linux amd64 host with a `/dev/dri/renderD*` device. Use the current setup script so it can record the render device's owning group as `KEYSTONE_RENDER_GID` in `.env`.
 
