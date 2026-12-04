@@ -320,6 +320,7 @@ class AiPortConfig:
     detector_auto_download: bool = True
     detector_threads: int = 2
     detect_fps: float = 1.0
+    camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
@@ -855,6 +856,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("AIPORT_MGMT_PORT", cfg.aiport, "mgmt_port", int),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
+        ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
         ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),

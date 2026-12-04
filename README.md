@@ -326,6 +326,8 @@ docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
 
 Each AI Port dashboard lists only cameras paired to that instance. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
 
+To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Use a single camera device ID to limit the experiment to one camera. Leave the setting empty to use the frame-read clock. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the frame-read clock when it cannot calibrate.
+
 To show Protect names alongside MAC addresses, open **Integrations** in your console's Protect app and create an API key with read access to the paired cameras. For the standalone Compose template, set `KEYSTONE_CONTROLLER_API_KEY` in its `.env` and recreate the container. Deployments that load a `config.yaml` can also set `controller.api_key` there. Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` to its independently verified SHA-256 fingerprint. If your deployment loads a `config.yaml`, an explicit name in its `cameras:` section takes precedence. Cameras without a known name display their MAC address.
 
 </details>

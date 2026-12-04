@@ -2727,7 +2727,7 @@ class AiPortService:
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
-        camera_clock_target = os.environ.get("KEYSTONE_EXPERIMENT_CAMERA_CLOCK", "").upper()
+        camera_clock_target = self.config.aiport.camera_clock.strip().upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
         frame_timeline_ms = 0.0
         disconnected_at = None

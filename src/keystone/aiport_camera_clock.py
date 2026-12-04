@@ -11,7 +11,9 @@ from fractions import Fraction
 
 LOG = logging.getLogger(__name__)
 NTP_UNIX_SECONDS = 2_208_988_800
-CALIBRATION_MS = 6000
+INITIAL_CALIBRATION_MS = 6000
+CALIBRATION_WINDOW_MS = 180_000
+ORIGIN_SLEW_PER_MS = 0.001
 MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
@@ -22,7 +24,8 @@ class CameraClock:
 
     def __init__(self) -> None:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
-        self.origin_ms: int | None = None
+        self.origin_ms: float | None = None
+        self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
         self.epoch = object()
         self.calibration_history: deque[tuple[int, int, int, object]] = deque(maxlen=MAX_PENDING_FRAMES)
@@ -87,23 +90,40 @@ class CameraClock:
             if self.calibrated:
                 assert self.origin_ms is not None and self.reference_at_zero_ms is not None
                 self.calibration_history.append((
-                    self.calibration_pts_ms, pts_ms, self.origin_ms + self.reference_at_zero_ms, self.epoch,
+                    self.calibration_pts_ms, pts_ms, round(self.origin_ms) + self.reference_at_zero_ms, self.epoch,
                 ))
             self.epoch = object()
             self.reference_at_zero_ms = None
             self.origin_ms = None
+            self._offset_minima.clear()
             self.samples = 0
             self.resets += 1
+        elapsed_pts_ms = 0 if self.last_pts_ms is None else pts_ms - self.last_pts_ms
         self.last_pts_ms = pts_ms
         self.last_reference_ms = reference_ms
 
         if self.reference_at_zero_ms is None:
             self.reference_at_zero_ms = at_zero
             self.calibration_pts_ms = pts_ms
-        if pts_ms - self.calibration_pts_ms < CALIBRATION_MS:
-            candidate = arrival_ms - reference_ms
-            self.origin_ms = candidate if self.origin_ms is None else min(candidate, self.origin_ms)
-            self.samples += 1
+        self._update_origin(pts_ms, arrival_ms - reference_ms, elapsed_pts_ms)
+        self.samples += 1
+
+    def _update_origin(self, pts_ms: int, offset_ms: int, elapsed_pts_ms: int) -> None:
+        # Keep only candidates that can still become the minimum as older samples expire.
+        while self._offset_minima and self._offset_minima[0][0] <= pts_ms - CALIBRATION_WINDOW_MS:
+            self._offset_minima.popleft()
+        while self._offset_minima and self._offset_minima[-1][1] >= offset_ms:
+            self._offset_minima.pop()
+        self._offset_minima.append((pts_ms, offset_ms))
+        target_ms = self._offset_minima[0][1]
+        if self.origin_ms is None or pts_ms - self.calibration_pts_ms < INITIAL_CALIBRATION_MS:
+            self.origin_ms = target_ms
+        else:
+            # Let the origin follow oscillator drift without stepping when a low-delay
+            # sample expires or a stalled RTSP pipeline catches up.
+            limit_ms = elapsed_pts_ms * ORIGIN_SLEW_PER_MS
+            delta_ms = target_ms - self.origin_ms
+            self.origin_ms += max(-limit_ms, min(delta_ms, limit_ms))
 
     async def read_probe(self, stream: asyncio.StreamReader, device_id: str) -> None:
         try:
@@ -116,6 +136,9 @@ class CameraClock:
                 remaining = size - header_size
                 if remaining < 0:
                     self.failed = True
+                    # The box boundary is lost. Drain the pipe so the JPEG output can continue.
+                    while await stream.read(65536):
+                        pass
                     return
                 if kind == b"prft" and remaining == 24:
                     resets = self.resets
@@ -177,7 +200,7 @@ class CameraClock:
         if pts_ms >= self.calibration_pts_ms:
             if self.calibrated or self.calibration_history:
                 assert self.origin_ms is not None and self.reference_at_zero_ms is not None
-                return self.origin_ms + self.reference_at_zero_ms, self.epoch
+                return round(self.origin_ms) + self.reference_at_zero_ms, self.epoch
             return None
         for start_ms, end_ms, origin_ms, epoch in reversed(self.calibration_history):
             if start_ms <= pts_ms < end_ms:

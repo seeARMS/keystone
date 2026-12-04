@@ -28,7 +28,7 @@ async def test_camera_clock_recalibrates_after_reference_goes_backward():
     clock = CameraClock()
     for t in range(12):
         clock.observe(_probe_packet(100 + t, t), 1_005_000 + t * 1000)
-    assert clock.samples == 6
+    assert clock.samples == 12
 
     # A reordered packet with an older PTS does not trigger a reset.
     clock.observe(_probe_packet(110, 10), 1_016_500)
@@ -80,3 +80,33 @@ async def test_camera_clock_falls_back_when_packet_pts_rewinds():
     assert not clock.calibrated
     assert await clock.frame_timestamp(1_040_000, 0) == (1_040_000, None)
     assert await clock.frame_timestamp(1_041_000, 0) == (1_041_000, None)
+
+
+def test_rolling_clock_origin_follows_drift_without_stepping():
+    clock = CameraClock()
+    for pts in range(4):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_000 + pts * 1000)
+    assert clock.origin_ms == 905_000
+
+    for pts in range(4, 181):
+        clock.observe(_probe_packet(100 + pts, pts), 1_005_500 + pts * 1000)
+    assert clock.origin_ms == 905_000
+
+    # Once the original minimum expires, a 500 ms change is slewed at 1 ms/s.
+    clock.observe(_probe_packet(281, 181), 1_186_500)
+    clock.observe(_probe_packet(282, 182), 1_187_500)
+    clock.observe(_probe_packet(283, 183), 1_188_500)
+    assert clock.origin_ms == 905_001
+    clock.observe(_probe_packet(284, 184), 1_188_980)
+    assert clock.origin_ms == 905_000
+
+
+async def test_probe_drains_after_malformed_box():
+    clock = CameraClock()
+    stream = asyncio.StreamReader()
+    stream.feed_data(struct.pack(">I4s", 4, b"mdat"))
+    stream.feed_data(b"bytes following invalid box")
+    stream.feed_eof()
+    await clock.read_probe(stream, "GATE")
+    assert clock.failed
+    assert stream.at_eof()

@@ -34,6 +34,7 @@ aiport:
   detector_variant: yolox_m         # yolox_tiny (416px) | yolox_s / yolox_m / yolox_l (640px)
   detector_threads: 2
   detect_fps: 1.0
+  # camera_clock: ALL                # Experimental: ALL or one camera device ID
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # Suppress parked/stationary objects after this many motionless seconds

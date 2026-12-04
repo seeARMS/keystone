@@ -160,6 +160,16 @@ def test_tracker_expires_missing_track_after_outage_during_clock_switch():
     assert not tracker.active
 
 
+def test_tracker_ignores_small_backward_wall_clock_adjustment():
+    tracker = SmartDetectTracker(device_id="GATE", snapshots=SnapshotRingBuffer())
+    frame = _make_jpeg()
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+    (enter,) = tracker.update([person], frame, wall_ms=1_000_000, stream_ms=1000)
+    assert enter["edgeType"] == "enter"
+    assert tracker.update([person], frame, wall_ms=999_995, stream_ms=1333) == []
+    assert tracker.active
+
+
 def test_motion_gate_and_smart_detect_tracker_lifecycle():
     gate = MotionGate(threshold=3.0)
     dark = _make_jpeg((10, 10, 10))
@@ -1378,7 +1388,7 @@ def _analyzer_camera(tmp_path, lpr=None):
 
 async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
-    monkeypatch.setenv("KEYSTONE_EXPERIMENT_CAMERA_CLOCK", "ALL")
+    svc.config.aiport.camera_clock = "ALL"
     launch = asyncio.create_subprocess_exec
     used_probe = []
 

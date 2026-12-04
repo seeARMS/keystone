@@ -26,6 +26,7 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
+CLOCK_STEP_TOLERANCE_MS = 1000
 
 YOLOX_URLS: dict[str, tuple[str, int]] = {
     "yolox_tiny": (
@@ -1343,7 +1344,7 @@ class SmartDetectTracker:
         previous_wall_ms, previous_stream_ms, previous_clock_epoch = self._last_frame_clocks or (
             wall_ms, stream_ms, clock_epoch,
         )
-        if wall_ms < previous_wall_ms or clock_epoch is not previous_clock_epoch:
+        if previous_wall_ms - wall_ms > CLOCK_STEP_TOLERANCE_MS or clock_epoch is not previous_clock_epoch:
             # Finish the old event in its own clock domain before tracking this frame.
             if self._event_open:
                 events.append(self._build_leave_payload(wall_ms=previous_wall_ms, stream_ms=previous_stream_ms))
