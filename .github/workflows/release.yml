@@ -4,7 +4,8 @@ name: Release
 # release pull request. After it merges and CI passes on main, this workflow tags the tested
 # commit vX.Y.Z, publishes the GitHub release from CHANGELOG.md, and starts the Docker and
 # Homebrew workflows for the tag: a tag pushed with GITHUB_TOKEN doesn't trigger them itself.
-# Commits whose version already has a tag change nothing.
+# Each step skips what is already done, so rerunning this workflow, or the next CI run on main,
+# finishes a release that stopped partway. A fully published version changes nothing.
 
 on:
   workflow_run:
@@ -38,25 +39,34 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Find an untagged version
-        id: version
+      - name: Find the version
+        run: echo "TAG=v$(python3 scripts/release.py --current)" >> "$GITHUB_ENV"
+
+      - name: Tag the tested commit
         run: |
-          tag="v$(python3 scripts/release.py --current)"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "$tag is already tagged."
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG is already tagged."
           else
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+              tag -a "$TAG" -m "Keystone $TAG" "$SHA"
+            git push origin "refs/tags/$TAG"
           fi
 
-      - name: Tag and publish the release
-        if: steps.version.outputs.tag
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
+      - name: Publish the GitHub release
         run: |
-          python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
-          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
-            tag -a "$TAG" -m "Keystone $TAG" "$SHA"
-          git push origin "refs/tags/$TAG"
-          gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          gh workflow run docker.yml --ref "$TAG"
-          gh workflow run homebrew.yml --ref "$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "$TAG is already released."
+          else
+            python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Start the Docker and Homebrew builds
+        run: |
+          for workflow in docker.yml homebrew.yml; do
+            if [ -n "$(gh run list --workflow "$workflow" --branch "$TAG" --limit 1 --json databaseId --jq '.[].databaseId')" ]; then
+              echo "$workflow has already run for $TAG."
+            else
+              gh workflow run "$workflow" --ref "$TAG"
+            fi
+          done
