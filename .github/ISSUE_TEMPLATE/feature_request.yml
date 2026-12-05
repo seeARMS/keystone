@@ -1,6 +1,7 @@
 name: Feature request
 description: Propose a specific change or new option for Keystone
-labels: ["enhancement", "needs-triage"]
+type: Feature
+labels: ["needs-triage"]
 body:
   - type: markdown
     attributes:
