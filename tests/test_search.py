@@ -395,6 +395,68 @@ async def test_background_semantic_build_retries_after_failure(tmp_path: Path, m
     assert (await index.analyze_query("person")).used_semantic_index is True
 
 
+async def test_corrupt_semantic_cache_rebuilds_without_blocking_queries(tmp_path: Path):
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    index = SemanticTagIndex(vocab, _SyntheticSemanticEmbedder(), cache_dir=tmp_path)
+    cache_path = index._cache_path(sorted(vocab.tags))
+    cache_path.write_bytes(b"not an npz")
+
+    first = await asyncio.wait_for(index.analyze_query("person"), timeout=2)
+    assert first.used_semantic_index is False
+    async with asyncio.timeout(2):
+        while not index.ready:
+            await asyncio.sleep(0.005)
+    assert (await index.analyze_query("person")).used_semantic_index is True
+
+
+async def test_query_during_running_build_does_not_wait_for_prototypes(
+    tmp_path: Path, monkeypatch
+):
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    embedder = _SyntheticSemanticEmbedder()
+    encode_batch = embedder.embed_texts_batch
+    prototypes_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_encode(texts, *, batch_size):
+        if batch_size == 64:  # object-type prototypes, encoded after the cache is saved
+            prototypes_started.set()
+            await release.wait()
+        return await encode_batch(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", gated_encode)
+    index = SemanticTagIndex(vocab, embedder, cache_dir=tmp_path)
+    try:
+        assert (await index.analyze_query("person")).used_semantic_index is False
+        await asyncio.wait_for(prototypes_started.wait(), timeout=2)
+        assert list(tmp_path.glob("*.npz"))
+        during = await asyncio.wait_for(index.analyze_query("person"), timeout=2)
+        assert during.used_semantic_index is False
+    finally:
+        release.set()
+    async with asyncio.timeout(2):
+        while not index.ready:
+            await asyncio.sleep(0.005)
+
+
+async def test_close_cancels_background_semantic_build(tmp_path: Path, monkeypatch):
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    embedder = _SyntheticSemanticEmbedder()
+    build_started = asyncio.Event()
+
+    async def hanging_encode(texts, *, batch_size):
+        build_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", hanging_encode)
+    index = SemanticTagIndex(vocab, embedder, cache_dir=tmp_path)
+    assert (await index.analyze_query("person")).used_semantic_index is False
+    await asyncio.wait_for(build_started.wait(), timeout=2)
+    await asyncio.wait_for(index.close(), timeout=2)
+    assert index._prepare_task is None
+    assert not index.ready
+
+
 async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     # Include enough filler tags so z-score background statistics are well-conditioned.
     tags = {

@@ -8,6 +8,7 @@ float16 matrix, queried in <1 ms via mean-centered cosine similarity).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import time
@@ -353,8 +354,12 @@ class SemanticTagIndex:
         self._proto_mean = proto_mean
         self._proto_vecs = proto_vecs
 
-    async def prepare(self) -> bool:
-        """Load or build the cached CLIP embedding table for Protect's RAM vocabulary."""
+    async def prepare(self, *, build_if_missing: bool = True) -> bool:
+        """Load or build the cached CLIP embedding table for Protect's RAM vocabulary.
+
+        With ``build_if_missing=False`` only a valid on-disk cache is loaded; returns False
+        instead of embedding the whole vocabulary when there is none.
+        """
         if self.ready:
             return True
         if not self.supports_semantic:
@@ -375,6 +380,8 @@ class SemanticTagIndex:
                     self.cache_hit = True
 
             if raw_mat is None:
+                if not build_if_missing:
+                    return False
                 LOG.info(
                     "Building CLIP semantic index for %d Protect RAM tags (one-time cache)...",
                     len(sorted_tags),
@@ -414,6 +421,14 @@ class SemanticTagIndex:
             LOG.warning("Background semantic tag index build failed: %s", self.last_error)
         finally:
             self._prepare_task = None
+
+    async def close(self) -> None:
+        """Cancel a background index build so it cannot outlive the search service."""
+        task = self._prepare_task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _semantic_neighbors(
         self,
@@ -538,11 +553,12 @@ class SemanticTagIndex:
         can_semantic = self.ready
         if not can_semantic and self.supports_semantic:
             try:
-                cache_path = self._cache_path(sorted(self.vocab.tags))
-                if cache_path is not None and cache_path.is_file():
-                    can_semantic = await self.prepare()
-                else:
-                    self._ensure_prepare_task()
+                # Never wait on a running build; load a valid cache inline, else build in
+                # the background and answer with lexical tag matching meanwhile.
+                if self._prepare_task is None and not self._lock.locked():
+                    can_semantic = await self.prepare(build_if_missing=False)
+                    if not can_semantic:
+                        self._ensure_prepare_task()
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(
