@@ -344,7 +344,9 @@ class GuardedSession:
                         self._record_ort_cpu_switch(session)
                         provider = CPU_EP
                 if self._openvino_require_finite and check_openvino_outputs and not outputs_are_finite(out):
-                    if provider == CPU_EP:
+                    # A concurrent ORT switch can finish before an older OpenVINO call.
+                    # Retry unless this call started on CPU.
+                    if cpu_fallback is None:
                         raise ValueError("non-finite inference output on CPU")
                     cpu = self._switch_to_cpu(session, "non-finite inference output")
                     provider = CPU_EP

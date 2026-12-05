@@ -775,6 +775,38 @@ def test_openvino_clip_concurrent_nonfinite_runs_share_cpu_session(monkeypatch):
     assert session.provider == CPU_EP and session.runs == 2 and session.failures == 0
 
 
+def test_openvino_clip_retries_inflight_result_after_ort_switch(monkeypatch):
+    env = _install_fake_ort(monkeypatch)
+    started = threading.Event()
+    switched = threading.Event()
+    attempts = []
+
+    def run(raw, _outputs, feeds):
+        provider = raw.get_providers()[0]
+        image = feeds["image"]
+        attempts.append((image, provider))
+        if image == 1 and provider == OPENVINO_EP:
+            started.set()
+            assert switched.wait(timeout=5)
+            return [np.array([np.nan])]
+        raw.get_providers = lambda: [CPU_EP]
+        return [np.array([image])]
+
+    monkeypatch.setattr(env.module.InferenceSession, "run", run)
+    session, _ = create_onnx_session("clip.onnx", openvino_require_finite=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(session.run, None, {"image": 1})
+        try:
+            assert started.wait(timeout=5)
+            assert session.run(None, {"image": 2})[0].item() == 2
+        finally:
+            switched.set()
+        assert first.result(timeout=5)[0].item() == 1
+    assert attempts == [(1, OPENVINO_EP), (2, OPENVINO_EP), (1, CPU_EP)]
+    assert len(env.calls) == 1
+    assert session.provider == CPU_EP and session.failures == 0
+
+
 def test_openvino_clip_device_loss_still_reaches_watchdog(monkeypatch):
     env = _install_fake_ort(monkeypatch)
     reports = []
