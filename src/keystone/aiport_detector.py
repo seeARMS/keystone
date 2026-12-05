@@ -1084,6 +1084,7 @@ class SmartDetectTracker:
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _held_until_ms: int | None = None  # event waiting for a departed object to return
     _last_moving_ms: int = 0
+    _published_boxes: dict[int, tuple[int, int, int, int]] = field(default_factory=dict, init=False)
     _last_frame_clocks: tuple[int, int, object | None] | None = None
     _last_frame_timeline_ms: int | None = None
     # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
@@ -1974,12 +1975,17 @@ class SmartDetectTracker:
         if confirmed_active and not self._event_open:
             self._event_open = True
             self._event_started_ms = wall_ms
-            self._last_moving_ms = wall_ms
             events.append(self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
-        elif confirmed_active and self._event_open and (
-            urgent or wall_ms - self._last_moving_ms >= self.moving_interval_ms
+        elif confirmed_active and (
+            urgent
+            or wall_ms - self._last_moving_ms >= self.moving_interval_ms
+            or any(
+                self._published_boxes.get(tr.tracker_id, tr.box_1000) != tr.box_1000
+                or self._published_boxes.get(tr.face_tracker_id, tr.face_box_1000) != tr.face_box_1000
+                for tr in confirmed_active
+                if tr.tracker_id in matched_tids
+            )
         ):
-            self._last_moving_ms = wall_ms
             events.append(self._build_payload("moving", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms))
 
         return events
@@ -2101,13 +2107,16 @@ class SmartDetectTracker:
         wall_ms: int,
         stream_ms: int,
     ) -> dict[str, Any]:
+        descriptors = self._descriptors(tracks, wall_ms)
+        self._published_boxes = {desc["trackerID"]: tuple(desc["coord"]) for desc in descriptors}
+        self._last_moving_ms = wall_ms
         return {
             "deviceID": self.device_id,
             "clockWall": wall_ms,
             "clockStream": stream_ms,
             "clockStreamRate": 1000,
             "edgeType": edge_type,
-            "descriptors": self._descriptors(tracks, wall_ms),
+            "descriptors": descriptors,
             "zonesStatus": self._zones_status(tracks, edge_type),
             "linesStatus": self._lines_status(final=False),
             "loiterZonesStatus": self._loiter_zones_status(final=False),
@@ -2219,6 +2228,7 @@ class SmartDetectTracker:
         self._event_open = False
         self._held_until_ms = None
         self._event_tracks.clear()
+        self._published_boxes.clear()
         return payload
 
     def _build_leave_payload(self, *, wall_ms: int, stream_ms: int) -> dict[str, Any]:

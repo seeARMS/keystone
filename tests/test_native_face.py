@@ -544,6 +544,22 @@ async def test_aiport_face_db_request_and_smart_detect_settings(tmp_path, caplog
     assert cam2.enabled_types == {"person"}
 
 
+def test_aiport_publishes_moved_face_with_unchanged_person_box():
+    frame = _jpeg()
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    first = _face((300, 100, 350, 150), _unit(50), ts=None, image=frame)
+    moved = _face((305, 100, 355, 150), _unit(50), ts=None, image=frame)
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+
+    (enter,) = tracker.update([person], frame, wall_ms=1000, stream_ms=0, faces=[first])
+    (moving,) = tracker.update([person], frame, wall_ms=1167, stream_ms=167, faces=[moved])
+    assert moving["edgeType"] == "moving"
+    _, face = moving["descriptors"]
+    assert face["trackerID"] == enter["descriptors"][1]["trackerID"]
+    assert face["coord"] == list(moved.box_1000())
+    assert tracker.update([person], frame, wall_ms=1333, stream_ms=333) == []
+
+
 async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     frame = _jpeg()
     person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))

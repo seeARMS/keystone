@@ -50,6 +50,26 @@ def _person(x, y=0.25, w=0.13, h=0.5):
     return Detection("person", 0.92, tuple(round(v * 1000) for v in (x, y, w, h)), (x, y, x + w, y + h))
 
 
+def test_published_box_moves_at_detection_frame_cadence():
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    for offset, x, edge in [(0, 0.10, "enter"), (167, 0.12, "moving"), (333, 0.14, "moving")]:
+        person = _person(x)
+        (payload,) = tracker.update([person], b"", wall_ms=1000 + offset, stream_ms=offset)
+        assert payload["edgeType"] == edge
+        assert (payload["clockWall"], payload["clockStream"]) == (1000 + offset, offset)
+        (desc,) = payload["descriptors"]
+        assert desc["coord"] == list(person.box_1000)
+        assert desc["firstShownTimeMs"] == 1000
+
+    # A missed detection and unchanged published coordinates keep the 500 ms cadence.
+    assert tracker.update([], b"", wall_ms=1500, stream_ms=500) == []
+    same_box = replace(person, box_norm=(0.1401, 0.25, 0.2701, 0.75))
+    assert tracker.update([same_box], b"", wall_ms=1667, stream_ms=667) == []
+    (heartbeat,) = tracker.update([same_box], b"", wall_ms=1833, stream_ms=833)
+    assert heartbeat["edgeType"] == "moving"
+    assert heartbeat["descriptors"][0]["coord"] == list(person.box_1000)
+
+
 @pytest.mark.parametrize("positions", [
     [(100 + step * 120, 700 - step * 120) for step in range(6)],  # walk past one another
     [(100 + step * 100, 250 + step * 100) for step in range(4)],  # parallel, one box apart

@@ -166,10 +166,13 @@ def test_a2b_crossing_reported_immediately_with_counts():
 
     events, _ = _run(tr, _walk(0.35, 0.75, 6), t0=1_400)
     lines = _line_events(events)
-    assert len(lines) == 1, events  # crossing emitted despite 60s moving_interval
+    assert len(lines) > 1
     st = lines[0]
     assert st["status"] == "enter" and 1 <= st["level"] <= 99
     assert st["person"] == {"crosslineA2B": 1, "crosslineB2A": 0, "crosslineA2BAdd": 1, "crosslineB2AAdd": 0}
+    for update in lines[1:]:
+        assert update["status"] == "moving"
+        assert update["person"] == {"crosslineA2B": 1, "crosslineB2A": 0, "crosslineA2BAdd": 0, "crosslineB2AAdd": 0}
     crossing_ev = next(e for e in events if e.get("linesStatus"))
     assert crossing_ev["edgeType"] == "moving"
     assert crossing_ev["descriptors"][0]["lines"] == [1]
