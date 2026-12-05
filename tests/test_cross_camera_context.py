@@ -548,12 +548,54 @@ def test_multiple_vehicle_trackers_omit_event_wide_appearance(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    ("subjects", "trackers", "query_class", "expected"),
+    [
+        (["vehicle"], {"vehicle": 1}, None, "vehicle (vehicle color=blue, vehicle make=volvo)"),
+        (["vehicle"], {"vehicle": 1}, "person", None),
+        (["animal"], {"animal": 1, "vehicle": 2}, "animal", "animal (species=deer)"),
+        (["animal"], {"animal": 2, "vehicle": 1}, None, "animal"),
+        (["vehicle", "person"], {}, "person", "unclassified subject"),
+    ],
+)
+def test_full_frame_appearance_uses_the_source_subject(tmp_path, subjects, trackers, query_class, expected):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    vector = _vec({0: 1.0})
+    worker._record_sightings(
+        camera_id="cam_gate", start_ms=100_000, end_ms=104_000,
+        description="Something passes the gate.", queries=[(None, vector)],
+        subjects=subjects, class_trackers=trackers, animals=["deer"],
+        attributes={"vehicle_color": "blue", "vehicle_make": "Volvo", "clothing": "black jacket"},
+    )
+    hint = worker._find_cross_camera_context(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=[(query_class, vector)]
+    )
+    if expected is None:
+        assert hint == ""
+    else:
+        assert f": {expected} —" in hint
+
+
+@pytest.mark.parametrize(
     ("subject", "key", "raw", "expected"),
     [
         ("vehicle", "vehicle_make", "Volvo", "volvo"),
         ("vehicle", "vehicle_type", "Motorbike", "motorbike"),
         ("vehicle", "vehicle_color", "Teal", "teal"),
         ("person", "clothing", "teal cardigan", "teal cardigan"),
+        ("vehicle", "vehicle_make", "Škoda", "škoda"),
+        ("vehicle", "vehicle_make", "Mercedes-Benz", "mercedes-benz"),
+        ("vehicle", "vehicle_color", "navy blue", "navy blue"),
+        ("person", "clothing", "black gloves", "black gloves"),
+        ("person", "clothing", "bad value, black jacket, FedEx cap", "black jacket"),
+        ("person", "clothing", "Rose, black jacket", "black jacket"),
+        ("person", "clothing", "not an item " * 10 + ", black jacket", "black jacket"),
+        ("person", "accessories", "helmet", "helmet"),
+        ("vehicle", "vehicle_type", "walking", ""),
+        ("vehicle", "vehicle_type", "Ford", ""),
+        ("vehicle", "vehicle_make", "walking", ""),
+        ("person", "clothing", "black Volvo", ""),
+        ("person", "clothing", "rōse", ""),
+        ("person", "accessories", "parking lot", ""),
         ("person", "accessories", "FedEx cap", ""),
         ("person", "clothing", "Cardigan walks past camera", ""),
         ("vehicle", "vehicle_make", "ORANGE", ""),
@@ -564,9 +606,12 @@ def test_multiple_vehicle_trackers_omit_event_wide_appearance(tmp_path: Path):
 def test_hint_uses_shared_labels_and_excludes_carriers_and_names(tmp_path, subject, key, raw, expected):
     worker, *_ = _make_worker(tmp_path, faces_enabled=False)
     queries = [(subject, _vec({0: 1.0}))]
+    description = "A person carrying a helmet crosses the parking lot."
+    if subject == "vehicle":
+        description = f"A {raw} sedan passes." if key == "vehicle_make" else "A vehicle passes."
     worker._record_sightings(
         camera_id="cam_gate", start_ms=100_000, end_ms=104_000,
-        description=f"A {subject} passes the gate.", queries=queries,
+        description=description, queries=queries,
         attributes={key: raw, "carrier": "Orange"}, identities=("Rose",), subjects=[subject],
     )
     hint = worker._build_context_hint(
@@ -575,7 +620,7 @@ def test_hint_uses_shared_labels_and_excludes_carriers_and_names(tmp_path, subje
     assert "Related sighting on Gate" in hint
     label = key.replace("_", " ") + "="
     if expected:
-        assert label + expected in hint
+        assert f"({label}{expected})" in hint
     else:
         assert label not in hint
 

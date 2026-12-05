@@ -991,12 +991,17 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
             "start": 6000,
             "end": 6000,
             "keyMoment": 6000,
+            "thumbnailMeta": [
+                {"ts": 6000, "roi": {"trackerId": i, "coord": [50, 50, 200, 200], "objectType": kind}}
+                for i, kind in enumerate(("animal", "vehicle", "vehicle"), start=1)
+            ],
         },
     )
     desc_payload = worker._post_ram_callback.await_args.args[1]
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+    assert worker._recent_sightings[-1].class_tracker_count == 1
     for query_class in ("animal", None):
         hint = worker._build_context_hint(
             camera_id="next", start_ms=6200, end_ms=6300, queries=[(query_class, VECTOR)]

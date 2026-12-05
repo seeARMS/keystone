@@ -240,6 +240,33 @@ DELIVERY_TOKENS: frozenset[str] = EXTENDED_CARRIER_BRANDS | frozenset(
 # Object-class fallback vocabularies (shared by ram_tags lexical search & worker)
 # ---------------------------------------------------------------------------
 
+VEHICLE_TYPE_WORDS: frozenset[str] = frozenset(
+    {
+        "vehicle",
+        "vehicles",
+        "car",
+        "cars",
+        "truck",
+        "trucks",
+        "suv",
+        "suvs",
+        "sedan",
+        "van",
+        "vans",
+        "minivan",
+        "pickup",
+        "motorcycle",
+        "motorbike",
+        "scooter",
+        "bike",
+        "bicycle",
+        "bus",
+        "trailer",
+        "ev",
+        "semi",
+    }
+)
+
 OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
     "person": frozenset(
         {
@@ -272,21 +299,8 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
             "contractor",
         }
     ),
-    "vehicle": frozenset(
+    "vehicle": VEHICLE_TYPE_WORDS | frozenset(
         {
-            "vehicle",
-            "vehicles",
-            "car",
-            "cars",
-            "truck",
-            "trucks",
-            "suv",
-            "suvs",
-            "sedan",
-            "van",
-            "vans",
-            "minivan",
-            "pickup",
             "tesla",
             "toyota",
             "honda",
@@ -305,15 +319,6 @@ OBJECT_FILTER_WORDS: dict[str, frozenset[str]] = {
             "volkswagen",
             "lexus",
             "mazda",
-            "motorcycle",
-            "motorbike",
-            "scooter",
-            "bike",
-            "bicycle",
-            "bus",
-            "trailer",
-            "ev",
-            "semi",
         }
     ),
     "animal": frozenset(

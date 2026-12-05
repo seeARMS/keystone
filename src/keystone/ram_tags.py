@@ -5,6 +5,8 @@ from __future__ import annotations
 from importlib import resources
 from typing import Any
 
+from PIL import ImageColor
+
 from .taxonomy import CARRIER_SEARCH_WORDS, OBJECT_FILTER_WORDS, singular_candidates
 from .text_utils import tokenize_words
 
@@ -97,6 +99,11 @@ class RamTagVocabulary:
             self.tags = frozenset(t.strip().lower() for t in tags if t.strip())
         self.max_ngram = max((len(t.split()) for t in self.tags), default=1)
         self.max_ngram = min(self.max_ngram, 4)
+        # Protect labels visual objects in multiple colors (e.g. "black glove").
+        self.colorable_labels = frozenset(
+            noun for color, _, noun in (tag.partition(" ") for tag in self.tags)
+            if noun and color in ImageColor.colormap
+        )
 
     def recognizes_label(self, label: str) -> bool:
         """Match a complete normalized label or known alias, without mining individual words."""

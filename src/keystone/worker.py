@@ -17,6 +17,7 @@ import ssl
 import sys
 import tempfile
 import time
+import unicodedata
 from collections import Counter, OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -35,7 +36,6 @@ from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
-    PROTECT_COLORS,
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateEventResult,
@@ -57,6 +57,7 @@ from .taxonomy import (
     DELIVERY_TOKENS,
     EXTENDED_CARRIER_BRANDS,
     OBJECT_FILTER_WORDS,
+    VEHICLE_TYPE_WORDS,
     WILDLIFE_SPECIES,
     singular_candidates,
 )
@@ -98,7 +99,6 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "animal": frozenset(),
     "package": frozenset({"carrier"}),
 }
-_HINT_COLORS = PROTECT_COLORS.keys() | ImageColor.colormap.keys()
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
 _MAX_SIGHTING_EMBEDDINGS = 4
@@ -171,24 +171,10 @@ _EMPTY_SCENE_PHRASES: tuple[tuple[str, ...], ...] = tuple(
         *EMPTY_SCENE_PHRASES,
     )
 )
+_FALLBACK_VEHICLE_TYPES = VEHICLE_TYPE_WORDS | {"coupe", "hatchback", "wagon", "crossover", "camper", "rv"}
+_HINT_VEHICLE_TYPES = _FALLBACK_VEHICLE_TYPES | PROTECT_VEHICLE_TYPES.keys()
 _FALLBACK_CLASS_TOKENS: dict[str, frozenset[str]] = {
-    "vehicle": OBJECT_FILTER_WORDS["vehicle"]
-    | frozenset(
-        {
-            "coupe",
-            "hatchback",
-            "wagon",
-            "crossover",
-            "camper",
-            "rv",
-            "chevy",
-            "vw",
-            "volvo",
-            "gmc",
-            "ram",
-            "dodge",
-        }
-    ),
+    "vehicle": OBJECT_FILTER_WORDS["vehicle"] | _FALLBACK_VEHICLE_TYPES | {"chevy", "vw", "volvo", "gmc", "ram", "dodge"},
     "person": OBJECT_FILTER_WORDS["person"]
     | frozenset(
         {
@@ -522,6 +508,7 @@ class _RecentSighting:
     person_count: int = 0
     class_tracker_count: int = 0
     animal_species: str = ""
+    full_frame_subject: str | None = None
 
     def all_embeddings(self) -> tuple[list[float], ...]:
         if not self.embedding:
@@ -540,34 +527,63 @@ class _MatchedSighting:
     delta_s: int
 
 
-def _hint_attribute(key: str, raw: str, vocab: RamTagVocabulary, carrier: str) -> str:
-    if not raw or len(raw) > 64 or not raw.isascii() or not raw.isprintable():
-        return ""
+def _fold_accents(value: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", value) if not unicodedata.combining(c))
+
+
+def _hint_attribute(key: str, raw: str, vocab: RamTagVocabulary, carrier: str, description: str) -> str:
     value = " ".join(raw.lower().split())
-    if EXTENDED_CARRIER_BRANDS.intersection(tokenize_words(value)) or name_mentioned(value, carrier):
+    if not value or not raw.isprintable():
+        return ""
+    # Fold accents for vocabulary lookup only. Preserve the source spelling in the hint.
+    label = _fold_accents(value)
+    if not re.fullmatch(r"[a-z]+(?:[ -][a-z]+)*", label):
+        return ""
+    if EXTENDED_CARRIER_BRANDS.intersection(tokenize_words(label)) or name_mentioned(label, _fold_accents(carrier)):
         return ""
 
-    # Accept whole labels. Searching for tags within arbitrary text would admit captions.
     if key == "vehicle_color":
-        return value if value in _HINT_COLORS else ""
-    if key in ("vehicle_type", "vehicle_make"):
-        if value in OBJECT_FILTER_WORDS["vehicle"] or (key == "vehicle_type" and value in PROTECT_VEHICLE_TYPES):
+        colors = label.split()
+        named = label.replace(" ", "") in ImageColor.colormap
+        two_colors = len(colors) == 2 and all(word in ImageColor.colormap for word in colors)
+        return value if named or two_colors else ""
+    if key == "vehicle_type":
+        if label in _HINT_VEHICLE_TYPES:
             return value
-        return value if vocab.recognizes_label(value) else ""
-
-    items = [item.strip() for item in value.split(",")]
-    for item in items:
-        if vocab.recognizes_label(item):
-            continue
-        color, _, label = item.partition(" ")
-        if color not in _HINT_COLORS or not vocab.recognizes_label(label):
+        head = label.rsplit(" ", 1)[-1]
+        return value if head in _HINT_VEHICLE_TYPES and vocab.recognizes_label(label) else ""
+    if key == "vehicle_make":
+        if label in _HINT_VEHICLE_TYPES:
             return ""
-    return ", ".join(items)
+        if label in _FALLBACK_CLASS_TOKENS["vehicle"]:
+            return value
+        # For unfamiliar makes require a visual label corroborated by the source.
+        # A flat RAM tag alone could just as easily name a place or an action.
+        parts = label.split("-")
+        if all(part in vocab.colorable_labels or part in OBJECT_FILTER_WORDS["vehicle"] for part in parts):
+            return value if name_mentioned(description, value) else ""
+        return ""
+
+    # A color-qualified object is evidence of appearance. For other accessories
+    # use the source's wearing/carrying phrase to distinguish them from scene tags.
+    words = label.split()
+    while len(words) > 1 and words[0] in ImageColor.colormap:
+        words.pop(0)
+    noun = " ".join(words)
+    if noun in _FALLBACK_CLASS_TOKENS["vehicle"] or any(noun in terms for terms in OBJECT_FILTER_WORDS.values()):
+        return ""
+    if any(singular in vocab.colorable_labels for singular in singular_candidates(noun)):
+        return value
+    if vocab.recognizes_label(noun) and (
+        noun in _FALLBACK_CLASS_TOKENS["person"]
+        or re.search(rf"\b(?:wearing|carrying|holding) (?:an? |the )?{re.escape(value)}(?!\w)", description, re.IGNORECASE)
+    ):
+        return value
+    return ""
 
 
-def _sighting_hint_details(match: _MatchedSighting, vocab: RamTagVocabulary) -> str:
-    sighting = match.sighting
-    object_class = match.matched_class or ("animal" if sighting.animal_species else "")
+def _sighting_hint_details(sighting: _RecentSighting, vocab: RamTagVocabulary) -> str:
+    object_class = sighting.object_class or sighting.full_frame_subject
     if object_class not in _CLASS_ATTR_KEYS:
         return "unclassified subject"
     if sighting.class_tracker_count > 1:
@@ -575,11 +591,22 @@ def _sighting_hint_details(match: _MatchedSighting, vocab: RamTagVocabulary) -> 
         return object_class
     # Carrier names belong to the current frames; stored carrier metadata still supports matching.
     carrier = sighting.attributes.get("carrier", "")
-    details = [
-        f"{key.replace('_', ' ')}={value}"
-        for key in sorted(_CLASS_ATTR_KEYS[object_class])
-        if key != "carrier" and (value := _hint_attribute(key, sighting.attributes.get(key, ""), vocab, carrier))
-    ]
+    details = []
+    for key in sorted(_CLASS_ATTR_KEYS[object_class] - {"carrier"}):
+        raw = sighting.attributes.get(key, "")
+        items = raw.split(",") if object_class == "person" else [raw]
+        values = []
+        remaining = 64
+        for item in items:
+            item = item.strip()
+            if len(item) > remaining:
+                continue
+            value = _hint_attribute(key, item, vocab, carrier, sighting.description)
+            if value:
+                values.append(value)
+                remaining -= len(value) + len(", ")
+        if values:
+            details.append(f"{key.replace('_', ' ')}={', '.join(values)}")
     if object_class == "animal" and sighting.animal_species:
         details.append(f"species={sighting.animal_species}")
     return f"{object_class} ({', '.join(details)})" if details else object_class
@@ -1508,13 +1535,14 @@ class WorkerService:
                 continue
             gap_ms, delta_s = timing
             s_cls = sighting.object_class.lower() if sighting.object_class else None
+            source_class = s_cls or sighting.full_frame_subject
             s_vecs = sighting.all_embeddings()
 
             best_sim = -1.0
             matched_cls: str | None = s_cls
             has_same_class_vecs = False
             for q_cls, q_vecs in q_by_class.items():
-                if q_cls and s_cls and q_cls != s_cls:
+                if q_cls and source_class and q_cls != source_class:
                     continue
                 if q_cls and s_cls and q_cls == s_cls and s_vecs:
                     has_same_class_vecs = True
@@ -1685,7 +1713,7 @@ class WorkerService:
         ]
         LOG.info("Cross-camera context match for cam=%s: %s", camera_id, ", ".join(summary_log))
         entries = "; ".join(
-            f"{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): {_sighting_hint_details(m, self.vocab)}"
+            f"{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): {_sighting_hint_details(m.sighting, self.vocab)}"
             for m in selected
         )
         prefix = "Related sighting on " if len(selected) == 1 else "Related sightings (chronological): "
@@ -1816,18 +1844,28 @@ class WorkerService:
         distinct_classes = {c for c in grouped if c}
         multi_class = len(distinct_classes) > 1
         norm_tags = tuple(str(t).strip().lower() for t in (tags or ()) if str(t).strip())
-        identity_pattern = compile_names_pattern((*vehicle_names, *person_names))
+        identity_pattern = compile_names_pattern(_fold_accents(n) for n in (*vehicle_names, *person_names) if n)
         norm_attrs = {}
         for key, raw in (attributes or {}).items():
             if not isinstance(raw, str) or not (value := raw.strip()):
                 continue
             # Some visual labels are also names (e.g. Rose). Remove private identifiers
             # before sharing appearance. The carrier field is used only for matching.
-            if key != "carrier":
-                normalized = " ".join(value.split())
-                if (identity_pattern and identity_pattern.search(normalized)) or self._redact_names(normalized) != normalized:
+            if key == "carrier":
+                norm_attrs[key] = value
+                continue
+            items = value.split(",") if key in ("clothing", "accessories") else [value]
+            public_items = []
+            for item in items:
+                normalized = unicodedata.normalize("NFC", " ".join(item.split()))
+                folded = _fold_accents(normalized)
+                if identity_pattern and identity_pattern.search(folded):
                     continue
-            norm_attrs[str(key)] = value
+                if any(self._redact_names(form) != form for form in {normalized, folded}):
+                    continue
+                public_items.append(normalized)
+            if public_items:
+                norm_attrs[str(key)] = ", ".join(public_items)
         localized = bool(self.config.vision.localized_description_language)
 
         def mentions_class(object_class: str) -> bool:
@@ -1858,7 +1896,9 @@ class WorkerService:
 
         # Share a species only when the reconciled event identifies one known species.
         species = animals[0] if animals and len(animals) == 1 and animals[0] in WILDLIFE_SPECIES else ""
-        full_frame_animal = subjects is None or set(subjects) == {"animal"}
+        full_frame_subject = subjects[0] if subjects and len(subjects) == 1 else None
+        if subjects is None and species:
+            full_frame_subject = "animal"
         tracker_counts = class_trackers or {}
         added = 0
         for norm_class, raw_vecs in grouped.items():
@@ -1876,9 +1916,8 @@ class WorkerService:
             primary_vec = diverse[0] if diverse else []
             extra_vecs = tuple(diverse[1:]) if len(diverse) > 1 else ()
             ep_id = ep_map.get(norm_class) or shared_ep
-            cls_tracker_count = (
-                tracker_counts.get(norm_class, 0) if norm_class else max(tracker_counts.values(), default=0)
-            )
+            source_class = norm_class or full_frame_subject
+            cls_tracker_count = tracker_counts.get(source_class, 0) if source_class else 0
 
             # Attach verified linked identities cleanly per class:
             # - person sightings keep person identities
@@ -1912,7 +1951,6 @@ class WorkerService:
                         ):
                             sighting_links.append(linked)
 
-            animal_sighting = norm_class == "animal" or (norm_class is None and full_frame_animal)
             self._recent_sightings.append(
                 _RecentSighting(
                     recorded_at=now,
@@ -1933,7 +1971,8 @@ class WorkerService:
                     linked_identities=tuple(sighting_links),
                     person_count=person_count,
                     class_tracker_count=cls_tracker_count,
-                    animal_species=species if animal_sighting else "",
+                    animal_species=species if source_class == "animal" else "",
+                    full_frame_subject=full_frame_subject if norm_class is None else None,
                 )
             )
             added += 1
