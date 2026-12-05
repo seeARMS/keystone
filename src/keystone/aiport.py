@@ -61,7 +61,7 @@ from .aiport_detector import (
     parse_protect_loiter_zones,
     parse_protect_zones,
 )
-from .aiport_flv import FlvStreamRelay, redact_credentials, terminate_process
+from .aiport_flv import FlvStreamRelay, redact_credentials, redact_stream_urls, terminate_process
 from .aiport_package import DFinePackageDetector, PackageCameraState
 from .auth import (
     AuthRateLimiter,
@@ -121,6 +121,8 @@ class PairedCameraState:
     analyzer_task: asyncio.Task[None] | None = None
     tracker: SmartDetectTracker | None = None
     latest_frame: bytes = b""
+    latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
+    snapshot_frames: AnalyzerSnapshotFrames | None = None  # running analyzer's snapshot_max_width output
     events_emitted: int = 0
     frames_analyzed: int = 0
     analyzer_timeline_ms: float = 0.0
@@ -146,6 +148,9 @@ class PairedCameraState:
 
 # Native Protect face scans run at most this often per camera while a person is visible.
 FACE_SCAN_INTERVAL_S = 1.5
+# A quality=max snapshot uses the analyzer's frames only while they are this recent.
+LIVE_FRAME_MAX_AGE_S = 10.0
+SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # AI Port LPR runs at most this often per camera while a vehicle is visible.
 LPR_MIN_INTERVAL_S = 1.5
 LPR_MOTION_INTERVAL_S = 2.5
@@ -355,6 +360,7 @@ class AnalyzerSnapshotFrames:
         read_fd, self.write_fd = os.pipe()
         self._read_file = os.fdopen(read_fd, "rb", buffering=0)
         self._frames: dict[int, bytes] = {}
+        self.latest = b""  # newest complete JPEG, kept after advance() drops it
         self._count = 0
         self._next = 1  # oldest detector frame the analyzer may still ask for
         self._done = False
@@ -404,6 +410,7 @@ class AnalyzerSnapshotFrames:
                 buf.extend(chunk)
                 for frame in iter_jpeg_frames(buf):
                     self._count += 1
+                    self.latest = frame
                     if self._count >= self._next:
                         self._frames[self._count] = frame
                     self._arrived.set()
@@ -2091,6 +2098,7 @@ class AiPortService:
         if not uri:
             return {"status": "error", "statusCode": 400}
 
+        quality = str(payload.get("quality") or "")
         jpeg_bytes: bytes | None = None
         if filename:
             jpeg_bytes = self.snapshots.get(filename)
@@ -2105,35 +2113,63 @@ class AiPortService:
                     elif what == "smartDetectZoneSnapshot" and len(self._cameras) == 1:
                         cam = next(iter(self._cameras.values()))
             if cam is not None:
-                if what == "snapshot" and payload.get("quality") == "max":
-                    jpeg_bytes = await self._source_snapshot(cam)
+                if what == "snapshot" and quality == "max":
+                    jpeg_bytes = await self._max_snapshot(cam)
                 else:
                     jpeg_bytes = cam.latest_frame
 
         if not jpeg_bytes:
-            LOG.warning("GetRequest miss (what=%s filename=%s deviceID=%s)", what, filename, dev_id)
+            LOG.warning(
+                "GetRequest miss (what=%s quality=%s filename=%s deviceID=%s)",
+                what, quality, filename, dev_id,
+            )
             return {"status": "error", "statusCode": 404}
 
         await self._upload_snapshot(uri, jpeg_bytes, filename or "snapshot.jpg")
         return {"status": "ok", "statusCode": 200}
 
+    async def _max_snapshot(self, cam: PairedCameraState) -> bytes | None:
+        """Full-resolution JPEG for a ``quality=max`` snapshot, from the running analyzer if possible.
+
+        A second RTSP session fails on cameras that cap concurrent sessions or reach a keyframe
+        slower than the capture timeout, so it is only the fallback.
+        """
+        if self._analyzer_frame_fresh(cam) and cam.snapshot_frames and cam.snapshot_frames.latest:
+            return cam.snapshot_frames.latest
+        if jpeg := await self._source_snapshot(cam):
+            return jpeg
+        # A smaller live frame beats a 404; a stalled analyzer's last frame would show an old scene.
+        return cam.latest_frame if self._analyzer_frame_fresh(cam) else None
+
+    @staticmethod
+    def _analyzer_frame_fresh(cam: PairedCameraState) -> bool:
+        return bool(cam.latest_frame) and time.monotonic() - cam.latest_frame_at <= LIVE_FRAME_MAX_AGE_S
+
     async def _source_snapshot(self, cam: PairedCameraState) -> bytes | None:
-        """Read one unscaled JPEG on demand, independently of the low-FPS analyzer."""
+        """Read one unscaled JPEG over a new RTSP session."""
         proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
                 "-i", cam.stream_url, "-map", "0:v:0", "-frames:v", "1", "-q:v", "2",
                 "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
-            data, _ = await asyncio.wait_for(proc.communicate(), timeout=8)
+            data, err = await asyncio.wait_for(proc.communicate(), timeout=SOURCE_SNAPSHOT_TIMEOUT_S)
             if proc.returncode == 0 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9"):
                 return data
-        except (TimeoutError, OSError):
-            pass
+            tail = " | ".join(err.decode(errors="replace").strip().splitlines()[-3:])
+            failure = f"ffmpeg exit {proc.returncode}: {tail or 'no JPEG'}"
+        except TimeoutError:
+            failure = f"no frame within {SOURCE_SNAPSHOT_TIMEOUT_S:g}s"
+        except OSError as exc:
+            failure = str(exc)
         finally:
             await terminate_process(proc)
+        LOG.warning(
+            "AI Port on-demand snapshot for %s failed (%s)",
+            cam.device_id, redact_stream_urls(failure, stream_url=cam.stream_url),
+        )
         return None
 
     async def _upload_snapshot(self, uri: str, jpeg_bytes: bytes, filename: str) -> None:
@@ -2971,7 +3007,7 @@ class AiPortService:
             read_started_at = None
             try:
                 if snapshot_width:
-                    snapshot_frames = AnalyzerSnapshotFrames()
+                    snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url=cam.stream_url,
@@ -3033,10 +3069,11 @@ class AiPortService:
                         if snapshot_frames is not None:
                             snapshot_frames.advance(frames_this_run)
                         backoff = 1.0
+                        now_mono = time.monotonic()
                         cam.latest_frame = frame
+                        cam.latest_frame_at = now_mono
                         cam.frames_analyzed += 1
 
-                        now_mono = time.monotonic()
                         if frames_this_run == 1:
                             if cam.analyzer_disconnected_at is not None:
                                 run_timeline_start_ms += (now_mono - cam.analyzer_disconnected_at) * 1000
@@ -3180,6 +3217,7 @@ class AiPortService:
                 await terminate_process(proc)
                 if snapshot_frames is not None:
                     snapshot_frames.close()
+                    cam.snapshot_frames = None
                 if probe_task is not None:
                     await probe_task
                 if probe_transport is not None:

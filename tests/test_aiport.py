@@ -2119,6 +2119,7 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         os.close(writer)
     # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
     assert [call.args[1] for call in update.call_args_list] == [big[1]]
+    assert cam.latest_frame_at > 0 and cam.snapshot_frames is None
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -2173,25 +2174,53 @@ async def test_analyzer_motion_only_lpr_emits_plate_and_throttles(tmp_path, monk
         send.assert_not_awaited()
 
 
-async def test_max_snapshot_failed_capture_does_not_upload_cached_thumbnail(tmp_path, monkeypatch):
+def _max_snapshot_request(cam):
+    return {"deviceID": cam.device_id, "quality": "max", "what": "snapshot", "uri": "https://localhost/u"}
+
+
+async def test_max_snapshot_uses_live_analyzer_frame_without_new_rtsp_session(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
-    cam.latest_frame = _make_jpeg()
+    cam.latest_frame = _make_jpeg("red")
+    cam.latest_frame_at = aiport.time.monotonic()
+    cam.snapshot_frames = SimpleNamespace(latest=_make_jpeg("blue"))
+    launch = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    upload = AsyncMock()
+    monkeypatch.setattr(svc, "_upload_snapshot", upload)
+    assert (await svc._handle_get_request(_max_snapshot_request(cam)))["statusCode"] == 200
+    assert upload.await_args.args[1] == cam.snapshot_frames.latest
+    launch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("analyzer_live", [False, True])
+async def test_max_snapshot_failed_capture_logs_cause_and_uploads_only_a_live_frame(
+    tmp_path, monkeypatch, caplog, analyzer_live
+):
+    import logging
+
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_url = "rtsp://admin:hunter2@192.0.2.7:554/stream1"
+    cam.latest_frame = _make_jpeg()  # no snapshot_max_width twin, so max needs its own capture
+    cam.latest_frame_at = aiport.time.monotonic() - (1 if analyzer_live else 60)
+    stderr = f"[rtsp @ 0x1] method DESCRIBE failed: 453 Not Enough Bandwidth\n{cam.stream_url}: Server returned 4XX\n"
     proc = SimpleNamespace(
-        communicate=AsyncMock(return_value=(b"partial JPEG", None)), returncode=1
+        communicate=AsyncMock(return_value=(b"partial JPEG", stderr.encode())), returncode=1
     )
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     upload = AsyncMock()
     monkeypatch.setattr(svc, "_upload_snapshot", upload)
-    reply = await svc._handle_get_request(
-        {
-            "deviceID": cam.device_id,
-            "quality": "max",
-            "what": "snapshot",
-            "uri": "https://localhost/u",
-        }
-    )
-    assert reply["statusCode"] == 404
-    upload.assert_not_awaited()
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        reply = await svc._handle_get_request(_max_snapshot_request(cam))
+    assert "ffmpeg exit 1" in caplog.text and "453 Not Enough Bandwidth" in caplog.text
+    assert "hunter2" not in caplog.text and "stream1" not in caplog.text
+    if analyzer_live:
+        assert reply["statusCode"] == 200
+        assert upload.await_args.args[1] == cam.latest_frame
+    else:
+        # A stalled analyzer's last frame is an old scene, not a snapshot.
+        assert reply["statusCode"] == 404
+        upload.assert_not_awaited()
+        assert "GetRequest miss (what=snapshot quality=max" in caplog.text
 
 
 async def test_get_request_smart_detect_zone_snapshot_fallback_and_uri_matching(

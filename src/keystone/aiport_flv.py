@@ -37,7 +37,7 @@ def redact_credentials(text: str) -> str:
     return _TOKEN_QS_RE.sub(r"\1***", _CRED_URL_RE.sub(r"\1***\2", text))
 
 
-def _redact_stream_urls(text: str, *, stream_url: str = "") -> str:
+def redact_stream_urls(text: str, *, stream_url: str = "") -> str:
     """Redact credentials, path-embedded keys (e.g. rebroadcast URLs), and tokens from RTSP URLs."""
     if stream_url and stream_url in text:
         parsed = urlsplit(stream_url)
@@ -641,7 +641,7 @@ class FlvStreamRelay:
                 detail = f"{type(exc).__name__}: {exc}"
                 if self._last_stderr:
                     detail = f"{detail} (ffmpeg: {self._last_stderr})"
-                self.last_error = _redact_stream_urls(detail, stream_url=self.rtsp_url)
+                self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
                 self._consecutive_failures += 1
                 error_key = _HEX_ADDR_RE.sub("0x", self.last_error)
                 now_mono = time.monotonic()
@@ -986,7 +986,7 @@ class FlvStreamRelay:
             line = await proc.stderr.readline()
             if not line:
                 return
-            text = _redact_stream_urls(
+            text = redact_stream_urls(
                 line.decode("utf-8", errors="replace").strip(),
                 stream_url=self.rtsp_url,
             )
