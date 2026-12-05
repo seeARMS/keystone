@@ -607,7 +607,11 @@ vision:
     enable_thinking: false
 ```
 
-Keystone sends JPEG images inline and requests a JSON object. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
+Keystone sends JPEG images inline and requests a JSON object by default. This setup returned parsed captions for both one- and two-frame requests on MLX-VLM 0.8.2.
+
+For `openai` and `openai-compatible`, set `vision.multimodal_content_order: image-first` if your model captions more accurately when images precede the text. The default is `text-first`. Frames stay in chronological order.
+
+Set `vision.structured_output: json_schema` if your server supports JSON schemas. Keystone sends the event schema for captions and a smaller schema for one-line summaries. Use `none` if your server needs requests without `response_format`. The default is `json_object`. An explicit `vision.extra_body.response_format` takes precedence, and `null` omits the field. The corresponding environment variables are `KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER` and `KEYSTONE_VISION_STRUCTURED_OUTPUT`.
 
 If the endpoint requires a key, set `KEYSTONE_VISION_API_KEY` in the service environment, or use `vision.api_key: "${MY_VISION_KEY}"` to reference another variable. For Docker, pass that variable into the Keystone container through Compose `environment` or `env_file`. The vision client resolves the reference at startup and reports a missing or empty variable by name. Local endpoints that accept unauthenticated requests can leave the key blank. After an HTTP 401 or 403, the dashboard shows the backend error and `/api/status` reports `vision.ready: false` with `vision.lastError`. A successful backend request clears the error. Readiness reflects observed requests without a startup probe.
 

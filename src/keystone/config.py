@@ -109,6 +109,8 @@ class VisionConfig:
     extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
     language: str = ""
+    multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
+    structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
 
     @property
     def captions_enabled(self) -> bool:
@@ -756,14 +758,27 @@ class Config:
             raise ValueError("acceleration.gpu_loss_window_minutes must be >= 1")
 
     def validate_vision(self) -> None:
-        """Normalize and validate vision.* layout, token budget and cross-camera settings."""
-        from .vlm import normalize_frame_layout
+        """Normalize and validate vision.* request, token budget and cross-camera settings."""
+        from .vlm import (
+            VISION_MULTIMODAL_CONTENT_ORDERS,
+            VISION_STRUCTURED_OUTPUTS,
+            normalize_frame_layout,
+            normalize_vision_option,
+        )
 
         if isinstance(self.vision.process_past_deadline, str):
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
+        self.vision.multimodal_content_order = normalize_vision_option(
+            "multimodal_content_order",
+            self.vision.multimodal_content_order,
+            VISION_MULTIMODAL_CONTENT_ORDERS,
+        )
+        self.vision.structured_output = normalize_vision_option(
+            "structured_output", self.vision.structured_output, VISION_STRUCTURED_OUTPUTS
+        )
         # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
         if self.vision.language is not None and not isinstance(self.vision.language, str):
             raise ValueError('vision.language must be text; quote YAML values such as "no"')
@@ -942,6 +957,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
+        ("VISION_MULTIMODAL_CONTENT_ORDER", cfg.vision, "multimodal_content_order", str),
+        ("VISION_STRUCTURED_OUTPUT", cfg.vision, "structured_output", str),
         ("VISION_CROSS_CAMERA_SECONDS", cfg.vision, "cross_camera_context_seconds", int),
         ("VISION_CROSS_CAMERA_MIN_SIMILARITY", cfg.vision, "cross_camera_min_similarity", float),
         (

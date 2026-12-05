@@ -20,6 +20,8 @@ from .config import VisionConfig
 LOG = logging.getLogger(__name__)
 
 VISION_FRAME_LAYOUTS = ("separate", "strip", "hybrid")
+VISION_MULTIMODAL_CONTENT_ORDERS = ("text-first", "image-first")
+VISION_STRUCTURED_OUTPUTS = ("json_object", "json_schema", "none")
 SUBJECT_TYPES = ("person", "vehicle", "animal", "package")
 VEHICLE_INTERACTIONS = ("none", "passing", "occupant")
 _SUBJECT_SET = frozenset(SUBJECT_TYPES)
@@ -33,6 +35,14 @@ def normalize_frame_layout(value: str) -> str:
         raise ValueError(
             f"vision.frame_layout must be one of {VISION_FRAME_LAYOUTS} (got {value!r})"
         )
+    return key
+
+
+def normalize_vision_option(option: str, value: str, choices: tuple[str, ...]) -> str:
+    """Return the canonical value of vision.<option> from ``choices`` or raise."""
+    key = value.strip().lower() if isinstance(value, str) else ""
+    if key not in choices:
+        raise ValueError(f"vision.{option} must be one of {choices} (got {value!r})")
     return key
 
 
@@ -607,7 +617,7 @@ class VisionClient:
             )
         elif provider in {"openai", "openai-compatible"}:
             raw_text = await self._call_openai(
-                system_prompt, user_prompt, b64_images, max_tokens=max_tokens
+                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
             )
         elif provider == "anthropic":
             raw_text = await self._call_anthropic(
@@ -656,21 +666,33 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
+        schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
     ) -> str:
         base = self.config.base_url.rstrip("/")
         url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-        content: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
-        for b64 in b64_images:
-            content.append(
-                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
-            )
+        text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
+        images: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+            for b64 in b64_images
+        ]
+        content = images + text if self.config.multimodal_content_order == "image-first" else text + images
+
+        response_format: dict[str, Any] | None = None
+        if self.config.structured_output == "json_object":
+            response_format = {"type": "json_object"}
+        elif self.config.structured_output == "json_schema":
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": "keystone_caption", "schema": schema},
+            }
+
         headers: dict[str, str] = {}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         payload: dict[str, Any] = {
             "temperature": 0,
-            "response_format": {"type": "json_object"},
+            "response_format": response_format,
             **self.config.extra_body,
             "model": self.config.model,
             "messages": [

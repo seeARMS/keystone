@@ -19,6 +19,7 @@ from keystone.app import KeystoneRuntime
 from keystone.config import Config, VisionConfig, load_config
 from keystone.vlm import (
     _JSON_SCHEMA,
+    _SUMMARY_JSON_SCHEMA,
     _SUMMARY_SYSTEM_PROMPT,
     DEFAULT_SYSTEM_PROMPT,
     NAME_RULES,
@@ -85,6 +86,42 @@ def test_vision_extra_body_config(tmp_path: Path):
         "reasoning_effort": "none",
         "response_format": None,
     }
+
+
+def test_vision_openai_request_options_config_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    defaults = VisionConfig()
+    assert defaults.multimodal_content_order == "text-first"
+    assert defaults.structured_output == "json_object"
+
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        "device:\n  advertise_ip: 192.0.2.10\n"
+        "vision:\n  multimodal_content_order: ' IMAGE-FIRST '\n"
+        "  structured_output: ' JSON_SCHEMA '\n",
+        encoding="utf-8",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.multimodal_content_order == "image-first"
+    assert vision.structured_output == "json_schema"
+
+    monkeypatch.setenv("KEYSTONE_VISION_MULTIMODAL_CONTENT_ORDER", " TEXT-FIRST ")
+    monkeypatch.setenv("KEYSTONE_VISION_STRUCTURED_OUTPUT", " NONE ")
+    vision = load_config(yml).vision
+    assert vision.multimodal_content_order == "text-first"
+    assert vision.structured_output == "none"
+
+
+@pytest.mark.parametrize(
+    ("option", "value"), [("multimodal_content_order", "sideways"), ("structured_output", "yaml")]
+)
+def test_vision_invalid_openai_request_option(tmp_path: Path, option: str, value: str):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"device:\n  advertise_ip: 192.0.2.10\nvision:\n  {option}: {value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=rf"vision\.{option}"):
+        load_config(yml, use_env=False)
 
 
 def test_vision_language_config_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -449,11 +486,78 @@ async def test_description_language_prompts(
         assert instruction == ""
 
 
+@pytest.mark.parametrize("frame_count", [1, 3])
+async def test_openai_image_first_preserves_frames_and_prompts(openai_server, frame_count):
+    client, _, payloads = openai_server
+    colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+    images = [_jpeg((32, 32), color) for color in colors[:frame_count]]
+    context = {
+        "frame_offsets_s": [0.0, 1.25, 2.5][:frame_count],
+        "hint": "Front door. Related sighting at Side Gate.",
+        "people": ["Alex (identified by face recognition)"],
+    }
+
+    await client.describe(images, **context)
+    client.config.multimodal_content_order = "image-first"
+    await client.describe(images, **context)
+
+    default, image_first = payloads
+    assert image_first["messages"][0] == default["messages"][0]
+    default_content = default["messages"][1]["content"]
+    content = image_first["messages"][1]["content"]
+    assert [part["type"] for part in content] == ["image_url"] * frame_count + ["text"]
+    assert content == default_content[1:] + default_content[:1]
+    assert image_first["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.parametrize(
+    ("summary_only", "schema"), [(False, _JSON_SCHEMA), (True, _SUMMARY_JSON_SCHEMA)]
+)
+async def test_openai_json_schema_matches_caption_type(openai_server, summary_only, schema):
+    client, _, payloads = openai_server
+    client.config.structured_output = "json_schema"
+
+    await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+
+    (request,) = payloads
+    assert request["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "keystone_caption", "schema": schema},
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "extra_body", "expected"),
+    [
+        ("none", {}, None),
+        ("json_schema", {"response_format": None}, None),
+        ("json_schema", {"response_format": {"type": "text"}}, {"type": "text"}),
+        ("none", {"response_format": {"type": "json_object"}}, {"type": "json_object"}),
+    ],
+)
+async def test_openai_structured_output_and_extra_body_precedence(openai_server, mode, extra_body, expected):
+    client, _, payloads = openai_server
+    client.config.structured_output = mode
+    client.config.extra_body = extra_body
+
+    await client.describe([_jpeg((32, 32), (0, 0, 0))])
+
+    (request,) = payloads
+    if expected is None:
+        assert "response_format" not in request
+    else:
+        assert request["response_format"] == expected
+
+
 @pytest.mark.parametrize("status", [400, 422])
 @pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
-async def test_openai_retries_and_caches_response_format_rejection(openai_server, caplog, status, provider):
+@pytest.mark.parametrize("structured_output", ["json_object", "json_schema"])
+async def test_openai_retries_and_caches_response_format_rejection(
+    openai_server, caplog, status, provider, structured_output
+):
     client, statuses, payloads = openai_server
     client.config.provider = provider
+    client.config.structured_output = structured_output
     statuses.append(status)
     images = [_jpeg((32, 32), (0, 0, 0))]
 
@@ -461,7 +565,12 @@ async def test_openai_retries_and_caches_response_format_rejection(openai_server
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
     first, retry, next_request = payloads
-    assert first.pop("response_format") == {"type": "json_object"}
+    response_format = first.pop("response_format")
+    assert response_format["type"] == structured_output
+    if structured_output == "json_schema":
+        assert response_format["json_schema"]["schema"] == _JSON_SCHEMA
+    else:
+        assert response_format == {"type": "json_object"}
     assert first == retry == next_request
     assert caplog.messages.count(
         f"OpenAI-compatible HTTP {status}; retrying without response_format"
