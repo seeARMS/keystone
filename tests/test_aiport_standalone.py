@@ -124,6 +124,25 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
 
     monkeypatch.setattr(app_mod, "DiscoveryService", _FakeDiscovery)
 
+    peer_services = []
+
+    class _FakePeerService:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.started = self.stopped = False
+            peer_services.append(self)
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+        def status(self):
+            return []
+
+    monkeypatch.setattr(app_mod, "PeerService", _FakePeerService)
+
     runtime = KeystoneRuntime(cfg)
     assert runtime.store is None
     assert runtime.embedder is None
@@ -161,8 +180,19 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
         assert status["aiport"]["enabled"] is True
         assert status["advertiseIp"] == "192.0.2.61"
         assert status["mac"] == runtime.aiport.mac
+        assert status["aiport"]["hostname"] == "keystone-aiport-2"
+        assert status["peers"] == []
+
+        # The AI Port names itself after aiport.hostname and, on loopback, isn't announced.
+        [peers] = peer_services
+        assert peers.started
+        assert peers.kwargs["role"] == "aiport"
+        assert peers.kwargs["name"] == "keystone-aiport-2"
+        assert peers.kwargs["mac"] == runtime.aiport.mac
+        assert peers.kwargs["address"] is None
     finally:
         await runtime.stop()
+    assert peers.stopped
 
 
 async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):

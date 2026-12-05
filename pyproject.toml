@@ -31,6 +31,7 @@ dependencies = [
     "numpy>=2,<3",
     "onnxruntime>=1.19,<2",
     "tokenizers>=0.20,<1",
+    "zeroconf>=0.132,<1",
 ]
 
 [project.optional-dependencies]

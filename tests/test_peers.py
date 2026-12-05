@@ -1,0 +1,336 @@
+"""Dashboard peers: other Keystone instances listed in the AI Key's /api/status."""
+
+from __future__ import annotations
+
+import asyncio
+import socket
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from zeroconf import ServiceInfo, ServiceStateChange
+
+from keystone.brand import APP_VERSION
+from keystone.config import load_config
+from keystone.peers import SERVICE_TYPE, PeerService, announce_address, summarize_peer_status
+
+
+def test_web_peers_and_mdns_from_yaml_and_env(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "web:\n"
+        "  peers: ['http://192.0.2.31:8088/', 'https://Peer.example:8443', 'http://192.0.2.31:8088']\n"
+    )
+    cfg = load_config(path)
+    assert cfg.web.peers == ["http://192.0.2.31:8088", "https://peer.example:8443"]
+    assert cfg.web.mdns is True
+
+    monkeypatch.setenv("KEYSTONE_WEB_PEERS", " http://192.0.2.32:8088 , http://[2001:db8::5]:8088,")
+    monkeypatch.setenv("KEYSTONE_WEB_MDNS", "false")
+    cfg = load_config(path)
+    assert cfg.web.peers == ["http://192.0.2.32:8088", "http://[2001:db8::5]:8088"]
+    assert cfg.web.mdns is False
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["192.0.2.31:8088", "ftp://192.0.2.31", "http://", "http://user:pw@192.0.2.31", "http://192.0.2.31/?x=1"],
+)
+def test_web_peers_rejects_invalid_urls(tmp_path, monkeypatch, entry) -> None:
+    monkeypatch.delenv("KEYSTONE_CONFIG", raising=False)
+    monkeypatch.setenv("KEYSTONE_WEB_PEERS", entry)
+    with pytest.raises(ValueError, match=r"web\.peers: invalid entry"):
+        load_config()
+
+
+def _peer_status(**aiport) -> dict:
+    return {
+        "app": "Keystone",
+        "version": "0.1.8",
+        "mac": "02:00:00:00:00:31",
+        "control": {"enabled": False},
+        "aiport": {
+            "enabled": True,
+            "hostname": "keystone-aiport-2",
+            "connected": True,
+            "pairedCameras": [
+                {"deviceId": "cam-a", "name": "Front Door", "framesAnalyzed": 120, "fps": 15},
+                {"deviceId": "cam-b", "name": "", "framesAnalyzed": 30, "bytesSent": 9},
+            ],
+            **aiport,
+        },
+    }
+
+
+def test_summarize_peer_status_keeps_only_the_dashboard_fields() -> None:
+    assert summarize_peer_status(_peer_status()) == {
+        "name": "keystone-aiport-2",
+        "role": "aiport",
+        "connected": True,
+        "pairedCameras": 2,
+        "framesAnalyzed": 150,
+        "cameras": [
+            {"deviceId": "cam-a", "name": "Front Door", "framesAnalyzed": 120},
+            {"deviceId": "cam-b", "name": "", "framesAnalyzed": 30},
+        ],
+    }
+
+
+def test_summarize_peer_status_without_an_aiport() -> None:
+    summary = summarize_peer_status({"control": {"enabled": True}, "aiport": {"enabled": False}})
+    assert summary == {
+        "name": "",
+        "role": "aikey",
+        "connected": False,
+        "pairedCameras": 0,
+        "framesAnalyzed": 0,
+        "cameras": [],
+    }
+
+
+def _unused_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def test_refresh_summarizes_reachable_forbidden_slow_and_refused_peers() -> None:
+    async def ok(_request):
+        return web.json_response(_peer_status())
+
+    async def forbidden(_request):
+        return web.Response(status=403)
+
+    async def slow(_request):
+        await asyncio.sleep(5)
+        return web.json_response({})
+
+    app = web.Application()
+    app.router.add_get("/ok/api/status", ok)
+    app.router.add_get("/forbidden/api/status", forbidden)
+    app.router.add_get("/slow/api/status", slow)
+    async with TestServer(app, host="127.0.0.1") as server:
+        base = f"http://127.0.0.1:{server.port}"
+        refused = f"http://127.0.0.1:{_unused_port()}"
+        service = PeerService(
+            role="aikey",
+            name="keystone",
+            mac="02:00:00:00:00:01",
+            port=8088,
+            address=None,
+            manual_peers=[f"{base}/ok", f"{base}/forbidden", f"{base}/slow", refused],
+            mdns=False,
+            fetch_timeout=0.3,
+        )
+        await service.refresh()
+        try:
+            peers = {peer["url"]: peer for peer in service.status()}
+        finally:
+            await service.stop()
+
+    assert list(peers) == [f"{base}/ok", f"{base}/forbidden", f"{base}/slow", refused]
+    ok_peer = peers[f"{base}/ok"]
+    assert ok_peer["updatedAt"] > 0
+    assert {k: v for k, v in ok_peer.items() if k != "updatedAt"} == {
+        "url": f"{base}/ok",
+        "source": "config",
+        "reachable": True,
+        "error": None,
+        **summarize_peer_status(_peer_status()),
+    }
+    forbidden_peer = peers[f"{base}/forbidden"]
+    assert forbidden_peer["reachable"] is False
+    assert "web.allowed_clients" in forbidden_peer["error"]
+    assert forbidden_peer["name"] == "127.0.0.1"
+    assert forbidden_peer["pairedCameras"] == 0
+    assert peers[f"{base}/slow"]["error"] == "Timed out"
+    assert peers[refused]["reachable"] is False
+    assert peers[refused]["error"].startswith("Unreachable")
+
+
+class _FakeZeroconf:
+    def __init__(self, services: dict[str, ServiceInfo] | None = None) -> None:
+        self.zeroconf = object()
+        self.services = services or {}
+        self.registered: list[ServiceInfo] = []
+        self.unregistered: list[ServiceInfo] = []
+        self.closed = False
+
+    async def async_register_service(self, info, allow_name_change=False):
+        self.registered.append(info)
+
+    async def async_unregister_service(self, info):
+        self.unregistered.append(info)
+
+    async def async_close(self):
+        self.closed = True
+
+    async def async_get_service_info(self, type_, name, timeout=3000):
+        return self.services.get(name)
+
+
+class _FakeBrowser:
+    created: list[_FakeBrowser] = []
+
+    def __init__(self, zc, types, handlers):
+        self.types = types
+        self.handler = handlers[0]
+        self.cancelled = False
+        _FakeBrowser.created.append(self)
+
+    async def async_cancel(self):
+        self.cancelled = True
+
+    def fire(self, name: str, change: ServiceStateChange) -> None:
+        self.handler(zeroconf=None, service_type=SERVICE_TYPE, name=name, state_change=change)
+
+
+def _announced(name: str, port: int, mac: str, address: str = "127.0.0.1") -> ServiceInfo:
+    return ServiceInfo(
+        SERVICE_TYPE,
+        f"{name}.{SERVICE_TYPE}",
+        port=port,
+        properties={"role": "aiport", "name": name, "mac": mac, "version": "0.1.8"},
+        parsed_addresses=[address],
+    )
+
+
+async def test_aiport_announces_its_dashboard_and_does_not_browse() -> None:
+    zc = _FakeZeroconf()
+    _FakeBrowser.created.clear()
+    service = PeerService(
+        role="aiport",
+        name="keystone-aiport-2",
+        mac="02:00:00:00:00:31",
+        port=8088,
+        address="192.0.2.31",
+        manual_peers=["http://192.0.2.40:8088"],
+        mdns=True,
+        zeroconf_factory=lambda: zc,
+        browser_factory=_FakeBrowser,
+    )
+    await service.start()
+    [info] = zc.registered
+    assert info.type == SERVICE_TYPE
+    assert info.port == 8088
+    assert info.parsed_addresses() == ["192.0.2.31"]
+    assert info.properties == {
+        b"role": b"aiport",
+        b"name": b"keystone-aiport-2",
+        b"mac": b"02:00:00:00:00:31",
+        b"version": APP_VERSION.encode(),
+    }
+    assert _FakeBrowser.created == []
+    assert service.status() == []
+
+    await service.stop()
+    assert zc.unregistered == [info]
+    assert zc.closed
+
+
+async def test_aikey_collects_mdns_peers_without_itself_or_duplicates() -> None:
+    async def status(_request):
+        return web.json_response(_peer_status())
+
+    app = web.Application()
+    app.router.add_get("/api/status", status)
+    async with TestServer(app, host="127.0.0.1") as first, TestServer(app, host="127.0.0.1") as second:
+        zc = _FakeZeroconf(
+            {
+                f"self.{SERVICE_TYPE}": _announced("self", 8088, "02:00:00:00:00:01"),
+                f"first.{SERVICE_TYPE}": _announced("first", first.port, "02:00:00:00:00:31"),
+                f"second.{SERVICE_TYPE}": _announced("second", second.port, "02:00:00:00:00:32"),
+            }
+        )
+        _FakeBrowser.created.clear()
+        service = PeerService(
+            role="aikey",
+            name="keystone",
+            mac="02:00:00:00:00:01",
+            port=8088,
+            address=None,  # Loopback-only dashboard: browse, but don't announce
+            manual_peers=[f"http://127.0.0.1:{first.port}"],
+            mdns=True,
+            poll_interval=3600,
+            zeroconf_factory=lambda: zc,
+            browser_factory=_FakeBrowser,
+        )
+        await service.start()
+        try:
+            assert zc.registered == []
+            [browser] = _FakeBrowser.created
+            assert browser.types == [SERVICE_TYPE]
+            for name in ("self", "first", "second"):
+                browser.fire(f"{name}.{SERVICE_TYPE}", ServiceStateChange.Added)
+            for _ in range(3):
+                await asyncio.sleep(0)
+            await service.refresh()
+            assert [(p["url"], p["source"], p["reachable"]) for p in service.status()] == [
+                (f"http://127.0.0.1:{first.port}", "config", True),
+                (f"http://127.0.0.1:{second.port}", "mdns", True),
+            ]
+
+            browser.fire(f"second.{SERVICE_TYPE}", ServiceStateChange.Removed)
+            assert [p["source"] for p in service.status()] == ["config"]
+        finally:
+            await service.stop()
+        assert browser.cancelled and zc.closed
+
+
+async def test_mdns_failure_leaves_the_manual_peers_working(caplog) -> None:
+    def broken_zeroconf():
+        raise OSError(98, "Address already in use")
+
+    service = PeerService(
+        role="aikey",
+        name="keystone",
+        mac="02:00:00:00:00:01",
+        port=8088,
+        address="192.0.2.10",
+        manual_peers=[f"http://127.0.0.1:{_unused_port()}"],
+        mdns=True,
+        poll_interval=3600,
+        fetch_timeout=0.3,
+        zeroconf_factory=broken_zeroconf,
+    )
+    await service.start()
+    try:
+        await service.refresh()
+        [peer] = service.status()
+        assert peer["source"] == "config" and peer["reachable"] is False
+    finally:
+        await service.stop()
+    assert "mDNS unavailable" in caplog.text
+
+
+def test_mdns_off_skips_zeroconf() -> None:
+    def no_zeroconf():
+        raise AssertionError("zeroconf must not start with web.mdns: false")
+
+    service = PeerService(
+        role="aiport",
+        name="keystone-aiport",
+        mac="02:00:00:00:00:31",
+        port=8088,
+        address="192.0.2.31",
+        manual_peers=[],
+        mdns=False,
+        zeroconf_factory=no_zeroconf,
+    )
+    asyncio.run(service.start())
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "advertise_ip", "expected"),
+    [
+        ("0.0.0.0", "192.0.2.10", "192.0.2.10"),
+        ("::", "192.0.2.10", "192.0.2.10"),
+        ("192.0.2.20", "192.0.2.10", "192.0.2.20"),
+        ("127.0.0.1", "192.0.2.10", None),
+        ("localhost", "192.0.2.10", None),
+        ("0.0.0.0", "0.0.0.0", None),
+        ("0.0.0.0", "127.0.0.1", None),
+    ],
+)
+def test_announce_address(bind_host, advertise_ip, expected) -> None:
+    assert announce_address(bind_host, advertise_ip) == expected

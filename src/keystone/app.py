@@ -29,6 +29,7 @@ from .ort_runtime import (
     migraphx_available,
     openvino_available,
 )
+from .peers import PeerService, announce_address
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .stt import Transcriber, create_transcriber
@@ -108,8 +109,19 @@ class KeystoneRuntime:
         self.search: SearchService | None = None
         self.aiport: AiPortService | None = None
         self.discovery: DiscoveryService | None = None
+        self.peers: PeerService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+
+    @property
+    def _mac(self) -> str:
+        return self.store.mac if self.store else (self.aiport.mac if self.aiport else "")
+
+    @property
+    def _advertise_ip(self) -> str:
+        if self.config.device.enabled:
+            return self.config.device.advertise_ip
+        return self.config.effective_aiport_advertise_ip
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
@@ -121,10 +133,8 @@ class KeystoneRuntime:
         return {
             "app": APP_NAME,
             "version": APP_VERSION,
-            "mac": self.store.mac if self.store else (self.aiport.mac if self.aiport else ""),
-            "advertiseIp": (
-                self.config.device.advertise_ip if ai_key else self.config.effective_aiport_advertise_ip
-            ),
+            "mac": self._mac,
+            "advertiseIp": self._advertise_ip,
             "discovery": self.discovery.status() if self.discovery else None,
             "controllerHost": self.config.controller.host,
             "control": {
@@ -153,6 +163,7 @@ class KeystoneRuntime:
                 ),
             },
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
+            "peers": self.peers.status() if self.peers else [],
             "worker": self.worker.status() if self.worker else {},
             "vision": {
                 "provider": self.config.vision.provider if ai_key else "disabled",
@@ -570,6 +581,24 @@ class KeystoneRuntime:
         if self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
+        # 4. Announce the dashboard over mDNS; the AI Key also lists the other dashboards.
+        if self._web_runner is not None:
+            web_cfg = self.config.web
+            self.peers = PeerService(
+                role="aikey" if self.config.device.enabled else "aiport",
+                name=(
+                    self.config.aiport.hostname
+                    if self.config.aiport.enabled
+                    else self.config.device.hostname
+                ),
+                mac=self._mac,
+                port=web_cfg.port,
+                address=announce_address(web_cfg.bind_host, self._advertise_ip),
+                manual_peers=web_cfg.peers,
+                mdns=web_cfg.mdns,
+            )
+            await self.peers.start()
+
         if self.store is not None:
             LOG.info(
                 "%s v%s ready (MAC=%s, IP=%s, controller=%s, adopted=%s, aiport=%s)",
@@ -593,6 +622,9 @@ class KeystoneRuntime:
 
     async def stop(self) -> None:
         aiport_cleanup_ok = True
+        if self.peers is not None:
+            await self.peers.stop()
+            self.peers = None
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
