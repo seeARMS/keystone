@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 import time
 import zlib
+from collections import Counter
 
 import pytest
 
@@ -180,6 +181,46 @@ def test_meta_regions_and_mp4_rewrite():
     assert "format=mp4" in rewritten
     assert "start=2000" in rewritten
     assert "end=6000" in rewritten
+
+
+def test_meta_regions_accept_decimal_tracker_ids_and_clip_boundary_rounding():
+    regions = extract_meta_regions([
+        {
+            "ts": 1000,
+            "roi": [
+                {"trackerId": "007", "coord": [-0.5, 20, 1000.5, 200]},
+                {"trackerID": 8, "coord": [999, 999, 1.5, 2]},
+            ],
+        },
+    ])
+    assert regions == [
+        (7, 1000, [0.0, 20.0, 1000.0, 200.0], None, 0.0),
+        (8, 1000, [999.0, 999.0, 1.0, 1.0], None, 0.0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tracker", "coord"),
+    [
+        (True, [0, 0, 30, 40]),
+        ("3.5", [0, 0, 30, 40]),
+        (1, [True, 0, 30, 40]),
+        (1, [0, float("nan"), 30, 40]),
+        (1, [0, 0, float("inf"), 40]),
+        (1, [0, 0, 0, 40]),
+        (1, [0, 0, 30, -1]),
+        (1, [1001, 0, 30, 40]),
+        (1, [-1, 0, 0.5, 40]),
+        (1, [-2, 0, 100, 40]),
+        (1, [0, 0, 1002, 40]),
+    ],
+)
+def test_meta_regions_reject_invalid_trackers_and_boxes(tracker, coord):
+    malformed: Counter[str] = Counter()
+    assert not extract_meta_regions([
+        {"ts": 1000, "roi": {"trackerId": tracker, "coord": coord}},
+    ], malformed=malformed)
+    assert malformed == {"tracker_or_coord": 1}
 
 
 def test_time_window_parsing():
