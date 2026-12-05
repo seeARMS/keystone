@@ -1688,6 +1688,7 @@ async def test_app_stop_orders_control_before_search():
             order.append("history")
 
     fake = SimpleNamespace(
+        peers=None,
         discovery=None,
         aiport=None,
         control=_Closable("control"),
@@ -1722,6 +1723,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
             order.append("history")
 
     fake = SimpleNamespace(
+        peers=None,
         discovery=None,
         aiport=_AiPort(),
         control=None,

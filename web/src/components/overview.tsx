@@ -5,10 +5,12 @@ import { cn } from "cn"
 
 import { Sparkline } from "@/components/sparkline"
 import { StatusBadge, toneText } from "@/components/status"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { Scope } from "@/hooks/use-scope"
 import type { Sample } from "@/hooks/use-keystone-data"
-import type { AccelView, CameraView, HealthView, ServiceView } from "@/lib/derive"
-import { cameraTotals, captionFailureStreak, JOB_FAILING_AFTER, overviewSummary } from "@/lib/derive"
+import type { AccelView, CameraView, InstanceView, HealthView, ServiceView } from "@/lib/derive"
+import { cameraTotals, instanceTotals, captionFailureStreak, JOB_FAILING_AFTER, overviewSummary } from "@/lib/derive"
 import { fmtInt, fmtLatency, fmtRelative, fmtShortDateTime, num } from "@/lib/format"
 import type { KeystoneStatus } from "@/lib/types"
 
@@ -51,6 +53,9 @@ export function Overview({
   status,
   health,
   cameras,
+  aiPorts,
+  scope,
+  onScope,
   history,
   lastUpdated,
   generatedAt,
@@ -62,6 +67,11 @@ export function Overview({
   status: KeystoneStatus
   health: HealthView
   cameras: CameraView[]
+  /** Instances the tiles count; empty for this instance alone. */
+  aiPorts: InstanceView[]
+  /** Set when there are other instances to filter by. */
+  scope: Scope | null
+  onScope: (next: Scope) => void
   history: Sample[]
   lastUpdated: number | null
   generatedAt: number | null
@@ -138,7 +148,22 @@ export function Overview({
         </div>
       )}
 
-      <StatTiles status={status} cameras={cameras} history={history} snapshot={Boolean(generatedAt)} />
+      {scope && (
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          size="sm"
+          value={scope}
+          onValueChange={(v) => v && onScope(v as Scope)}
+          aria-label="Show instances"
+          className="mt-8"
+        >
+          <ToggleGroupItem value="all" className="px-2.5 text-[13px]">All instances</ToggleGroupItem>
+          <ToggleGroupItem value="this" className="px-2.5 text-[13px]">This instance</ToggleGroupItem>
+        </ToggleGroup>
+      )}
+
+      <StatTiles status={status} cameras={cameras} aiPorts={aiPorts} scoped={Boolean(scope)} history={history} snapshot={Boolean(generatedAt)} />
     </section>
   )
 }
@@ -186,11 +211,15 @@ function rate(history: Sample[], key: "frames" | "events" | "captions"): number[
 function StatTiles({
   status,
   cameras,
+  aiPorts,
+  scoped,
   history,
   snapshot,
 }: {
+  scoped: boolean
   status: KeystoneStatus
   cameras: CameraView[]
+  aiPorts: InstanceView[]
   history: Sample[]
   snapshot: boolean
 }) {
@@ -201,25 +230,34 @@ function StatTiles({
   const done = num(wrk.completed)
   const failed = num(wrk.failed)
   const ap = status.aiport ?? {}
+  // With other AI Ports, the cameras tile counts them all; the frames tile stays local.
+  const all = instanceTotals(aiPorts)
+  const others = `${all.others} other AI Port${all.others === 1 ? "" : "s"}`
+  const here = all.others ? "This instance · " : ""
 
   return (
-    <div className="mt-8 grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+    <div className={cn("grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4", scoped ? "mt-4" : "mt-8")}>
       <Tile
         label="Cameras"
-        value={fmtInt(totals.count)}
-        unit={totals.count ? "paired" : undefined}
-        sub={totals.count ? `${totals.streaming} streaming · ${totals.bytesLabel} relayed` : "No AI Port cameras yet"}
+        value={fmtInt(all.others ? all.cameras : totals.count)}
+        unit={all.others || totals.count ? "paired" : undefined}
+        sub={
+          all.others
+            ? ap.enabled ? `${fmtInt(totals.count)} on this AI Port · ${others}` : `On ${others}`
+            : totals.count ? `${totals.streaming} streaming · ${totals.bytesLabel} relayed` : "No AI Port cameras yet"
+        }
       />
       <Tile
         label="Frames analyzed"
         value={currentFps != null ? currentFps.toFixed(1) : fmtInt(totals.frames)}
         unit={currentFps != null ? "fps" : undefined}
         sub={
-          currentFps != null
+          here +
+          (currentFps != null
             ? `${fmtInt(totals.frames)} total`
             : snapshot || !totals.count
               ? `Across ${totals.count} camera${totals.count === 1 ? "" : "s"}`
-              : "Live rate appears after a few seconds"
+              : "Live rate appears after a few seconds")
         }
       >
         {fps.length >= 2 && <Sparkline values={fps} className="mt-2" label="Frames analyzed per second" />}

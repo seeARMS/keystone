@@ -18,8 +18,31 @@ export function shiftTimestamps(items: FeedEvent[], delta: number): FeedEvent[] 
   return items.map((e) => (num(e.timestamp) > 0 ? { ...e, timestamp: num(e.timestamp) + delta } : e))
 }
 
-/** Advance per-camera frame and relay counters by `dtSec` seconds of simulated work. */
+/** Advance per-camera frame and relay counters, and the peers' frames, by `dtSec` seconds of simulated work. */
 export function advanceDemo(status: KeystoneStatus, dtSec: number, tSec: number): KeystoneStatus {
+  return advancePeers(advanceAiPort(status, dtSec, tSec), dtSec, tSec)
+}
+
+/** Other AI Ports analyze about 6 frames a second per camera, stamped as if the AI Key just polled them. */
+function advancePeers(status: KeystoneStatus, dtSec: number, tSec: number): KeystoneStatus {
+  if (!Array.isArray(status.peers) || !status.peers.length) return status
+  const peers = status.peers.map((peer) => {
+    if (!peer.reachable) return peer
+    const cameras = (peer.cameras ?? []).map((cam, i) => ({
+      ...cam,
+      framesAnalyzed: num(cam.framesAnalyzed) + Math.round(dtSec * (6 + Math.sin(tSec / 7 + i))),
+    }))
+    return {
+      ...peer,
+      cameras,
+      framesAnalyzed: cameras.reduce((a, c) => a + c.framesAnalyzed, 0),
+      updatedAt: Math.round(tSec * 1000),
+    }
+  })
+  return { ...status, peers }
+}
+
+function advanceAiPort(status: KeystoneStatus, dtSec: number, tSec: number): KeystoneStatus {
   const cams = status.aiport?.pairedCameras
   if (!Array.isArray(cams) || !cams.length) return status
   const pairedCameras = cams.map((cam, i) => {

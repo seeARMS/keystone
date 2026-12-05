@@ -53,6 +53,10 @@ services:
       # Optional status dashboard on this AI Port's LAN IP (no login; shows recent activity):
       KEYSTONE_WEB_ENABLED: ${KEYSTONE_AIPORT_WEB_ENABLED:-false}
       KEYSTONE_WEB_BIND_HOST: ${KEYSTONE_AIPORT_WEB_BIND_HOST:-0.0.0.0}
+      # The dashboard lists the other Keystone instances it finds over mDNS, plus these
+      # comma-separated dashboard URLs (for example http://192.0.2.10:8088):
+      KEYSTONE_WEB_PEERS: ${KEYSTONE_AIPORT_WEB_PEERS:-}
+      KEYSTONE_WEB_MDNS: ${KEYSTONE_AIPORT_WEB_MDNS:-true}
 
 networks:
   keystone_lan:

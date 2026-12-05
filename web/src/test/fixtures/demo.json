@@ -172,6 +172,7 @@
   },
   "aiport": {
    "enabled": true,
+   "hostname": "keystone-aiport",
    "model": "UP AI PORT X",
    "sysid": "0xa5f5",
    "mac": "02DD33EE44FF",
@@ -466,7 +467,62 @@
      "packagesDetected": 0
     }
    ]
-  }
+  },
+  "peers": [
+   {
+    "url": "http://192.0.2.21:8088",
+    "name": "aiport-garage",
+    "role": "aiport",
+    "source": "mdns",
+    "reachable": true,
+    "error": null,
+    "connected": true,
+    "pairedCameras": 3,
+    "framesAnalyzed": 86957,
+    "cameras": [
+     {
+      "deviceId": "021122334411",
+      "name": "Workshop",
+      "framesAnalyzed": 31840
+     },
+     {
+      "deviceId": "021122334412",
+      "name": "Barn Door",
+      "framesAnalyzed": 28215
+     },
+     {
+      "deviceId": "021122334413",
+      "name": "Garden Path",
+      "framesAnalyzed": 26902
+     }
+    ],
+    "updatedAt": 1781533320000
+   },
+   {
+    "url": "http://192.0.2.22:8088",
+    "name": "aiport-pool",
+    "role": "aiport",
+    "source": "mdns",
+    "reachable": true,
+    "error": null,
+    "connected": true,
+    "pairedCameras": 2,
+    "framesAnalyzed": 42007,
+    "cameras": [
+     {
+      "deviceId": "021122334414",
+      "name": "Pool Deck",
+      "framesAnalyzed": 19377
+     },
+     {
+      "deviceId": "021122334415",
+      "name": "Back Alley",
+      "framesAnalyzed": 22630
+     }
+    ],
+    "updatedAt": 1781533320000
+   }
+  ]
  },
  "events": [
   {

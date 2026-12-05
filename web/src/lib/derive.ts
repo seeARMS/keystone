@@ -696,6 +696,9 @@ export function deriveServices(
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
+  if (instanceTotals(deriveInstances(status)).others > 0) {
+    apChips.push({ label: "This AI Port", tone: "info", title: "The AI Port inside this Keystone. The others are listed under Instances." })
+  }
   if (ap.audioVadEnabled) {
     const ready = Boolean(ap.audioVad?.ready)
     apChips.push({ label: "Silero VAD", tone: ready ? "ok" : "neutral", title: `Voice activity detection (${ready ? "ready" : "standby"})` })
@@ -1217,4 +1220,153 @@ export function cameraTotals(cameras: CameraView[]) {
     events: cameras.reduce((a, c) => a + c.events + c.audioEvents, 0),
     bytesLabel: fmtBytes(cameras.reduce((a, c) => a + c.bytes, 0)),
   }
+}
+
+// ---------------------------------------------------------------------------
+// Instances: this Keystone plus the other dashboards it polls
+// ---------------------------------------------------------------------------
+
+export interface InstanceView {
+  key: string
+  name: string
+  /** This Keystone, the one serving the page. */
+  local: boolean
+  role: "aikey" | "aiport"
+  /** Runs an AI Port with cameras of its own (an AI Key's may be off). */
+  hasAiPort: boolean
+  roleLabel: string
+  /** False when its status couldn't be read, so its counts are unknown. */
+  reachable: boolean
+  tone: Tone
+  state: string
+  error?: string
+  cameras: number
+  frames: number
+  /** Frames analyzed per second between the last two readings, when there are two. */
+  fps: number | null
+  /** Its dashboard, when it is another instance with an http(s) URL. */
+  url: string | null
+}
+
+/** One reading of analyzed frames: the local poll time, plus each peer's frames at its own poll time. */
+export interface FrameSample {
+  t: number
+  frames: number
+  peers?: Record<string, { t: number; frames: number }>
+}
+
+function perSecond(frames: number, prevFrames: number, t: number, prevT: number): number | null {
+  const dt = (t - prevT) / 1000
+  if (dt <= 0) return null
+  return frames >= prevFrames ? (frames - prevFrames) / dt : 0
+}
+
+/** The AI Key polls peers less often than the page polls it, so pair readings by the peer's own time. */
+function peerFps(history: FrameSample[], url: string): number | null {
+  const last = history.at(-1)?.peers?.[url]
+  if (!last) return null
+  for (let i = history.length - 2; i >= 0; i--) {
+    const prev = history[i].peers?.[url]
+    if (prev && prev.t < last.t) return perSecond(last.frames, prev.frames, last.t, prev.t)
+  }
+  return null
+}
+
+function safeUrl(raw: unknown): string | null {
+  try {
+    const url = new URL(str(raw))
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href.replace(/\/$/, "") : null
+  } catch {
+    return null
+  }
+}
+
+function roleLabel(role: InstanceView["role"], hasAiPort: boolean): string {
+  if (role === "aiport") return "AI Port"
+  return hasAiPort ? "AI Key + AI Port" : "AI Key"
+}
+
+/** Rows for the Instances list; empty when the status has no peers, so nothing changes on a lone install. */
+export function deriveInstances(status: KeystoneStatus, history: FrameSample[] = []): InstanceView[] {
+  const peers = Array.isArray(status.peers) ? status.peers.filter((p) => p && typeof p === "object") : []
+  if (!peers.length) return []
+  const ap = obj<AiPortStatus>(status.aiport)
+  const paired = ap.enabled && Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+  const localRole = status.control?.enabled === false ? "aiport" : "aikey"
+  // An AI Key without an AI Port of its own is connected when its control link is.
+  const connected = ap.enabled ? ap.connected : status.control?.connected
+  const [prev, last] = history.slice(-2)
+  const rows: InstanceView[] = [
+    {
+      key: "local",
+      name: (ap.enabled && str(ap.hostname)) || "This instance",
+      local: true,
+      role: localRole,
+      hasAiPort: Boolean(ap.enabled),
+      roleLabel: roleLabel(localRole, Boolean(ap.enabled)),
+      reachable: true,
+      ...(connected
+        ? { tone: "ok" as const, state: "Connected" }
+        : { tone: "warn" as const, state: "Not connected to Protect" }),
+      cameras: paired.length,
+      frames: paired.reduce((a, c) => a + num(c?.framesAnalyzed), 0),
+      fps: prev && last ? perSecond(last.frames, prev.frames, last.t, prev.t) : null,
+      url: null,
+    },
+  ]
+  for (const peer of peers) {
+    const role = peer.role === "aikey" ? "aikey" : "aiport"
+    const cameras = Math.trunc(num(peer.pairedCameras))
+    // A peer never read has no known role, so it doesn't count as an AI Port.
+    const hasAiPort = peer.role === "aiport" || cameras > 0
+    rows.push({
+      key: str(peer.url) || str(peer.name),
+      name: str(peer.name) || safeUrl(peer.url) || "Unknown",
+      local: false,
+      role,
+      hasAiPort,
+      roleLabel: roleLabel(role, hasAiPort),
+      reachable: Boolean(peer.reachable),
+      ...(!peer.reachable
+        ? { tone: "error" as const, state: "Unreachable", error: str(peer.error) || undefined }
+        : peer.connected
+          ? { tone: "ok" as const, state: "Connected" }
+          : { tone: "warn" as const, state: "Not connected to Protect" }),
+      cameras,
+      frames: num(peer.framesAnalyzed),
+      fps: peerFps(history, str(peer.url)),
+      url: safeUrl(peer.url),
+    })
+  }
+  return rows
+}
+
+export function instanceTotals(instances: InstanceView[]) {
+  const aiPorts = instances.filter((p) => p.hasAiPort)
+  return {
+    instances: instances.length,
+    aiPorts: aiPorts.length,
+    others: aiPorts.filter((p) => !p.local).length,
+    cameras: instances.reduce((a, p) => a + p.cameras, 0),
+  }
+}
+
+export interface PeerCameraView {
+  id: string
+  name: string
+  instance: string
+  frames: number
+}
+
+/** Cameras on the other instances; peers report only their name and frames analyzed. */
+export function derivePeerCameras(status: KeystoneStatus): PeerCameraView[] {
+  const peers = Array.isArray(status.peers) ? status.peers : []
+  return peers
+    .filter((p) => p?.reachable)
+    .flatMap((p) =>
+      (Array.isArray(p.cameras) ? p.cameras : []).map((cam) => {
+        const id = str(cam?.deviceId)
+        return { id, name: str(cam?.name) || id, instance: str(p.name) || str(p.url), frames: num(cam?.framesAnalyzed) }
+      }),
+    )
 }

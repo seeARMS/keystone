@@ -229,6 +229,7 @@ export interface PairedCamera {
 
 export interface AiPortStatus {
   enabled?: boolean
+  hostname?: string
   connected?: boolean
   adopted?: boolean
   model?: string
@@ -284,6 +285,27 @@ export interface KeystoneStatus {
   enhance?: EnhanceStatus
   aiport?: AiPortStatus
   inference?: Record<string, InferenceHealth>
+  /** Other Keystone dashboards this instance polls (AI Ports and AI Keys). */
+  peers?: PeerStatus[]
+}
+
+/** Summary of another Keystone dashboard, as this instance last polled it. */
+export interface PeerStatus {
+  url?: string
+  name?: string
+  role?: "aikey" | "aiport" | null
+  source?: "config" | "mdns"
+  reachable?: boolean
+  error?: string | null
+  /** That instance's MAC, which tells two URLs of the same instance apart. */
+  mac?: string
+  /** Whether that instance is connected to Protect: its AI Port, or an AI Key's control link without one. */
+  connected?: boolean
+  pairedCameras?: number
+  framesAnalyzed?: number
+  cameras?: { deviceId?: string; name?: string; framesAnalyzed?: number }[]
+  /** When this instance last polled it (ms epoch). */
+  updatedAt?: number
 }
 
 export interface Identity {
