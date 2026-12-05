@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest"
 
 import demo from "@/test/fixtures/demo.json"
 import {
-  aiPortTotals,
   cameraTotals,
-  deriveAiPorts,
+  deriveInstances,
+  derivePeerCameras,
+  instanceTotals,
   countCategories,
   deriveCameras,
   deriveServices,
@@ -680,7 +681,7 @@ describe("GPU watchdog", () => {
   })
 })
 
-describe("AI Ports", () => {
+describe("instances", () => {
   const local: KeystoneStatus = {
     control: { enabled: true },
     aiport: {
@@ -701,9 +702,12 @@ describe("AI Ports", () => {
     reachable: true,
     error: null,
     connected: true,
-    pairedCameras: 3,
+    pairedCameras: 2,
     framesAnalyzed: 900,
-    cameras: [],
+    cameras: [
+      { deviceId: "021122334411", name: "Workshop", framesAnalyzed: 600 },
+      { deviceId: "021122334412", name: "", framesAnalyzed: 300 },
+    ],
     updatedAt: 1_000,
   }
   const barn = {
@@ -715,44 +719,55 @@ describe("AI Ports", () => {
     connected: false,
     pairedCameras: 0,
     framesAnalyzed: 0,
+    cameras: [],
   }
 
   it("lists nothing without peers, so the dashboard stays as it was", () => {
-    expect(deriveAiPorts(local)).toEqual([])
-    expect(deriveAiPorts({ ...local, peers: [] })).toEqual([])
-    expect(aiPortTotals([])).toEqual({ ports: 0, others: 0, cameras: 0 })
+    expect(deriveInstances(local)).toEqual([])
+    expect(deriveInstances({ ...local, peers: [] })).toEqual([])
+    expect(derivePeerCameras({ ...local, peers: [] })).toEqual([])
+    expect(instanceTotals([])).toEqual({ instances: 0, aiPorts: 0, others: 0, cameras: 0 })
   })
 
-  it("lists this AI Port first, then each peer with its state, and sums the cameras", () => {
+  it("lists this instance first, then each peer with its role and state, and sums the cameras", () => {
     const shed = { ...garage, url: "http://192.0.2.23:8088", name: "aiport-shed", connected: false, pairedCameras: 1 }
-    const ports = deriveAiPorts({ ...local, peers: [garage, barn, shed] })
-    expect(ports.map((p) => [p.name, p.local, p.state, p.tone, p.cameras, p.frames, p.url])).toEqual([
-      ["keystone", true, "Connected", "ok", 2, 150, null],
-      ["aiport-garage", false, "Connected", "ok", 3, 900, "http://192.0.2.21:8088"],
-      ["aiport-barn", false, "Unreachable", "error", 0, 0, "http://192.0.2.22:8088"],
-      ["aiport-shed", false, "Not connected to Protect", "warn", 1, 900, "http://192.0.2.23:8088"],
+    const ports = deriveInstances({ ...local, peers: [garage, barn, shed] })
+    expect(ports.map((p) => [p.name, p.local, p.roleLabel, p.state, p.tone, p.cameras, p.frames, p.url])).toEqual([
+      ["keystone", true, "AI Key + AI Port", "Connected", "ok", 2, 150, null],
+      ["aiport-garage", false, "AI Port", "Connected", "ok", 2, 900, "http://192.0.2.21:8088"],
+      ["aiport-barn", false, "AI Port", "Unreachable", "error", 0, 0, "http://192.0.2.22:8088"],
+      ["aiport-shed", false, "AI Port", "Not connected to Protect", "warn", 1, 900, "http://192.0.2.23:8088"],
     ])
     expect(ports[2]).toMatchObject({ reachable: false, error: "Cannot connect to host" })
-    expect(ports.filter((p) => !p.reachable)).toHaveLength(1)
-    expect(aiPortTotals(ports)).toEqual({ ports: 4, others: 3, cameras: 6 })
+    expect(instanceTotals(ports)).toEqual({ instances: 4, aiPorts: 4, others: 3, cameras: 5 })
   })
 
-  it("shows another AI Key with its role and counts it as an AI Port only with cameras", () => {
+  it("names the role of each instance and counts an AI Key as an AI Port only with cameras", () => {
     const key = { ...garage, url: "http://192.0.2.30:8088", name: "keystone-2", role: "aikey" as const, pairedCameras: 0 }
-    const ports = deriveAiPorts({ ...local, peers: [key] })
-    expect(ports[1]).toMatchObject({ name: "keystone-2", role: "aikey", cameras: 0 })
-    expect(aiPortTotals(ports)).toEqual({ ports: 1, others: 0, cameras: 2 })
-    expect(aiPortTotals(deriveAiPorts({ ...local, peers: [{ ...key, pairedCameras: 2 }] }))).toEqual({
-      ports: 2,
-      others: 1,
-      cameras: 4,
-    })
+    const ports = deriveInstances({ ...local, peers: [key] })
+    expect(ports[1]).toMatchObject({ name: "keystone-2", role: "aikey", roleLabel: "AI Key", hasAiPort: false })
+    expect(instanceTotals(ports)).toEqual({ instances: 2, aiPorts: 1, others: 0, cameras: 2 })
+    const withCams = deriveInstances({ ...local, peers: [{ ...key, pairedCameras: 2 }] })
+    expect(withCams[1].roleLabel).toBe("AI Key + AI Port")
+    expect(instanceTotals(withCams)).toEqual({ instances: 2, aiPorts: 2, others: 1, cameras: 4 })
+    // A standalone AI Port sees an AI Key among its peers.
+    const standalone = deriveInstances({ control: { enabled: false }, aiport: { enabled: true, hostname: "aiport-pool" }, peers: [key] })
+    expect(standalone.map((p) => [p.name, p.roleLabel])).toEqual([["aiport-pool", "AI Port"], ["keystone-2", "AI Key"]])
   })
 
-  it("links only http(s) dashboards and lists peers when the AI Key runs no AI Port", () => {
-    const ports = deriveAiPorts({ aiport: { enabled: false }, peers: [{ ...garage, url: "javascript:alert(1)" }] })
-    expect(ports).toHaveLength(1)
-    expect(ports[0]).toMatchObject({ local: false, url: null })
+  it("keeps an AI Key without its own AI Port as this instance, and links only http(s) dashboards", () => {
+    const ports = deriveInstances({ control: { enabled: true }, aiport: { enabled: false }, peers: [{ ...garage, url: "javascript:alert(1)" }] })
+    expect(ports.map((p) => [p.name, p.local, p.roleLabel, p.cameras, p.url])).toEqual([
+      ["This instance", true, "AI Key", 0, null],
+      ["aiport-garage", false, "AI Port", 2, null],
+    ])
+  })
+
+  it("lists the cameras of reachable peers with the instance they belong to", () => {
+    expect(derivePeerCameras({ ...local, peers: [garage, barn] })).toEqual([
+      { id: "021122334411", name: "Workshop", instance: "aiport-garage", frames: 600 },
+      { id: "021122334412", name: "021122334412", instance: "aiport-garage", frames: 300 },
+    ])
   })
 
   it("tags the Virtual AI Port card as this AI Port only when other AI Ports exist", () => {
@@ -762,26 +777,27 @@ describe("AI Ports", () => {
     expect(chips({ ...status, peers: [{ ...garage, role: "aikey", pairedCameras: 0 }] })).not.toContain("This AI Port")
   })
 
-  it("derives frames per second for this AI Port per page poll and for peers per peer poll", () => {
+  it("derives frames per second for this instance per page poll and for peers per peer poll", () => {
     const history = [
       { t: 0, frames: 100, peers: { [garage.url]: { t: 1_000, frames: 900 } } },
       { t: 3_000, frames: 130, peers: { [garage.url]: { t: 1_000, frames: 900 } } },
       { t: 6_000, frames: 160, peers: { [garage.url]: { t: 11_000, frames: 1_100 } } },
     ]
-    const ports = deriveAiPorts({ ...local, peers: [garage, barn] }, history)
+    const ports = deriveInstances({ ...local, peers: [garage, barn] }, history)
     expect(ports.map((p) => p.fps)).toEqual([10, 20, null])
-    expect(deriveAiPorts({ ...local, peers: [garage] }, history.slice(0, 2)).map((p) => p.fps)).toEqual([10, null])
+    expect(deriveInstances({ ...local, peers: [garage] }, history.slice(0, 2)).map((p) => p.fps)).toEqual([10, null])
   })
 })
 
-describe("AI Ports in the demo", () => {
-  it("lists this AI Port and the two sample AI Ports with every camera counted", () => {
-    const ports = deriveAiPorts(status)
-    expect(ports.map((p) => [p.name, p.local, p.cameras])).toEqual([
-      ["keystone-aiport", true, 7],
-      ["aiport-garage", false, 3],
-      ["aiport-pool", false, 2],
+describe("instances in the demo", () => {
+  it("lists this AI Key and the two sample AI Ports with every camera counted", () => {
+    const ports = deriveInstances(status)
+    expect(ports.map((p) => [p.name, p.local, p.roleLabel, p.cameras])).toEqual([
+      ["keystone-aiport", true, "AI Key + AI Port", 7],
+      ["aiport-garage", false, "AI Port", 3],
+      ["aiport-pool", false, "AI Port", 2],
     ])
-    expect(aiPortTotals(ports)).toEqual({ ports: 3, others: 2, cameras: 12 })
+    expect(instanceTotals(ports)).toEqual({ instances: 3, aiPorts: 3, others: 2, cameras: 12 })
+    expect(derivePeerCameras(status)).toHaveLength(5)
   })
 })

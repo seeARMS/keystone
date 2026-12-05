@@ -9,8 +9,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { HistoryRange } from "@/lib/activity-history"
 import { RANGES } from "@/lib/activity-history"
-import type { AiPortView, CameraView, DetectionKey } from "@/lib/derive"
-import { aiPortTotals, cameraTotals } from "@/lib/derive"
+import type { CameraView, DetectionKey, InstanceView, PeerCameraView } from "@/lib/derive"
+import { cameraTotals, instanceTotals } from "@/lib/derive"
 import { fmtBytes, fmtInt } from "@/lib/format"
 
 const DETECTION_META: Record<DetectionKey, { icon: LucideIcon; label: string }> = {
@@ -103,19 +103,20 @@ function hostOf(url: string): string {
 
 const HEAD = "h-10 text-xs font-medium text-muted-foreground"
 
-export function AiPorts({ ports }: { ports: AiPortView[] }) {
-  const totals = aiPortTotals(ports)
+export function Instances({ instances }: { instances: InstanceView[] }) {
+  const totals = instanceTotals(instances)
   return (
-    <section id="aiports" className="scroll-mt-28">
+    <section id="instances" className="scroll-mt-28">
       <SectionHead
-        title="AI Ports"
-        meta={`${plural(totals.ports, "AI Port")} · ${plural(totals.cameras, "camera")} paired`}
+        title="Instances"
+        meta={`${plural(totals.aiPorts, "AI Port")} · ${plural(totals.cameras, "camera")} paired`}
       />
       <div className="overflow-hidden rounded-lg border bg-card">
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className={cn(HEAD, "pl-4")}>AI Port</TableHead>
+              <TableHead className={cn(HEAD, "pl-4")}>Instance</TableHead>
+              <TableHead className={cn(HEAD, "hidden md:table-cell")}>Role</TableHead>
               <TableHead className={HEAD}>Status</TableHead>
               <TableHead className={cn(HEAD, "text-right")}>Cameras</TableHead>
               <TableHead className={cn(HEAD, "hidden text-right sm:table-cell")} title="Frames analyzed since each Keystone started">
@@ -127,16 +128,17 @@ export function AiPorts({ ports }: { ports: AiPortView[] }) {
             </TableRow>
           </TableHeader>
           <TableBody>
-            {ports.map((port) => (
+            {instances.map((port) => (
               <TableRow key={port.key} className="h-14">
                 <TableCell className="max-w-64 pl-4">
                   <div className="flex min-w-0 items-center gap-2">
                     <p className="truncate font-medium">{port.name}</p>
-                    {port.local && <SoftBadge tone="info">This AI Port</SoftBadge>}
-                    {port.role === "aikey" && <SoftBadge title="Another AI Key">AI Key</SoftBadge>}
+                    {port.local && port.name !== "This instance" && <SoftBadge tone="info">This instance</SoftBadge>}
                   </div>
                   {port.url && <p className="truncate font-mono text-[11px] text-muted-foreground">{hostOf(port.url)}</p>}
+                  <p className="truncate text-[11px] text-muted-foreground md:hidden">{port.roleLabel}</p>
                 </TableCell>
+                <TableCell className="hidden text-[13px] text-muted-foreground md:table-cell">{port.roleLabel}</TableCell>
                 <TableCell className="max-w-72">
                   <StatusBadge tone={port.tone}>{port.state}</StatusBadge>
                   {port.error && (
@@ -187,11 +189,14 @@ export function AiPorts({ ports }: { ports: AiPortView[] }) {
   )
 }
 
-export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCounts, incomplete }: {
+const DASH = <span className="text-muted-foreground">—</span>
+
+export function Cameras({ cameras, aiportEnabled, title, fleet, range, cameraCounts, incomplete }: {
   cameras: CameraView[]
   aiportEnabled: boolean
-  /** Other AI Ports listed above; the table then names its scope. */
-  otherAiPorts: boolean
+  title: string
+  /** With every instance shown: this instance's name and the other instances' cameras. */
+  fleet: { localName: string; peers: PeerCameraView[] } | null
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
@@ -200,10 +205,14 @@ export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCou
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
-        title={otherAiPorts ? "Cameras on this AI Port" : "Cameras"}
-        meta={cameras.length ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined}
+        title={title}
+        meta={
+          fleet
+            ? `${plural(cameras.length + fleet.peers.length, "camera")} · ${totals.streaming} of ${totals.count} here streaming`
+            : cameras.length ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined
+        }
       />
-      {cameras.length === 0 ? (
+      {cameras.length + (fleet?.peers.length ?? 0) === 0 ? (
         <Empty className="border bg-card">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -223,6 +232,7 @@ export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCou
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="h-10 pl-4 text-xs font-medium text-muted-foreground">Camera</TableHead>
+                {fleet && <TableHead className={cn(HEAD, "hidden md:table-cell")}>AI Port</TableHead>}
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground sm:table-cell">Stream</TableHead>
                 <TableHead className="hidden h-10 text-xs font-medium text-muted-foreground lg:table-cell">Channels</TableHead>
                 <TableHead className="h-10 text-xs font-medium text-muted-foreground">Detections</TableHead>
@@ -252,6 +262,7 @@ export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCou
                       </div>
                     </div>
                   </TableCell>
+                  {fleet && <TableCell className="hidden text-[13px] text-muted-foreground md:table-cell">{fleet.localName}</TableCell>}
                   <TableCell className="hidden sm:table-cell">
                     <div className="flex items-center gap-2">
                       <span className="font-mono text-xs tabular">
@@ -281,6 +292,26 @@ export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCou
                       ? cameraCounts ? fmtInt(cameraCounts[cam.id] ?? 0) : "—"
                       : fmtInt(cam.events + cam.audioEvents)}
                   </TableCell>
+                </TableRow>
+              ))}
+              {fleet?.peers.map((cam) => (
+                <TableRow key={`${cam.instance}/${cam.id || cam.name}`} className="h-14">
+                  <TableCell className="max-w-56 pl-4">
+                    <div className="flex items-center gap-2.5">
+                      <span className="size-4 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="truncate font-medium">{cam.name}</p>
+                        {cam.name !== cam.id && <p className="truncate font-mono text-[11px] text-muted-foreground">{cam.id}</p>}
+                        <p className="truncate text-[11px] text-muted-foreground md:hidden">{cam.instance}</p>
+                      </div>
+                    </div>
+                  </TableCell>
+                  <TableCell className="hidden text-[13px] text-muted-foreground md:table-cell">{cam.instance}</TableCell>
+                  <TableCell className="hidden sm:table-cell">{DASH}</TableCell>
+                  <TableCell className="hidden lg:table-cell">{DASH}</TableCell>
+                  <TableCell>{DASH}</TableCell>
+                  <TableCell className="hidden text-right font-mono text-xs tabular md:table-cell">{fmtInt(cam.frames)}</TableCell>
+                  <TableCell className="pr-4 text-right">{DASH}</TableCell>
                 </TableRow>
               ))}
             </TableBody>
