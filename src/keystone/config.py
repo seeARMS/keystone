@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
@@ -9,6 +10,7 @@ import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -101,6 +103,7 @@ class VisionConfig:
     frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
     max_concurrency: int = 1
     process_past_deadline: bool = True
+    proxy: str = ""  # Optional outbound HTTP(S) proxy for hosted vision requests
     custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
@@ -782,10 +785,43 @@ class Config:
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
+        self.vision.proxy = str(self.vision.proxy or "").strip()
+        if self.vision.proxy:
+            proxy = urlsplit(self.vision.proxy)
+            if proxy.scheme not in {"http", "https"} or not proxy.hostname:
+                raise ValueError("vision.proxy must be an http(s) URL with a host")
+        provider = (self.vision.provider or "").strip().lower()
+        base_url = str(self.vision.base_url or "").strip()
+        if provider in {"openai", "anthropic"}:
+            endpoint = urlsplit(base_url)
+            if endpoint.scheme not in {"http", "https"} or not endpoint.hostname:
+                raise ValueError(
+                    "vision.base_url must be an http(s) URL with a host for the "
+                    f"{provider} provider"
+                )
+            if endpoint.scheme == "http" and not _is_loopback_host(endpoint.hostname):
+                raise ValueError(
+                    "vision.base_url must use https for the openai and anthropic providers; "
+                    "plain http is only allowed for a loopback host. Use "
+                    "provider: openai-compatible for a local or custom endpoint."
+                )
 
 
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    """Whether a URL host names this machine (localhost or a loopback IP)."""
+    if not host:
+        return False
+    value = host.strip().strip("[]").lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
 
 
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
@@ -934,6 +970,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
+        ("VISION_PROXY", cfg.vision, "proxy", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),

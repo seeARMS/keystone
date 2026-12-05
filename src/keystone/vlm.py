@@ -462,8 +462,16 @@ class VisionClient:
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 headers={"User-Agent": USER_AGENT},
+                # Routing is explicit through vision.proxy. Ignoring proxy environment
+                # variables keeps a configured proxy the only route, with no silent
+                # fallback to a direct connection.
+                trust_env=False,
             )
         return self._session
+
+    def _request_options(self) -> dict[str, Any]:
+        """Never follow redirects, and use the configured proxy when one is set."""
+        return {"allow_redirects": False, "proxy": self.config.proxy or None}
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -721,8 +729,14 @@ class VisionClient:
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
+        async with session.post(
+            url, json=payload, headers=headers, **self._request_options()
+        ) as resp:
             self._check_auth(label, resp.status)
+            if 300 <= resp.status < 400:
+                raise RuntimeError(
+                    f"{label} HTTP {resp.status}: provider redirected; configure the final endpoint URL"
+                )
             if resp.status != 200:
                 body = (await resp.text())[:300]
                 raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
@@ -734,11 +748,18 @@ class VisionClient:
         session = await self._get_session()
         fixes: list[str] = []
         while True:
-            async with session.post(url, json=payload, headers=headers) as resp:
+            async with session.post(
+                url, json=payload, headers=headers, **self._request_options()
+            ) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     self._openai_fixes.setdefault(self.config.model, set()).update(fixes)
                     return await resp.json()
+                if 300 <= resp.status < 400:
+                    raise RuntimeError(
+                        "OpenAI-compatible HTTP "
+                        f"{resp.status}: provider redirected; configure the final endpoint URL"
+                    )
                 body = await resp.text()
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
