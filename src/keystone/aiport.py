@@ -3074,47 +3074,51 @@ class AiPortService:
 
                         package_followup_due = self._package_followup_due(cam, now_mono)
                         should_infer = (
-                            cam.tracker.active
+                            cam.tracker.needs_inference
                             or has_motion
                             or package_followup_due
                             or (now_mono - last_forced_infer >= 60.0)
                         )
-                        if not should_infer:
+                        if not should_infer and not cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch):
                             continue
-                        last_forced_infer = now_mono
 
-                        with self._live_detection():
-                            dets = await self.detector.detect(frame)
-                            faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
-                            pkg_dets = await self._maybe_scan_packages(
-                                cam,
-                                dets,
-                                frame,
-                                now_mono,
-                                has_motion=has_motion,
-                            )
-                            all_dets = dets + pkg_dets
-
-                            has_vehicle = any(d.object_type == "vehicle" for d in dets)
-                            if (
-                                not has_vehicle
-                                and has_motion
-                                and self._lpr_ready_for(cam)
-                                and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
-                            ):
-                                for plate in await self._scan_plates(cam, frame, wall_ms, []):
-                                    det = Detection(
-                                        "licensePlate", plate.det_score, plate.box_1000,
-                                        plate.box_norm, plate=plate,
-                                    )
-                                    if cam.tracker.matches_zone(det):
-                                        all_dets.append(det)
-                                        await self._record_plate(cam, plate)
-
-                            # Tracks keep their best frame for snapshots; crop those from more pixels.
+                        with self._live_detection() if should_infer else contextlib.nullcontext():
+                            all_dets = []
+                            faces = None
+                            has_vehicle = False
                             snapshot_frame = frame
-                            if snapshot_frames is not None and all_dets:
-                                snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
+                            if should_infer:
+                                last_forced_infer = now_mono
+                                dets = await self.detector.detect(frame)
+                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
+                                pkg_dets = await self._maybe_scan_packages(
+                                    cam,
+                                    dets,
+                                    frame,
+                                    now_mono,
+                                    has_motion=has_motion,
+                                )
+                                all_dets = dets + pkg_dets
+
+                                has_vehicle = any(d.object_type == "vehicle" for d in dets)
+                                if (
+                                    not has_vehicle
+                                    and has_motion
+                                    and self._lpr_ready_for(cam)
+                                    and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
+                                ):
+                                    for plate in await self._scan_plates(cam, frame, wall_ms, []):
+                                        det = Detection(
+                                            "licensePlate", plate.det_score, plate.box_1000,
+                                            plate.box_norm, plate=plate,
+                                        )
+                                        if cam.tracker.matches_zone(det):
+                                            all_dets.append(det)
+                                            await self._record_plate(cam, plate)
+
+                                # Tracks keep their best frame for snapshots; crop those from more pixels.
+                                if snapshot_frames is not None and all_dets:
+                                    snapshot_frame = await snapshot_frames.frame(frames_this_run) or frame
                             events = cam.tracker.update(
                                 all_dets,
                                 snapshot_frame,
@@ -3126,7 +3130,8 @@ class AiPortService:
                                 box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
                             )
-                            self._update_package_person_state(cam, dets, now_mono)
+                            if should_infer:
+                                self._update_package_person_state(cam, dets, now_mono)
                             for ev_payload in events:
                                 if camera_clock is not None and ev_payload.get("edgeType") in {"enter", "leave"}:
                                     LOG.info(

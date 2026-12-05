@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from keystone.color import classify_person_color, classify_vehicle_color
+from keystone.color import appearance_signature, classify_person_color, classify_vehicle_color
 
 FULL = (0, 0, 1, 1)
 
@@ -52,6 +52,8 @@ def test_ambiguous_or_unavailable_color():
 
     ir = np.random.default_rng(123).integers(15, 210, size=(96, 96), dtype=np.uint8)
     assert classify_person_color(Image.fromarray(ir), FULL) is None
+    assert appearance_signature(Image.fromarray(ir).convert("RGB"), FULL, "person") is None
+    assert appearance_signature(Image.new("RGB", (96, 96), (120, 120, 120)), FULL, "person") is None
     assert classify_person_color(None, FULL) is None
     for box in [(0, 0, 0.23, 1), (-1, 0, 0.1, 1), (0.8, 0, 0.4, 1), (0, 0, float("nan"), 1)]:
         assert classify_vehicle_color(image, box) is None

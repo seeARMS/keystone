@@ -1,12 +1,15 @@
+from dataclasses import replace
 from io import BytesIO
 
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
+from keystone import aiport_detector
 from keystone.aiport_detector import (
     Detection,
     SmartDetectTracker,
+    SmartLine,
     SnapshotRingBuffer,
     crop_detection_jpeg,
     parse_protect_lines,
@@ -145,6 +148,66 @@ def test_people_who_return_together_get_their_own_ids_back():
     }
 
 
+def test_unconfirmed_arrival_is_checked_for_reentry_before_confirmation():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=8000)
+    ids = _left_view(tracker, (_person(0.5), "red"))
+    first = replace(_person(0.52), confidence=0.78)
+    assert tracker.update([first], _scene((first, "blue")), wall_ms=6000, stream_ms=6000) == []
+    (arrival,) = tracker._tracks.values()
+    assert not arrival.confirmed and tracker.needs_inference
+
+    back = _person(0.48)
+    (moving,) = tracker.update([back], _scene((back, "red")), wall_ms=6500, stream_ms=6500)
+    assert moving["edgeType"] == "moving"
+    assert moving["descriptors"][0]["trackerID"] == ids["red"]
+    assert list(tracker._tracks) == [ids["red"]]
+    (leave,) = tracker.update([], _scene(), wall_ms=14_500, stream_ms=14_500)
+    assert [s["trackerID"] for s in leave["smartDetectSnapshots"]] == [ids["red"]]
+
+
+@pytest.mark.parametrize(("first_x", "first_width", "initial_similarity"), [
+    (0.95, 0.05, 0.47),  # clipped, despite above-threshold detector confidence
+    (0.86, 0.10, 0.60),  # first sampled after the clipped box, still in poor light
+])
+def test_border_arrival_has_time_to_step_into_view(monkeypatch, first_x, first_width, initial_similarity):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=15_000)
+    ids = _left_view(tracker, (_person(0.85, w=0.14, h=0.30), "red"))
+    scores = iter([initial_similarity, 0.60, 0.66, 0.74, 0.79, 0.89])
+    monkeypatch.setattr(aiport_detector, "appearance_similarity", lambda *_: next(scores))
+
+    arrivals = [_person(first_x, w=first_width, h=0.30)] + [
+        _person(x, h=0.30) for x in (0.86, 0.79, 0.73, 0.67, 0.60)
+    ]
+    for i, det in enumerate(arrivals[:-1]):
+        t = 6000 + i * 500
+        assert tracker.update([det], _scene((det, "red")), wall_ms=t, stream_ms=t) == []
+        assert tracker.active and tracker.needs_inference
+
+    back = arrivals[-1]
+    assert not tracker._returns_where_it_left(tracker._event_tracks[ids["red"]], back.box_norm)
+    (moving,) = tracker.update([back], _scene((back, "red")), wall_ms=8500, stream_ms=8500)
+    assert moving["edgeType"] == "moving"
+    assert moving["descriptors"][0]["trackerID"] == ids["red"]
+    assert list(tracker._tracks) == [ids["red"]]
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_different_clipped_person_starts_new_event_after_review(lost):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=15_000, stationary_timeout_ms=500)
+    ids = _left_view(tracker, (_person(0.85), "red"))
+    clipped = _person(0.95, w=0.05)
+    back = _person(0.85)
+    for t, det in [(6000, clipped), (6500, back), (7000, back)]:
+        assert tracker.update([det], _scene((det, "blue")), wall_ms=t, stream_ms=t) == []
+    t = 7500 if lost else 8500
+    dets = [] if lost else [back]
+    leave, enter = tracker.update(dets, _scene((back, "blue")), wall_ms=t, stream_ms=t)
+    assert [leave["edgeType"], enter["edgeType"]] == ["leave", "enter"]
+    assert [s["trackerID"] for s in leave["smartDetectSnapshots"]] == [ids["red"]]
+    (new,) = enter["descriptors"]
+    assert new["trackerID"] != ids["red"] and new["firstShownTimeMs"] == 6000
+
+
 @pytest.mark.parametrize("arrivals", [
     [(0.84, "blue")],  # same spot, different colors
     [(0.02, "red")],  # same colors, but in through another edge
@@ -172,12 +235,27 @@ def test_return_without_color_evidence_starts_a_new_event():
 def test_wait_for_return_ends_at_deadline():
     tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=8000)
     ids = _left_view(tracker, (_person(0.85), "red"))
+    assert tracker.active and not tracker.needs_inference
+    assert not tracker.hold_due(8500, 8500, None)
     assert tracker.update([], _scene(), wall_ms=8500, stream_ms=8500) == []
+    assert tracker.hold_due(9000, 9000, None)
     (leave,) = tracker.update([], _scene(), wall_ms=9000, stream_ms=9000)
-    assert leave["edgeType"] == "leave" and not tracker.active
+    assert leave["edgeType"] == "leave" and not tracker.active and not tracker.needs_inference
+    assert not tracker.hold_due(9000, 9000, None)
     again = _person(0.85)
     (enter,) = tracker.update([again], _scene((again, "red")), wall_ms=9500, stream_ms=9500)
     assert enter["edgeType"] == "enter" and enter["descriptors"][0]["trackerID"] != ids["red"]
+
+
+def test_same_person_at_hold_deadline_starts_new_event():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=8000)
+    person = _person(0.85)
+    ids = _left_view(tracker, (person, "red"))
+    leave, enter = tracker.update([person], _scene((person, "red")), wall_ms=9000, stream_ms=9000)
+    assert [leave["edgeType"], enter["edgeType"]] == ["leave", "enter"]
+    (snapshot,) = leave["smartDetectSnapshots"]
+    assert snapshot["trackerID"] == ids["red"] and snapshot["clockBestWall"] == 1000
+    assert enter["descriptors"][0]["trackerID"] != ids["red"]
 
 
 def test_parked_vehicle_in_every_frame_does_not_interrupt_the_wait():
@@ -190,9 +268,107 @@ def test_parked_vehicle_in_every_frame_does_not_interrupt_the_wait():
         here = ms <= 2500 or ms == 11_500
         scene = _scene((parked, "white"), (person, "red")) if here else _scene((parked, "white"))
         events.extend(tracker.update([parked, person] if here else [parked], scene, wall_ms=ms, stream_ms=ms))
+        if ms == 8500:
+            assert tracker.active and not tracker.needs_inference
     assert [e["edgeType"] for e in events if e["edgeType"] != "moving"] == ["enter", "leave"]
     (snapshot,) = events[-1]["smartDetectSnapshots"]
     assert snapshot["smartDetectSnapshotType"] == "person"
+
+
+def test_merged_vehicle_fragments_keep_recognized_plate():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), allowed_types={"person", "vehicle", "licensePlate"})
+    frame = _frame("blue")
+    # Two fragments of the same parked-then-departing vehicle; only the lower-confidence one has a plate.
+    car1 = Detection("vehicle", 0.96, (500, 600, 250, 150), (0.5, 0.6, 0.75, 0.75), "car")
+    car2 = Detection("vehicle", 0.85, (580, 600, 250, 150), (0.58, 0.6, 0.83, 0.75), "car")
+    for step, t in enumerate(range(1000, 16_000, 500)):
+        pacing = 50 + 20 * (step % 5)
+        tracker.update([_person(pacing / 1000), car1], frame, wall_ms=t, stream_ms=t)
+    tracker.update([_person(0.1), car2], frame, wall_ms=16_500, stream_ms=16_500)
+    woken_tid = next(tid for tid, tr in tracker._tracks.items() if tr.object_type == "vehicle")
+    tracker.set_plate(woken_tid, "ABC1234", 0.92, [("ABC1234", 0.92)])
+    (leave,) = tracker.update([], frame, wall_ms=25_000, stream_ms=25_000)
+    (veh_snap,) = [s for s in leave["smartDetectSnapshots"] if s["smartDetectSnapshotType"] == "vehicle"]
+    assert veh_snap["smartDetectSnapshotName"] == "ABC1234"
+    assert leave["trackerIDAttrMap"][str(veh_snap["trackerID"])]["matchedName"] == "ABC1234"
+
+
+def test_buffered_frames_use_frame_timeline_for_motion_matching():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer())
+    frame = _frame("blue")
+    # Two consecutive 1 fps car boxes read 20 ms apart in wall time, 1000 ms apart on the stream timeline.
+    car1 = Detection("vehicle", 0.92, (200, 300, 160, 100), (0.20, 0.30, 0.36, 0.40), "car")
+    car2 = Detection("vehicle", 0.92, (280, 300, 160, 100), (0.28, 0.30, 0.44, 0.40), "car")
+    (enter,) = tracker.update([car1], frame, wall_ms=100_000, stream_ms=0, frame_timeline_ms=0)
+    tid = enter["descriptors"][0]["trackerID"]
+    tracker.update([car2], frame, wall_ms=100_020, stream_ms=20, frame_timeline_ms=1000)
+    assert list(tracker._tracks) == [tid]
+
+
+def test_reattaching_provisional_person_preserves_line_crossing():
+    line = SmartLine(
+        line_id=1, p1=(920.0, 0.0), p2=(920.0, 1000.0), point_a=(980.0, 500.0), direction="none",
+        object_types={"person"},
+    )
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=15_000, lines=[line])
+    ids = _left_view(tracker, (_person(0.85, w=0.14, h=0.30), "red"))
+    # Border arrival starts on one side of x=920, crosses it while under reentry review, then matches color.
+    p1 = _person(0.95, w=0.05, h=0.30)  # center x=975 (>920)
+    p2 = _person(0.86, w=0.10, h=0.30)  # center x=910 (<920) -> crosses line!
+    p3 = _person(0.79, w=0.12, h=0.30)
+    assert tracker.update([p1], _scene((p1, "blue")), wall_ms=6000, stream_ms=6000) == []
+    assert tracker.update([p2], _scene((p2, "blue")), wall_ms=6500, stream_ms=6500) == []
+    (moving,) = tracker.update([p3], _scene((p3, "red")), wall_ms=7000, stream_ms=7000)
+    assert moving["descriptors"][0]["trackerID"] == ids["red"]
+    assert moving["linesStatus"]["1"]["person"]["crosslineA2BAdd"] == 1
+
+
+def test_simultaneous_return_and_new_arrival_do_not_reuse_old_snapshot():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=8000)
+    ids = _left_view(tracker, (_person(0.85), "red"))
+    returning = replace(_person(0.84, y=0.30), confidence=0.86)
+    newcomer = _person(0.10, y=0.30)
+    leave1, enter2 = tracker.update(
+        [returning, newcomer],
+        _scene((returning, "red"), (newcomer, "blue")),
+        wall_ms=6000,
+        stream_ms=6000,
+    )
+    assert [leave1["edgeType"], enter2["edgeType"]] == ["leave", "enter"]
+    (snap1,) = leave1["smartDetectSnapshots"]
+    assert snap1["trackerID"] == ids["red"] and snap1["clockBestWall"] == 1000
+    enter_by_tid = {d["trackerID"]: d for d in enter2["descriptors"]}
+    assert enter_by_tid[ids["red"]]["firstShownTimeMs"] == 6000
+    (leave2,) = tracker.update([], _scene(), wall_ms=20_000, stream_ms=20_000)
+    by_tid = {s["trackerID"]: s for s in leave2["smartDetectSnapshots"]}
+    assert by_tid[ids["red"]]["clockBestWall"] == 6000
+
+
+def test_reentry_hold_respects_max_event_ms():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=25_000, max_event_ms=60_000)
+    p = _person(0.5)
+    frame = _scene((p, "red"))
+    # Keep event alive until 54 s, then let track expire at 58 s (last_seen=54 s).
+    for t in range(0, 54_500, 1000):
+        x = 0.2 + 0.05 * (t // 1000 % 10)
+        d = _person(x)
+        tracker.update([d], _scene((d, "red")), wall_ms=t, stream_ms=t)
+    assert tracker.update([], frame, wall_ms=58_000, stream_ms=58_000) == []
+    assert tracker.hold_due(60_000, 60_000, None)
+    (leave,) = tracker.update([], frame, wall_ms=60_000, stream_ms=60_000)
+    assert leave["edgeType"] == "leave" and not tracker.active
+
+
+def test_monochrome_return_starts_new_event():
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), reentry_ms=8000)
+    p = _person(0.85)
+    gray = _scene((p, (180, 180, 180)))
+    (enter1,) = tracker.update([p], gray, wall_ms=1000, stream_ms=1000)
+    first_tid = enter1["descriptors"][0]["trackerID"]
+    assert tracker.update([], _scene(), wall_ms=5000, stream_ms=5000) == []
+    leave, enter2 = tracker.update([p], gray, wall_ms=6000, stream_ms=6000)
+    assert [leave["edgeType"], enter2["edgeType"]] == ["leave", "enter"]
+    assert enter2["descriptors"][0]["trackerID"] != first_tid
 
 
 def test_return_does_not_cross_a_line_while_out_of_view():

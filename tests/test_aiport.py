@@ -1688,6 +1688,63 @@ async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(
     assert not cam.tracker.active
 
 
+@pytest.mark.parametrize(("wall_step", "leave_at", "leave_wall_ms"), [
+    (0, 109.0, 109_000),
+    (2.0, 107.0, 105_000),
+    (-3.0, 107.0, 105_000),
+])
+async def test_analyzer_closes_quiet_reentry_hold_without_inference(
+    tmp_path, monkeypatch, wall_step, leave_at, leave_wall_ms,
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.tracker.reentry_ms = 8000
+    svc.config.aiport.snapshot_max_width = 0
+    frame = _make_jpeg()
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(
+        monotonic=lambda: now, time=lambda: now + (wall_step if now >= 107.0 else 0),
+    ))
+    monkeypatch.setattr(aiport, "MotionGate", lambda **_kwargs: SimpleNamespace(
+        has_motion=lambda _: now == 101.0,
+        box_has_motion=lambda _: True,
+        box_has_foreground=lambda _: True,
+    ))
+
+    samples = iter([100.0, 101.0, 105.0, 106.0, 107.0, 108.0, 109.0, 110.0])
+    infer_times = []
+    emitted = []
+    person = Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))
+
+    async def next_frame(_size):
+        nonlocal now
+        sample = next(samples, None)
+        if sample is None:
+            svc._cameras.clear()
+            return b""
+        now = sample
+        return frame
+
+    async def detect(_frame):
+        infer_times.append(now)
+        return [person] if now == 101.0 else []
+
+    async def emit(_cam, payload):
+        emitted.append((now, payload["edgeType"], payload["clockWall"]))
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=next_frame), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+
+    await svc._analyze_camera_loop(cam)
+
+    assert infer_times == [100.0, 101.0, 105.0]
+    assert emitted == [(101.0, "enter", 101_000), (leave_at, "leave", leave_wall_ms)]
+    assert not cam.tracker.active
+
+
 @pytest.mark.parametrize("with_relay", [False, True])
 @pytest.mark.parametrize("input_stall_s", [0, 15])
 async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):

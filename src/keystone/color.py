@@ -118,14 +118,38 @@ def classify_person_color(
     return _classify(image_rgb_or_pil, bbox, _PERSON_TORSO)
 
 
+def _is_monochrome(image: Image.Image | np.ndarray) -> bool:
+    """True when the whole frame lacks color (grayscale or IR), so color cues are unavailable."""
+    if isinstance(image, Image.Image):
+        thumb = np.asarray(image.resize((64, 36), Image.Resampling.NEAREST).convert("RGB"), dtype=np.int16)
+    elif (
+        isinstance(image, np.ndarray)
+        and image.ndim == 3
+        and image.shape[2] == 3
+        and image.dtype == np.uint8
+    ):
+        h, w = image.shape[:2]
+        if h == 0 or w == 0:
+            return True
+        xs = np.linspace(0, w - 1, min(64, w), dtype=int)
+        ys = np.linspace(0, h - 1, min(36, h), dtype=int)
+        thumb = image[ys[:, None], xs].astype(np.int16)
+    else:
+        return True
+    chroma = thumb.max(axis=2) - thumb.min(axis=2)
+    return bool(np.percentile(chroma, 99) <= 12)
+
+
 def appearance_signature(
     image_rgb_or_pil: Image.Image | np.ndarray, bbox: _Box, object_type: str
 ) -> np.ndarray | None:
     """Color-name shares for the bands that best tell objects of one type apart.
 
     People get separate torso and leg histograms; other types use their body band. Returns None
-    when the box is too small to sample.
+    when the frame is monochrome (infrared) or the box is too small to sample.
     """
+    if _is_monochrome(image_rgb_or_pil):
+        return None
     if object_type == "person":
         bands = (_PERSON_TORSO, _PERSON_LEGS)
     elif object_type == "vehicle":
