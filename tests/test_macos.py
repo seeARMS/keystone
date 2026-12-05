@@ -290,7 +290,7 @@ def _install_env(tmp_path, monkeypatch, *, loaded: set[str], running: bool = Fal
     env = argparse.Namespace(
         prefix=prefix, daemons=daemons, agents=owner_home / "Library/LaunchAgents",
         calls=[], kwargs={}, loaded=set(loaded), running=running, stoppable=True,
-        bootout_code=0, fail_bootstrap=False,
+        bootout_code=0, fail_bootout=None, fail_bootstrap=False,
     )
 
     def fake_run(*argv, check=True, **kwargs):
@@ -304,6 +304,8 @@ def _install_env(tmp_path, monkeypatch, *, loaded: set[str], running: bool = Fal
         if cmd[:2] == (macos_cli.LAUNCHCTL, "print"):
             return result(0 if cmd[2] in env.loaded else 113)
         if cmd[:2] == (macos_cli.LAUNCHCTL, "bootout"):
+            if cmd[2] == env.fail_bootout:
+                return subprocess.CompletedProcess(argv, 5, "", "Input/output error")
             env.loaded.discard(cmd[2])
             return result(env.bootout_code)
         if cmd[:3] == (macos_cli.LAUNCHCTL, "bootstrap", "system") and cmd[3].endswith(f"{macos_cli.LABEL}.plist"):
@@ -322,16 +324,71 @@ def _install_env(tmp_path, monkeypatch, *, loaded: set[str], running: bool = Fal
     return env
 
 
+def _write_agent(path: Path) -> None:
+    path.write_bytes(plistlib.dumps({"Label": path.stem, "ProgramArguments": ["/usr/bin/true"]}))
+
+
+@pytest.mark.parametrize("invalid_plist", [False, True])
+def test_install_daemons_refuses_homebrew_job_without_restore_plist(tmp_path, monkeypatch, invalid_plist):
+    keystone_label = "sh.brew.keystone"
+    pg_label = "sh.brew.postgresql@18"
+    loaded = {f"gui/501/{keystone_label}", f"gui/501/{pg_label}"}
+    env = _install_env(tmp_path, monkeypatch, loaded=loaded, running=True)
+    _write_agent(env.agents / f"{keystone_label}.plist")
+    if invalid_plist:
+        (env.agents / f"{pg_label}.plist").write_bytes(b"<invalid/>")
+
+    with pytest.raises(RuntimeError, match="brew services stop postgresql@18"):
+        macos_cli._install(env.args, env.prefix)
+
+    assert env.loaded == loaded
+    assert env.running
+    assert not any(cmd[1:2] in (("bootout",), ("bootstrap",)) or "stop" in cmd for cmd in env.calls)
+
+
+def test_install_daemons_refuses_system_job_without_restore_plist(tmp_path, monkeypatch):
+    loaded = {f"system/{macos_cli.LABEL}.postgres"}
+    env = _install_env(tmp_path, monkeypatch, loaded=loaded, running=True)
+
+    with pytest.raises(RuntimeError, match="Cannot restore loaded system job"):
+        macos_cli._install(env.args, env.prefix)
+
+    assert env.loaded == loaded
+    assert env.running
+    assert not any(cmd[1:2] in (("bootout",), ("bootstrap",)) or "stop" in cmd for cmd in env.calls)
+
+
+def test_install_daemons_restores_keystone_when_postgres_bootout_fails(tmp_path, monkeypatch):
+    keystone_label = "sh.brew.keystone"
+    pg_label = "sh.brew.postgresql@18"
+    keystone_agent = f"gui/501/{keystone_label}"
+    pg_agent = f"gui/501/{pg_label}"
+    env = _install_env(tmp_path, monkeypatch, loaded={keystone_agent, pg_agent}, running=True)
+    keystone_plist = env.agents / f"{keystone_label}.plist"
+    _write_agent(keystone_plist)
+    _write_agent(env.agents / f"{pg_label}.plist")
+    env.fail_bootout = pg_agent
+
+    with pytest.raises(RuntimeError, match="launchctl bootout .*postgresql@18 failed"):
+        macos_cli._install(env.args, env.prefix)
+
+    assert (macos_cli.LAUNCHCTL, "bootout", keystone_agent) in env.calls
+    assert [cmd for cmd in env.calls if cmd[1:2] == ("bootstrap",)] == [
+        (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(keystone_plist)),
+    ]
+    assert env.running
+
+
 def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monkeypatch):
     env = _install_env(
         tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.keystone", f"system/{macos_cli.LABEL}.postgres"},
     )
     env.fail_bootstrap = True
     old_pg_plist = env.daemons / f"{macos_cli.LABEL}.postgres.plist"
-    old_pg_bytes = b"<plist>old-pg</plist>"
-    old_pg_plist.write_bytes(old_pg_bytes)
+    _write_agent(old_pg_plist)
+    old_pg_bytes = old_pg_plist.read_bytes()
     brew_agent = env.agents / "homebrew.mxcl.keystone.plist"
-    brew_agent.write_text("<plist>brew-agent</plist>")
+    _write_agent(brew_agent)
 
     with pytest.raises(RuntimeError, match="bootstrap failed"):
         macos_cli._install(env.args, env.prefix)
@@ -343,13 +400,15 @@ def test_install_daemons_rolls_back_previous_services_on_failure(tmp_path, monke
     assert (macos_cli.LAUNCHCTL, "bootstrap", "gui/501", str(brew_agent)) in env.calls
 
 
-def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, monkeypatch):
+@pytest.mark.parametrize("label_prefix", ["homebrew.mxcl", "sh.brew"])
+def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, monkeypatch, label_prefix):
     # Smart shutdown keeps a booted-out postmaster alive while Protect stays connected (#122).
-    brew_pg = "user/501/homebrew.mxcl.postgresql@18"
+    brew_label = f"{label_prefix}.postgresql@18"
+    brew_pg = f"user/501/{brew_label}"
     env = _install_env(tmp_path, monkeypatch, loaded={brew_pg}, running=True)
     env.bootout_code = macos_cli.BOOTOUT_IN_PROGRESS
-    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
-    brew_agent.write_text("<plist>brew-postgres</plist>")
+    brew_agent = env.agents / f"{brew_label}.plist"
+    _write_agent(brew_agent)
 
     macos_cli._install(env.args, env.prefix)
 
@@ -368,11 +427,13 @@ def test_install_daemons_stops_brew_postgres_that_outlives_bootout(tmp_path, mon
     assert plistlib.loads(daemon_plist.read_bytes())["EnvironmentVariables"]["LC_ALL"] == "en_US.UTF-8"
 
 
-def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch):
-    env = _install_env(tmp_path, monkeypatch, loaded={"gui/501/homebrew.mxcl.postgresql@18"}, running=True)
+@pytest.mark.parametrize("label_prefix", ["homebrew.mxcl", "sh.brew"])
+def test_install_daemons_fails_when_postgres_keeps_running(tmp_path, monkeypatch, label_prefix):
+    brew_label = f"{label_prefix}.postgresql@18"
+    env = _install_env(tmp_path, monkeypatch, loaded={f"gui/501/{brew_label}"}, running=True)
     env.stoppable = False
-    brew_agent = env.agents / "homebrew.mxcl.postgresql@18.plist"
-    brew_agent.write_text("<plist>brew-postgres</plist>")
+    brew_agent = env.agents / f"{brew_label}.plist"
+    _write_agent(brew_agent)
     with pytest.raises(RuntimeError, match="Could not stop the running postgresql@18"):
         macos_cli._install(env.args, env.prefix)
     assert [cmd for cmd in env.calls if cmd[1:2] == ("bootstrap",)] == [
