@@ -581,7 +581,7 @@ class KeystoneRuntime:
         if self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
-        # 4. Announce the dashboard over mDNS; the AI Key also lists the other dashboards.
+        # 4. Announce the dashboard over mDNS and list the other dashboards.
         if self._web_runner is not None:
             web_cfg = self.config.web
             self.peers = PeerService(

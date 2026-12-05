@@ -256,7 +256,7 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
 
     try:
         # The AI Key polls dashboard peers; none are configured here.
-        assert runtime.peers is not None and runtime.peers.collects
+        assert runtime.peers is not None
         assert runtime.get_status()["peers"] == []
 
         # 1. Adopt via HTTPS POST /api/adopt

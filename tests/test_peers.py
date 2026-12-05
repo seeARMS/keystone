@@ -195,7 +195,7 @@ def _announced(name: str, port: int, mac: str, address: str = "127.0.0.1") -> Se
     )
 
 
-async def test_aiport_announces_its_dashboard_and_does_not_browse() -> None:
+async def test_aiport_announces_its_dashboard_and_browses_for_the_others() -> None:
     zc = _FakeZeroconf()
     _FakeBrowser.created.clear()
     service = PeerService(
@@ -204,7 +204,7 @@ async def test_aiport_announces_its_dashboard_and_does_not_browse() -> None:
         mac="02:00:00:00:00:31",
         port=8088,
         address="192.0.2.31",
-        manual_peers=["http://192.0.2.40:8088"],
+        manual_peers=[],
         mdns=True,
         zeroconf_factory=lambda: zc,
         browser_factory=_FakeBrowser,
@@ -220,7 +220,7 @@ async def test_aiport_announces_its_dashboard_and_does_not_browse() -> None:
         b"mac": b"02:00:00:00:00:31",
         b"version": APP_VERSION.encode(),
     }
-    assert _FakeBrowser.created == []
+    assert len(_FakeBrowser.created) == 1
     assert service.status() == []
 
     await service.stop()

@@ -1,7 +1,7 @@
 """Other Keystone dashboards on the network, summarized for the AI Key's status page.
 
-Every instance announces its dashboard over mDNS. The AI Key also browses for the others,
-adds the ``web.peers`` URLs, and polls each ``/api/status`` into a small summary.
+Every instance announces its dashboard over mDNS, browses for the others, adds the
+``web.peers`` URLs, and polls each ``/api/status`` into a small summary.
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ class _Peer:
 
 
 class PeerService:
-    """Announces this dashboard and, on the AI Key, collects the other dashboards' status."""
+    """Announces this dashboard and collects the other dashboards' status."""
 
     def __init__(
         self,
@@ -113,8 +113,7 @@ class PeerService:
         self.port = port
         self.address = address
         self.mdns = mdns
-        self.collects = role == "aikey"
-        self._manual = [_Peer(url, "config") for url in manual_peers] if self.collects else []
+        self._manual = [_Peer(url, "config") for url in manual_peers]
         self._poll_interval = poll_interval
         self._fetch_timeout = fetch_timeout
         self._zeroconf_factory = zeroconf_factory
@@ -131,14 +130,13 @@ class PeerService:
         self._wake = asyncio.Event()
 
     async def start(self) -> None:
-        if self.mdns and (self.address or self.collects):
+        if self.mdns:
             try:
                 await self._start_mdns()
             except Exception as exc:  # Port 5353 taken, no multicast route, ...
                 LOG.warning("mDNS unavailable, dashboard peers limited to web.peers: %s", exc)
                 await self._stop_mdns()
-        if self.collects:
-            self._task = asyncio.create_task(self._poll_loop())
+        self._task = asyncio.create_task(self._poll_loop())
 
     async def _start_mdns(self) -> None:
         self._zc = self._zeroconf_factory()
@@ -158,10 +156,9 @@ class PeerService:
             )
             await self._zc.async_register_service(self._info, allow_name_change=True)
             LOG.info("Announcing dashboard over mDNS at %s:%d", self.address, self.port)
-        if self.collects:
-            self._browser = self._browser_factory(
-                self._zc.zeroconf, [SERVICE_TYPE], handlers=[self._on_service_change]
-            )
+        self._browser = self._browser_factory(
+            self._zc.zeroconf, [SERVICE_TYPE], handlers=[self._on_service_change]
+        )
 
     async def _stop_mdns(self) -> None:
         zc, info, browser = self._zc, self._info, self._browser
