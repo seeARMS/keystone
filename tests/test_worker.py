@@ -1185,7 +1185,7 @@ async def test_on_demand_timeout_logs_in_progress_vlm_wait(worker, worker_clock,
         return b"frame"
 
     worker._extract_frame.side_effect = extract_frame
-    async with worker._vlm_sem, running(worker):
+    async with worker._vlm_gate.caption("cam-busy", "busy"), running(worker):
         await worker.submit(on_demand_request())
         await asyncio.wait_for(frame_ready.wait(), 1)
         worker_clock.elapsed = 15.01
@@ -1277,6 +1277,19 @@ async def test_expired_on_demand_summary_keeps_its_deadline(worker):
     assert (worker.completed, worker.failed) == (0, 1)
     assert "expired before it could run" in worker.caption_last_error
     worker.vision.describe.assert_not_awaited()
+
+
+async def test_expired_on_demand_summary_logs_queue_time(worker, worker_clock, caplog):
+    await worker.submit(on_demand_request())
+    worker_clock.elapsed = 16
+    with caplog.at_level(logging.WARNING, logger="keystone.worker"):
+        async with running(worker):
+            await asyncio.wait_for(worker._queue.join(), 1)
+
+    assert (
+        "Dropping expired on_demand job (camera=cam event=manual) "
+        "(timeout=15.0s queued=16.0s media=skipped"
+    ) in caplog.text
 
 
 @pytest.mark.parametrize("ram_type", ["image", "videoWithRecognition"])

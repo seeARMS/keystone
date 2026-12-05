@@ -505,8 +505,8 @@ class _CaptionVlmSlot:
 class _VlmGate:
     """Lend a held caption permit to a summary until its VLM work finishes."""
 
-    def __init__(self, semaphore: asyncio.Semaphore) -> None:
-        self._sem = semaphore
+    def __init__(self, slots: int) -> None:
+        self._sem = asyncio.Semaphore(max(1, slots))
         self._changed = asyncio.Event()
         self._summary_turn = asyncio.Lock()
         self._describing: dict[_CaptionVlmSlot, asyncio.Task[VisionResult]] = {}
@@ -1499,8 +1499,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
-        self._vlm_sem = asyncio.Semaphore(max(1, config.vision.max_concurrency))
-        self._vlm_gate = _VlmGate(self._vlm_sem)
+        self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
 
@@ -3136,10 +3135,11 @@ class WorkerService:
                 if remaining <= 1.0:
                     cam_id, evt_id = _job_camera_event(job.payload)
                     LOG.warning(
-                        "Dropping expired %s job (camera=%s event=%s)",
+                        "Dropping expired %s job (camera=%s event=%s)%s",
                         job.operation,
                         cam_id,
                         evt_id,
+                        f" ({job.timing_summary(time.monotonic())})" if job.timings else "",
                     )
                     self.failed += 1
                     if category == "stt":
