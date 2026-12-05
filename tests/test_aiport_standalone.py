@@ -421,4 +421,6 @@ def test_compose_aiport_template_is_valid_standalone_macvlan_config():
     assert svc["cap_add"] == ["NET_BIND_SERVICE"]
     assert svc["environment"]["KEYSTONE_DEVICE_ENABLED"] == "false"
     assert svc["environment"]["KEYSTONE_AIPORT_ENABLED"] == "true"
+    assert svc["environment"]["KEYSTONE_WEB_PEERS"] == "${KEYSTONE_AIPORT_WEB_PEERS:-}"
+    assert svc["environment"]["KEYSTONE_WEB_MDNS"] == "${KEYSTONE_AIPORT_WEB_MDNS:-true}"
     assert compose["networks"]["keystone_lan"]["driver"] == "macvlan"

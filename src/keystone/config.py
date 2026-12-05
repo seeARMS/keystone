@@ -303,7 +303,7 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
-    # Other Keystone dashboards (base URLs) the AI Key polls for its status page, on top of
+    # Other Keystone dashboards (base URLs) this instance polls for its status page, on top of
     # the ones found over mDNS. mdns also controls announcing this dashboard.
     peers: list[str] = field(default_factory=list)
     mdns: bool = True

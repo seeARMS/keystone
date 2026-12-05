@@ -1,4 +1,4 @@
-"""Other Keystone dashboards on the network, summarized for the AI Key's status page.
+"""Other Keystone dashboards on the network, summarized for this instance's status page.
 
 Every instance announces its dashboard over mDNS, browses for the others, adds the
 ``web.peers`` URLs, and polls each ``/api/status`` into a small summary.
@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,7 +30,9 @@ SERVICE_TYPE = f"_{APP_SLUG}._tcp.local."
 POLL_INTERVAL_SECONDS = 10.0
 FETCH_TIMEOUT_SECONDS = 3.0
 RESOLVE_TIMEOUT_MS = 3000
-FORBIDDEN_ERROR = "Forbidden: add this AI Key's IP to the peer's web.allowed_clients"
+MAX_STATUS_BYTES = 1_000_000
+MAX_MDNS_PEERS = 32
+FORBIDDEN_ERROR = "Forbidden: add this instance's IP to the peer's web.allowed_clients"
 
 
 def _int(value: Any) -> int:
@@ -38,8 +42,12 @@ def _int(value: Any) -> int:
         return 0
 
 
+def _mac_key(mac: Any) -> str:
+    return re.sub(r"[^0-9a-f]", "", str(mac or "").lower())
+
+
 def summarize_peer_status(status: dict[str, Any]) -> dict[str, Any]:
-    """Reduce a peer's ``/api/status`` to what the AI Key dashboard shows."""
+    """Reduce a peer's ``/api/status`` to what the dashboard shows."""
     aiport = status.get("aiport") if isinstance(status.get("aiport"), dict) else {}
     control = status.get("control") if isinstance(status.get("control"), dict) else {}
     paired = aiport.get("pairedCameras")
@@ -52,10 +60,13 @@ def summarize_peer_status(status: dict[str, Any]) -> dict[str, Any]:
         for cam in (paired if isinstance(paired, list) else [])
         if isinstance(cam, dict)
     ]
+    # An AI Key without an AI Port of its own is connected when its control link is.
+    connected = aiport.get("connected") if aiport.get("enabled") else control.get("connected")
     return {
         "name": str(aiport.get("hostname") or ""),
+        "mac": str(status.get("mac") or ""),
         "role": "aikey" if control.get("enabled") else "aiport",
-        "connected": bool(aiport.get("connected")),
+        "connected": bool(connected),
         "pairedCameras": len(cameras),
         "framesAnalyzed": sum(cam["framesAnalyzed"] for cam in cameras),
         "cameras": cameras,
@@ -63,22 +74,34 @@ def summarize_peer_status(status: dict[str, Any]) -> dict[str, Any]:
 
 
 def announce_address(bind_host: str, advertise_ip: str) -> str | None:
-    """Address to announce the dashboard at, or None when it only listens on loopback."""
-    try:
-        bind = ip_address(bind_host.strip("[]"))
-    except ValueError:
-        bind = None
-    if bind_host == "localhost" or (bind is not None and bind.is_loopback):
-        return None
-    if bind is not None and not bind.is_unspecified:
-        return str(bind)  # Bound to one address: only that one serves the dashboard
+    """Address to announce the dashboard at, or None when the LAN can't open it there.
+
+    Announce only when the dashboard listens on every address or on the advertised one:
+    a dashboard bound elsewhere, like the Home Assistant app's Ingress gateway, would show
+    up as unreachable on every other dashboard.
+    """
     try:
         advertised = ip_address(advertise_ip)
     except ValueError:
         return None
     if advertised.is_unspecified or advertised.is_loopback:
         return None
-    return str(advertised)
+    try:
+        bind = ip_address(bind_host.strip("[]"))
+    except ValueError:
+        return None
+    if bind.is_unspecified or bind == advertised:
+        return str(advertised)
+    return None
+
+
+def _usable_address(address: str) -> bool:
+    """Whether another instance can be polled at an address it announced over mDNS."""
+    try:
+        ip = ip_address(address)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast)
 
 
 @dataclass(frozen=True)
@@ -87,6 +110,7 @@ class _Peer:
     source: str  # "config" or "mdns"
     name: str = ""
     role: str | None = None
+    mac: str = ""
 
 
 class PeerService:
@@ -110,6 +134,7 @@ class PeerService:
         self.role = role
         self.name = name
         self.mac = mac
+        self._mac_key = _mac_key(mac)
         self.port = port
         self.address = address
         self.mdns = mdns
@@ -140,25 +165,33 @@ class PeerService:
 
     async def _start_mdns(self) -> None:
         self._zc = self._zeroconf_factory()
-        if self.address:
-            self._info = AsyncServiceInfo(
-                SERVICE_TYPE,
-                f"{self.name}.{SERVICE_TYPE}",
-                port=self.port,
-                properties={
-                    "role": self.role,
-                    "name": self.name,
-                    "mac": self.mac,
-                    "version": APP_VERSION,
-                },
-                server=f"{APP_SLUG}-{self.mac.replace(':', '').lower()}.local.",
-                parsed_addresses=[self.address],
-            )
-            await self._zc.async_register_service(self._info, allow_name_change=True)
-            LOG.info("Announcing dashboard over mDNS at %s:%d", self.address, self.port)
         self._browser = self._browser_factory(
             self._zc.zeroconf, [SERVICE_TYPE], handlers=[self._on_service_change]
         )
+        if self.address:
+            try:
+                await self._announce()
+            except Exception as exc:  # Keep finding the others even if they can't find us
+                self._info = None
+                LOG.warning("Could not announce the dashboard over mDNS: %s", exc)
+
+    async def _announce(self) -> None:
+        assert self.address is not None
+        self._info = AsyncServiceInfo(
+            SERVICE_TYPE,
+            f"{self.name}.{SERVICE_TYPE}",
+            port=self.port,
+            properties={
+                "role": self.role,
+                "name": self.name,
+                "mac": self.mac,
+                "version": APP_VERSION,
+            },
+            server=f"{APP_SLUG}-{self.mac.replace(':', '').lower()}.local.",
+            parsed_addresses=[self.address],
+        )
+        await self._zc.async_register_service(self._info, allow_name_change=True)
+        LOG.info("Announcing dashboard over mDNS at %s:%d", self.address, self.port)
 
     async def _stop_mdns(self) -> None:
         zc, info, browser = self._zc, self._info, self._browser
@@ -174,13 +207,13 @@ class PeerService:
                 await zc.async_close()
 
     async def stop(self) -> None:
+        await self._stop_mdns()  # First, so the browser starts no more resolves
         tasks = [t for t in (self._task, *self._resolving) if t is not None]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._task = None
         self._resolving.clear()
-        await self._stop_mdns()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -197,8 +230,22 @@ class PeerService:
         self._resolving.add(task)
         task.add_done_callback(self._resolving.discard)
 
+    def _full(self, name: str) -> bool:
+        """No room for one more dashboard found over mDNS, so a flood can't grow the poll."""
+        return name not in self._discovered and len(self._discovered) >= MAX_MDNS_PEERS
+
     async def _resolve(self, service_type: str, name: str) -> None:
+        try:
+            await self._add_discovered(service_type, name)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.warning("Could not resolve dashboard %s over mDNS", name, exc_info=True)
+
+    async def _add_discovered(self, service_type: str, name: str) -> None:
         if self._zc is None:
+            return
+        if self._full(name):
             return
         info = await self._zc.async_get_service_info(service_type, name, RESOLVE_TIMEOUT_MS)
         if info is None or name not in self._live or not info.port:
@@ -208,14 +255,17 @@ class PeerService:
             for key, value in (info.properties or {}).items()
             if value is not None
         }
-        if props.get("mac", "").lower() == self.mac.lower():
+        mac = props.get("mac", "")
+        if _mac_key(mac) == self._mac_key:
             return  # Our own announcement
-        addresses = info.parsed_addresses()
+        addresses = [a for a in info.parsed_addresses() if _usable_address(a)]
         if not addresses:
             return
         host = next((a for a in addresses if ":" not in a), f"[{addresses[0]}]")
+        if self._full(name):  # Checked again: other resolves may have finished meanwhile
+            return
         self._discovered[name] = _Peer(
-            f"http://{host}:{info.port}", "mdns", props.get("name", ""), props.get("role")
+            f"http://{host}:{info.port}", "mdns", props.get("name", ""), props.get("role"), mac
         )
         self._wake.set()
 
@@ -229,7 +279,20 @@ class PeerService:
         return peers
 
     def status(self) -> list[dict[str, Any]]:
-        return [self._summaries[p.url] for p in self._peers() if p.url in self._summaries]
+        """Each other instance once: not this one, and not twice under two URLs."""
+        listed: list[dict[str, Any]] = []
+        macs = {self._mac_key}
+        for peer in self._peers():
+            summary = self._summaries.get(peer.url)
+            if summary is None:
+                continue
+            mac = _mac_key(summary.get("mac"))
+            if mac:
+                if mac in macs:
+                    continue
+                macs.add(mac)
+            listed.append(summary)
+        return listed
 
     async def refresh(self) -> None:
         """Poll every peer once, in parallel."""
@@ -251,6 +314,7 @@ class PeerService:
             "source": peer.source,
             "reachable": False,
             "error": None,
+            "mac": peer.mac or previous.get("mac") or "",
             "connected": False,
             "pairedCameras": 0,
             "framesAnalyzed": 0,
@@ -264,12 +328,21 @@ class PeerService:
                 elif resp.status != 200:
                     summary["error"] = f"HTTP {resp.status}"
                 else:
-                    data = await resp.json(content_type=None)
-                    if not isinstance(data, dict):
-                        raise ValueError("not a JSON object")
-                    fresh = summarize_peer_status(data)
-                    fresh["name"] = fresh["name"] or summary["name"]
-                    summary.update(fresh, reachable=True)
+                    body = bytearray()
+                    async for chunk in resp.content.iter_chunked(64 * 1024):
+                        body += chunk
+                        if len(body) > MAX_STATUS_BYTES:
+                            break
+                    if len(body) > MAX_STATUS_BYTES:
+                        summary["error"] = "Status response too large"
+                    else:
+                        data = json.loads(body)
+                        if not isinstance(data, dict):
+                            raise ValueError("not a JSON object")
+                        fresh = summarize_peer_status(data)
+                        fresh["name"] = fresh["name"] or summary["name"]
+                        fresh["mac"] = fresh["mac"] or summary["mac"]
+                        summary.update(fresh, reachable=True)
         except TimeoutError:
             summary["error"] = "Timed out"
         except aiohttp.ClientError as exc:
@@ -277,6 +350,9 @@ class PeerService:
             summary["error"] = f"Unreachable: {reason or type(exc).__name__}"
         except ValueError:
             summary["error"] = "Invalid status response"
+        except Exception:  # One odd peer must not hide the others
+            LOG.warning("Dashboard peer %s status check failed", peer.url, exc_info=True)
+            summary["error"] = "Status check failed"
         summary["updatedAt"] = int(time.time() * 1000)
         return summary
 
