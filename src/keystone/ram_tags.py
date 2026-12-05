@@ -82,6 +82,11 @@ _STOPWORDS = frozenset({
     "hour", "hours", "night", "morning", "afternoon", "evening", "tonight", "minute",
 })
 
+# A VLM attribute value can say what something is NOT (e.g. "not a Ford", "no visible brand").
+# Everything from the first of these words on is dropped, so the negated word itself never
+# resolves into a positive tag.
+_NEGATION_WORDS = frozenset({"not", "no", "non", "never", "isn", "doesn", "wasn", "aren"})
+
 
 class RamTagVocabulary:
     """Canonical Protect ramTags matcher (5,375 enabled tags)."""
@@ -121,14 +126,23 @@ class RamTagVocabulary:
 
         tokens = cleaned.split()
         if len(tokens) > 1:
+            # A negation ("not a Ford") means everything from there on describes what it is
+            # NOT, so no gram or token starting at or after it may resolve into a tag.
+            negated_from = next(
+                (i for i, tok in enumerate(tokens) if tok in _NEGATION_WORDS), len(tokens)
+            )
             # Longest-match n-grams (up to 4 words, e.g. "black leather jacket") first.
             max_n = min(self.max_ngram, len(tokens))
             for n in range(max_n, 1, -1):
                 for i in range(len(tokens) - n + 1):
+                    if i >= negated_from:
+                        continue
                     gram = " ".join(tokens[i : i + n])
                     if gram in self.tags and gram not in found:
                         found.append(gram)
-            for tok in tokens:
+            for idx, tok in enumerate(tokens):
+                if idx >= negated_from:
+                    continue
                 if tok in _STOPWORDS or len(tok) < 2:
                     continue
                 for variant in singular_candidates(tok):

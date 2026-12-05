@@ -133,6 +133,28 @@ def test_ram_tags_red_tesla_mapping():
     assert RamTagVocabulary.infer_object_types("USPS package") == ["package"]
 
 
+def test_ram_tags_negated_make_not_added():
+    # Regression for issue #143: a VLM saying what a vehicle's make is NOT must not turn into
+    # a positive make tag ("not a Ford" used to still resolve to "ford" via the token fallback).
+    vocab = RamTagVocabulary()
+    assert vocab.resolve_single("not a Ford") == []
+    assert vocab.resolve_single("no visible brand") == []
+    assert vocab.resolve_single("doesn't look like a Toyota") == []
+    # A real positive make still resolves.
+    assert "ford" in vocab.resolve_single("Ford")
+    assert "toyota" in vocab.resolve_single("Toyota")
+
+    mapped = vocab.map_event_tags(
+        candidate_tags=["blue", "car"],
+        attributes={"vehicle_color": "blue", "vehicle_make": "not a Ford", "vehicle_type": "car"},
+        description="A blue car drives past parked cars on a residential street.",
+        object_class="vehicle",
+    )
+    tag_names = {entry["tag"] for entry in mapped}
+    assert "ford" not in tag_names
+    assert {"vehicle", "blue", "car"} <= tag_names
+
+
 def test_parse_vision_output_variants():
     res = parse_vision_output(
         '```json\n{"description": "Red Tesla Model Y entering driveway.", '
