@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9
+
+- Runs Keystone 0.1.9. See its [release notes](https://github.com/seeARMS/keystone/releases/tag/v0.1.9).
+
 ## 0.1.8
 
 - Runs Keystone 0.1.8. The app's version now follows Keystone's releases, so Home Assistant offers an update whenever Keystone releases. Earlier app versions kept the Keystone build they were installed with. See the [Keystone releases](https://github.com/seeARMS/keystone/releases) for the changes since then.
