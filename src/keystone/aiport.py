@@ -3002,6 +3002,8 @@ class AiPortService:
         assert cam.tracker is not None
         camera_clock_target = str(self.config.aiport.camera_clock or "").strip().upper()
         use_camera_clock = camera_clock_target == "ALL" or camera_clock_target == cam.device_id
+        camera_clock_retry_at = 0.0
+        camera_clock_backoff = 1.0
         read_clock_epoch = object()
         read_clock_offset_ms = None
         detect_fps = self.config.aiport.detect_fps
@@ -3041,7 +3043,7 @@ class AiPortService:
                     stream_width=cam.width,
                     stream_height=cam.height,
                 )
-                if use_camera_clock:
+                if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
                     camera_clock = CameraClock()
                     read_fd, write_fd = os.pipe()
                     probe_read = os.fdopen(read_fd, "rb", buffering=0)
@@ -3087,6 +3089,10 @@ class AiPortService:
                         if frames_this_run == 0:
                             cam.hwaccel_backend = hwaccel
                             retrying_videotoolbox_format = False
+                            if camera_clock is not None and camera_clock_retry_at:
+                                LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
+                                camera_clock_retry_at = 0.0
+                                camera_clock_backoff = 1.0
                         frames_this_run += 1
                         if snapshot_frames is not None:
                             snapshot_frames.advance(frames_this_run)
@@ -3225,8 +3231,12 @@ class AiPortService:
             except Exception as exc:
                 failure = str(exc)
                 network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
+                if camera_clock is not None and frames_this_run == 0:
+                    details = type(exc).__name__
+                else:
+                    details = redact_credentials(failure)
                 LOG.warning(
-                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, redact_credentials(failure)
+                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
                 )
             finally:
                 if frames_this_run:
@@ -3259,11 +3269,16 @@ class AiPortService:
             local_error = ffmpeg_failed and diagnostic and not network_timeout
             hardware_failure = hwaccel and _HARDWARE_FAILURE.search(diagnostic)
             if (
-                use_camera_clock and frames_this_run == 0
+                camera_clock is not None and frames_this_run == 0
                 and local_error and not network_error and not hardware_failure
             ):
-                use_camera_clock = False
-                LOG.warning("AI Port camera clock could not start for %s; using frame read times", cam.device_id)
+                camera_clock_retry_at = time.monotonic() + camera_clock_backoff
+                LOG.warning(
+                    "AI Port camera clock startup failed camSuffix=%s rc=%s; using frame read times "
+                    "and retrying on reconnect after %.0fs",
+                    cam.device_id[-4:], rc, camera_clock_backoff,
+                )
+                camera_clock_backoff = min(15.0, camera_clock_backoff * 2)
                 continue
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
@@ -3282,6 +3297,8 @@ class AiPortService:
                 zero_frame_failures = zero_frame_failures + 1 if frames_this_run == 0 else 0
                 if hardware_failure or zero_frame_failures >= 3:
                     cam.hwaccel_disabled = True
+                    camera_clock_retry_at = 0.0
+                    camera_clock_backoff = 1.0
                     LOG.warning(
                         "AI Port analyzer disabling %s for %s after ffmpeg failure (rc=%s)",
                         "VA-API" if hwaccel == "vaapi" else "VideoToolbox",

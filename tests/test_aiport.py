@@ -1651,6 +1651,60 @@ async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monke
     assert used_probe == [True, True, True, False]
 
 
+async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeypatch, caplog):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.camera_clock = cam.device_id
+    launch = asyncio.create_subprocess_exec
+    now = 100.0
+    cam.relay = SimpleNamespace(current_clocks=lambda: (int(now * 1000), int(now * 1000) - 90_000))
+    attempts = []
+    corrected_epoch = object()
+    timestamp = AsyncMock(return_value=(102_500, corrected_epoch))
+    monkeypatch.setattr(aiport.CameraClock, "frame_timestamp", timestamp)
+    monkeypatch.setattr(aiport.MotionGate, "has_motion", lambda *_: True)
+    monkeypatch.setattr(cam.tracker, "update", Mock(return_value=[]))
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def advance(delay):
+        nonlocal now
+        now += delay
+
+    async def fake_exec(*args, **kwargs):
+        attempts.append((now, "-write_prft" in args))
+        match len(attempts):
+            case 1 | 3:
+                script = "import sys; sys.exit('Unrecognized option stats_mux_pre rtsp://example.test/private')"
+            case 7:
+                raise OSError("startup failed for rtsp://example.test/private")
+            case 9:
+                svc._cameras.clear()
+                raise OSError("test finished")
+            case _:
+                script = "import os; os.write(1, bytes.fromhex('ffd8ffd9'))"
+        return await launch(sys.executable, "-c", script, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", advance)
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=10)
+
+    assert attempts == [
+        (100, True), (100, False),
+        (101, True), (101, False), (102, False),
+        (103, True), (104, True), (104, False), (105, True),
+    ]
+    timestamp.assert_awaited_once_with(103_000, 103_000)
+    fallback, still_fallback, recovered, fallback_again = [
+        call.kwargs for call in cam.tracker.update.call_args_list
+    ]
+    assert (fallback["wall_ms"], fallback["stream_ms"]) == (101_000, 11_000)
+    assert (still_fallback["wall_ms"], still_fallback["stream_ms"]) == (102_000, 12_000)
+    assert (fallback_again["wall_ms"], fallback_again["stream_ms"]) == (104_000, 14_000)
+    assert fallback["clock_epoch"] is still_fallback["clock_epoch"] is fallback_again["clock_epoch"]
+    assert (recovered["wall_ms"], recovered["stream_ms"]) == (102_500, 12_500)
+    assert recovered["clock_epoch"] is corrected_epoch
+    assert "example.test/private" not in caplog.text
+
+
 async def test_stderr_retains_only_last_4k():
     stream = asyncio.StreamReader()
     stream.feed_data(b"a" * 12000 + b"end")
