@@ -17,7 +17,13 @@ from keystone.history_query import HistoryQuery, query_history
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
-from keystone.worker import MediaClip, MediaFetchError, WorkerService, export_lead_seconds
+from keystone.worker import (
+    MediaClip,
+    MediaFetchError,
+    WorkerService,
+    count_person_trackers,
+    export_lead_seconds,
+)
 
 VECTOR = [1.0] + [0.0] * 767
 
@@ -362,6 +368,134 @@ async def test_describe_image_logs_index_metadata_and_callback(worker, caplog):
     assert "skipped_malformed={'vehicleMeta': {'timestamp': 1}} window=None" in caplog.text
     assert "describeImage indexing event=evt cam=cam selected=[]" in caplog.text
     assert "describeImage callback event=evt cam=cam delivered=True thumbnailTags=[] searchSnapshots=[]" in caplog.text
+
+
+async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(worker, long_recognize_event):
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "vehicle"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="Red Tesla sedan drives up the driveway.",
+        tags=["red", "tesla", "driveway"],
+        attributes={"vehicle_color": "red", "vehicle_make": "Tesla"},
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert {"vehicle", "red", "tesla"} <= tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
+async def test_recognize_failed_extra_export_backfills_and_falls_back_to_snapshot(worker, long_recognize_event):
+    # Cap=1: high-confidence out-of-window thumbnail fails -> backfills with in-window thumbnail.
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            object_meta(1, EXPORT_START + 25_000, "person", confidence=0.95),
+            object_meta(2, EXPORT_START + 3500, "person", confidence=0.5),
+        ],
+    }
+    worker.config.embeddings.max_objects_per_event = 1
+    worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404)]
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (2, EXPORT_START + 3500)
+    ]
+
+    # Unavailable boundary thumbnail -> falls back to usable in-window ROI snapshot.
+    worker._post_ram_callback.reset_mock()
+    worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404)]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "blue").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+    body_fb = {
+        **long_recognize_event,
+        "thumbnailMeta": [object_meta(1, EXPORT_START - 200, "person", confidence=0.9)],
+        "roiMeta": [object_meta(9, EXPORT_START + 3500, "person", confidence=0.8)],
+    }
+    await execute(worker, "recognizeKeyFrames", body_fb)
+
+    fb_payload = worker._post_ram_callback.await_args.args[1]
+    assert "thumbnailTags" not in fb_payload
+    snaps = [s for km in fb_payload["keyMomentsTags"] for s in km.get("searchSnapshots", ())]
+    assert [(s["trackerID"], s["smartDetectSnapshotType"]) for s in snaps] == [(9, "person")]
+
+
+async def test_recognize_skips_late_starting_extra_export_frame(worker, seeks, long_recognize_event, caplog):
+    body = long_recognize_event
+    early_ts, late_ts = EXPORT_START + 20_000, EXPORT_START + 21_500
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "animal"),
+        object_meta(2, early_ts, "person"),
+        object_meta(3, late_ts, "person"),
+    ]
+    del worker._fetch_bytes, worker._extract_frame
+    # Extra slice requests [19_500, 22_000], but Protect's recording starts at 21_000 (1s after early_ts).
+    worker._fetch_media = AsyncMock(side_effect=[
+        (b"main", {"x-start-timestamp": str(EXPORT_START)}),
+        (b"extra", {"x-start-timestamp": str(EXPORT_START + 21_000)}),
+    ])
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, EXPORT_START + 3500),
+        (3, late_ts),
+    ]
+    assert f"Skipping late index frame event=evt ts={early_ts}" in caplog.text
+
+
+async def test_recognize_skips_extra_exports_when_deadline_is_tight(worker, long_recognize_event, caplog):
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "animal"),
+        object_meta(2, EXPORT_START + 25_000, "person"),
+    ]
+    await worker.submit({"command": "recognizeKeyFrames", "payload": body})
+    job = worker._queue.get_nowait()
+    job.deadline = time.monotonic() + 10.0  # below headroom -> skip optional extra export
+    await worker._execute(job)
+
+    assert worker._fetch_bytes.await_count == 1
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [(t["trackerID"], t["keyMomentMs"]) for t in payload["thumbnailTags"]] == [
+        (1, EXPORT_START + 3500)
+    ]
+    assert "extra-export budget exhausted" in caplog.text
+
+
+async def test_multi_person_identity_guard_counts_untyped_person_meta_and_boundary_thumbnails(
+    worker, long_recognize_event
+):
+    assert count_person_trackers(
+        {"personMeta": [object_meta(1, 1000), object_meta(2, 1200)]}, 0, 5000
+    ) == 2
+
+    # Recognized person inside clip + second person at boundary thumbnail must not seed identity propagation.
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            {
+                "ts": EXPORT_START + 3500,
+                "roi": {
+                    "trackerId": 1,
+                    "coord": [200, 100, 300, 400],
+                    "objectType": "person",
+                    "attributes": {"matchedName": "Alice"},
+                },
+            },
+            object_meta(2, EXPORT_START - 200, "person"),
+        ],
+    }
+    await execute(worker, "recognizeKeyFrames", body)
+    assert all(s.identities == () for s in worker._recent_sightings)
 
 
 async def test_recognize_person_and_wildlife(worker):
