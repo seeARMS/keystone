@@ -285,11 +285,11 @@ export interface KeystoneStatus {
   enhance?: EnhanceStatus
   aiport?: AiPortStatus
   inference?: Record<string, InferenceHealth>
-  /** Other Keystone dashboards the AI Key polls (standalone AI Ports, other AI Keys). */
+  /** Other Keystone dashboards this instance polls (AI Ports and AI Keys). */
   peers?: PeerStatus[]
 }
 
-/** Summary of another Keystone dashboard, as the AI Key last polled it. */
+/** Summary of another Keystone dashboard, as this instance last polled it. */
 export interface PeerStatus {
   url?: string
   name?: string
@@ -297,12 +297,14 @@ export interface PeerStatus {
   source?: "config" | "mdns"
   reachable?: boolean
   error?: string | null
-  /** Whether that instance's AI Port is connected to Protect. */
+  /** That instance's MAC, which tells two URLs of the same instance apart. */
+  mac?: string
+  /** Whether that instance is connected to Protect: its AI Port, or an AI Key's control link without one. */
   connected?: boolean
   pairedCameras?: number
   framesAnalyzed?: number
   cameras?: { deviceId?: string; name?: string; framesAnalyzed?: number }[]
-  /** When the AI Key last polled it (ms epoch). */
+  /** When this instance last polled it (ms epoch). */
   updatedAt?: number
 }
 

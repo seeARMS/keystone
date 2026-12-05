@@ -763,6 +763,16 @@ describe("instances", () => {
     ])
   })
 
+  it("shows an AI Key without its own AI Port as connected when its control link is", () => {
+    const aiKey = (connected: boolean) =>
+      deriveInstances({ control: { enabled: true, connected }, aiport: { enabled: false }, peers: [garage] })[0]
+    expect(aiKey(true)).toMatchObject({ local: true, roleLabel: "AI Key", tone: "ok", state: "Connected" })
+    expect(aiKey(false)).toMatchObject({ tone: "warn", state: "Not connected to Protect" })
+    // With an AI Port, the row follows the AI Port's link, as on the peers.
+    const both = deriveInstances({ control: { enabled: true, connected: true }, aiport: { enabled: true, connected: false }, peers: [garage] })
+    expect(both[0].state).toBe("Not connected to Protect")
+  })
+
   it("lists the cameras of reachable peers with the instance they belong to", () => {
     expect(derivePeerCameras({ ...local, peers: [garage, barn] })).toEqual([
       { id: "021122334411", name: "Workshop", instance: "aiport-garage", frames: 600 },
@@ -774,6 +784,7 @@ describe("instances", () => {
     const chips = (s: KeystoneStatus) => service("aiport", s).chips.map((c) => c.label)
     expect(chips({ ...status, peers: [] })).not.toContain("This AI Port")
     expect(chips({ ...status, peers: [garage] })[0]).toBe("This AI Port")
+    expect(service("aiport", { ...status, peers: [garage] }).chips[0].title).toContain("listed under Instances")
     expect(chips({ ...status, peers: [{ ...garage, role: "aikey", pairedCameras: 0 }] })).not.toContain("This AI Port")
   })
 

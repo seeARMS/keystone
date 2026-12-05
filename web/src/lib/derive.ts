@@ -697,7 +697,7 @@ export function deriveServices(
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
   if (instanceTotals(deriveInstances(status)).others > 0) {
-    apChips.push({ label: "This AI Port", tone: "info", title: "The AI Port inside this Keystone. The others are listed under AI Ports." })
+    apChips.push({ label: "This AI Port", tone: "info", title: "The AI Port inside this Keystone. The others are listed under Instances." })
   }
   if (ap.audioVadEnabled) {
     const ready = Boolean(ap.audioVad?.ready)
@@ -1293,6 +1293,8 @@ export function deriveInstances(status: KeystoneStatus, history: FrameSample[] =
   const ap = obj<AiPortStatus>(status.aiport)
   const paired = ap.enabled && Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
   const localRole = status.control?.enabled === false ? "aiport" : "aikey"
+  // An AI Key without an AI Port of its own is connected when its control link is.
+  const connected = ap.enabled ? ap.connected : status.control?.connected
   const [prev, last] = history.slice(-2)
   const rows: InstanceView[] = [
     {
@@ -1303,7 +1305,7 @@ export function deriveInstances(status: KeystoneStatus, history: FrameSample[] =
       hasAiPort: Boolean(ap.enabled),
       roleLabel: roleLabel(localRole, Boolean(ap.enabled)),
       reachable: true,
-      ...(ap.connected
+      ...(connected
         ? { tone: "ok" as const, state: "Connected" }
         : { tone: "warn" as const, state: "Not connected to Protect" }),
       cameras: paired.length,
