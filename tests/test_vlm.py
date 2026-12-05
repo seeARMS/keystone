@@ -563,14 +563,18 @@ async def test_openai_retries_and_caches_response_format_rejection(
 
     assert (await client.describe(images)).description == "Dog crosses the driveway."
     assert (await client.describe(images)).description == "Dog crosses the driveway."
+    await client.describe(images, summary_only=True)
 
-    first, retry, next_request = payloads
+    first, retry, next_request, summary = payloads
     response_format = first.pop("response_format")
     assert response_format["type"] == structured_output
     if structured_output == "json_schema":
         assert response_format["json_schema"]["schema"] == _JSON_SCHEMA
+        # The event schema's rejection says nothing about the summary schema.
+        assert summary["response_format"]["json_schema"]["schema"] == _SUMMARY_JSON_SCHEMA
     else:
         assert response_format == {"type": "json_object"}
+        assert "response_format" not in summary
     assert first == retry == next_request
     assert caplog.messages.count(
         f"OpenAI-compatible HTTP {status}; retrying without response_format"

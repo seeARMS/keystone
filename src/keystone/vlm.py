@@ -465,8 +465,9 @@ class VisionClient:
         if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
             self._api_key = config.resolved_api_key()
         self._session: aiohttp.ClientSession | None = None
-        # Request changes each model's OpenAI-compatible server asked for (see _OPENAI_FIXES).
-        self._openai_fixes: dict[str, set[str]] = {}
+        # Request changes each model's OpenAI-compatible server asked for, per response_format
+        # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
+        self._openai_fixes: dict[tuple[str, str], set[str]] = {}
         # A retry that reached the backend confirms it accepts the larger budget.
         self._reasoning_model: str | None = None
 
@@ -703,12 +704,13 @@ class VisionClient:
         payload.pop("stream", None)
         if payload["response_format"] is None:
             payload.pop("response_format")
+        fix_key = (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
 
         async def send(budget: int) -> tuple[str, str | None]:
             payload["max_tokens"] = budget
-            for fix in self._openai_fixes.get(self.config.model, ()):
+            for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            return _openai_answer(await self._post_openai(url, payload, headers))
+            return _openai_answer(await self._post_openai(url, payload, headers, fix_key))
 
         return await self._complete(send, max_tokens or self.config.max_tokens)
 
@@ -765,7 +767,7 @@ class VisionClient:
             return await resp.json()
 
     async def _post_openai(
-        self, url: str, payload: dict[str, Any], headers: dict[str, str]
+        self, url: str, payload: dict[str, Any], headers: dict[str, str], fix_key: tuple[str, str]
     ) -> dict[str, Any]:
         session = await self._get_session()
         fixes: list[str] = []
@@ -773,7 +775,7 @@ class VisionClient:
             async with session.post(url, json=payload, headers=headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
-                    self._openai_fixes.setdefault(self.config.model, set()).update(fixes)
+                    self._openai_fixes.setdefault(fix_key, set()).update(fixes)
                     return await resp.json()
                 body = await resp.text()
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
