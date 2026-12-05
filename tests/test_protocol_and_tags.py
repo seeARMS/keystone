@@ -399,6 +399,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=110_000,
         description="White Tesla sedan exiting through the gate.",
         queries=[("vehicle", tesla_vec)],
+        attributes={"vehicle_color": "white", "vehicle_make": "Tesla", "vehicle_type": "sedan"},
     )
 
     # Same camera never self-references, only gets its own camera layout hint
@@ -414,7 +415,8 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         camera_id="cam_yard", start_ms=125_000, end_ms=135_000, queries=[("vehicle", similar_vec)]
     )
     assert "Camera layout: House on left, uphill exit at top." in other_cam_hint
-    assert 'Related sighting on Driveway Gate (25s earlier): "White Tesla sedan exiting through the gate."' in other_cam_hint
+    assert "Related sighting on Driveway Gate (25s earlier): vehicle (vehicle color=white, vehicle make=tesla, vehicle type=sedan)" in other_cam_hint
+    assert "exiting through the gate" not in other_cam_hint
 
     # Different object class (person vs vehicle) is rejected even with high vector similarity
     person_hint = worker._build_context_hint(
@@ -450,6 +452,7 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         description="Man in dark shirt and shorts arrives at front door.",
         queries=[("person", [0.0, 0.0, 0.72, 0.69])],
         tags=["man", "person", "dark", "shirt"],
+        attributes={"clothing": "black shirt, gray shorts"},
     )
     worker._record_sightings(
         camera_id="cam_front_yard",
@@ -473,9 +476,11 @@ def test_camera_hints_and_cross_camera_clip_context(tmp_path):
         end_ms=340_000,
         queries=[("person", person_vec)],
     )
-    assert "Man in dark shirt and shorts arrives at front door." in kitchen_hint
-    assert "White Tesla" not in kitchen_hint
-    assert "No people or vehicles" not in kitchen_hint
+    assert "Related sighting on cam_doorbell" in kitchen_hint
+    assert ": person (clothing=black shirt, gray shorts)" in kitchen_hint
+    assert "arrives at front door" not in kitchen_hint
+    assert "cam_front_yard" not in kitchen_hint
+    assert "cam_hall" not in kitchen_hint
 
 
 async def test_resolve_caption_moments_and_404_video_retry(tmp_path):

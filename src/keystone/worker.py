@@ -51,7 +51,13 @@ from .stt import (
     export_start_ms,
     extract_audio,
 )
-from .taxonomy import DELIVERY_TOKENS, OBJECT_FILTER_WORDS, singular_candidates
+from .taxonomy import (
+    DELIVERY_TOKENS,
+    OBJECT_FILTER_WORDS,
+    VEHICLE_MAKES,
+    WILDLIFE_SPECIES,
+    singular_candidates,
+)
 from .text_utils import contains_token_sequence, name_mentioned, redact_names, tokenize_words
 from .tls import PinnedTCPConnector
 from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
@@ -83,6 +89,31 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "person": frozenset({"clothing", "accessories", "carrier"}),
     "animal": frozenset(),
     "package": frozenset({"carrier"}),
+}
+_APPEARANCE_COLORS = frozenset({
+    "beige", "black", "blue", "brown", "gold", "gray", "green", "grey", "maroon",
+    "navy", "orange", "pink", "purple", "red", "silver", "tan", "white", "yellow",
+})
+_HINT_ATTRIBUTE_VALUES = {
+    "vehicle_color": _APPEARANCE_COLORS,
+    "vehicle_make": VEHICLE_MAKES,
+    "vehicle_type": frozenset({
+        "bicycle", "box truck", "bus", "car", "convertible", "coupe", "crossover",
+        "delivery truck", "delivery van", "hatchback", "minivan", "motorcycle",
+        "pickup", "pickup truck", "scooter", "sedan", "suv", "trailer", "truck", "van", "wagon",
+    }),
+}
+_HINT_APPAREL = {
+    "accessories": frozenset({
+        "backpack", "bag", "baseball cap", "cap", "glasses", "gloves", "handbag",
+        "hat", "helmet", "mask", "scarf", "sunglasses", "umbrella",
+    }),
+    "clothing": frozenset({
+        "boots", "coat", "denim jacket", "dress", "high visibility vest", "hoodie",
+        "jacket", "jeans", "leather jacket", "pants", "raincoat", "reflective vest",
+        "shirt", "shoes", "shorts", "skirt", "sneakers", "sweater", "sweatshirt",
+        "t-shirt", "trousers", "uniform", "vest",
+    }),
 }
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
@@ -506,6 +537,7 @@ class _RecentSighting:
     linked_identities: tuple[_LinkedIdentity, ...] = ()
     person_count: int = 0
     class_tracker_count: int = 0
+    animals: tuple[str, ...] = ()
 
     def all_embeddings(self) -> tuple[list[float], ...]:
         if not self.embedding:
@@ -522,6 +554,44 @@ class _MatchedSighting:
     tier: str  # "strong" | "episode" | "cross_view" | "bridge" | "temporal"
     matched_class: str | None
     delta_s: int
+
+
+def _hint_attribute(key: str, raw: str) -> str:
+    # VLM attribute strings can contain names, plates, or entire sentences.
+    # Accept only complete vocabulary entries or simple color + apparel phrases.
+    if not isinstance(raw, str) or len(raw) > 64 or not raw.isascii() or not raw.isprintable():
+        return ""
+    value = " ".join(raw.lower().split())
+    if key in _HINT_ATTRIBUTE_VALUES:
+        return value if value in _HINT_ATTRIBUTE_VALUES[key] else ""
+    apparel = _HINT_APPAREL.get(key, ())
+    items = [item.strip() for item in value.split(",")]
+    if len(items) > 2:
+        return ""
+    for item in items:
+        color, _, kind = item.partition(" ")
+        if item not in apparel and (color not in _APPEARANCE_COLORS or kind not in apparel):
+            return ""
+    return ", ".join(items)
+
+
+def _sighting_hint_details(match: _MatchedSighting) -> str:
+    object_class = match.matched_class or ""
+    if object_class not in _CLASS_ATTR_KEYS:
+        return "unclassified subject"
+    sighting = match.sighting
+    # Carrier names belong to the current frames; stored carrier metadata still supports matching.
+    details = [
+        f"{key.replace('_', ' ')}={value}"
+        for key in sorted(_CLASS_ATTR_KEYS[object_class])
+        if key != "carrier" and (value := _hint_attribute(key, sighting.attributes.get(key, "")))
+    ]
+    # A mixed-species event cannot assign one species to the matched animal.
+    if object_class == "animal" and len(sighting.animals) == 1:
+        species = sighting.animals[0].strip().lower()
+        if species in WILDLIFE_SPECIES:
+            details.append(f"species={species}")
+    return f"{object_class} ({', '.join(details)})" if details else object_class
 
 
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -1623,22 +1693,12 @@ class WorkerService:
             for m in selected
         ]
         LOG.info("Cross-camera context match for cam=%s: %s", camera_id, ", ".join(summary_log))
-        guidance = (
-            "— use to clarify details (such as vehicle make/model, body type, carrier, or "
-            "subject appearance) when visually consistent with these frames; never copy details "
-            "that contradict what is visible here."
-        )
-        if len(selected) == 1:
-            m = selected[0]
-            return (
-                f'Related sighting on {m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): '
-                f'"{m.sighting.description}" {guidance}'
-            )
         entries = "; ".join(
-            f'{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): "{m.sighting.description}"'
+            f"{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): {_sighting_hint_details(m)}"
             for m in selected
         )
-        return f"Related sightings (chronological): {entries} {guidance}"
+        prefix = "Related sighting on " if len(selected) == 1 else "Related sightings (chronological): "
+        return f"{prefix}{entries} — use appearance details only when visually consistent with these frames."
 
     def _find_cross_camera_context(
         self,
@@ -1718,10 +1778,11 @@ class WorkerService:
         class_trackers: dict[str, int] | None = None,
         trigger_objects: Sequence[str] | None = None,
         subjects: Sequence[str] | None = None,
+        animals: Sequence[str] | None = None,
         vehicle_interaction: str | None = None,
     ) -> None:
-        # Verified identities (people AND known vehicle nicknames/plates) never leak into shared
-        # free-text cross-camera context; identity travels only via structured fields under strict guards.
+        # Keep stored descriptions for matching heuristics and redact verified names and plates.
+        # Prompt appearance hints and verified identity propagation use separate structured fields.
         raw_desc = description.strip()
         vehicle_names = [
             *redact_vehicle_names,
@@ -1867,6 +1928,7 @@ class WorkerService:
                     linked_identities=tuple(sighting_links),
                     person_count=person_count,
                     class_tracker_count=cls_tracker_count,
+                    animals=tuple(animals or ()) if norm_class == "animal" else (),
                 )
             )
             added += 1
@@ -4054,6 +4116,7 @@ class WorkerService:
                     class_trackers=class_trackers,
                     trigger_objects=trigger_objects,
                     subjects=vlm_result.subjects,
+                    animals=vlm_result.animals,
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         else:
@@ -4466,6 +4529,7 @@ class WorkerService:
                     redact_vehicle_names=redact_vehicle_names,
                     trigger_objects=trigger_objects,
                     subjects=vlm_result.subjects,
+                    animals=vlm_result.animals,
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         ram_tags = self.vocab.map_event_tags(
