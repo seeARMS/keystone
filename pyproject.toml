@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keystone"
-version = "0.1.7"
+version = "0.1.8"
 description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aware VLM descriptions, native tag mapping, CLIP Find Anything search, and ONVIF YOLOX object detection."
 readme = "README.md"
 license = "Apache-2.0"
