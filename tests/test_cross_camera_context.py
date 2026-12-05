@@ -527,6 +527,26 @@ async def test_garage_vehicle_only_metadata_still_inherits_timeline_and_driver(t
     assert notifier.calls[-1]["identities"][0]["name"] == "Colin"
 
 
+def test_multiple_vehicle_trackers_omit_event_wide_appearance(tmp_path: Path):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    tesla, honda = _vec({0: 1.0}), _vec({1: 1.0})
+    worker._record_sightings(
+        camera_id="cam_gate",
+        start_ms=100_000,
+        end_ms=104_000,
+        description="A white Tesla passes a black Honda.",
+        queries=[("vehicle", tesla), ("vehicle", honda)],
+        attributes={"vehicle_color": "white", "vehicle_make": "tesla"},
+        class_trackers={"vehicle": 2},
+    )
+    hint = worker._build_context_hint(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=[("vehicle", honda)]
+    )
+    assert "Related sighting on Gate" in hint
+    assert ": vehicle —" in hint
+    assert "tesla" not in hint.lower() and "white" not in hint.lower()
+
+
 def test_mixed_sightings_share_only_bounded_appearance_in_caption_hint(tmp_path: Path):
     worker, *_ = _make_worker(tmp_path, faces_enabled=False)
     vehicle = _vec({0: 1.0})

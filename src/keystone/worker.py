@@ -537,7 +537,7 @@ class _RecentSighting:
     linked_identities: tuple[_LinkedIdentity, ...] = ()
     person_count: int = 0
     class_tracker_count: int = 0
-    animals: tuple[str, ...] = ()
+    animal_species: str = ""
 
     def all_embeddings(self) -> tuple[list[float], ...]:
         if not self.embedding:
@@ -559,12 +559,12 @@ class _MatchedSighting:
 def _hint_attribute(key: str, raw: str) -> str:
     # VLM attribute strings can contain names, plates, or entire sentences.
     # Accept only complete vocabulary entries or simple color + apparel phrases.
-    if not isinstance(raw, str) or len(raw) > 64 or not raw.isascii() or not raw.isprintable():
+    if len(raw) > 64 or not raw.isascii() or not raw.isprintable():
         return ""
     value = " ".join(raw.lower().split())
     if key in _HINT_ATTRIBUTE_VALUES:
         return value if value in _HINT_ATTRIBUTE_VALUES[key] else ""
-    apparel = _HINT_APPAREL.get(key, ())
+    apparel = _HINT_APPAREL[key]
     items = [item.strip() for item in value.split(",")]
     if len(items) > 2:
         return ""
@@ -576,21 +576,21 @@ def _hint_attribute(key: str, raw: str) -> str:
 
 
 def _sighting_hint_details(match: _MatchedSighting) -> str:
-    object_class = match.matched_class or ""
+    sighting = match.sighting
+    object_class = match.matched_class or ("animal" if sighting.animal_species else "")
     if object_class not in _CLASS_ATTR_KEYS:
         return "unclassified subject"
-    sighting = match.sighting
+    if sighting.class_tracker_count > 1:
+        # The event-wide appearance cannot distinguish individual trackers.
+        return object_class
     # Carrier names belong to the current frames; stored carrier metadata still supports matching.
     details = [
         f"{key.replace('_', ' ')}={value}"
         for key in sorted(_CLASS_ATTR_KEYS[object_class])
         if key != "carrier" and (value := _hint_attribute(key, sighting.attributes.get(key, "")))
     ]
-    # A mixed-species event cannot assign one species to the matched animal.
-    if object_class == "animal" and len(sighting.animals) == 1:
-        species = sighting.animals[0].strip().lower()
-        if species in WILDLIFE_SPECIES:
-            details.append(f"species={species}")
+    if object_class == "animal" and sighting.animal_species:
+        details.append(f"species={sighting.animal_species}")
     return f"{object_class} ({', '.join(details)})" if details else object_class
 
 
@@ -1858,6 +1858,10 @@ class WorkerService:
             else next(self._episode_seq)
         )
 
+        # Share a species only when the reconciled event identifies one known species.
+        species = animals[0] if animals and len(animals) == 1 and animals[0] in WILDLIFE_SPECIES else ""
+        full_frame_animal = subjects is None or set(subjects) == {"animal"}
+        tracker_counts = class_trackers or {}
         added = 0
         for norm_class, raw_vecs in grouped.items():
             if norm_class and not mentions_class(norm_class):
@@ -1874,7 +1878,9 @@ class WorkerService:
             primary_vec = diverse[0] if diverse else []
             extra_vecs = tuple(diverse[1:]) if len(diverse) > 1 else ()
             ep_id = ep_map.get(norm_class) or shared_ep
-            cls_tracker_count = (class_trackers or {}).get(norm_class, 0) if norm_class else 0
+            cls_tracker_count = (
+                tracker_counts.get(norm_class, 0) if norm_class else max(tracker_counts.values(), default=0)
+            )
 
             # Attach verified linked identities cleanly per class:
             # - person sightings keep person identities
@@ -1908,6 +1914,7 @@ class WorkerService:
                         ):
                             sighting_links.append(linked)
 
+            animal_sighting = norm_class == "animal" or (norm_class is None and full_frame_animal)
             self._recent_sightings.append(
                 _RecentSighting(
                     recorded_at=now,
@@ -1928,7 +1935,7 @@ class WorkerService:
                     linked_identities=tuple(sighting_links),
                     person_count=person_count,
                     class_tracker_count=cls_tracker_count,
-                    animals=tuple(animals or ()) if norm_class == "animal" else (),
+                    animal_species=species if animal_sighting else "",
                 )
             )
             added += 1
@@ -4116,7 +4123,7 @@ class WorkerService:
                     class_trackers=class_trackers,
                     trigger_objects=trigger_objects,
                     subjects=vlm_result.subjects,
-                    animals=vlm_result.animals,
+                    animals=reconciled_wildlife.vlm_species or tuple(reconciled_wildlife.species),
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         else:
@@ -4529,7 +4536,8 @@ class WorkerService:
                     redact_vehicle_names=redact_vehicle_names,
                     trigger_objects=trigger_objects,
                     subjects=vlm_result.subjects,
-                    animals=vlm_result.animals,
+                    animals=describe_wildlife.vlm_species if describe_wildlife else (),
+                    class_trackers=count_class_trackers(body, start_ms, end_ms),
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         ram_tags = self.vocab.map_event_tags(

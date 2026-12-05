@@ -925,14 +925,14 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
         is False
     )
 
-    # Structured animals=["deer"] overrides CLIP bobcat, appends deer to generic prose, and tags thumbnail.
+    # Structured animals=["fox squirrel"] resolves to squirrel, appends it to generic prose, and tags thumbnail.
     worker.wildlife.classify = AsyncMock(return_value=None)
     worker.vision.describe = AsyncMock(
         return_value=VisionResult(
             description="Animal stands still near the right edge of the driveway.",
             tags=["driveway"],
             subjects=["animal"],
-            animals=["deer"],
+            animals=["fox squirrel"],
             vehicle_interaction="none",
         )
     )
@@ -958,12 +958,17 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     )
     payload = worker._post_ram_callback.await_args.args[1]
     assert payload["description"] == (
-        "Animal stands still near the right edge of the driveway. Detected animal: deer."
+        "Animal stands still near the right edge of the driveway. Detected animal: squirrel."
     )
-    assert "deer" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
-    assert worker.recent_activity[0]["wildlife"] == [{"species": "deer", "isPredator": False}]
+    assert "squirrel" in {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert worker.recent_activity[0]["wildlife"] == [{"species": "squirrel", "isPredator": False}]
     # Cross-camera sighting also carries the reconciled species for downstream cameras.
-    assert "Detected animal: deer." in worker._recent_sightings[-1].description
+    assert "Detected animal: squirrel." in worker._recent_sightings[-1].description
+
+    hint = worker._build_context_hint(
+        camera_id="next", start_ms=5100, end_ms=5200, queries=[("animal", VECTOR)]
+    )
+    assert "animal (species=squirrel)" in hint
 
     # describeImage path also consumes structured animals into description, tags, and sightings.
     worker.vision.describe = AsyncMock(
@@ -992,6 +997,12 @@ async def test_structured_vlm_subjects_and_vehicle_interaction_drive_worker_logi
     assert desc_payload["description"] == "An animal crosses the driveway. Detected animal: deer."
     assert "deer" in {t["tag"] for t in desc_payload["keyMomentsTags"][0]["tags"]}
     assert "Detected animal: deer." in worker._recent_sightings[-1].description
+    for query_class in ("animal", None):
+        hint = worker._build_context_hint(
+            camera_id="next", start_ms=6200, end_ms=6300, queries=[(query_class, VECTOR)]
+        )
+        assert "animal (species=deer)" in hint
+
 
 
 def test_localized_mixed_class_sightings_use_structured_subjects(worker):
