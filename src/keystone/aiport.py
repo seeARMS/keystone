@@ -32,6 +32,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from .aiport_animal import AnimalDecision, AnimalVerifier
 from .aiport_audio import (
     ALL_PROTECT_AUDIO_TYPES,
     FRAME_MS,
@@ -463,6 +464,7 @@ class AiPortService:
         self.face_recognizer = face_recognizer
         self.lpr = lpr
         self.embedder = embedder
+        self.animal_verifier = AnimalVerifier(config.aiport, embedder)
         self.expected_fingerprint = expected_fingerprint
         self.state_dir = config.state_dir / "aiport"
         self.store = DeviceStateStore(self.state_dir, config.aiport.mac)
@@ -695,6 +697,7 @@ class AiPortService:
             "lastError": self.last_error,
             "totalSmartEvents": self.total_smart_events,
             "detectorProvider": getattr(self.detector, "active_provider", "unknown"),
+            "animalVerification": self.animal_verifier.status(),
             "analyzeMaxWidth": self.config.aiport.analyze_max_width,
             "audioVadEnabled": bool(self.config.aiport.audio_vad_enabled),
             "audioVad": self.audio_vad.status(),
@@ -1194,6 +1197,7 @@ class AiPortService:
         if self._upload_session is not None and not self._upload_session.closed:
             await self._upload_session.close()
         self._upload_session = None
+        await self.animal_verifier.close()
         if self._mgmt_runner is not None:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
@@ -2991,12 +2995,24 @@ class AiPortService:
         while self._active_detections:
             await self._detection_idle.wait()
 
+    async def _detect_objects(
+        self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
+    ) -> list[Detection]:
+        detections = await self.detector.detect(frame)
+        if "animal" in cam.enabled_types and cam.tracker is not None:
+            return await self.animal_verifier.filter(
+                frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
+            )
+        return detections
+
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
         baseline_seeded = False
+        # A late verification must only update the cache of the stream that submitted it.
+        animal_decisions: list[AnimalDecision] = []
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
@@ -3142,7 +3158,7 @@ class AiPortService:
                             baseline_seeded = True
                             last_forced_infer = now_mono
                             with self._live_detection():
-                                dets = await self.detector.detect(frame)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
                             cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                             continue
 
@@ -3165,7 +3181,7 @@ class AiPortService:
                             snapshot_frame = frame
                             if should_infer:
                                 last_forced_infer = now_mono
-                                dets = await self.detector.detect(frame)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,

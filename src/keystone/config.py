@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -372,6 +373,20 @@ class AiPortConfig:
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on later reconnects).
     flv_audio_header_timeout: float = 15.0
+    # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
+    animal_clip_verify: bool = False
+    animal_clip_min_margin: float = -0.02
+    animal_clip_timeout_seconds: float = 2.0
+    animal_clip_cache_seconds: float = 8.0
+    animal_clip_positive_prompts: list[str] = field(default_factory=lambda: [
+        "a photo of a dog", "a photo of a domestic cat", "a photo of a bird", "a photo of a horse",
+        "a photo of a sheep", "a photo of a cow", "a photo of a bear",
+    ])
+    animal_clip_negative_prompts: list[str] = field(default_factory=lambda: [
+        "a photo of a person wearing a coat", "a photo of a person walking", "a photo of a person's legs and shoes",
+        "a photo of a bag or a suitcase", "a photo of a piece of clothing", "a photo of furniture",
+        "a photo of an empty hallway", "a photo of an empty floor", "a photo of a vehicle",
+    ])
     # Package detection (Protect "package" + "packageMaincam") via Apache-2.0 D-FINE Small
     # Objects365 ONNX + optional CLIP zero-shot verification. Lazy: nothing downloads or loads
     # until Protect enables "package" on at least one paired camera.
@@ -595,6 +610,7 @@ class Config:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
         self.validate_aiport_audio()
+        self.validate_aiport_animals()
         self.validate_aiport_package()
         self.validate_enhance()
 
@@ -655,6 +671,27 @@ class Config:
         ap.flv_audio_header_timeout = float(ap.flv_audio_header_timeout)
         if not 2.0 <= ap.flv_audio_header_timeout <= 120.0:
             raise ValueError("aiport.flv_audio_header_timeout must be between 2 and 120")
+
+    def validate_aiport_animals(self) -> None:
+        ap = self.aiport
+        if isinstance(ap.animal_clip_verify, str):
+            ap.animal_clip_verify = _as_bool(ap.animal_clip_verify)
+        if not isinstance(ap.animal_clip_verify, bool):
+            raise ValueError("aiport.animal_clip_verify must be a boolean")
+        ap.animal_clip_min_margin = float(ap.animal_clip_min_margin)
+        if not -1.0 <= ap.animal_clip_min_margin <= 1.0:
+            raise ValueError("aiport.animal_clip_min_margin must be between -1 and 1")
+        ap.animal_clip_timeout_seconds = float(ap.animal_clip_timeout_seconds)
+        if not 0.1 <= ap.animal_clip_timeout_seconds <= 30:
+            raise ValueError("aiport.animal_clip_timeout_seconds must be between 0.1 and 30")
+        ap.animal_clip_cache_seconds = float(ap.animal_clip_cache_seconds)
+        if not math.isfinite(ap.animal_clip_cache_seconds) or ap.animal_clip_cache_seconds < 0:
+            raise ValueError("aiport.animal_clip_cache_seconds must be finite and nonnegative")
+        for key in ("animal_clip_positive_prompts", "animal_clip_negative_prompts"):
+            prompts = getattr(ap, key)
+            if not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts):
+                raise ValueError(f"aiport.{key} must be a nonempty list of text prompts")
+            setattr(ap, key, [p.strip() for p in prompts])
 
     def validate_aiport_package(self) -> None:
         """Normalize and validate aiport.package_* (raises ValueError)."""
@@ -941,6 +978,12 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
+        ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
+        ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
+        ("AIPORT_ANIMAL_CLIP_CACHE_SECONDS", cfg.aiport, "animal_clip_cache_seconds", float),
+        ("AIPORT_ANIMAL_CLIP_POSITIVE_PROMPTS", cfg.aiport, "animal_clip_positive_prompts", yaml.safe_load),
+        ("AIPORT_ANIMAL_CLIP_NEGATIVE_PROMPTS", cfg.aiport, "animal_clip_negative_prompts", yaml.safe_load),
         ("AIPORT_PACKAGE_ENABLED", cfg.aiport, "package_enabled", _as_bool),
         ("AIPORT_PACKAGE_QUANTIZATION", cfg.aiport, "package_quantization", str),
         ("AIPORT_PACKAGE_MODEL_DIR", cfg.aiport, "package_model_dir", str),

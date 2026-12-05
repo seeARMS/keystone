@@ -1218,6 +1218,10 @@ class SmartDetectTracker:
         """True when ``det`` is allowed and falls inside at least one non-excluded zone."""
         return bool(self._matching_zones(det))
 
+    def tracks_detection(self, det: Detection) -> bool:
+        """Include candidates used only by a tripwire or loiter rule."""
+        return self.matches_zone(det) or self._line_or_loiter_eligible(det)
+
     def needs_face_scan(self) -> bool:
         """False once every moving person track already holds a sharp, frontal face."""
         persons = [

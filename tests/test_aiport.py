@@ -1624,6 +1624,45 @@ def _analyzer_camera(tmp_path, lpr=None):
     return svc, cam
 
 
+@pytest.mark.parametrize("enabled_in_protect", [True, False])
+async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, monkeypatch, enabled_in_protect):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.animal_clip_verify = True
+    if not enabled_in_protect:
+        svc._handle_smart_detect_settings({"deviceID": cam.device_id, "objectTypes": ["person"]})
+    person = Detection("person", .95, (100, 100, 250, 500), (.1, .1, .35, .6))
+    animal = Detection("animal", .7, (500, 200, 100, 200), (.5, .2, .6, .4))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(return_value=[person, animal]))
+    guard = AsyncMock(return_value=[person])
+    monkeypatch.setattr(svc.animal_verifier, "filter", guard)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
+    monkeypatch.setattr(svc, "_emit_smart_event", AsyncMock())
+    frames = iter([_make_jpeg("black"), _make_jpeg("white")])
+
+    async def read(_size):
+        frame = next(frames, None)
+        if frame is None:
+            svc._cameras.clear()
+        return frame or b""
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0,
+                           wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    baseline = Mock(wraps=cam.tracker.seed_baseline)
+    update = Mock(wraps=cam.tracker.update)
+    monkeypatch.setattr(cam.tracker, "seed_baseline", baseline)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    await svc._analyze_camera_loop(cam)
+    if enabled_in_protect:
+        assert [call.args[1] for call in guard.await_args_list] == [[person, animal], [person, animal]]
+    else:
+        guard.assert_not_awaited()
+    assert baseline.call_args.args[0] == update.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
+
+
 async def test_camera_clock_retries_after_transient_rtsp_failure(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.aiport.camera_clock = "ALL"

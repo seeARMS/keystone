@@ -74,6 +74,14 @@ aiport:
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.
+  animal_clip_verify: false
+  animal_clip_min_margin: -0.02     # Required best animal minus best look-alike cosine score
+  animal_clip_timeout_seconds: 2    # Maximum wait for this frame; busy cameras pass their candidates through
+  animal_clip_cache_seconds: 8      # Reuse a decision for a nearly identical box on this camera; 0 disables reuse
+  # Each list replaces the corresponding built-in prompts, for example on a wildlife camera:
+  # animal_clip_positive_prompts: ["a photo of a bird", "a photo of a deer", "a photo of a fox"]
+  # animal_clip_negative_prompts: ["a photo of leaves", "a photo of a branch", "a photo of a person"]
   # Native Protect Package Detection ("package" + "packageMaincam") via Apache-2.0 D-FINE Small
   # Objects365 ONNX (~11 MB int8) + optional zero-shot CLIP verification. Lazy: nothing downloads
   # or loads until Protect enables Package Detection for at least one paired camera.
