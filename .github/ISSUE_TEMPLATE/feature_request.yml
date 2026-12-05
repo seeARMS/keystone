@@ -1,0 +1,45 @@
+name: Feature request
+description: Propose a specific change or new option for Keystone
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For an early or open-ended idea, start a thread in [Ideas](https://github.com/seeARMS/keystone/discussions/categories/ideas) instead. If you plan to write the code yourself, wait until a maintainer agrees on the approach here before you open a pull request.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe what you're trying to do and what gets in the way today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like Keystone to do?
+      description: Describe the behavior or setting you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives you've tried
+
+  - type: input
+    id: environment
+    attributes:
+      label: Your setup
+      description: Install method, hardware, and Protect version, if they're relevant.
+      placeholder: Home Assistant app, Intel N100, Protect 7.3.74
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to work on this?
+      options:
+        - "I'd like to open a pull request"
+        - "I can help test"
+        - "No"

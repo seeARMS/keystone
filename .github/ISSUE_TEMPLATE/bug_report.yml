@@ -1,6 +1,6 @@
 name: Bug report
 description: Report a bug or UniFi Protect compatibility issue in Keystone
-labels: ["bug"]
+labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:

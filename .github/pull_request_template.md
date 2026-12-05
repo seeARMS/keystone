@@ -1,6 +1,6 @@
 ## What changed and why?
 
-<!-- Link the issue if there is one. -->
+<!-- Link the issue. For a new feature or option, link the issue where the approach was agreed. -->
 
 ## How did you test it?
 
