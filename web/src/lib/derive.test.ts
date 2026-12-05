@@ -773,6 +773,13 @@ describe("instances", () => {
     expect(both[0].state).toBe("Not connected to Protect")
   })
 
+  it("leaves an unreachable peer of unknown role out of the AI Port count", () => {
+    const unknown = { url: "http://192.0.2.40:8088", name: "", role: null, source: "config" as const, reachable: false, error: "Timed out", pairedCameras: 0 }
+    const ports = deriveInstances({ ...local, peers: [garage, unknown] })
+    expect(ports[2]).toMatchObject({ reachable: false, hasAiPort: false, state: "Unreachable" })
+    expect(instanceTotals(ports)).toEqual({ instances: 3, aiPorts: 2, others: 1, cameras: 4 })
+  })
+
   it("lists the cameras of reachable peers with the instance they belong to", () => {
     expect(derivePeerCameras({ ...local, peers: [garage, barn] })).toEqual([
       { id: "021122334411", name: "Workshop", instance: "aiport-garage", frames: 600 },

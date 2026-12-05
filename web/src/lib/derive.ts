@@ -1317,7 +1317,8 @@ export function deriveInstances(status: KeystoneStatus, history: FrameSample[] =
   for (const peer of peers) {
     const role = peer.role === "aikey" ? "aikey" : "aiport"
     const cameras = Math.trunc(num(peer.pairedCameras))
-    const hasAiPort = role === "aiport" || cameras > 0
+    // A peer never read has no known role, so it doesn't count as an AI Port.
+    const hasAiPort = peer.role === "aiport" || cameras > 0
     rows.push({
       key: str(peer.url) || str(peer.name),
       name: str(peer.name) || safeUrl(peer.url) || "Unknown",
