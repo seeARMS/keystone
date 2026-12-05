@@ -1117,11 +1117,11 @@ class ControlService:
             LOG.exception("Post-reset cleanup failed")
 
     def _collect_system_metrics(self) -> dict[str, Any]:
-        """Return lightweight host/container metrics for Protect's systemMetrics poll."""
-        mem_pct = 0.0
+        """Return host/container metrics as fractions in [0, 1], as Protect expects."""
+        memory_fraction = 0.0
         try:
             if sys.platform == "darwin":
-                mem_pct = memory_percent()
+                memory_fraction = memory_percent() / 100.0
             else:
                 meminfo: dict[str, int] = {}
                 for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -1131,22 +1131,22 @@ class ControlService:
                 total = meminfo.get("MemTotal", 0)
                 avail = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
                 if total > 0:
-                    mem_pct = round(100.0 * (total - avail) / total, 1)
+                    memory_fraction = (total - avail) / total
         except OSError:
             pass
 
-        cpu_pct = 0.0
+        cpu_fraction = 0.0
         try:
             load1 = os.getloadavg()[0]
             cpus = os.cpu_count() or 1
-            cpu_pct = round(min(100.0, (load1 / cpus) * 100.0), 1)
+            cpu_fraction = load1 / cpus
         except OSError:
             pass
 
         return {
             "systemMetrics": [
-                {"name": "CPU", "value": cpu_pct},
-                {"name": "Memory", "value": mem_pct},
+                {"name": "CPU", "value": round(min(1.0, max(0.0, cpu_fraction)), 4)},
+                {"name": "Memory", "value": round(min(1.0, max(0.0, memory_fraction)), 4)},
                 {"name": "GPU", "value": 0.0},
                 {"name": "PsqlUsage", "value": 0.0},
             ]

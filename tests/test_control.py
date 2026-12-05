@@ -949,6 +949,57 @@ async def test_protect_ai_settings_merge_warnings_and_basic_mode_guard(
     assert ctrl.protect_ai_settings == {}
 
 
+@pytest.mark.parametrize(
+    ("platform", "load1", "memory_reading", "expected_cpu", "expected_memory"),
+    [
+        pytest.param("linux", 1.23456, (300, 133), 0.3086, 0.5567, id="linux-fractions"),
+        pytest.param("linux", 9.0, (100, 110), 1.0, 0.0, id="linux-clamped"),
+        pytest.param("darwin", 2.0, 62.5, 0.5, 0.625, id="macos-fractions"),
+        pytest.param("darwin", -1.0, 105.5, 0.0, 1.0, id="macos-clamped"),
+    ],
+)
+async def test_system_metrics_reports_fractions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    load1: float,
+    memory_reading: float | tuple[int, int],
+    expected_cpu: float,
+    expected_memory: float,
+):
+    import keystone.control as control_mod
+
+    cfg = Config(state_dir=tmp_path / "state")
+    ctrl = ControlService(
+        cfg,
+        DeviceStateStore(cfg.state_dir),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        expected_fingerprint="0" * 64,
+        job_handler=lambda _: None,  # type: ignore[arg-type]
+        queue_status=dict,
+    )
+    monkeypatch.setattr(control_mod, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(
+        control_mod, "os", SimpleNamespace(getloadavg=lambda: (load1, 0, 0), cpu_count=lambda: 4)
+    )
+    if isinstance(memory_reading, tuple):
+        total, available = memory_reading
+        meminfo = tmp_path / "meminfo"
+        meminfo.write_text(f"MemTotal: {total} kB\nMemAvailable: {available} kB\n")
+        monkeypatch.setattr(
+            control_mod, "Path", lambda path: meminfo if path == "/proc/meminfo" else Path(path)
+        )
+    else:
+        monkeypatch.setattr(control_mod, "memory_percent", lambda: memory_reading)
+
+    result = await ctrl._dispatch_command("systemMetrics", {})
+    metrics = result["systemMetrics"]
+    assert [metric["name"] for metric in metrics] == ["CPU", "Memory", "GPU", "PsqlUsage"]
+    values = [metric["value"] for metric in metrics]
+    assert all(type(value) in (int, float) and 0 <= value <= 1 for value in values)
+    assert values == [expected_cpu, expected_memory, 0.0, 0.0]
+
+
 async def test_factory_reset_command_clears_adoption_state(tmp_path: Path):
     cfg = Config(state_dir=tmp_path / "state")
     store = DeviceStateStore(cfg.state_dir)
