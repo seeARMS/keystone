@@ -925,13 +925,13 @@ class LicensePlateRecognizer:
 # Protect 7.4.112 ``lpr`` multipart part (lprInferenceSchema / saveLicensePlateRecognition)
 # --------------------------------------------------------------------------------------------
 
-_PROTECT_COLORS = {
+PROTECT_COLORS = {
     "black": "black", "white": "white", "gray": "gray", "grey": "gray", "silver": "gray",
     "red": "red", "maroon": "red", "blue": "blue", "navy": "blue", "green": "green",
     "yellow": "yellow", "gold": "yellow", "orange": "orange", "brown": "brown", "beige": "brown",
     "tan": "brown", "purple": "purple", "pink": "pink",
 }  # fmt: skip
-_PROTECT_VEHICLE_TYPES = {
+PROTECT_VEHICLE_TYPES = {
     "car": "car", "sedan": "car", "suv": "car", "coupe": "car", "hatchback": "car",
     "wagon": "car", "convertible": "car", "crossover": "car", "truck": "truck",
     "pickup": "truck", "pickup truck": "truck", "van": "van", "minivan": "van",
@@ -945,11 +945,11 @@ def vehicle_attrs_from_vlm(attributes: dict[str, Any] | None) -> dict[str, Any]:
     if not attributes:
         return out
     color = str(attributes.get("vehicle_color") or "").strip().lower()
-    if color in _PROTECT_COLORS:
-        out["color"] = {"val": _PROTECT_COLORS[color], "confidence": 75}
+    if color in PROTECT_COLORS:
+        out["color"] = {"val": PROTECT_COLORS[color], "confidence": 75}
     vtype = str(attributes.get("vehicle_type") or "").strip().lower()
-    if vtype in _PROTECT_VEHICLE_TYPES:
-        out["vehicleType"] = {"val": _PROTECT_VEHICLE_TYPES[vtype], "confidence": 75}
+    if vtype in PROTECT_VEHICLE_TYPES:
+        out["vehicleType"] = {"val": PROTECT_VEHICLE_TYPES[vtype], "confidence": 75}
     return out
 
 

@@ -98,6 +98,13 @@ class RamTagVocabulary:
         self.max_ngram = max((len(t.split()) for t in self.tags), default=1)
         self.max_ngram = min(self.max_ngram, 4)
 
+    def recognizes_label(self, label: str) -> bool:
+        """Match a complete normalized label or known alias, without mining individual words."""
+        return (
+            label in self.tags or label.replace("-", " ") in self.tags
+            or any(tag in self.tags for tag in _CANONICAL_NORMALIZATIONS.get(label, ()))
+        )
+
     def resolve_single(self, raw: str) -> list[str]:
         """Map one candidate tag/phrase to 0..N canonical Protect ramTag names."""
         cleaned = " ".join(tokenize_words(raw))

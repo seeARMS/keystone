@@ -547,6 +547,39 @@ def test_multiple_vehicle_trackers_omit_event_wide_appearance(tmp_path: Path):
     assert "tesla" not in hint.lower() and "white" not in hint.lower()
 
 
+@pytest.mark.parametrize(
+    ("subject", "key", "raw", "expected"),
+    [
+        ("vehicle", "vehicle_make", "Volvo", "volvo"),
+        ("vehicle", "vehicle_type", "Motorbike", "motorbike"),
+        ("vehicle", "vehicle_color", "Teal", "teal"),
+        ("person", "clothing", "teal cardigan", "teal cardigan"),
+        ("person", "accessories", "FedEx cap", ""),
+        ("person", "clothing", "Cardigan walks past camera", ""),
+        ("vehicle", "vehicle_make", "ORANGE", ""),
+        ("vehicle", "vehicle_make", "Rose", ""),
+        ("vehicle", "vehicle_color", "cardigan", ""),
+    ],
+)
+def test_hint_uses_shared_labels_and_excludes_carriers_and_names(tmp_path, subject, key, raw, expected):
+    worker, *_ = _make_worker(tmp_path, faces_enabled=False)
+    queries = [(subject, _vec({0: 1.0}))]
+    worker._record_sightings(
+        camera_id="cam_gate", start_ms=100_000, end_ms=104_000,
+        description=f"A {subject} passes the gate.", queries=queries,
+        attributes={key: raw, "carrier": "Orange"}, identities=("Rose",), subjects=[subject],
+    )
+    hint = worker._build_context_hint(
+        camera_id="cam_garage", start_ms=110_000, end_ms=114_000, queries=queries,
+    )
+    assert "Related sighting on Gate" in hint
+    label = key.replace("_", " ") + "="
+    if expected:
+        assert label + expected in hint
+    else:
+        assert label not in hint
+
+
 def test_mixed_sightings_share_only_bounded_appearance_in_caption_hint(tmp_path: Path):
     worker, *_ = _make_worker(tmp_path, faces_enabled=False)
     vehicle = _vec({0: 1.0})

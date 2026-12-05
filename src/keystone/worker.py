@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
-from PIL import Image
+from PIL import Image, ImageColor
 
 from .config import Config
 from .control import CommandError, DeviceStateStore
@@ -35,6 +35,8 @@ from .enhancer import FaceEnhancer
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
+    PROTECT_COLORS,
+    PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateEventResult,
     build_lpr_inference_payload,
@@ -53,12 +55,18 @@ from .stt import (
 )
 from .taxonomy import (
     DELIVERY_TOKENS,
+    EXTENDED_CARRIER_BRANDS,
     OBJECT_FILTER_WORDS,
-    VEHICLE_MAKES,
     WILDLIFE_SPECIES,
     singular_candidates,
 )
-from .text_utils import contains_token_sequence, name_mentioned, redact_names, tokenize_words
+from .text_utils import (
+    compile_names_pattern,
+    contains_token_sequence,
+    name_mentioned,
+    redact_names,
+    tokenize_words,
+)
 from .tls import PinnedTCPConnector
 from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
@@ -90,31 +98,7 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "animal": frozenset(),
     "package": frozenset({"carrier"}),
 }
-_APPEARANCE_COLORS = frozenset({
-    "beige", "black", "blue", "brown", "gold", "gray", "green", "grey", "maroon",
-    "navy", "orange", "pink", "purple", "red", "silver", "tan", "white", "yellow",
-})
-_HINT_ATTRIBUTE_VALUES = {
-    "vehicle_color": _APPEARANCE_COLORS,
-    "vehicle_make": VEHICLE_MAKES,
-    "vehicle_type": frozenset({
-        "bicycle", "box truck", "bus", "car", "convertible", "coupe", "crossover",
-        "delivery truck", "delivery van", "hatchback", "minivan", "motorcycle",
-        "pickup", "pickup truck", "scooter", "sedan", "suv", "trailer", "truck", "van", "wagon",
-    }),
-}
-_HINT_APPAREL = {
-    "accessories": frozenset({
-        "backpack", "bag", "baseball cap", "cap", "glasses", "gloves", "handbag",
-        "hat", "helmet", "mask", "scarf", "sunglasses", "umbrella",
-    }),
-    "clothing": frozenset({
-        "boots", "coat", "denim jacket", "dress", "high visibility vest", "hoodie",
-        "jacket", "jeans", "leather jacket", "pants", "raincoat", "reflective vest",
-        "shirt", "shoes", "shorts", "skirt", "sneakers", "sweater", "sweatshirt",
-        "t-shirt", "trousers", "uniform", "vest",
-    }),
-}
+_HINT_COLORS = PROTECT_COLORS.keys() | ImageColor.colormap.keys()
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
 _MAX_SIGHTING_EMBEDDINGS = 4
@@ -556,26 +540,32 @@ class _MatchedSighting:
     delta_s: int
 
 
-def _hint_attribute(key: str, raw: str) -> str:
-    # VLM attribute strings can contain names, plates, or entire sentences.
-    # Accept only complete vocabulary entries or simple color + apparel phrases.
-    if len(raw) > 64 or not raw.isascii() or not raw.isprintable():
+def _hint_attribute(key: str, raw: str, vocab: RamTagVocabulary, carrier: str) -> str:
+    if not raw or len(raw) > 64 or not raw.isascii() or not raw.isprintable():
         return ""
     value = " ".join(raw.lower().split())
-    if key in _HINT_ATTRIBUTE_VALUES:
-        return value if value in _HINT_ATTRIBUTE_VALUES[key] else ""
-    apparel = _HINT_APPAREL[key]
-    items = [item.strip() for item in value.split(",")]
-    if len(items) > 2:
+    if EXTENDED_CARRIER_BRANDS.intersection(tokenize_words(value)) or name_mentioned(value, carrier):
         return ""
+
+    # Accept whole labels. Searching for tags within arbitrary text would admit captions.
+    if key == "vehicle_color":
+        return value if value in _HINT_COLORS else ""
+    if key in ("vehicle_type", "vehicle_make"):
+        if value in OBJECT_FILTER_WORDS["vehicle"] or (key == "vehicle_type" and value in PROTECT_VEHICLE_TYPES):
+            return value
+        return value if vocab.recognizes_label(value) else ""
+
+    items = [item.strip() for item in value.split(",")]
     for item in items:
-        color, _, kind = item.partition(" ")
-        if item not in apparel and (color not in _APPEARANCE_COLORS or kind not in apparel):
+        if vocab.recognizes_label(item):
+            continue
+        color, _, label = item.partition(" ")
+        if color not in _HINT_COLORS or not vocab.recognizes_label(label):
             return ""
     return ", ".join(items)
 
 
-def _sighting_hint_details(match: _MatchedSighting) -> str:
+def _sighting_hint_details(match: _MatchedSighting, vocab: RamTagVocabulary) -> str:
     sighting = match.sighting
     object_class = match.matched_class or ("animal" if sighting.animal_species else "")
     if object_class not in _CLASS_ATTR_KEYS:
@@ -584,10 +574,11 @@ def _sighting_hint_details(match: _MatchedSighting) -> str:
         # The event-wide appearance cannot distinguish individual trackers.
         return object_class
     # Carrier names belong to the current frames; stored carrier metadata still supports matching.
+    carrier = sighting.attributes.get("carrier", "")
     details = [
         f"{key.replace('_', ' ')}={value}"
         for key in sorted(_CLASS_ATTR_KEYS[object_class])
-        if key != "carrier" and (value := _hint_attribute(key, sighting.attributes.get(key, "")))
+        if key != "carrier" and (value := _hint_attribute(key, sighting.attributes.get(key, ""), vocab, carrier))
     ]
     if object_class == "animal" and sighting.animal_species:
         details.append(f"species={sighting.animal_species}")
@@ -1694,7 +1685,7 @@ class WorkerService:
         ]
         LOG.info("Cross-camera context match for cam=%s: %s", camera_id, ", ".join(summary_log))
         entries = "; ".join(
-            f"{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): {_sighting_hint_details(m)}"
+            f"{m.sighting.camera_label} ({_format_rel_time(m.delta_s)}): {_sighting_hint_details(m, self.vocab)}"
             for m in selected
         )
         prefix = "Related sighting on " if len(selected) == 1 else "Related sightings (chronological): "
@@ -1825,11 +1816,18 @@ class WorkerService:
         distinct_classes = {c for c in grouped if c}
         multi_class = len(distinct_classes) > 1
         norm_tags = tuple(str(t).strip().lower() for t in (tags or ()) if str(t).strip())
-        norm_attrs = (
-            {str(k): str(v).strip() for k, v in attributes.items() if isinstance(v, str) and v.strip()}
-            if attributes
-            else {}
-        )
+        identity_pattern = compile_names_pattern((*vehicle_names, *person_names))
+        norm_attrs = {}
+        for key, raw in (attributes or {}).items():
+            if not isinstance(raw, str) or not (value := raw.strip()):
+                continue
+            # Some visual labels are also names (e.g. Rose). Remove private identifiers
+            # before sharing appearance. The carrier field is used only for matching.
+            if key != "carrier":
+                normalized = " ".join(value.split())
+                if (identity_pattern and identity_pattern.search(normalized)) or self._redact_names(normalized) != normalized:
+                    continue
+            norm_attrs[str(key)] = value
         localized = bool(self.config.vision.localized_description_language)
 
         def mentions_class(object_class: str) -> bool:
