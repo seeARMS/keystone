@@ -6,8 +6,8 @@
     scripts/release.py --release-body         # print the GitHub release body for the version
 
 APP_VERSION in src/keystone/brand.py is the only copy of the version that people edit, and
-pyproject.toml reads it from there. The Home Assistant app's config.yaml and the dashboard
-test fixture need their own literal copies, so this script writes them, and
+pyproject.toml reads it from there. The README installer examples, Home Assistant app config, and
+dashboard test fixture need their own literal copies, so this script writes them, and
 tests/test_release.py fails when they drift. After the release pull request merges, the
 Release workflow tags the commit and publishes the CHANGELOG.md section as the GitHub release,
 followed by the list of published images.
@@ -26,7 +26,8 @@ CHANGELOG = Path("CHANGELOG.md")
 HA_CONFIG = Path("home-assistant/keystone/config.yaml")
 HA_CHANGELOG = Path("home-assistant/keystone/CHANGELOG.md")
 DEMO_FIXTURE = Path("web/src/test/fixtures/demo.json")
-VERSIONED_FILES = (BRAND, CHANGELOG, HA_CONFIG, HA_CHANGELOG, DEMO_FIXTURE)
+README = Path("README.md")
+VERSIONED_FILES = (BRAND, CHANGELOG, HA_CONFIG, HA_CHANGELOG, DEMO_FIXTURE, README)
 
 RELEASES = "https://github.com/seeARMS/keystone/releases"
 NOTES_PLACEHOLDER = "<!-- Write the release notes for this version here. -->"
@@ -73,6 +74,8 @@ def prepare(version: str, notes: str = "", root: Path = ROOT) -> None:
     _replace_line(root / BRAND, _APP_VERSION, f'APP_VERSION = "{version}"')
     _replace_line(root / HA_CONFIG, re.compile(r'^version: "[^"]*"$', re.M), f'version: "{version}"')
     _replace_line(root / DEMO_FIXTURE, re.compile(r'^  "version": "[^"]*",$', re.M), f'  "version": "{version}",')
+    pin = re.compile(rf"^  release=v{re.escape(current)}$", re.M)
+    _replace_line(root / README, pin, f"  release=v{version}", count=2)
     _add_section(root / CHANGELOG, version, notes.strip() or NOTES_PLACEHOLDER)
     _add_section(
         root / HA_CHANGELOG,
@@ -85,10 +88,10 @@ def _parse(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
 
 
-def _replace_line(path: Path, pattern: re.Pattern[str], line: str) -> None:
-    text, count = pattern.subn(line, path.read_text(encoding="utf-8"), count=1)
-    if count != 1:
-        raise ValueError(f"{path} has no line matching {pattern.pattern}")
+def _replace_line(path: Path, pattern: re.Pattern[str], line: str, count: int = 1) -> None:
+    text, matches = pattern.subn(line, path.read_text(encoding="utf-8"), count=count)
+    if matches != count:
+        raise ValueError(f"{path}: expected {count} lines matching {pattern.pattern}, found {matches}")
     path.write_text(text, encoding="utf-8")
 
 

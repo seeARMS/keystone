@@ -14,7 +14,7 @@ Operational and development rules for working in this repository.
 
 ## Releasing
 
-- **Prepare releases with `scripts/release.py X.Y.Z`** on a branch from `origin/main`. `APP_VERSION` in `src/keystone/brand.py` is the only copy of the version that `pyproject.toml` and the workflows read; the script also writes the copies that must be committed (the Home Assistant app's `config.yaml` and `CHANGELOG.md`, and the dashboard test fixture), and tests fail when they drift. Don't edit version strings by hand.
+- **Prepare releases with `scripts/release.py X.Y.Z`** on a branch from `origin/main`. `APP_VERSION` in `src/keystone/brand.py` is the only copy of the version that `pyproject.toml` and the workflows read; the script also writes the copies that must be committed (the README installer tags, the Home Assistant app's `config.yaml` and `CHANGELOG.md`, and the dashboard test fixture), and tests fail when they drift. Don't edit version strings by hand.
 - **Write the release notes in the new `CHANGELOG.md` section** (or pass `--notes FILE`). CI fails until the section is filled in.
 - **Merging the `Release X.Y.Z` pull request publishes the release.** After CI passes on `main`, the Release workflow tags the commit, publishes the GitHub release from `CHANGELOG.md`, and starts the Docker and Homebrew builds for the tag. Don't push release tags or create releases by hand.
 

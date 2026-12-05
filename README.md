@@ -103,12 +103,15 @@ On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#option
 
 ### Proxmox LXC, Debian, or Ubuntu
 
-**On a Proxmox host**, run as root to create a Debian 13 LXC with 2 cores, 4 GB RAM, and a 16 GB disk. Set `release` to the tag you want to install.
+**On a Proxmox host**, run as root to create a Debian 13 LXC with 2 cores, 4 GB RAM, and a 16 GB disk. Choose a tag from `v0.1.3` onward. For earlier tags, create the container first and use the Debian command below.
 
 ```bash
 (
   set -e
   release=v0.1.8
+  case "$release" in
+    v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
+  esac
   base="https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts"
   installer=$(mktemp)
   trap 'rm -f "$installer"' EXIT
