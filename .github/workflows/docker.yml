@@ -232,5 +232,7 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64-cuda
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}-amd64-cuda', env.IMAGE) || '' }}
+          # Reuse the runtime stage cached by the amd64 image build, but export nothing:
+          # the CUDA wheel layer (about 1.4 GB) changes with every commit to src/ and
+          # installs in about 30 s, so caching it would only push other caches out.
+          cache-from: type=gha,scope=${{ env.IMAGE }}-amd64

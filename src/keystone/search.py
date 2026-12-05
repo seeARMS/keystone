@@ -124,6 +124,7 @@ class SearchService:
                     await task
         self._warmup_task = None
         self._task = None
+        await self.semantic_index.close()
         for sess in (self._session, self._media_session):
             if sess is not None and not sess.closed:
                 await sess.close()

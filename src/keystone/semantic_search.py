@@ -8,6 +8,7 @@ float16 matrix, queried in <1 ms via mean-centered cosine similarity).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import time
@@ -242,6 +243,7 @@ class SemanticTagIndex:
         self.embedder = embedder
         self.cache_dir = cache_dir
         self._lock = asyncio.Lock()
+        self._prepare_task: asyncio.Task[None] | None = None
 
         self._tags: tuple[str, ...] = ()
         self._raw_mat: np.ndarray | None = None
@@ -352,8 +354,12 @@ class SemanticTagIndex:
         self._proto_mean = proto_mean
         self._proto_vecs = proto_vecs
 
-    async def prepare(self) -> bool:
-        """Load or build the cached CLIP embedding table for Protect's RAM vocabulary."""
+    async def prepare(self, *, build_if_missing: bool = True) -> bool:
+        """Load or build the cached CLIP embedding table for Protect's RAM vocabulary.
+
+        With ``build_if_missing=False`` only a valid on-disk cache is loaded; returns False
+        instead of embedding the whole vocabulary when there is none.
+        """
         if self.ready:
             return True
         if not self.supports_semantic:
@@ -374,6 +380,8 @@ class SemanticTagIndex:
                     self.cache_hit = True
 
             if raw_mat is None:
+                if not build_if_missing:
+                    return False
                 LOG.info(
                     "Building CLIP semantic index for %d Protect RAM tags (one-time cache)...",
                     len(sorted_tags),
@@ -396,6 +404,31 @@ class SemanticTagIndex:
                 self.build_seconds,
             )
             return True
+
+    def _ensure_prepare_task(self) -> None:
+        if self._prepare_task is not None or self._lock.locked() or not self.vocab.tags:
+            return
+        self._prepare_task = asyncio.create_task(
+            self._prepare_in_background(), name="keystone-semantic-tag-build"
+        )
+        LOG.info("Semantic tag index is building in the background, using lexical tag matching")
+
+    async def _prepare_in_background(self) -> None:
+        try:
+            await self.prepare()
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.warning("Background semantic tag index build failed: %s", self.last_error)
+        finally:
+            self._prepare_task = None
+
+    async def close(self) -> None:
+        """Cancel a background index build so it cannot outlive the search service."""
+        task = self._prepare_task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _semantic_neighbors(
         self,
@@ -517,11 +550,15 @@ class SemanticTagIndex:
         clean_tag = " ".join((tag_query or "").split()).strip()
         clean_embed = " ".join((embed_query or "").split()).strip() or clean_tag
 
-        # Graceful lexical fallback if embedder lacks batched text support or fails preparation.
-        can_semantic = False
-        if self.supports_semantic:
+        can_semantic = self.ready
+        if not can_semantic and self.supports_semantic:
             try:
-                can_semantic = await self.prepare()
+                # Never wait on a running build; load a valid cache inline, else build in
+                # the background and answer with lexical tag matching meanwhile.
+                if self._prepare_task is None and not self._lock.locked():
+                    can_semantic = await self.prepare(build_if_missing=False)
+                    if not can_semantic:
+                        self._ensure_prepare_task()
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(

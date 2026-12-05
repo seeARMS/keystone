@@ -166,6 +166,7 @@ embeddings:
   # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, default fp32 CLIP
   # coreai_python: /path/to/venv/bin/python             # Optional for Homebrew, installed with coreai-core
   lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
+  # Find Anything uses lexical tag matching while an uncached semantic tag index builds in the background.
   text_model_idle_unload_seconds: 0 # >0 frees the idle text encoder again (reloads in <1s on next query)
   threads: 4
   # Retroactive processing (Protect 7.3.74+): opt-in backfill of Find Anything embeddings for

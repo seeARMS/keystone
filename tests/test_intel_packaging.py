@@ -67,8 +67,33 @@ def test_gpu_workflow_builds_only_amd64_and_pushes_only_outside_prs(variant):
     assert build["platforms"] == "linux/amd64"
     assert build["tags"] == "${{ steps.meta.outputs.tags }}"
     assert build["push"] == "${{ github.event_name != 'pull_request' }}"
-    assert build["cache-from"] == f"type=gha,scope=${{{{ env.IMAGE }}}}-amd64-{variant}"
-    assert f"scope={{0}}-amd64-{variant}" in build["cache-to"]
+
+
+def _build_step(job):
+    workflow = yaml.load((ROOT / ".github/workflows/docker.yml").read_text(), Loader=yaml.BaseLoader)
+    return next(
+        step["with"] for step in workflow["jobs"][job]["steps"]
+        if step.get("uses") == "docker/build-push-action@v6"
+    )
+
+
+def test_intel_build_caches_its_own_scope():
+    intel = _build_step("intel")
+    assert intel["cache-from"] == "type=gha,scope=${{ env.IMAGE }}-amd64-intel"
+    assert "mode=max,scope={0}-amd64-intel" in intel["cache-to"]
+
+
+def test_cuda_build_reads_the_amd64_image_cache_and_exports_none():
+    # The CUDA wheel layer sits after COPY src/, so exporting it on every commit to main
+    # would fill the Actions cache (#197). The runtime stage comes from the image job,
+    # whose default target (cpu) is built on runtime with nothing added.
+    image = _build_step("image")
+    assert "target" not in image
+    assert "mode=max,scope={0}-{1}" in image["cache-to"]
+
+    cuda = _build_step("cuda")
+    assert cuda["cache-from"] == image["cache-from"].replace("${{ matrix.platform.arch }}", "amd64")
+    assert "cache-to" not in cuda
 
 
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "docker/Dockerfile.aio"])
