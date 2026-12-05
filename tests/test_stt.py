@@ -188,11 +188,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert cfg.stt.backend == "onnx"
     assert cfg.stt.model == "whisper-base"
     assert cfg.stt.quantization == "int8"
+    assert cfg.stt.cuda_encoder is False
     assert cfg.stt.model_dir == str(cfg.state_dir / "models" / "whisper-base")
 
     yaml_file = tmp_path / "c.yaml"
     yaml_file.write_text(
-        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n  threads: 3\n"
+        "state_dir: %s\nstt:\n  enabled: true\n  model: tiny\n  language: EN\n"
+        "  threads: 3\n  cuda_encoder: true\n"
         % (tmp_path / "s2"),
         encoding="utf-8",
     )
@@ -205,11 +207,13 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert loaded.stt.model == "whisper-tiny"
     assert loaded.stt.language == "en"
     assert loaded.stt.threads == 3
+    assert loaded.stt.cuda_encoder is True
     assert loaded.stt.model_dir.endswith("models/whisper-tiny")
 
     monkeypatch.setenv("KEYSTONE_STT_ENABLED", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL", "whisper-small")
     monkeypatch.setenv("KEYSTONE_STT_QUANTIZATION", "fp32")
+    monkeypatch.setenv("KEYSTONE_STT_CUDA_ENCODER", "false")
     monkeypatch.setenv("KEYSTONE_STT_MODEL_DIR", str(tmp_path / "wm"))
     monkeypatch.setenv("KEYSTONE_STT_AUTO_DOWNLOAD", "0")
     monkeypatch.setenv("KEYSTONE_STT_LANGUAGE", "de")
@@ -220,6 +224,7 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert env_cfg.stt.enabled is False
     assert env_cfg.stt.model == "whisper-small"
     assert env_cfg.stt.quantization == "fp32"
+    assert env_cfg.stt.cuda_encoder is False
     assert env_cfg.stt.model_dir == str(tmp_path / "wm")
     assert env_cfg.stt.auto_download is False
     assert env_cfg.stt.language == "de"
@@ -237,6 +242,12 @@ def test_stt_config_defaults_yaml_and_env(tmp_path, monkeypatch):
     assert oa.stt.base_url == "http://gpu:8000/v1"
     assert oa.stt.api_key == "sk-test"
     assert oa.stt.model == "Systran/faster-whisper-large-v3"  # passed through verbatim
+
+
+def test_stt_cuda_encoder_accepts_quoted_yaml_false(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text('stt:\n  cuda_encoder: "false"\n', encoding="utf-8")
+    assert load_config(path, use_env=False).stt.cuda_encoder is False
 
 
 def test_stt_config_validation_errors(tmp_path):

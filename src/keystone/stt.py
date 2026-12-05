@@ -43,7 +43,13 @@ import aiohttp
 import numpy as np
 
 from .config import AccelerationConfig, SttConfig
-from .ort_runtime import CPU_EP, OPENVINO_EP, create_onnx_session, session_provider_label
+from .ort_runtime import (
+    CPU_EP,
+    OPENVINO_EP,
+    create_onnx_session,
+    normalize_accel_provider,
+    session_provider_label,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -586,7 +592,7 @@ def _download_pinned(url: str, dest: Path, expected_sha256: str | None) -> None:
 
 
 class WhisperOnnxTranscriber:
-    """Local Whisper (encoder + merged KV-cache decoder) on onnxruntime (CPU or OpenVINO encoder)."""
+    """Local Whisper with an optional accelerated encoder and a CPU KV-cache decoder."""
 
     name = "onnx"
 
@@ -657,21 +663,32 @@ class WhisperOnnxTranscriber:
 
         enc_path, dec_path = (self.model_dir / f for f in whisper_model_files(self.quantization))
         threads = max(1, int(self.config.threads))
-        # Static-shape encoder may use OpenVINO with automatic CPU fallback; merged KV-cache
-        # decoder has dynamic past-length axes and stays on CPUExecutionProvider.
+        enabled = getattr(self.acceleration, "enabled", True)
+        provider_mode = normalize_accel_provider(getattr(self.acceleration, "provider", "auto"))
+        if enabled and self.config.cuda_encoder and (
+            self.quantization != "fp32"
+            or provider_mode != "cuda"
+        ):
+            LOG.warning(
+                "stt.cuda_encoder requires stt.quantization=fp32 and acceleration.provider=cuda"
+            )
         self._encoder, _ = create_onnx_session(
             enc_path,
             threads=threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            allow_cuda=self.config.cuda_encoder and self.quantization == "fp32",
             label=f"stt:{self.model}:encoder",
         )
-        if self.quantization == "int8" and self.encoder_provider == CPU_EP:
+        if (
+            enabled
+            and provider_mode in {"auto", "openvino"}
+            and self.quantization == "int8"
+            and self.encoder_provider == CPU_EP
+        ):
             import onnxruntime as ort
 
-            enabled = getattr(self.acceleration, "enabled", True) if self.acceleration else True
-            mode = self.acceleration.provider if self.acceleration else "auto"
-            if enabled and mode != "cpu" and OPENVINO_EP in ort.get_available_providers():
+            if OPENVINO_EP in ort.get_available_providers():
                 LOG.warning(
                     "Whisper %s int8 encoder is running on CPU. OpenVINO GPU can reject "
                     "dynamic integer graphs during session initialization. For GPU inference "

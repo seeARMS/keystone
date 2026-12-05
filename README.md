@@ -350,11 +350,11 @@ Off by default. Turn it on in `config.yaml`:
 ```yaml
 stt:
   enabled: true
-  backend: onnx           # local Whisper on CPU (or "openai" for a remote Whisper server)
+  backend: onnx           # local Whisper (or "openai" for a remote Whisper server)
   model: whisper-base     # whisper-tiny | whisper-base | whisper-small
 ```
 
-Restart Keystone, then enable Speech-to-Text under **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or switch to **Selected Only** and toggle the **Speech to Text** icon per camera; on Protect 7.3, enable **Speech-to-Text**) plus **Speech** audio detection on audio-capable cameras. Runs locally on CPU with no extra packages; cameras without a microphone return an empty transcript instead of stalling.
+Restart Keystone, then enable Speech-to-Text under **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or switch to **Selected Only** and toggle the **Speech to Text** icon per camera; on Protect 7.3, enable **Speech-to-Text**) plus **Speech** audio detection on audio-capable cameras. Local CPU inference needs no extra packages. Cameras without a microphone return an empty transcript instead of stalling.
 
 ### License plate recognition
 
@@ -529,6 +529,8 @@ docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d --build
 ```
 
 The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+
+For local Whisper, set `stt.cuda_encoder: true` and `stt.quantization: fp32` with `acceleration.provider: cuda` to opt in. The environment equivalents are `KEYSTONE_STT_CUDA_ENCODER=true`, `KEYSTONE_STT_QUANTIZATION=fp32`, and `KEYSTONE_ACCEL_PROVIDER=cuda`. FP32 needs more RAM and a larger download (about 278 MiB for the Whisper base ONNX weights versus 75 MiB for INT8). The FP32 encoder uses the same CPU fallback as other CUDA models. The decoder runs on CPU.
 
 ### AMD GPUs (MIGraphX)
 

@@ -214,13 +214,14 @@ enhance:
   idle_unload_seconds: 300          # Free the model's RAM after 5 idle minutes (0 = keep resident)
 
 # Native Protect Speech-to-Text (event transcripts; Protect featureFlags "supportTts" & "supportStt").
-# Off by default. The onnx backend runs OpenAI Whisper locally on CPU with the existing
+# Off by default. The onnx backend runs OpenAI Whisper locally with the existing
 # onnxruntime/numpy/tokenizers deps; weights are pinned + SHA-256 verified on first use.
 stt:
   enabled: false
   backend: onnx                     # onnx (local Whisper) | openai (POST /v1/audio/transcriptions)
   model: whisper-base               # onnx: whisper-tiny | whisper-base | whisper-small
   quantization: int8                # onnx: int8 (base ~77 MB, ~0.3 GiB RAM) | fp32
+  cuda_encoder: false               # Opt in with fp32 and acceleration.provider: cuda
   # model_dir: /state/models/whisper-base   # Defaults to <state_dir>/models/<model>
   auto_download: true
   language: ""                      # "" = auto-detect, or an ISO code such as "en"

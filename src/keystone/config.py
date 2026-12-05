@@ -261,6 +261,7 @@ class SttConfig:
     api_key: str = ""
     timeout_seconds: float = 90.0
     max_audio_seconds: float = 120.0
+    cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
 
 
 @dataclass
@@ -497,6 +498,8 @@ class Config:
         stt = self.stt
         if isinstance(stt.enabled, str):
             stt.enabled = _as_bool(stt.enabled)
+        if isinstance(stt.cuda_encoder, str):
+            stt.cuda_encoder = _as_bool(stt.cuda_encoder)
         stt.backend = (stt.backend or "onnx").strip().lower()
         if stt.backend not in STT_BACKENDS:
             raise ValueError(f"stt.backend must be one of {STT_BACKENDS} (got {stt.backend!r})")
@@ -1028,6 +1031,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("STT_BACKEND", cfg.stt, "backend", str),
         ("STT_MODEL", cfg.stt, "model", str),
         ("STT_QUANTIZATION", cfg.stt, "quantization", str),
+        ("STT_CUDA_ENCODER", cfg.stt, "cuda_encoder", _as_bool),
         ("STT_MODEL_DIR", cfg.stt, "model_dir", str),
         ("STT_AUTO_DOWNLOAD", cfg.stt, "auto_download", _as_bool),
         ("STT_LANGUAGE", cfg.stt, "language", str),

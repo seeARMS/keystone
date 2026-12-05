@@ -776,10 +776,7 @@ async def test_clip_embedder_provider_status_and_unload(
     assert emb.status()["openvinoDevice"] is None
 
 
-async def test_yolox_and_stt_wiring(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    # 1. YOLOX uses OpenVINO when available
+async def test_yolox_provider_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     env = _install_fake_ort(monkeypatch, available_providers=[OPENVINO_EP, CPU_EP])
     yolox_dir = tmp_path / "yolox"
     yolox_dir.mkdir()
@@ -819,7 +816,29 @@ async def test_yolox_and_stt_wiring(
     assert det.active_provider == CUDA_EP
     assert env.calls[-1]["providers"] == [CUDA_EP, CPU_EP]
 
-    # 2. Whisper STT uses OpenVINO on static encoder, CPU-only on dynamic KV-cache decoder
+
+@pytest.mark.parametrize(
+    ("provider", "quantization", "cuda_encoder", "expected"),
+    [
+        ("auto", "int8", False, OPENVINO_EP),
+        ("auto", "fp32", True, OPENVINO_EP),
+        ("openvino", "fp32", True, OPENVINO_EP),
+        ("cuda", "fp32", False, CPU_EP),
+        ("cuda", "fp32", True, CUDA_EP),
+        ("cuda", "int8", True, CPU_EP),
+        ("cuda", "fp16", True, CPU_EP),
+        ("cpu", "fp32", True, CPU_EP),
+    ],
+)
+async def test_whisper_encoder_provider_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    provider: str,
+    quantization: str,
+    cuda_encoder: bool,
+    expected: str,
+):
     class _FakeWhisperTok:
         _vocab = {
             "<|endoftext|>": 50257,
@@ -857,14 +876,18 @@ async def test_yolox_and_stt_wiring(
             def get_outputs(self) -> list[Any]:
                 return [types.SimpleNamespace(name="logits", shape=[1, 1, 51865])]
 
+            def run(self, _outputs: Any, _feeds: dict[str, Any]) -> list[np.ndarray]:
+                return [np.ones((1, 1500, 512), dtype=np.float32)]
+
         return _Del()
 
     stt_env = _install_fake_ort(
-        monkeypatch, available_providers=[OPENVINO_EP, CPU_EP], session_factory=_stt_delegate
+        monkeypatch, available_providers=[OPENVINO_EP, CUDA_EP, CPU_EP],
+        session_factory=_stt_delegate,
     )
     monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=_FakeWhisperTok))
     stt_dir = tmp_path / "whisper"
-    enc_rel, dec_rel = whisper_model_files("int8")
+    enc_rel, dec_rel = whisper_model_files(quantization)
     for rel in (enc_rel, dec_rel, "tokenizer.json"):
         p = stt_dir / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -873,16 +896,37 @@ async def test_yolox_and_stt_wiring(
         json.dumps({"lang_to_id": {"<|en|>": 50259}}), encoding="utf-8"
     )
     stt = WhisperOnnxTranscriber(
-        SttConfig(enabled=True, model_dir=str(stt_dir), auto_download=False),
-        acceleration=accel,
+        SttConfig(
+            enabled=True, model_dir=str(stt_dir), auto_download=False,
+            quantization=quantization, cuda_encoder=cuda_encoder,
+        ),
+        acceleration=AccelerationConfig(provider=provider, openvino_device="GPU"),
     )
     await stt.prepare()
-    assert stt.encoder_provider == "OpenVINOExecutionProvider(GPU)"
-    assert stt.decoder_provider == CPU_EP
-    assert stt.status()["encoderProvider"] == "OpenVINOExecutionProvider(GPU)"
+    assert stt.status()["encoderProvider"] == (
+        f"{OPENVINO_EP}(GPU)" if expected == OPENVINO_EP else expected
+    )
     assert stt.status()["decoderProvider"] == CPU_EP
-    assert stt_env.calls[0]["providers"] == [OPENVINO_EP, CPU_EP]
-    assert stt_env.calls[1]["providers"] == [CPU_EP]
+    assert [call["providers"] for call in stt_env.calls] == [
+        [CPU_EP] if expected == CPU_EP else [expected, CPU_EP],
+        [CPU_EP],
+    ]
+    assert ("stt.cuda_encoder requires" in caplog.text) is (
+        cuda_encoder and expected != CUDA_EP
+    )
+    assert "OpenVINO GPU can reject" not in caplog.text
+    if expected == CUDA_EP:
+        def fail_run(*_args: Any) -> None:
+            raise RuntimeError("CUDA encoder inference failed")
+
+        monkeypatch.setattr(stt._encoder.wrapped, "run", fail_run)
+        (hidden,) = stt._encoder.run(
+            ["last_hidden_state"], {"input_features": np.zeros((1, 80, 3000), dtype=np.float32)}
+        )
+        assert hidden.shape == (1, 1500, 512)
+        assert stt.status()["encoderProvider"] == stt.status()["decoderProvider"] == CPU_EP
+        assert stt_env.calls[-1]["providers"] == [CPU_EP]
+        assert stt_env.calls[-1]["path"] == str(stt_dir / enc_rel)
 
 
 @pytest.mark.parametrize(
