@@ -339,7 +339,9 @@ def test_aio_external_postgres_starts_forwarder_without_local_cluster(
     args = config_path.with_name("argv.log").read_text()
     dsn = f"postgresql://{user}@{server}/postgres?sslmode=require"
     assert config_path.with_name("admin-url.log").read_text() == dsn
-    assert f"psql {dsn} -X -w " in args
+    state_dir = config_path.with_name("state")
+    setup = f"install -d -m 0700 -o keystone -g keystone {state_dir}"
+    assert args.index(setup) < args.index(f"psql {dsn} -X -w ")
     assert "--reuid=keystone --regid=keystone --init-groups -- python3 -I -m keystone.pg_forward" in args
     assert config_path.with_name("forwarder.log").read_text().strip() == forward_target
     assert "--reuid=postgres" not in args

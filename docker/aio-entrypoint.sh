@@ -35,9 +35,14 @@ if [ -n "${KEYSTONE_POSTGRES_HOST:-}" ]; then
   : "${KEYSTONE_POSTGRES_PASSWORD:?Set KEYSTONE_POSTGRES_PASSWORD for external PostgreSQL.}"
   postgres_password=$KEYSTONE_POSTGRES_PASSWORD
   unset KEYSTONE_POSTGRES_PASSWORD PGPASSWORD
+fi
+
+# libpq checks TLS files under HOME during the preflight as keystone.
+install -d -m 0700 -o keystone -g keystone "$KEYSTONE_STATE_DIR"
+
+if $external_postgres; then
   export KEYSTONE_POSTGRES_USER="${KEYSTONE_POSTGRES_USER:-keystone}"
   export KEYSTONE_POSTGRES_PORT="${KEYSTONE_POSTGRES_PORT:-5432}"
-  # libpq reads TLS settings from HOME, which setpriv inherits from root.
   export HOME="$KEYSTONE_STATE_DIR"
   # External settings replace the bundled socket DSN, including any override.
   KEYSTONE_DEVICE_POSTGRES_ADMIN_URL=$(
@@ -56,7 +61,6 @@ PYTHON
   export KEYSTONE_DEVICE_POSTGRES_ADMIN_URL
 fi
 
-install -d -m 0700 -o keystone -g keystone "$KEYSTONE_STATE_DIR"
 if [ ! -f "$KEYSTONE_CONFIG" ]; then
   # Template fields (KEYSTONE_* variables) override what this file says.
   install -m 0640 -o root -g keystone /app/config.example.yaml "$KEYSTONE_CONFIG"
