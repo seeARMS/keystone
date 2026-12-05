@@ -279,19 +279,27 @@ class PeerService:
         return peers
 
     def status(self) -> list[dict[str, Any]]:
-        """Each other instance once: not this one, and not twice under two URLs."""
+        """Each other instance once: not this one, and not twice under two URLs.
+
+        Of the URLs that share a MAC, the first one that answers stands for the instance,
+        so a stale web.peers entry or an announcement reusing the MAC can't hide it.
+        """
         listed: list[dict[str, Any]] = []
-        macs = {self._mac_key}
+        by_mac: dict[str, int] = {}
         for peer in self._peers():
             summary = self._summaries.get(peer.url)
             if summary is None:
                 continue
             mac = _mac_key(summary.get("mac"))
-            if mac:
-                if mac in macs:
-                    continue
-                macs.add(mac)
-            listed.append(summary)
+            if mac and mac == self._mac_key:
+                continue
+            if not mac:
+                listed.append(summary)
+            elif mac not in by_mac:
+                by_mac[mac] = len(listed)
+                listed.append(summary)
+            elif summary["reachable"] and not listed[by_mac[mac]]["reachable"]:
+                listed[by_mac[mac]] = summary
         return listed
 
     async def refresh(self) -> None:

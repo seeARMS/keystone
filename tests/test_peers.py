@@ -166,10 +166,9 @@ async def test_refresh_summarizes_reachable_forbidden_slow_and_refused_peers() -
     assert peers[refused]["error"].startswith("Unreachable")
 
 
-async def _settle() -> None:
-    """Let the resolve tasks the browser callbacks started finish."""
-    for _ in range(3):
-        await asyncio.sleep(0)
+async def _settle(service: PeerService) -> None:
+    """Wait for the resolve tasks the browser callbacks started."""
+    await asyncio.gather(*list(service._resolving))
 
 
 class _FakeZeroconf:
@@ -288,7 +287,7 @@ async def test_collects_mdns_peers_without_itself_and_counts_each_instance_once(
             assert browser.types == [SERVICE_TYPE]
             for name in ("self", "first", "second"):
                 browser.fire(f"{name}.{SERVICE_TYPE}", ServiceStateChange.Added)
-            await _settle()
+            await _settle(service)
             await service.refresh()
             assert [(p["url"], p["source"], p["reachable"], p["mac"]) for p in service.status()] == [
                 (f"http://127.0.0.1:{first.port}", "config", True, "02:00:00:00:00:31"),
@@ -325,6 +324,99 @@ async def test_web_peers_entry_pointing_at_this_instance_is_dropped() -> None:
             await service.stop()
 
 
+@pytest.fixture
+def loopback_mdns_peers(monkeypatch):
+    """Let the fake mDNS announce test servers on loopback, which real announcements can't use."""
+    monkeypatch.setattr(peers_mod, "_usable_address", lambda address: True)
+
+
+def _status_server(app: web.Application, path: str, status: dict) -> dict:
+    """Serve ``status`` at ``path``; set ``state["up"] = False`` to answer 503 instead."""
+    state = {"up": True}
+
+    async def handler(_request):
+        return web.json_response(status) if state["up"] else web.Response(status=503)
+
+    app.router.add_get(f"{path}/api/status", handler)
+    return state
+
+
+async def test_reachable_copy_wins_over_a_manual_entry_that_stopped_answering(loopback_mdns_peers) -> None:
+    app = web.Application()
+    manual = _status_server(app, "/manual", _peer_status())
+    _status_server(app, "", _peer_status())
+    async with TestServer(app, host="127.0.0.1") as server:
+        zc = _FakeZeroconf({f"lan.{SERVICE_TYPE}": _announced("lan", server.port, "02:00:00:00:00:31", "127.0.0.1")})
+        _FakeBrowser.created.clear()
+        service = PeerService(
+            role="aikey",
+            name="keystone",
+            mac="02:00:00:00:00:01",
+            port=8088,
+            address=None,
+            manual_peers=[f"http://127.0.0.1:{server.port}/manual"],
+            mdns=True,
+            poll_interval=3600,
+            zeroconf_factory=lambda: zc,
+            browser_factory=_FakeBrowser,
+        )
+        await service.start()
+        try:
+            _FakeBrowser.created[0].fire(f"lan.{SERVICE_TYPE}", ServiceStateChange.Added)
+            await _settle(service)
+            await service.refresh()
+            # Both answer: the web.peers entry stands for the instance
+            assert [p["source"] for p in service.status()] == ["config"]
+
+            manual["up"] = False
+            await service.refresh()
+            [peer] = service.status()
+            assert (peer["source"], peer["reachable"], peer["pairedCameras"]) == ("mdns", True, 2)
+        finally:
+            await service.stop()
+
+
+async def test_announcement_reusing_a_mac_at_a_dead_address_hides_nothing(loopback_mdns_peers) -> None:
+    app = web.Application()
+    _status_server(app, "", _peer_status())
+    async with TestServer(app, host="127.0.0.1") as server:
+        zc = _FakeZeroconf(
+            {
+                # Sorts before the real one and claims its MAC
+                f"aaa.{SERVICE_TYPE}": _announced("aaa", 8088, "02:00:00:00:00:31", "192.0.2.99"),
+                f"real.{SERVICE_TYPE}": _announced("real", server.port, "02:00:00:00:00:31", "127.0.0.1"),
+            }
+        )
+        _FakeBrowser.created.clear()
+        service = PeerService(
+            role="aikey",
+            name="keystone",
+            mac="02:00:00:00:00:01",
+            port=8088,
+            address=None,
+            manual_peers=[],
+            mdns=True,
+            poll_interval=3600,
+            fetch_timeout=0.3,
+            zeroconf_factory=lambda: zc,
+            browser_factory=_FakeBrowser,
+        )
+        await service.start()
+        try:
+            for name in zc.services:
+                _FakeBrowser.created[0].fire(name, ServiceStateChange.Added)
+            await _settle(service)
+            await service.refresh()
+            [peer] = service.status()
+            assert (peer["url"], peer["reachable"], peer["pairedCameras"]) == (
+                f"http://127.0.0.1:{server.port}",
+                True,
+                2,
+            )
+        finally:
+            await service.stop()
+
+
 async def _discover(addresses: list[str]) -> list[dict]:
     """Announce one peer per address over the fake mDNS and return what the service lists."""
     zc = _FakeZeroconf(
@@ -352,7 +444,7 @@ async def _discover(addresses: list[str]) -> list[dict]:
         [browser] = _FakeBrowser.created
         for name in zc.services:
             browser.fire(name, ServiceStateChange.Added)
-        await _settle()
+        await _settle(service)
         await service.refresh()
         return service.status()
     finally:
