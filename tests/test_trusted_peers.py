@@ -165,13 +165,11 @@ async def test_trusted_peer_adoption_keeps_controller_host_binding(
         resolve.assert_not_called()
 
 
-@pytest.mark.parametrize("peers", [[], ["198.51.100.1", "2001:db8::/64"]])
-async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, peers):
+def _ai_key_only_config(tmp_path, monkeypatch) -> Config:
+    """Config for starting KeystoneRuntime with only the AI Key management listener."""
     cfg = Config(state_dir=tmp_path)
     cfg.controller.host = "192.0.2.10"
-    cfg.controller.trusted_peers = peers
     cfg.device.advertise_ip = cfg.device.bind_host = "127.0.0.1"
-    cfg.device.mgmt_port = 0
     cfg.device.discovery_enabled = False
     cfg.vision.provider = "disabled"
     cfg.embeddings.enabled = cfg.faces.enabled = cfg.enhance.enabled = False
@@ -180,6 +178,14 @@ async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, 
         "keystone.app.load_or_pin_fingerprint", lambda *_args, **_kwargs: ("0" * 64, None)
     )
     monkeypatch.setattr(ControlService, "start", AsyncMock())
+    return cfg
+
+
+@pytest.mark.parametrize("peers", [[], ["198.51.100.1", "2001:db8::/64"]])
+async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, peers):
+    cfg = _ai_key_only_config(tmp_path, monkeypatch)
+    cfg.controller.trusted_peers = peers
+    cfg.device.mgmt_port = 0
     runtime = KeystoneRuntime(cfg)
     try:
         await runtime.start()
@@ -197,6 +203,25 @@ async def test_startup_logs_trusted_peer_warning(tmp_path, monkeypatch, caplog, 
         assert "any host on that network arrives with the same IP" in warnings[0]
     else:
         assert not warnings
+
+
+async def test_startup_explains_ai_key_port_conflict(tmp_path, monkeypatch, caplog):
+    cfg = _ai_key_only_config(tmp_path, monkeypatch)
+    with socket.socket() as other_service:
+        other_service.bind(("127.0.0.1", 0))
+        other_service.listen()
+        cfg.device.mgmt_port = other_service.getsockname()[1]
+        runtime = KeystoneRuntime(cfg)
+        try:
+            with pytest.raises(OSError, match="address already in use") as exc_info:
+                await runtime.start()
+        finally:
+            await runtime.stop()
+
+    message = exc_info.value.strerror
+    assert "UniFi Protect always connects to an AI Key on TCP 8080" in message
+    assert "Network settings" in message
+    assert message in caplog.text
 
 
 @pytest.fixture

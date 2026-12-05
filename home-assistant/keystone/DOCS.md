@@ -65,9 +65,11 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
 | Home Assistant Ingress → Keystone | A free TCP port in `62000–65500` that Supervisor assigns, on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |
 
+UniFi Protect always connects to the AI Key on `8080/TCP` and to the AI Port on `443/TCP`, so Keystone can't move them, and Home Assistant's port mapping doesn't apply to apps that share the host's network. If another app uses `8080/TCP`, move that app instead: open it in **Settings** → **Apps**, change the host port for `8080/tcp` in its **Network** section (for example to `8081`), restart it, then start Keystone. If that app also shares the host's network and can't change its port, run Keystone on a dedicated LAN IP.
+
 Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another service uses `443/TCP`, turn off **AI Port** in Keystone's configuration and restart the app. The status dashboard listens on Supervisor's internal `172.30.32.1` address, on the port Supervisor assigned, and only answers Home Assistant's Ingress proxy. If Keystone can't read that port from Supervisor, it logs `Dashboard off` and keeps running without the dashboard.
 
-- **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or a reverse proxy on `8080/TCP` can prevent startup.
+- **The app fails to start:** Open its **Log** tab and check the configuration error or the specific port that failed to bind. A PostgreSQL app listening on `5432/TCP` or another app on `8080/TCP` can prevent startup. Move the other app's port as described above; changing Keystone's ports breaks adoption.
 - **Protect cannot discover Keystone:** Confirm both hosts share a broadcast domain and UDP `10001` is available. For a routed setup, use Protect's IP adoption with the Home Assistant OS host's IP and allow the connections above. Preserve the Protect console's real source IP for PostgreSQL access.
 - **Protect adopts Keystone but Find Anything returns no results:** Check the app log for model download or search connection errors. Confirm the console can reach `5432/TCP`, Basic Understanding (Basic Object Recognition) is enabled, and the camera has generated a new smart detection since adoption.
 

@@ -456,8 +456,11 @@ class KeystoneRuntime:
                     msg = (
                         f"AI Key management listener failed to bind "
                         f"{self.config.device.bind_host}:{self.config.device.mgmt_port} "
-                        "(address already in use). Free that port, set device.bind_host to a dedicated "
-                        "LAN IP, or run Keystone on a dedicated IP (Docker macvlan)."
+                        "(address already in use). UniFi Protect always connects to an AI Key on TCP 8080, "
+                        "so changing device.mgmt_port will fail adoption. Move the other service off that "
+                        "port (in Home Assistant, change that app's host port in its Network settings), "
+                        "set device.bind_host to a dedicated LAN IP, or run Keystone on a dedicated IP "
+                        "(Docker macvlan)."
                     )
                     LOG.error("%s", msg)
                     raise OSError(exc.errno, msg) from exc
