@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+            version=$(python scripts/release.py --current)
             git archive --prefix="keystone-$version/" --format=tar.gz HEAD > "keystone-$version.tar.gz"
             python scripts/generate-brew-formula.py --tag "v$version" --source-url "file://$GITHUB_WORKSPACE/keystone-$version.tar.gz"
           else

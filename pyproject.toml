@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keystone"
-version = "0.1.8"
+# scripts/release.py sets the version in src/keystone/brand.py.
+dynamic = ["version"]
 description = "Open-source local AI Key and AI Port for UniFi Protect: motion-aware VLM descriptions, native tag mapping, CLIP Find Anything search, and ONVIF YOLOX object detection."
 readme = "README.md"
 license = "Apache-2.0"
@@ -56,6 +57,9 @@ keystone = "keystone.cli:main"
 Homepage = "https://github.com/seeARMS/keystone"
 Repository = "https://github.com/seeARMS/keystone"
 Issues = "https://github.com/seeARMS/keystone/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "keystone.brand.APP_VERSION" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

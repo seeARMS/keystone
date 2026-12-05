@@ -2,7 +2,9 @@ name: Docker
 
 # Publishes ghcr.io/seearms/keystone, keystone-postgres and keystone-aio (both in
 # one container, for Unraid) for amd64 and arm64. main pushes :edge; a vX.Y.Z tag
-# pushes :X.Y.Z, :X.Y and :latest. Pull requests build the images without pushing.
+# pushes :X.Y.Z, :X.Y and :latest. The Release workflow starts this workflow for the
+# tag it creates, because tags pushed with GITHUB_TOKEN don't trigger workflows.
+# Pull requests build the images without pushing.
 # Keystone and Keystone AIO also publish corresponding -intel tags for amd64.
 #
 # Each platform builds on a native runner, because emulating arm64 with QEMU made the
@@ -14,6 +16,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -53,9 +56,9 @@ jobs:
         name: Tag matches the app version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [ "v$version" != "$GITHUB_REF_NAME" ] || ! grep -Fxq "APP_VERSION = \"$version\"" src/keystone/brand.py; then
-            echo "::error::Tag $GITHUB_REF_NAME must match pyproject.toml and brand.py (pyproject has $version)."
+          version=$(python3 scripts/release.py --current)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME must match APP_VERSION in src/keystone/brand.py ($version)."
             exit 1
           fi
 

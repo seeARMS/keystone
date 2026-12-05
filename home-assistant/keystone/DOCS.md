@@ -73,7 +73,7 @@ Home Assistant's usual web port is `8123/TCP`. If a reverse proxy or another ser
 
 ## Update, back up and verify persistence
 
-Use Home Assistant's app update controls for Keystone. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.
+Use Home Assistant's app update controls for Keystone. Each app version runs the Keystone release with the same number, so Home Assistant offers an update for every Keystone release. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.
 
 To check persistence, record an event found by a known query. Restart the app, then repeat the query and confirm the same AI Key is still adopted and the event still appears. Repeat after a Home Assistant app update when a newer version is available.
 

@@ -1,6 +1,7 @@
 """Centralized brand and naming constants.
 
 Edit this file (plus pyproject.toml / package directory) if you rename the project.
+APP_VERSION is the only copy of the version: run scripts/release.py to change it.
 """
 
 APP_NAME = "Keystone"

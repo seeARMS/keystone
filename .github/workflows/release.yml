@@ -1,0 +1,62 @@
+name: Release
+
+# Publishes a release when a new APP_VERSION reaches main. scripts/release.py prepares the
+# release pull request. After it merges and CI passes on main, this workflow tags the tested
+# commit vX.Y.Z, publishes the GitHub release from CHANGELOG.md, and starts the Docker and
+# Homebrew workflows for the tag: a tag pushed with GITHUB_TOKEN doesn't trigger them itself.
+# Commits whose version already has a tag change nothing.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Only CI runs for pushes to this repository's main, never pull requests from forks.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Push the tag and create the release
+      actions: write # Start the Docker and Homebrew workflows
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Find an untagged version
+        id: version
+        run: |
+          tag="v$(python3 scripts/release.py --current)"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "$tag is already tagged."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag and publish the release
+        if: steps.version.outputs.tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            tag -a "$TAG" -m "Keystone $TAG" "$SHA"
+          git push origin "refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          gh workflow run docker.yml --ref "$TAG"
+          gh workflow run homebrew.yml --ref "$TAG"
