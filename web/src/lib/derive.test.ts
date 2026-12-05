@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest"
 
 import demo from "@/test/fixtures/demo.json"
 import {
+  aiPortTotals,
   cameraTotals,
+  deriveAiPorts,
   countCategories,
   deriveCameras,
   deriveServices,
@@ -351,7 +353,7 @@ describe("services", () => {
     expect(service("enhance")).toMatchObject({ headline: "GFPGAN", headlineSub: "Loaded" })
 
     const aiport = service("aiport")
-    expect(aiport.chips.map((c) => c.label)).toEqual(["Silero VAD", "YAMNet", "D-FINE packages"])
+    expect(aiport.chips.map((c) => c.label)).toEqual(["This AI Port", "Silero VAD", "YAMNet", "D-FINE packages"])
     expect(aiport.stats?.map((s) => `${s.label}=${s.value}`)).toEqual([
       "Smart=312",
       "Audio=24",
@@ -675,5 +677,111 @@ describe("GPU watchdog", () => {
     const view = accel({ restartOnLoss: false, lossDetectedAt: 1, lossModel: "face:scrfd_2.5g" })
     expect(view.warning).toContain("first seen in face:scrfd_2.5g")
     expect(view.warning).toContain("acceleration.restart_on_gpu_loss")
+  })
+})
+
+describe("AI Ports", () => {
+  const local: KeystoneStatus = {
+    control: { enabled: true },
+    aiport: {
+      enabled: true,
+      connected: true,
+      hostname: "keystone",
+      pairedCameras: [
+        { deviceId: "a", framesAnalyzed: 100 },
+        { deviceId: "b", framesAnalyzed: 50 },
+      ],
+    },
+  }
+  const garage = {
+    url: "http://192.0.2.21:8088",
+    name: "aiport-garage",
+    role: "aiport" as const,
+    source: "mdns" as const,
+    reachable: true,
+    error: null,
+    connected: true,
+    pairedCameras: 3,
+    framesAnalyzed: 900,
+    cameras: [],
+    updatedAt: 1_000,
+  }
+  const barn = {
+    ...garage,
+    url: "http://192.0.2.22:8088",
+    name: "aiport-barn",
+    reachable: false,
+    error: "Cannot connect to host",
+    connected: false,
+    pairedCameras: 0,
+    framesAnalyzed: 0,
+  }
+
+  it("lists nothing without peers, so the dashboard stays as it was", () => {
+    expect(deriveAiPorts(local)).toEqual([])
+    expect(deriveAiPorts({ ...local, peers: [] })).toEqual([])
+    expect(aiPortTotals([])).toEqual({ ports: 0, others: 0, cameras: 0 })
+  })
+
+  it("lists this AI Port first, then each peer with its state, and sums the cameras", () => {
+    const shed = { ...garage, url: "http://192.0.2.23:8088", name: "aiport-shed", connected: false, pairedCameras: 1 }
+    const ports = deriveAiPorts({ ...local, peers: [garage, barn, shed] })
+    expect(ports.map((p) => [p.name, p.local, p.state, p.tone, p.cameras, p.frames, p.url])).toEqual([
+      ["keystone", true, "Connected", "ok", 2, 150, null],
+      ["aiport-garage", false, "Connected", "ok", 3, 900, "http://192.0.2.21:8088"],
+      ["aiport-barn", false, "Unreachable", "error", 0, 0, "http://192.0.2.22:8088"],
+      ["aiport-shed", false, "Not connected to Protect", "warn", 1, 900, "http://192.0.2.23:8088"],
+    ])
+    expect(ports[2]).toMatchObject({ reachable: false, error: "Cannot connect to host" })
+    expect(ports.filter((p) => !p.reachable)).toHaveLength(1)
+    expect(aiPortTotals(ports)).toEqual({ ports: 4, others: 3, cameras: 6 })
+  })
+
+  it("shows another AI Key with its role and counts it as an AI Port only with cameras", () => {
+    const key = { ...garage, url: "http://192.0.2.30:8088", name: "keystone-2", role: "aikey" as const, pairedCameras: 0 }
+    const ports = deriveAiPorts({ ...local, peers: [key] })
+    expect(ports[1]).toMatchObject({ name: "keystone-2", role: "aikey", cameras: 0 })
+    expect(aiPortTotals(ports)).toEqual({ ports: 1, others: 0, cameras: 2 })
+    expect(aiPortTotals(deriveAiPorts({ ...local, peers: [{ ...key, pairedCameras: 2 }] }))).toEqual({
+      ports: 2,
+      others: 1,
+      cameras: 4,
+    })
+  })
+
+  it("links only http(s) dashboards and lists peers when the AI Key runs no AI Port", () => {
+    const ports = deriveAiPorts({ aiport: { enabled: false }, peers: [{ ...garage, url: "javascript:alert(1)" }] })
+    expect(ports).toHaveLength(1)
+    expect(ports[0]).toMatchObject({ local: false, url: null })
+  })
+
+  it("tags the Virtual AI Port card as this AI Port only when other AI Ports exist", () => {
+    const chips = (s: KeystoneStatus) => service("aiport", s).chips.map((c) => c.label)
+    expect(chips({ ...status, peers: [] })).not.toContain("This AI Port")
+    expect(chips({ ...status, peers: [garage] })[0]).toBe("This AI Port")
+    expect(chips({ ...status, peers: [{ ...garage, role: "aikey", pairedCameras: 0 }] })).not.toContain("This AI Port")
+  })
+
+  it("derives frames per second for this AI Port per page poll and for peers per peer poll", () => {
+    const history = [
+      { t: 0, frames: 100, peers: { [garage.url]: { t: 1_000, frames: 900 } } },
+      { t: 3_000, frames: 130, peers: { [garage.url]: { t: 1_000, frames: 900 } } },
+      { t: 6_000, frames: 160, peers: { [garage.url]: { t: 11_000, frames: 1_100 } } },
+    ]
+    const ports = deriveAiPorts({ ...local, peers: [garage, barn] }, history)
+    expect(ports.map((p) => p.fps)).toEqual([10, 20, null])
+    expect(deriveAiPorts({ ...local, peers: [garage] }, history.slice(0, 2)).map((p) => p.fps)).toEqual([10, null])
+  })
+})
+
+describe("AI Ports in the demo", () => {
+  it("lists this AI Port and the two sample AI Ports with every camera counted", () => {
+    const ports = deriveAiPorts(status)
+    expect(ports.map((p) => [p.name, p.local, p.cameras])).toEqual([
+      ["keystone-aiport", true, 7],
+      ["aiport-garage", false, 3],
+      ["aiport-pool", false, 2],
+    ])
+    expect(aiPortTotals(ports)).toEqual({ ports: 3, others: 2, cameras: 12 })
   })
 })

@@ -31,6 +31,19 @@ describe("demo mode", () => {
     expect(cams()[0].framesAnalyzed).toBe(48_120)
   })
 
+  it("advances the frames of reachable peers and stamps the poll time", () => {
+    const peers = [
+      { url: "http://192.0.2.21:8088", reachable: true, framesAnalyzed: 10, updatedAt: 0, cameras: [{ framesAnalyzed: 4 }, { framesAnalyzed: 6 }] },
+      { url: "http://192.0.2.22:8088", reachable: false, framesAnalyzed: 0, updatedAt: 0, cameras: [] },
+    ]
+    const next = advanceDemo({ peers }, 3, 42)
+    const [up, down] = next.peers ?? []
+    expect(up.updatedAt).toBe(42_000)
+    expect(up.framesAnalyzed).toBeGreaterThan(10)
+    expect(up.framesAnalyzed).toBe((up.cameras ?? []).reduce((a, c) => a + (c.framesAnalyzed ?? 0), 0))
+    expect(down).toEqual(peers[1])
+  })
+
   it("counts arriving events in every total they move", () => {
     const caption = applyDemoEvent(status, { kind: "caption", cameraId: "021122334407" })
     expect(caption.worker?.completed).toBe(187)

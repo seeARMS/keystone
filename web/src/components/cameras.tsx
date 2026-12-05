@@ -1,16 +1,16 @@
 import type { LucideIcon } from "lucide-react"
-import { AudioLines, Car, Cctv, Package, PawPrint, RectangleHorizontal, ScanFace, User } from "lucide-react"
+import { ArrowUpRight, AudioLines, Car, Cctv, Package, PawPrint, RectangleHorizontal, ScanFace, User } from "lucide-react"
 import { cn } from "cn"
 
 import { SectionHead } from "@/components/services"
-import { SoftBadge, StatusDot } from "@/components/status"
+import { SoftBadge, StatusBadge, StatusDot } from "@/components/status"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { HistoryRange } from "@/lib/activity-history"
 import { RANGES } from "@/lib/activity-history"
-import type { CameraView, DetectionKey } from "@/lib/derive"
-import { cameraTotals } from "@/lib/derive"
+import type { AiPortView, CameraView, DetectionKey } from "@/lib/derive"
+import { aiPortTotals, cameraTotals } from "@/lib/derive"
 import { fmtBytes, fmtInt } from "@/lib/format"
 
 const DETECTION_META: Record<DetectionKey, { icon: LucideIcon; label: string }> = {
@@ -91,9 +91,107 @@ function Channels({ cam }: { cam: CameraView }) {
 
 const STATE_COPY = { live: "All channels streaming", partial: "Some channels idle", idle: "Not streaming" }
 
-export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplete }: {
+const plural = (n: number, word: string) => `${fmtInt(n)} ${word}${n === 1 ? "" : "s"}`
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+}
+
+const HEAD = "h-10 text-xs font-medium text-muted-foreground"
+
+export function AiPorts({ ports }: { ports: AiPortView[] }) {
+  const totals = aiPortTotals(ports)
+  return (
+    <section id="aiports" className="scroll-mt-28">
+      <SectionHead
+        title="AI Ports"
+        meta={`${plural(totals.ports, "AI Port")} · ${plural(totals.cameras, "camera")} paired`}
+      />
+      <div className="overflow-hidden rounded-lg border bg-card">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className={cn(HEAD, "pl-4")}>AI Port</TableHead>
+              <TableHead className={HEAD}>Status</TableHead>
+              <TableHead className={cn(HEAD, "text-right")}>Cameras</TableHead>
+              <TableHead className={cn(HEAD, "hidden text-right sm:table-cell")} title="Frames analyzed since each Keystone started">
+                Analyzed
+              </TableHead>
+              <TableHead className={cn(HEAD, "pr-4 text-right")}>
+                <span className="sr-only">Dashboard</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {ports.map((port) => (
+              <TableRow key={port.key} className="h-14">
+                <TableCell className="max-w-64 pl-4">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <p className="truncate font-medium">{port.name}</p>
+                    {port.local && <SoftBadge tone="info">This AI Port</SoftBadge>}
+                    {port.role === "aikey" && <SoftBadge title="Another AI Key">AI Key</SoftBadge>}
+                  </div>
+                  {port.url && <p className="truncate font-mono text-[11px] text-muted-foreground">{hostOf(port.url)}</p>}
+                </TableCell>
+                <TableCell className="max-w-72">
+                  <StatusBadge tone={port.tone}>{port.state}</StatusBadge>
+                  {port.error && (
+                    <p className="mt-1 truncate text-[11px] text-muted-foreground" title={port.error}>
+                      {port.error}
+                    </p>
+                  )}
+                </TableCell>
+                <TableCell className="text-right font-mono text-xs tabular">
+                  {port.reachable ? fmtInt(port.cameras) : "—"}
+                </TableCell>
+                <TableCell
+                  className="hidden text-right font-mono text-xs tabular sm:table-cell"
+                  title={port.reachable ? `${fmtInt(port.frames)} frames analyzed` : undefined}
+                >
+                  {!port.reachable ? (
+                    "—"
+                  ) : port.fps != null ? (
+                    <>
+                      {port.fps.toFixed(1)} <span className="text-muted-foreground">fps</span>
+                    </>
+                  ) : (
+                    <>
+                      {fmtInt(port.frames)} <span className="text-muted-foreground">frames</span>
+                    </>
+                  )}
+                </TableCell>
+                <TableCell className="pr-4 text-right">
+                  {port.url && (
+                    <a
+                      href={port.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={`Open the ${port.name} dashboard in a new tab`}
+                      className="inline-flex h-8 items-center gap-1 rounded-md border bg-background px-2.5 text-xs font-medium transition-colors hover:border-border-strong focus-visible:ring-3 focus-visible:ring-ring/40 focus-visible:outline-none"
+                    >
+                      <span className="hidden sm:inline">Open</span>
+                      <ArrowUpRight className="size-3.5 text-muted-foreground" strokeWidth={1.75} aria-hidden="true" />
+                    </a>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    </section>
+  )
+}
+
+export function Cameras({ cameras, aiportEnabled, otherAiPorts, range, cameraCounts, incomplete }: {
   cameras: CameraView[]
   aiportEnabled: boolean
+  /** Other AI Ports listed above; the table then names its scope. */
+  otherAiPorts: boolean
   range: HistoryRange | null
   incomplete: boolean
   cameraCounts: Record<string, number> | null
@@ -102,7 +200,7 @@ export function Cameras({ cameras, aiportEnabled, range, cameraCounts, incomplet
   return (
     <section id="cameras" className="scroll-mt-28">
       <SectionHead
-        title="Cameras"
+        title={otherAiPorts ? "Cameras on this AI Port" : "Cameras"}
         meta={cameras.length ? `${totals.streaming} of ${totals.count} streaming · ${totals.bytesLabel} relayed` : undefined}
       />
       {cameras.length === 0 ? (

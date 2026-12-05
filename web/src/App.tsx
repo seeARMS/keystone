@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 
 import { Activity } from "@/components/activity"
-import { Cameras } from "@/components/cameras"
+import { AiPorts, Cameras } from "@/components/cameras"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
@@ -12,7 +12,7 @@ import { useActivityHistory } from "@/hooks/use-activity-history"
 import { useKeystoneData } from "@/hooks/use-keystone-data"
 import { useNow, useTheme } from "@/hooks/use-theme"
 import type { FeedItem, ServiceId } from "@/lib/derive"
-import { deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
+import { aiPortTotals, deriveAiPorts, deriveCameras, deriveServices, detectAcceleration, mergeFeed, overallHealth } from "@/lib/derive"
 
 export default function App() {
   const data = useKeystoneData()
@@ -29,6 +29,7 @@ export default function App() {
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
   const services = useMemo(() => deriveServices(status, events, feed), [status, events, feed])
   const cameras = useMemo(() => deriveCameras(status), [status])
+  const aiPorts = useMemo(() => deriveAiPorts(status, data.history), [status, data.history])
   const health = useMemo(() => overallHealth(services), [services])
   const accel = useMemo(() => detectAcceleration(status), [status])
 
@@ -59,6 +60,7 @@ export default function App() {
           setTheme={setPreference}
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
+            ...(aiPorts.length ? [{ id: "aiports", label: "AI Ports" }] : []),
             { id: "cameras", label: "Cameras" },
             { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
@@ -68,6 +70,7 @@ export default function App() {
             status={status}
             health={health}
             cameras={cameras}
+            aiPorts={aiPorts}
             history={data.history}
             lastUpdated={data.lastUpdated}
             generatedAt={data.connection === "snapshot" ? data.generatedAt : null}
@@ -77,9 +80,11 @@ export default function App() {
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+          {aiPorts.length > 0 && <AiPorts ports={aiPorts} />}
           <Cameras
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}
+            otherAiPorts={aiPortTotals(aiPorts).others > 0}
             range={localHistory || history.fallback ? null : history.range}
             cameraCounts={history.cameraCounts}
             incomplete={history.incomplete}

@@ -19,6 +19,8 @@ export interface Sample {
   frames: number
   events: number
   captions: number
+  /** Each peer's analyzed frames, keyed by URL, at the time the AI Key polled it. */
+  peers?: Record<string, { t: number; frames: number }>
 }
 
 export interface KeystoneData {
@@ -62,6 +64,11 @@ function sampleOf(status: KeystoneStatus): Omit<Sample, "t"> {
     frames: cams.reduce((a, c) => a + num(c?.framesAnalyzed), 0),
     events: cams.reduce((a, c) => a + num(c?.eventsEmitted) + num(c?.audioEventsEmitted), 0),
     captions: num(status.worker?.completed),
+    peers: Object.fromEntries(
+      (Array.isArray(status.peers) ? status.peers : [])
+        .filter((p) => p?.reachable && p.url)
+        .map((p) => [String(p.url), { t: num(p.updatedAt), frames: num(p.framesAnalyzed) }]),
+    ),
   }
 }
 

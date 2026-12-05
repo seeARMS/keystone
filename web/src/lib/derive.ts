@@ -696,6 +696,9 @@ export function deriveServices(
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
+  if (aiPortTotals(deriveAiPorts(status)).others > 0) {
+    apChips.push({ label: "This AI Port", tone: "info", title: "The AI Port inside this Keystone. The others are listed under AI Ports." })
+  }
   if (ap.audioVadEnabled) {
     const ready = Boolean(ap.audioVad?.ready)
     apChips.push({ label: "Silero VAD", tone: ready ? "ok" : "neutral", title: `Voice activity detection (${ready ? "ready" : "standby"})` })
@@ -1216,5 +1219,117 @@ export function cameraTotals(cameras: CameraView[]) {
     frames: cameras.reduce((a, c) => a + c.frames, 0),
     events: cameras.reduce((a, c) => a + c.events + c.audioEvents, 0),
     bytesLabel: fmtBytes(cameras.reduce((a, c) => a + c.bytes, 0)),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI Ports: this one plus the other dashboards the AI Key polls
+// ---------------------------------------------------------------------------
+
+export interface AiPortView {
+  key: string
+  name: string
+  /** The AI Port inside this Keystone. */
+  local: boolean
+  role: "aikey" | "aiport"
+  /** False when the AI Key couldn't read its status, so its counts are unknown. */
+  reachable: boolean
+  tone: Tone
+  state: string
+  error?: string
+  cameras: number
+  frames: number
+  /** Frames analyzed per second between the last two readings, when there are two. */
+  fps: number | null
+  /** Its dashboard, when it is another instance with an http(s) URL. */
+  url: string | null
+}
+
+/** One reading of analyzed frames: the local poll time, plus each peer's frames at its own poll time. */
+export interface FrameSample {
+  t: number
+  frames: number
+  peers?: Record<string, { t: number; frames: number }>
+}
+
+function perSecond(frames: number, prevFrames: number, t: number, prevT: number): number | null {
+  const dt = (t - prevT) / 1000
+  if (dt <= 0) return null
+  return frames >= prevFrames ? (frames - prevFrames) / dt : 0
+}
+
+/** The AI Key polls peers less often than the page polls it, so pair readings by the peer's own time. */
+function peerFps(history: FrameSample[], url: string): number | null {
+  const last = history.at(-1)?.peers?.[url]
+  if (!last) return null
+  for (let i = history.length - 2; i >= 0; i--) {
+    const prev = history[i].peers?.[url]
+    if (prev && prev.t < last.t) return perSecond(last.frames, prev.frames, last.t, prev.t)
+  }
+  return null
+}
+
+function safeUrl(raw: unknown): string | null {
+  try {
+    const url = new URL(str(raw))
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href.replace(/\/$/, "") : null
+  } catch {
+    return null
+  }
+}
+
+/** Rows for the AI Ports list; empty when the status has no peers, so nothing changes on a lone install. */
+export function deriveAiPorts(status: KeystoneStatus, history: FrameSample[] = []): AiPortView[] {
+  const peers = Array.isArray(status.peers) ? status.peers.filter((p) => p && typeof p === "object") : []
+  if (!peers.length) return []
+  const rows: AiPortView[] = []
+  const ap = obj<AiPortStatus>(status.aiport)
+  if (ap.enabled) {
+    const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
+    const [prev, last] = history.slice(-2)
+    rows.push({
+      key: "local",
+      name: str(ap.hostname) || "Local AI Port",
+      local: true,
+      role: "aiport",
+      reachable: true,
+      ...(ap.connected
+        ? { tone: "ok" as const, state: "Connected" }
+        : { tone: "warn" as const, state: "Not connected to Protect" }),
+      cameras: paired.length,
+      frames: paired.reduce((a, c) => a + num(c?.framesAnalyzed), 0),
+      fps: prev && last ? perSecond(last.frames, prev.frames, last.t, prev.t) : null,
+      url: null,
+    })
+  }
+  for (const peer of peers) {
+    const url = safeUrl(peer.url)
+    rows.push({
+      key: str(peer.url) || str(peer.name),
+      name: str(peer.name) || url || "Unknown",
+      local: false,
+      role: peer.role === "aikey" ? "aikey" : "aiport",
+      reachable: Boolean(peer.reachable),
+      ...(!peer.reachable
+        ? { tone: "error" as const, state: "Unreachable", error: str(peer.error) || undefined }
+        : peer.connected
+          ? { tone: "ok" as const, state: "Connected" }
+          : { tone: "warn" as const, state: "Not connected to Protect" }),
+      cameras: Math.trunc(num(peer.pairedCameras)),
+      frames: num(peer.framesAnalyzed),
+      fps: peerFps(history, str(peer.url)),
+      url,
+    })
+  }
+  return rows
+}
+
+/** Another AI Key only counts as an AI Port when it reports paired cameras of its own. */
+export function aiPortTotals(ports: AiPortView[]) {
+  const counted = ports.filter((p) => p.role === "aiport" || p.cameras > 0)
+  return {
+    ports: counted.length,
+    others: counted.filter((p) => !p.local).length,
+    cameras: ports.reduce((a, p) => a + p.cameras, 0),
   }
 }

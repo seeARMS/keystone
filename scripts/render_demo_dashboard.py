@@ -71,6 +71,24 @@ def _synthetic_face_thumb(accent: tuple[int, int, int] = (56, 189, 248)) -> str:
 DEMO_BASE_TS = 1_781_533_320_000
 
 
+def _demo_peer(url: str, name: str, ts: int, cameras: dict[str, tuple[str, int]]) -> dict[str, Any]:
+    """One AI Port dashboard as the AI Key summarizes it in ``status.peers``."""
+    cams = [{"deviceId": d, "name": n, "framesAnalyzed": f} for d, (n, f) in cameras.items()]
+    return {
+        "url": url,
+        "name": name,
+        "role": "aiport",
+        "source": "mdns",
+        "reachable": True,
+        "error": None,
+        "connected": True,
+        "pairedCameras": len(cams),
+        "framesAnalyzed": sum(c["framesAnalyzed"] for c in cams),
+        "cameras": cams,
+        "updatedAt": ts,
+    }
+
+
 def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Return realistic, strictly sanitized (demo_status, demo_events, demo_activity)."""
     base_ts = DEMO_BASE_TS
@@ -246,6 +264,7 @@ def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
         },
         "aiport": {
             "enabled": True,
+            "hostname": "keystone-aiport",
             "model": "UP AI PORT X",
             "sysid": "0xa5f5",
             "mac": "02DD33EE44FF",
@@ -423,6 +442,25 @@ def build_demo_data() -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[s
                 },
             ],
         },
+        # Standalone AI Port containers the AI Key found over mDNS.
+        "peers": [
+            _demo_peer(
+                "http://192.0.2.21:8088",
+                "aiport-garage",
+                base_ts,
+                {
+                    "021122334411": ("Workshop", 31_840),
+                    "021122334412": ("Barn Door", 28_215),
+                    "021122334413": ("Garden Path", 26_902),
+                },
+            ),
+            _demo_peer(
+                "http://192.0.2.22:8088",
+                "aiport-pool",
+                base_ts,
+                {"021122334414": ("Pool Deck", 19_377), "021122334415": ("Back Alley", 22_630)},
+            ),
+        ],
     }
 
     plate_thumb = _synthetic_plate_thumb("7ABC123")
