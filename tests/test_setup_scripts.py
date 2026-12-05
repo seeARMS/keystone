@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -994,6 +995,127 @@ def test_proxmox_lxc_export_tolerates_unset_web_bind_host():
     assert result.stdout == ""
 
 
+PROXMOX_COMMANDS = r'''
+id() { echo 0; }
+dpkg() { echo amd64; }
+pvesm() { printf 'Name Type Status\nlocal dir active\n'; }
+pveam() {
+    case "$1" in
+        available) echo 'system debian-13-standard_13.0-1_amd64.tar.zst' ;;
+        list) echo 'local:vztmpl/debian-13-standard_13.0-1_amd64.tar.zst' ;;
+    esac
+}
+python3() { "$PYTHON" "$@"; }
+'''
+
+
+@pytest.mark.parametrize(
+    ("overrides", "lookup", "download", "guest_ref", "error"),
+    [
+        pytest.param({"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", "v0.1.8", "", id="explicit"),
+        pytest.param({}, "tags", "v0.1.10", "v0.1.10", "", id="newest-tag"),
+        pytest.param(
+            {"KEYSTONE_INSTALL_URL": "https://installer.example.invalid/install.sh"},
+            "missing", "https://installer.example.invalid/install.sh", None, "", id="url-override",
+        ),
+        pytest.param(
+            {"KEYSTONE_INSTALL_SCRIPT": "installer.sh", "KEYSTONE_INSTALL_URL": "ignored", "KEYSTONE_REF": "v0.1.8"},
+            "missing", None, "v0.1.8", "", id="local-override",
+        ),
+        pytest.param({}, "failed", None, None, "Could not look up Keystone release tags", id="lookup-failed"),
+        pytest.param({}, "empty", None, None, "No Keystone release tags matched v*", id="no-tags"),
+        pytest.param({}, "missing", None, None, "Git is required", id="no-git"),
+        pytest.param(
+            {"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", None,
+            "Could not download install.sh", id="download-failed",
+        ),
+    ],
+)
+def test_proxmox_installer_release_selection(tmp_path, overrides, lookup, download, guest_ref, error):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("awk", "cp", "grep", "head", "mktemp", "rm", "sed", "seq", "sort", "tail", "tr"):
+        utility = shutil.which(name)
+        assert utility is not None
+        (bin_dir / name).symlink_to(utility)
+    bash = shutil.which("bash")
+    assert bash is not None
+
+    installer = tmp_path / "installer.sh"
+    installer.write_text(
+        'echo sourced >>"$TRACE"\n' + (SCRIPTS / "install.sh").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [bash, "-euo", "pipefail", "-c", PROXMOX_COMMANDS + r'''
+if [ "$LOOKUP" != missing ]; then
+    git() {
+        printf '%s\n' "$*" >>git.log
+        if [ "$LOOKUP" = empty ]; then return 0; fi
+        printf '1\trefs/tags/v0.1.10\n2\trefs/tags/v0.1.8\n3\trefs/tags/v0.1.9\n'
+        [ "$LOOKUP" != failed ]
+    }
+fi
+curl() {
+    printf '%s\n' "$2" >>curl.log
+    cp installer.sh "$4"
+    [ "$DOWNLOAD_FAILS" = 0 ]
+}
+pct() {
+    printf 'pct %s\n' "$1" >>"$TRACE"
+    case "$*" in
+        'push 100 '*'/root/keystone-install.sh --perms 0755') cp "$3" guest-installer.sh ;;
+        'push 100 '*'/root/.keystone-setup.env --perms 0600') cp "$3" guest.env ;;
+    esac
+}
+source "$1"
+''', "bash", str(SCRIPTS / "proxmox-lxc.sh")],
+        cwd=tmp_path,
+        env={
+            "PATH": str(bin_dir),
+            "TMPDIR": str(tmp_path),
+            "KEYSTONE_CTID": "100",
+            "KEYSTONE_STORAGE": "local-lvm",
+            "KEYSTONE_CONTROLLER_IP": CONTROLLER,
+            "KEYSTONE_VISION_PROVIDER": "disabled",
+            "KEYSTONE_ACCEL": "cpu",
+            "PYTHON": sys.executable,
+            "TRACE": "wrapper.log",
+            "LOOKUP": lookup,
+            "DOWNLOAD_FAILS": "1" if error == "Could not download install.sh" else "0",
+            **overrides,
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    git_log = tmp_path / "git.log"
+    if lookup == "missing":
+        assert not git_log.exists()
+    else:
+        assert git_log.read_text() == "ls-remote --tags --refs https://github.com/seeARMS/keystone.git v*\n"
+    curl_log = tmp_path / "curl.log"
+    if download is None:
+        assert not curl_log.exists()
+    else:
+        url = download if download.startswith("https:") else (
+            f"https://raw.githubusercontent.com/seeARMS/keystone/{download}/scripts/install.sh"
+        )
+        assert curl_log.read_text() == f"{url}\n"
+
+    if error:
+        assert result.returncode != 0
+        assert error in result.stderr
+        assert not (tmp_path / "wrapper.log").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "guest-installer.sh").read_bytes() == installer.read_bytes()
+        exports = (tmp_path / "guest.env").read_text().splitlines()
+        refs = [line for line in exports if line.startswith("export KEYSTONE_REF=")]
+        assert refs == ([] if guest_ref is None else [f"export KEYSTONE_REF={guest_ref}"])
+
+
 @pytest.mark.parametrize(
     ("mode", "legacy", "forwarded"),
     [("intel", False, "intel"), ("auto", False, "intel"),
@@ -1010,18 +1132,8 @@ def test_proxmox_forwards_accel_and_maps_guest_device_groups(tmp_path, mode, leg
     trace = tmp_path / "pct.log"
     forwarded_env = tmp_path / "container.env"
     result = subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", r'''
-id() { echo 0; }
+        ["bash", "-euo", "pipefail", "-c", PROXMOX_COMMANDS + r'''
 uname() { echo 'Linux x86_64'; }
-dpkg() { echo amd64; }
-pvesm() { printf 'Name Type Status\nlocal dir active\n'; }
-pveam() {
-    case "$1" in
-        available) echo 'system debian-13-standard_13.0-1_amd64.tar.zst' ;;
-        list) echo 'local:vztmpl/debian-13-standard_13.0-1_amd64.tar.zst' ;;
-    esac
-}
-python3() { "$PYTHON" "$@"; }
 pct() {
     printf '%s\n' "$*" >>"$TRACE"
     case "$*" in

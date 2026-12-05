@@ -31,12 +31,12 @@
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
 #   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
 #                             Unset: offer Intel if detected interactively, otherwise use CPU.
-#   KEYSTONE_REF              Git tag or branch of Keystone passed to install.sh
-#   KEYSTONE_INSTALL_URL      Override URL for scripts/install.sh (default: main)
-#   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh instead of downloading
+#   KEYSTONE_REF              Git tag or branch for both install.sh and Keystone
+#                             Unset: resolve the newest v* tag using git on the host,
+#                             or let install.sh select the ref when using an override.
+#   KEYSTONE_INSTALL_URL      Override the download URL for scripts/install.sh
+#   KEYSTONE_INSTALL_SCRIPT   Local path to scripts/install.sh, preferred over the URL
 set -euo pipefail
-
-INSTALL_URL=${KEYSTONE_INSTALL_URL:-https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh}
 
 say() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die() { printf '\nError: %s\n' "$*" >&2; exit 1; }
@@ -87,8 +87,6 @@ configure_intel_passthrough() {
 command -v pct >/dev/null || die "Run this on a Proxmox VE host. Inside a container or VM, use install.sh instead."
 [ "$(id -u)" -eq 0 ] || die "Run this as root."
 
-case "$INSTALL_URL" in http://* | https://*) ;; *) die "Invalid KEYSTONE_INSTALL_URL: '$INSTALL_URL'." ;; esac
-
 ctid=${KEYSTONE_CTID:-$(pvesh get /cluster/nextid)}
 storage=${KEYSTONE_STORAGE:-$(first_storage rootdir local-lvm)}
 template_storage=$(first_storage vztmpl local)
@@ -107,10 +105,24 @@ cleanup() {
 trap cleanup EXIT
 
 installer=$(mktemp)
+install_ref=${KEYSTONE_REF:-}
 if [ -n "${KEYSTONE_INSTALL_SCRIPT:-}" ]; then
   cp "$KEYSTONE_INSTALL_SCRIPT" "$installer"
 else
-  curl -fsSL "$INSTALL_URL" -o "$installer"
+  install_url=${KEYSTONE_INSTALL_URL:-}
+  if [ -z "$install_url" ]; then
+    if [ -z "$install_ref" ]; then
+      command -v git >/dev/null || die "Git is required to look up Keystone release tags. Install git or set KEYSTONE_REF."
+      # Match the version ordering in install.sh, but require a successful lookup and a tag.
+      install_ref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs https://github.com/seeARMS/keystone.git 'v*' |
+        sed 's|.*refs/tags/||' | sort -V | tail -n1) ||
+        die "Could not look up Keystone release tags. Check GitHub connectivity or set KEYSTONE_REF."
+      [ -n "$install_ref" ] || die "No Keystone release tags matched v*. Set KEYSTONE_REF to a tag or branch."
+    fi
+    install_url="https://raw.githubusercontent.com/seeARMS/keystone/$install_ref/scripts/install.sh"
+  fi
+  case "$install_url" in http://* | https://*) ;; *) die "KEYSTONE_INSTALL_URL must be an HTTP or HTTPS URL." ;; esac
+  curl -fsSL "$install_url" -o "$installer" || die "Could not download install.sh. Check the selected ref or installer URL."
 fi
 
 # Verify the downloaded installer supports library mode before sourcing it on the host.
@@ -188,8 +200,8 @@ setup_env=$(umask 077 && mktemp)
   if [ -n "${web_bind_host:-}" ]; then
     printf 'export KEYSTONE_WEB_BIND_HOST=%q\n' "$web_bind_host"
   fi
-  if [ -n "${KEYSTONE_REF:-}" ]; then
-    printf 'export KEYSTONE_REF=%q\n' "$KEYSTONE_REF"
+  if [ -n "$install_ref" ]; then
+    printf 'export KEYSTONE_REF=%q\n' "$install_ref"
   fi
 } >"$setup_env"
 pct push "$ctid" "$setup_env" /root/.keystone-setup.env --perms 0600
@@ -198,4 +210,4 @@ setup_env=""
 installer=""
 
 pct exec "$ctid" -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh
-echo "To update Keystone later, open the container (pct enter $ctid) and run the install.sh one-liner from the README."
+echo "To update Keystone later, open the container (pct enter $ctid) and follow the Debian or Ubuntu upgrade instructions in the README."

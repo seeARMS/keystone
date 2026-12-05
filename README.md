@@ -103,26 +103,42 @@ On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#option
 
 ### Proxmox LXC, Debian, or Ubuntu
 
-**On a Proxmox host** (creates a Debian 13 LXC with 2 cores, 4 GB RAM, and a 16 GB disk):
+**On a Proxmox host**, run as root to create a Debian 13 LXC with 2 cores, 4 GB RAM, and a 16 GB disk. Set `release` to the tag you want to install.
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/proxmox-lxc.sh)"
+(
+  set -e
+  release=v0.1.8
+  base="https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts"
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL "$base/proxmox-lxc.sh" -o "$installer"
+  KEYSTONE_REF="$release" KEYSTONE_INSTALL_URL="$base/install.sh" bash "$installer"
+)
 ```
 
-**Inside an existing Debian 13+ or Ubuntu 24.04+ container or VM** (run as root):
+Keep `KEYSTONE_INSTALL_URL` in this command for tags such as `v0.1.8`, whose wrapper defaults to fetching `install.sh` from `main` even when `KEYSTONE_REF` is set.
+
+**Inside a Debian 13+ or Ubuntu 24.04+ container or VM**, use the following as root for both installs and upgrades. For an upgrade, enter the existing container or VM, set `release` to the target tag, and run the block. The installer keeps your config, database, and state.
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
+(
+  set -e
+  release=v0.1.8
+  installer=$(mktemp)
+  trap 'rm -f "$installer"' EXIT
+  curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"
+  KEYSTONE_REF="$release" bash "$installer"
+)
 ```
 
 Enter your Protect controller's IP and an optional vision server URL (leave it blank to start with Find Anything search only). The first start downloads about 1.6 GB of models.
 
 <details>
-<summary>VLANs, static IPs, and updating Proxmox / Linux installs</summary>
+<summary>VLANs, static IPs, and configuration</summary>
 
 - The Proxmox script uses `vmbr0` with DHCP by default. Set `KEYSTONE_VLAN`, or `KEYSTONE_IP` and `KEYSTONE_GATEWAY`, before running it for a VLAN or static IP (other options are listed at the top of [scripts/proxmox-lxc.sh](scripts/proxmox-lxc.sh)). Give the container a fixed address (DHCP reservation or static IP) so Protect keeps finding it.
 - Config lives at `/etc/keystone/config.yaml`. Apply edits with `systemctl restart keystone`.
-- To update, run the `install.sh` one-liner again inside the container or VM — it keeps your config, database, and state.
 
 </details>
 
@@ -512,7 +528,7 @@ acceleration:
   ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode only)
 ```
 
-Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. When using `scripts/install.sh` or `scripts/proxmox-lxc.sh` before the next versioned release is tagged, set `KEYSTONE_REF=main` so the installed Keystone package includes `acceleration.enabled`.
+Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding regardless of the backend settings. The default is `true`, which allows the configured providers to be used when available. To install the feature before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](#proxmox-lxc-debian-or-ubuntu).
 
 If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls back to CPU automatically. Active providers show up on the status dashboard and in `/api/status`.
 
