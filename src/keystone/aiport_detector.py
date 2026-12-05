@@ -424,6 +424,9 @@ def _exposure_gain(previous: np.ndarray, current: np.ndarray) -> float:
     return 1.0
 
 
+_MAX_BLACKOUT_FRAMES = 3
+
+
 class MotionGate:
     """Downsampled frame differencing and background model for motion/foreground gating."""
 
@@ -444,7 +447,7 @@ class MotionGate:
         self._local_shift: float = 0.0
         self._last_bg_delta: np.ndarray | None = None
         self._prev_chroma: float = 0.0
-        self._blackout: bool = False
+        self._blackout_frames: int = 0
         self.scene_transition: bool = False
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
@@ -469,14 +472,22 @@ class MotionGate:
         shift = float(np.median(delta))
         additive_diff = np.abs(delta - shift)
 
-        # A blackout loses usable scene contrast; keep the pre-blackout reference so a
-        # brief drop that recovers into the same mode still sees objects that arrived.
+        # A blackout loses usable scene contrast; keep the pre-blackout reference for a few
+        # frames so a brief drop recovers cleanly, then settle if the scene stays dark.
         luma = float(gray.mean())
-        was_blackout = self._blackout
-        self._blackout = luma <= 12.0 and gray.std() <= 10.0 and (
+        was_blackout = self._blackout_frames > 0
+        is_dark = luma <= 12.0 and gray.std() <= 10.0
+        still_blackout = is_dark and (
             was_blackout or (previous.mean() >= 3.0 * luma and np.mean(delta <= -12.0) >= 0.65)
         )
-        if self._blackout:
+        if still_blackout and self._blackout_frames < _MAX_BLACKOUT_FRAMES:
+            self._blackout_frames += 1
+            self.scene_transition = True
+            return True
+        self._blackout_frames = 0
+        if still_blackout:
+            self._prev, self._prev_chroma = gray, chroma
+            self._bg = gray.copy()
             self.scene_transition = True
             return True
 

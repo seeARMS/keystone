@@ -909,6 +909,35 @@ def test_arrival_during_brief_blackout_still_confirms_on_recovery(exposure_scene
     assert [event["edgeType"] for event in events] == ["enter"]
 
 
+def test_sustained_dark_scene_exits_blackout_and_detects_small_arrival(exposure_scene):
+    gate = MotionGate()
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    for _ in range(4):
+        gate.has_motion(_scene_jpeg(exposure_scene))
+
+    dark = np.full_like(exposure_scene, 5)
+    dark_jpeg = _scene_jpeg(dark)
+    # Initial darkness is suppressed as a blackout, then settles onto the dark background.
+    for _ in range(5):
+        gate.has_motion(dark_jpeg)
+    assert not gate.scene_transition
+
+    # A small luma-55 object (~3% of frame -> mean ~6.5, std ~8.5) must still trigger detection.
+    entrant = dark.copy()
+    entrant[60:114, 180:212] = 55
+    frame = _scene_jpeg(entrant)
+    person = Detection("person", 0.90, (562, 333, 100, 300), (180 / 320, 60 / 180, 212 / 320, 114 / 180))
+    assert gate.has_motion(frame)
+    assert not gate.scene_transition
+    assert gate.box_has_motion(person.box_norm)
+    assert gate.box_has_foreground(person.box_norm)
+    events = tracker.update(
+        [person], frame, wall_ms=5000, stream_ms=4000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert [event["edgeType"] for event in events] == ["enter"]
+
+
 def test_saturating_exposure_ramp_after_additive_shift_stays_silent():
     y, x = np.indices((180, 320))
     scene = 28 + (17 * (x // 10) + 29 * (y // 10)) % 65
