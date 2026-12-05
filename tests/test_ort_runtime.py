@@ -808,6 +808,17 @@ async def test_yolox_and_stt_wiring(
     assert det.active_provider == MIGRAPHX_EP
     assert env.calls[-1]["providers"] == [MIGRAPHX_EP, CPU_EP]
 
+    env.available_providers = [CUDA_EP, CPU_EP]
+    det = YoloxDetector(
+        model_dir=yolox_dir,
+        variant="yolox_tiny",
+        auto_download=False,
+        acceleration=AccelerationConfig(provider="cuda"),
+    )
+    await det.prepare()
+    assert det.active_provider == CUDA_EP
+    assert env.calls[-1]["providers"] == [CUDA_EP, CPU_EP]
+
     # 2. Whisper STT uses OpenVINO on static encoder, CPU-only on dynamic KV-cache decoder
     class _FakeWhisperTok:
         _vocab = {

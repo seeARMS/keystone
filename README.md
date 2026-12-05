@@ -519,7 +519,7 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 
 ### NVIDIA CUDA with Docker Compose
 
-The CUDA build can run the CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
+The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
 From a Keystone repository checkout, prepare your configuration and start the stack:
 

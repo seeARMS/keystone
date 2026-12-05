@@ -209,7 +209,7 @@ def _build_yolox_grids(input_size: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 class YoloxDetector:
-    """Thread-safe Apache-2.0 YOLOX ONNX detector running on onnxruntime (CPU or OpenVINO)."""
+    """Thread-safe Apache-2.0 YOLOX detector running on ONNX Runtime."""
 
     def __init__(
         self,
@@ -265,6 +265,7 @@ class YoloxDetector:
             threads=self.threads,
             acceleration=self.acceleration,
             allow_openvino=True,
+            allow_cuda=True,
             allow_migraphx=True,
             # The CoreML speedup for YOLOX required the ALL compute-unit setting.
             allow_coreml=self.acceleration is not None and self.acceleration.coreml_compute_units == "ALL",
