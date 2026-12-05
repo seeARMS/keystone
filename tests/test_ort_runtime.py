@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -635,22 +636,163 @@ def test_create_onnx_session_avoids_openvino_after_probe_crash(monkeypatch, devi
     assert session.fallback_reason and "SIGABRT" in session.fallback_reason
 
 
-def test_openvino_ort_runtime_cpu_switch_is_reported(monkeypatch):
+@pytest.mark.parametrize("require_finite", [False, True])
+@pytest.mark.parametrize("value", [42.0, np.nan])
+def test_openvino_ort_runtime_cpu_switch_is_reported(monkeypatch, require_finite, value):
     env = _install_fake_ort(monkeypatch)
-    session, provider = create_onnx_session("model.onnx", label="test:ov-runtime-switch")
+    session, provider = create_onnx_session(
+        "model.onnx", label="test:ov-runtime-switch", openvino_require_finite=require_finite,
+    )
     assert provider.startswith(OPENVINO_EP)
 
     def run_on_cpu(*_args):
         session.wrapped.get_providers = lambda: [CPU_EP]
-        return [np.array([42])]
+        return [np.array([value])]
 
     monkeypatch.setattr(session.wrapped, "run", run_on_cpu)
-    assert session.run(None, {})[0].item() == 42
+    fails = require_finite and np.isnan(value)
+    for _ in range(2):
+        if fails:
+            with pytest.raises(ValueError, match="non-finite inference output on CPU"):
+                session.run(None, {})
+        else:
+            np.testing.assert_equal(session.run(None, {})[0], [value])
     report = ort_runtime.inference_health()[session.label]
     assert report["provider"] == CPU_EP and report["fellBack"]
     assert report["requestedProvider"] == provider
     assert "switched to CPU during inference" in report["fallbackReason"]
+    assert report["failures"] == (2 if fails else 0)
     assert len(env.calls) == 1
+
+
+def test_openvino_default_policy_accepts_nonfinite_logits(monkeypatch):
+    env = _install_fake_ort(monkeypatch)
+    logits = np.array([1.0, -np.inf])
+    monkeypatch.setattr(env.module.InferenceSession, "run", lambda *_: [logits])
+    session, provider = create_onnx_session("decoder.onnx", label="test:decoder")
+    assert provider.startswith(OPENVINO_EP)
+    assert session.run(None, {})[0] is logits
+    assert session.provider == provider and not session.fell_back
+    assert len(env.calls) == 1 and session.failures == 0
+
+
+@pytest.mark.parametrize("encoder", ["vision", "text"])
+def test_openvino_clip_retries_real_input_and_reuses_cpu_session(monkeypatch, tmp_path, encoder):
+    env = _install_fake_ort(monkeypatch)
+    probe = ort_runtime.OpenVinoProbeResult((("GPU", "Test GPU"),))
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: probe)
+    input_name = "pixel_values" if encoder == "vision" else "input_ids"
+    output_names = ["image_embeds" if encoder == "vision" else "text_embeds"]
+    feeds = {input_name: np.ones((1, 3)) if encoder == "vision" else np.array([[7, 8]])}
+    calls = []
+
+    def run(raw, outputs, inputs):
+        provider = raw.get_providers()[0]
+        calls.append((provider, outputs, inputs))
+        value = np.inf if provider == OPENVINO_EP and inputs is feeds else 1.0
+        return [np.full((1, CLIP_DIM), value, dtype=np.float32)]
+
+    monkeypatch.setattr(env.module.InferenceSession, "run", run)
+    monkeypatch.setattr(env.module.InferenceSession, "get_inputs",
+                        lambda _: [types.SimpleNamespace(name=input_name)])
+    clip = ClipOnnxEmbedder(
+        EmbeddingsConfig(model_dir=str(tmp_path)),
+        acceleration=AccelerationConfig(provider="openvino", openvino_device="AUTO:GPU,CPU"),
+    )
+    session, provider = clip._load_clip_session(tmp_path / "clip.onnx", encoder=encoder)
+    assert provider == f"{OPENVINO_EP}(GPU)"
+    assert len(env.calls) == 1
+    assert calls[0][1] is None  # startup probe
+
+    for _ in range(2):
+        np.testing.assert_equal(session.run(output_names, feeds)[0], np.ones((1, CLIP_DIM)))
+
+    assert [provider for provider, _, _ in calls] == [OPENVINO_EP, OPENVINO_EP, CPU_EP, CPU_EP]
+    assert all(names is output_names and inputs is feeds for _, names, inputs in calls[1:])
+    assert [call["providers"] for call in env.calls] == [[OPENVINO_EP, CPU_EP], [CPU_EP]]
+    assert env.calls[0]["path"] == env.calls[1]["path"]
+    report = ort_runtime.inference_health()[session.label]
+    assert report["provider"] == CPU_EP and report["fellBack"]
+    assert report["requestedProvider"] == f"{OPENVINO_EP}(AUTO:GPU,CPU)"
+    assert report["fallbackReason"] == "Inference failed: non-finite inference output"
+    assert report["runs"] == 3 and report["failures"] == 0
+
+
+@pytest.mark.parametrize("failure", ["nonfinite", "exception"])
+def test_openvino_clip_cpu_retry_failure_is_tracked(monkeypatch, failure):
+    env = _install_fake_ort(monkeypatch)
+    cpu_outputs = iter([np.inf, 42.0])
+
+    def run(raw, *_args):
+        if raw.get_providers()[0] == OPENVINO_EP:
+            return [np.array([np.nan])]
+        value = next(cpu_outputs)
+        if value == np.inf and failure == "exception":
+            raise RuntimeError("CPU inference failed")
+        return [np.array([value])]
+
+    monkeypatch.setattr(env.module.InferenceSession, "run", run)
+    session, _ = create_onnx_session(
+        "clip.onnx", label="test:clip-cpu-error", openvino_require_finite=True,
+    )
+    error = ValueError if failure == "nonfinite" else RuntimeError
+    message = "non-finite inference output on CPU" if failure == "nonfinite" else "CPU inference failed"
+    with pytest.raises(error, match=message):
+        session.run(None, {})
+    report = ort_runtime.inference_health()[session.label]
+    assert report["provider"] == CPU_EP and report["fellBack"]
+    assert report["runs"] == report["failures"] == report["consecutiveFailures"] == 1
+    assert report["lastError"] == f"{error.__name__}: {message}"
+    assert report["lastSuccessAt"] is None
+    assert report["fallbackReason"] == "Inference failed: non-finite inference output"
+
+    assert session.run(None, {})[0].item() == 42.0
+    assert len(env.calls) == 2
+    report = ort_runtime.inference_health()[session.label]
+    assert report["runs"] == 2 and report["failures"] == 1 and report["consecutiveFailures"] == 0
+
+
+def test_openvino_clip_concurrent_nonfinite_runs_share_cpu_session(monkeypatch):
+    env = _install_fake_ort(monkeypatch)
+    barrier = threading.Barrier(2)
+    retry_inputs = []
+
+    def run(raw, _outputs, feeds):
+        if raw.get_providers()[0] == OPENVINO_EP:
+            barrier.wait(timeout=5)
+            return [np.array([np.nan])]
+        retry_inputs.append(feeds["image"])
+        return [np.array([feeds["image"]])]
+
+    monkeypatch.setattr(env.module.InferenceSession, "run", run)
+    session, _ = create_onnx_session(
+        "clip.onnx", label="test:clip-concurrent", openvino_require_finite=True,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(session.run, None, {"image": image}) for image in (1, 2)]
+        assert [future.result(timeout=5)[0].item() for future in futures] == [1, 2]
+    assert len(env.calls) == 2 and sorted(retry_inputs) == [1, 2]
+    assert session.provider == CPU_EP and session.runs == 2 and session.failures == 0
+
+
+def test_openvino_clip_device_loss_still_reaches_watchdog(monkeypatch):
+    env = _install_fake_ort(monkeypatch)
+    reports = []
+
+    def run(*_args):
+        raise RuntimeError("CL_OUT_OF_RESOURCES")
+
+    monkeypatch.setattr(env.module.InferenceSession, "run", run)
+    monkeypatch.setattr(ort_runtime.GPU_WATCHDOG, "report", lambda *args: reports.append(args))
+    session, provider = create_onnx_session(
+        "clip.onnx", label="test:clip-device-loss", openvino_require_finite=True,
+    )
+    with pytest.raises(RuntimeError, match="CL_OUT_OF_RESOURCES"):
+        session.run(None, {})
+    assert reports == [(session.label, provider, "RuntimeError: CL_OUT_OF_RESOURCES")]
+    assert len(env.calls) == 1
+    assert session.failures == 1
+    assert session.provider == provider and not session.fell_back
 
 
 def test_clip_embedder_openvino_device_clears_after_runtime_cpu_fallback(monkeypatch, tmp_path):
@@ -1489,12 +1631,23 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         allow_openvino: bool = True,
         allow_cuda: bool = False,
         allow_migraphx: bool = False,
+        openvino_require_finite: bool = False,
         label: str = "",
     ) -> tuple[ort_runtime.GuardedSession, str]:
         calls.append((label, allow_openvino))
         in_name = "pixel_values" if "vision" in label else "input_ids"
         active = provider if allow_openvino else CPU_EP
         session = _FakeSess(in_name, finite=not allow_openvino)
+        if active == OPENVINO_EP:
+            assert openvino_require_finite
+
+            def unexpected_runtime_fallback():
+                pytest.fail("Startup should use the CLIP probe fallback")
+
+            return ort_runtime.GuardedSession(
+                session, label=label, provider=active, openvino_require_finite=True,
+                cpu_fallback=unexpected_runtime_fallback,
+            ), active
         return ort_runtime.guard_session(session, label=label, provider=active), active
 
     class _FakeTokenizer:
@@ -1539,6 +1692,7 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
     assert emb._openvino_device is None
     assert "produced non-finite output" in caplog.text
     assert emb._vision_sess.fell_back and emb._text_sess.fell_back
+    assert emb._vision_sess.fallback_reason == "CLIP sanity check produced non-finite output."
     assert emb._vision_sess.requested_provider == provider
 
 

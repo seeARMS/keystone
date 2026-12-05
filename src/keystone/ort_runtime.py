@@ -304,8 +304,10 @@ class GuardedSession:
         cpu_fallback: Callable[[], Any] | None = None,
         requested_provider: str = "",
         fallback_reason: str | None = None,
+        openvino_require_finite: bool = False,
     ) -> None:
         self._backend = (session, cpu_fallback)
+        self._openvino_require_finite = openvino_require_finite
         self.label = label
         self.provider = provider
         self.requested_provider = requested_provider or provider
@@ -321,52 +323,80 @@ class GuardedSession:
         with _REGISTRY_LOCK:
             _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
 
-    def run(self, *args: Any, **kwargs: Any) -> Any:
+    def run(self, *args: Any, check_openvino_outputs: bool = True, **kwargs: Any) -> Any:
+        # Snapshot the provider with the backend so a concurrent fallback does
+        # not misattribute an in-flight OpenVINO error to CPU.
+        with self._lock:
+            session, cpu_fallback = self._backend
+            provider = self.provider
         try:
-            out = self._run_with_fallback(*args, **kwargs)
+            if cpu_fallback is not None and not self._openvino_require_finite:
+                try:
+                    out = self._run_with_fallback(session, *args, **kwargs)
+                finally:
+                    provider = self.provider
+            else:
+                try:
+                    out = session.run(*args, **kwargs)
+                finally:
+                    # ORT can replace OpenVINO with its own CPU session during run().
+                    if provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
+                        self._record_ort_cpu_switch(session)
+                        provider = CPU_EP
+                if self._openvino_require_finite and check_openvino_outputs and not outputs_are_finite(out):
+                    if provider == CPU_EP:
+                        raise ValueError("non-finite inference output on CPU")
+                    cpu = self._switch_to_cpu(session, "non-finite inference output")
+                    provider = CPU_EP
+                    out = cpu.run(*args, **kwargs)
+                    if not outputs_are_finite(out):
+                        raise ValueError("non-finite inference output on CPU")
         except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
             with self._lock:
                 self.runs += 1
                 self.failures += 1
                 self.consecutive_failures += 1
-                self.last_error = f"{type(exc).__name__}: {exc}"[:_MAX_ERROR_CHARS]
+                self.last_error = error
                 self.last_error_at = _now_ms()
-            GPU_WATCHDOG.report(self.label, self.provider, self.last_error or "")
+            GPU_WATCHDOG.report(self.label, provider, error)
             raise
         with self._lock:
             self.runs += 1
             self.consecutive_failures = 0
             self.last_success_at = _now_ms()
-        if provider_uses_gpu(self.provider):
+        if provider_uses_gpu(provider):
             GPU_WATCHDOG.report_success()
         return out
 
-    def _run_with_fallback(self, *args: Any, **kwargs: Any) -> Any:
-        session, cpu_fallback = self._backend
-        if cpu_fallback is None:
-            try:
-                return session.run(*args, **kwargs)
-            finally:
-                # ORT can replace OpenVINO with its own CPU session during run().
-                if self.provider.startswith(OPENVINO_EP) and _session_dropped_openvino(session):
-                    with self._lock:
-                        self.provider = CPU_EP
-                        self.fallback_reason = (
-                            self.fallback_reason or "ONNX Runtime switched to CPU during inference."
-                        )
+    def _run_with_fallback(self, session: Any, *args: Any, **kwargs: Any) -> Any:
         try:
             outputs = session.run(*args, **kwargs)
             if not outputs_are_finite(outputs):
                 raise ValueError("non-finite inference output")
             return outputs
         except Exception as exc:
-            with self._lock:
-                if session is self.wrapped:
-                    LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, exc)
-                    self._backend = (cpu_fallback(), None)
-                    self.provider = CPU_EP
-                    self.fallback_reason = f"Inference failed: {exc}"[:_MAX_ERROR_CHARS]
-            return self.wrapped.run(*args, **kwargs)
+            return self._switch_to_cpu(session, str(exc)).run(*args, **kwargs)
+
+    def _switch_to_cpu(self, failed_session: Any, reason: str) -> Any:
+        with self._lock:
+            session, cpu_fallback = self._backend
+            if session is failed_session and cpu_fallback is not None:
+                LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, reason)
+                session = cpu_fallback()
+                self._backend = (session, None)
+                self.provider = CPU_EP
+                self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
+            return session
+
+    def _record_ort_cpu_switch(self, session: Any) -> None:
+        with self._lock:
+            if self.wrapped is session:
+                self._backend = (session, None)
+                self.provider = CPU_EP
+                self.fallback_reason = (
+                    self.fallback_reason or "ONNX Runtime switched to CPU during inference."
+                )
 
     @property
     def fell_back(self) -> bool:
@@ -818,9 +848,14 @@ def create_onnx_session(
     allow_coreml: bool = False,
     allow_cuda: bool = False,
     allow_migraphx: bool = False,
+    openvino_require_finite: bool = False,
     label: str = "",
 ) -> tuple[GuardedSession, str]:
-    """Return a guarded ONNX session and its initial provider label."""
+    """Return a guarded ONNX session and its initial provider label.
+
+    Models that require finite OpenVINO outputs can opt in to a lazy CPU retry.
+    ORT still handles provider errors and its own provider switches.
+    """
     import onnxruntime as ort
 
     path_str = str(model_path)
@@ -976,9 +1011,11 @@ def create_onnx_session(
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
             if active == CPU_EP:
                 fallback_reason = fallback_reason or "ONNX Runtime initialized the OpenVINO session on CPU."
+            require_finite = openvino_require_finite and active.startswith(OPENVINO_EP)
             sess = GuardedSession(
                 sess, label=tag, provider=active, requested_provider=requested_provider,
-                fallback_reason=fallback_reason,
+                fallback_reason=fallback_reason, cpu_fallback=create_cpu if require_finite else None,
+                openvino_require_finite=require_finite,
             )
             LOG.debug(
                 "Created ONNX session for %s using %s (threads=%d, cache=%s)",

@@ -308,6 +308,7 @@ class ClipOnnxEmbedder:
             allow_cuda=True,
             # MIGraphX recompiles for each input shape, and text inputs vary in length
             allow_migraphx=encoder == "vision",
+            openvino_require_finite=True,
             label=f"clip:{encoder}",
         )
         if provider == CPU_EP:
@@ -323,7 +324,8 @@ class ClipOnnxEmbedder:
                 mask = np.zeros_like(ids)
                 mask[0, :2] = 1
                 feed = {inp.name: mask if "mask" in inp.name.lower() else ids for inp in inputs}
-            if outputs_are_finite(sess.run(None, feed)):
+            # The startup probe has its own fallback path and reason.
+            if outputs_are_finite(sess.run(None, feed, check_openvino_outputs=False)):
                 return sess, session_provider_label(sess)
             reason = "CLIP sanity check produced non-finite output."
             LOG.warning("CLIP %s on %s produced non-finite output", encoder, provider)
