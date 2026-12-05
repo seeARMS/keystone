@@ -242,6 +242,7 @@ class SemanticTagIndex:
         self.embedder = embedder
         self.cache_dir = cache_dir
         self._lock = asyncio.Lock()
+        self._prepare_task: asyncio.Task[None] | None = None
 
         self._tags: tuple[str, ...] = ()
         self._raw_mat: np.ndarray | None = None
@@ -397,6 +398,23 @@ class SemanticTagIndex:
             )
             return True
 
+    def _ensure_prepare_task(self) -> None:
+        if self._prepare_task is not None or self._lock.locked() or not self.vocab.tags:
+            return
+        self._prepare_task = asyncio.create_task(
+            self._prepare_in_background(), name="keystone-semantic-tag-build"
+        )
+        LOG.info("Semantic tag index is building in the background, using lexical tag matching")
+
+    async def _prepare_in_background(self) -> None:
+        try:
+            await self.prepare()
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            LOG.warning("Background semantic tag index build failed: %s", self.last_error)
+        finally:
+            self._prepare_task = None
+
     def _semantic_neighbors(
         self,
         q_raw: np.ndarray,
@@ -517,11 +535,14 @@ class SemanticTagIndex:
         clean_tag = " ".join((tag_query or "").split()).strip()
         clean_embed = " ".join((embed_query or "").split()).strip() or clean_tag
 
-        # Graceful lexical fallback if embedder lacks batched text support or fails preparation.
-        can_semantic = False
-        if self.supports_semantic:
+        can_semantic = self.ready
+        if not can_semantic and self.supports_semantic:
             try:
-                can_semantic = await self.prepare()
+                cache_path = self._cache_path(sorted(self.vocab.tags))
+                if cache_path is not None and cache_path.is_file():
+                    can_semantic = await self.prepare()
+                else:
+                    self._ensure_prepare_task()
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 LOG.warning(

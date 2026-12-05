@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -317,6 +319,82 @@ class _SyntheticSemanticEmbedder:
         return [self._vec(t) for t in texts]
 
 
+@pytest.mark.parametrize("cache_enabled", [True, False])
+async def test_cold_semantic_index_builds_without_blocking_queries(
+    tmp_path: Path, monkeypatch, caplog, cache_enabled: bool
+):
+    caplog.set_level(logging.INFO, logger="keystone.semantic_search")
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    embedder = _SyntheticSemanticEmbedder()
+    encode_batch = embedder.embed_texts_batch
+    build_started = asyncio.Event()
+    release_build = asyncio.Event()
+    tag_batches = 0
+
+    async def gated_encode(texts, *, batch_size):
+        nonlocal tag_batches
+        if set(texts) == vocab.tags:
+            tag_batches += 1
+            build_started.set()
+            await release_build.wait()
+        return await encode_batch(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", gated_encode)
+    index = SemanticTagIndex(vocab, embedder, cache_dir=tmp_path if cache_enabled else None)
+    try:
+        first = await asyncio.wait_for(index.analyze_query("person"), timeout=2)
+        await asyncio.wait_for(build_started.wait(), timeout=2)
+        second = await asyncio.wait_for(index.analyze_query("person"), timeout=2)
+        assert first.used_semantic_index is False
+        assert first.key_tags == vocab.match_query_tags("person")
+        assert second.used_semantic_index is False
+        assert not index.ready
+        assert not list(tmp_path.glob("*.npz"))
+        assert sum("using lexical tag matching" in msg for msg in caplog.messages) == 1
+    finally:
+        release_build.set()
+
+    async with asyncio.timeout(2):
+        while not index.ready:
+            await asyncio.sleep(0.005)
+    assert len(list(tmp_path.glob("*.npz"))) == int(cache_enabled)
+    assert (await index.analyze_query("person")).used_semantic_index is True
+    assert tag_batches == 1
+
+
+async def test_background_semantic_build_retries_after_failure(tmp_path: Path, monkeypatch, caplog):
+    vocab = RamTagVocabulary(tags={"person", "dog", "jacket"})
+    embedder = _SyntheticSemanticEmbedder()
+    encode_batch = embedder.embed_texts_batch
+    tag_batches = 0
+
+    async def fail_first_build(texts, *, batch_size):
+        nonlocal tag_batches
+        if set(texts) == vocab.tags:
+            tag_batches += 1
+            if tag_batches == 1:
+                raise RuntimeError("tag encoding failed")
+        return await encode_batch(texts, batch_size=batch_size)
+
+    monkeypatch.setattr(embedder, "embed_texts_batch", fail_first_build)
+    index = SemanticTagIndex(vocab, embedder, cache_dir=tmp_path)
+    assert (await index.analyze_query("person")).used_semantic_index is False
+    async with asyncio.timeout(2):
+        while index.last_error is None:
+            await asyncio.sleep(0.005)
+    assert index.last_error == "RuntimeError: tag encoding failed"
+    assert "Background semantic tag index build failed" in caplog.text
+    assert not index.ready
+
+    assert (await index.analyze_query("person")).used_semantic_index is False
+    async with asyncio.timeout(2):
+        while not index.ready:
+            await asyncio.sleep(0.005)
+    assert index.last_error is None
+    assert tag_batches == 2
+    assert (await index.analyze_query("person")).used_semantic_index is True
+
+
 async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     # Include enough filler tags so z-score background statistics are well-conditioned.
     tags = {
@@ -340,12 +418,11 @@ async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     # Second instance with the same cache_dir must hit disk cache without re-embedding vocab.
     embedder2 = _SyntheticSemanticEmbedder()
     index2 = SemanticTagIndex(vocab, embedder2, cache_dir=tmp_path)
-    assert await index2.prepare() is True
-    assert index2.cache_hit is True
-    assert embedder2.batch_calls == 1  # prototypes only
 
     # 1. Semantic retrieval finds "eagle"/"falcon"/"bird" for "hawk" and classifies "animal".
     res_hawk = await index2.analyze_query("hawk")
+    assert index2.cache_hit is True
+    assert embedder2.batch_calls == 2  # prototypes and query only
     hawk_tags = {t for row in res_hawk.key_tags for t in row["tags"]}
     assert res_hawk.used_semantic_index is True
     assert "eagle" in hawk_tags or "falcon" in hawk_tags or "bird" in hawk_tags
