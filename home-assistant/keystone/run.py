@@ -10,6 +10,21 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 OPTIONS_PATH = Path("/data/options.json")
+BALANCED_MEMORY_ENV = {
+    "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
+    "KEYSTONE_EMBEDDINGS_THREADS": "2",
+}
+# The README's "Tuning for 2-4 GB hosts" profiles.
+MEMORY_PROFILE_ENV = {
+    "full": BALANCED_MEMORY_ENV | {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
+    "balanced": BALANCED_MEMORY_ENV,
+    "lite": BALANCED_MEMORY_ENV
+    | {
+        "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS": "300",
+        "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH": "640",
+        "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
+    },
+}
 FEATURE_ENV = {
     "speech_to_text": "KEYSTONE_STT_ENABLED",
     "license_plate_recognition": "KEYSTONE_LPR_ENABLED",
@@ -74,8 +89,12 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     except AddressValueError:
         raise ValueError("Set controller_ip to your Protect console's LAN IPv4 address.") from None
 
+    profile_env = MEMORY_PROFILE_ENV.get(option("memory_profile") or "balanced")
+    if profile_env is None:
+        raise ValueError("Set memory_profile to full, balanced, or lite.")
+
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
-    env |= INGRESS_ENV
+    env |= INGRESS_ENV | profile_env
     env["KEYSTONE_CONTROLLER_HOST"] = str(address)
     provider = option("vision_provider") or "ollama"
     url = option("vision_base_url")

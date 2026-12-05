@@ -25,6 +25,16 @@ FEATURE_ENV = {
     "ai_port": "KEYSTONE_AIPORT_ENABLED",
 }
 ENABLED_FEATURES = dict.fromkeys(FEATURE_ENV.values(), "true")
+BALANCED_MEMORY_ENV = {
+    "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
+    "KEYSTONE_EMBEDDINGS_THREADS": "2",
+}
+LITE_MEMORY_OVERRIDES = {
+    "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS": "300",
+    "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH": "640",
+    "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
+}
+BALANCED_TUNING = ("int8", 2, 0, 960, "yolox_m")
 INGRESS_ENV = {
     "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
     "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
@@ -62,13 +72,60 @@ def test_console_address_must_be_one_ipv4_address(address):
         app_environment({"controller_ip": address})
 
 
-def test_vision_is_disabled_until_an_endpoint_is_configured():
-    assert app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None}) == {
+@pytest.mark.parametrize(
+    ("profile_options", "overrides", "tuning"),
+    [
+        pytest.param({}, {}, BALANCED_TUNING, id="missing"),
+        pytest.param({"memory_profile": " "}, {}, BALANCED_TUNING, id="blank"),
+        pytest.param({"memory_profile": "balanced"}, {}, BALANCED_TUNING, id="balanced"),
+        pytest.param(
+            {"memory_profile": "full"},
+            {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
+            ("fp32", 2, 0, 960, "yolox_m"),
+            id="full",
+        ),
+        pytest.param(
+            {"memory_profile": "lite"},
+            LITE_MEMORY_OVERRIDES,
+            ("int8", 2, 300, 640, "yolox_tiny"),
+            id="lite",
+        ),
+    ],
+)
+def test_memory_profile_environment_and_effective_config(profile_options, overrides, tuning, monkeypatch):
+    env = app_environment({"controller_ip": CONSOLE_IP, "vision_base_url": None, **profile_options})
+    assert env == {
         **ENABLED_FEATURES,
         **INGRESS_ENV,
+        **BALANCED_MEMORY_ENV,
+        **overrides,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": "disabled",
     }
+
+    for key in LITE_MEMORY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    config = load_config(APP_DIR.parents[1] / "config.example.yaml")
+    assert (
+        config.embeddings.quantization,
+        config.embeddings.threads,
+        config.embeddings.text_model_idle_unload_seconds,
+        config.aiport.analyze_max_width,
+        config.aiport.detector_variant,
+    ) == tuning
+
+
+def test_unknown_memory_profile_reports_the_option():
+    with pytest.raises(ValueError, match="memory_profile"):
+        app_environment({"controller_ip": CONSOLE_IP, "memory_profile": "tiny"})
+
+
+def test_manifest_defaults_memory_profile_to_balanced():
+    manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    assert manifest["options"]["memory_profile"] == "balanced"
+    assert manifest["schema"]["memory_profile"] == "list(full|balanced|lite)"
 
 
 def test_app_requests_gpu_access():
@@ -154,6 +211,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
     expected = {
         **ENABLED_FEATURES,
         **INGRESS_ENV,
+        **BALANCED_MEMORY_ENV,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,
     }

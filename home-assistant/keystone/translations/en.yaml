@@ -2,6 +2,12 @@ configuration:
   controller_ip:
     name: Protect console IP
     description: The LAN IPv4 address of your UniFi Protect console.
+  memory_profile:
+    name: Memory profile
+    description: >-
+      Full uses full-precision search models and about 1.5 GB more RAM. Balanced (default) uses less memory with
+      int8 search. Lite also reduces AI Port memory and CPU use at a possible cost to detection
+      accuracy, and unloads the search text model after five idle minutes.
   vision_provider:
     name: Vision provider
     description: Choose a provider for optional event descriptions.

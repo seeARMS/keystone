@@ -18,6 +18,7 @@ init: false
 timeout: 60
 backup: cold
 options:
+  memory_profile: balanced
   vision_provider: ollama
   speech_to_text: true
   license_plate_recognition: true
@@ -26,6 +27,7 @@ options:
   ai_port: true
 schema:
   controller_ip: str
+  memory_profile: list(full|balanced|lite)
   vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
   vision_base_url: url?
   vision_model: str?

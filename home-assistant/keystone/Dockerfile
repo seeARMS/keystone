@@ -11,8 +11,5 @@ FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION}-intel AS base-amd64
 FROM ghcr.io/seearms/keystone-aio:${BUILD_VERSION} AS base-arm64
 FROM base-${TARGETARCH}
 
-ENV KEYSTONE_EMBEDDINGS_QUANTIZATION=int8 \
-    KEYSTONE_EMBEDDINGS_THREADS=2
-
 COPY run.py /app/ha-run.py
 ENTRYPOINT ["python3", "/app/ha-run.py"]
