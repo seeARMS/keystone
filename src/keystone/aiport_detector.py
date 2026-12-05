@@ -383,8 +383,49 @@ def _roi_bounds(
     return x1, y1, x2, y2
 
 
+def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]) -> float:
+    x1, y1, x2, y2 = bounds
+    if delta.size - (y2 - y1) * (x2 - x1) >= delta.size * 0.05:
+        outside = np.ones(delta.shape, dtype=bool)
+        outside[y1:y2, x1:x2] = False
+        return float(np.median(delta[outside]))
+    # For a nearly full-frame box, only subtract a shift that is uniform across the image.
+    shift = float(np.median(delta))
+    return shift if np.mean(np.abs(delta - shift) <= 5.0) >= 0.90 else 0.0
+
+
+def _exposure_gain(previous: np.ndarray, current: np.ndarray) -> float:
+    """Fit a global luma gain only when the corresponding pixels support it."""
+    x = previous[::3, ::3]
+    y = current[::3, ::3]
+    fit_x, fit_y = x, y
+    for refit in (False, True):
+        centered = fit_x - fit_x.mean()
+        variance = np.mean(centered ** 2)
+        if variance < 25.0:
+            return 1.0
+        gain = float(np.mean(centered * (fit_y - fit_y.mean())) / variance)
+        residual = y - gain * x
+        error = np.abs(residual - np.median(residual))
+        support = np.mean(error <= 5.0)
+        if refit or support >= 0.95:
+            break
+        # Refit once without local outliers, such as an object arriving during the ramp.
+        inliers = error <= max(5.0, 3.0 * np.median(error))
+        fit_x, fit_y = x[inliers], y[inliers]
+
+    if support < 0.80 or gain <= 0 or abs(gain - 1.0) * math.sqrt(variance) < 0.5:
+        return 1.0
+    delta = y - x
+    # Cap outlier influence when comparing the affine and additive models.
+    additive_error = np.abs(delta - np.median(delta))
+    if np.minimum(error, 5.0).mean() < 0.95 * np.minimum(additive_error, 5.0).mean():
+        return gain
+    return 1.0
+
+
 class MotionGate:
-    """Sub-millisecond grayscale frame differencing and background model for motion/foreground gating."""
+    """Downsampled frame differencing and background model for motion/foreground gating."""
 
     def __init__(
         self,
@@ -399,30 +440,82 @@ class MotionGate:
         self._prev: np.ndarray | None = None
         self._bg: np.ndarray | None = None
         self._bg_frames: int = 0
-        self._last_local_diff: np.ndarray | None = None
+        self._last_local_delta: np.ndarray | None = None
+        self._local_shift: float = 0.0
         self._last_bg_delta: np.ndarray | None = None
+        self._prev_chroma: float = 0.0
+        self._blackout: bool = False
+        self.scene_transition: bool = False
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
-            gray = np.asarray(
-                img.convert("L").resize((160, 90), Image.Resampling.BILINEAR),
-                dtype=np.float32,
-            )
-        if self._prev is None or self._bg is None:
-            self._prev = gray
+            thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
+            gray = np.asarray(thumb.convert("L"), dtype=np.float32)
+        # Sample the perimeter so a close, colorful object in the middle of the frame
+        # cannot by itself look like the camera switched out of monochrome IR.
+        rgb = np.asarray(thumb.convert("RGB"))
+        border = np.concatenate((rgb[0, ::3], rgb[-1, ::3], rgb[1:-1:3, 0], rgb[1:-1:3, -1]))
+        chroma = float(np.median(np.ptp(border, axis=1)))
+        previous, previous_chroma = self._prev, self._prev_chroma
+        self.scene_transition = False
+        if previous is None or self._bg is None:
+            self._prev, self._prev_chroma = gray, chroma
             self._bg = gray.copy()
             self._bg_frames = 1
-            self._last_local_diff = None
-            self._last_bg_delta = None
             return True
-        delta = gray - self._prev
-        self._prev = gray
-        diff = np.abs(delta)
-        # Exposure/IR-compensated local motion map for per-detection gating
-        local_diff = np.abs(delta - float(np.median(delta)))
-        self._last_local_diff = local_diff
 
-        # Exposure-compensated difference against the slow-adapting scene background
+        delta = gray - previous
+        diff = np.abs(delta)
+        shift = float(np.median(delta))
+        additive_diff = np.abs(delta - shift)
+
+        # A blackout loses usable scene contrast; keep the pre-blackout reference so a
+        # brief drop that recovers into the same mode still sees objects that arrived.
+        luma = float(gray.mean())
+        was_blackout = self._blackout
+        self._blackout = luma <= 12.0 and gray.std() <= 10.0 and (
+            was_blackout or (previous.mean() >= 3.0 * luma and np.mean(delta <= -12.0) >= 0.65)
+        )
+        if self._blackout:
+            self.scene_transition = True
+            return True
+
+        self._prev, self._prev_chroma = gray, chroma
+
+        gain = _exposure_gain(previous, gray)
+        local_diff = additive_diff
+        raw_shift = shift
+        if gain != 1.0:
+            raw_shift = float(np.median(gray - gain * previous))
+            predicted = np.clip(gain * previous + raw_shift, 0.0, 255.0)
+            delta = gray - predicted
+            shift = float(np.median(delta))
+            local_diff = np.abs(delta - shift)
+
+        low_chroma, high_chroma = sorted((chroma, previous_chroma))
+        changed_mode = (
+            low_chroma <= 5.0
+            and high_chroma - low_chroma >= 3.0
+            and low_chroma <= 0.5 * high_chroma
+            and np.mean(additive_diff >= 8.0) >= 0.45
+        )
+        if changed_mode or (was_blackout and float(np.mean(local_diff >= 8.0)) >= 0.45):
+            self._bg = gray.copy()
+            self.scene_transition = True
+            return True
+
+        if gain != 1.0:
+            # Keep the background in the current exposure without blending in moving objects.
+            prev_bg_delta = previous - self._bg
+            prev_bg_shift = float(np.median(prev_bg_delta))
+            if float(np.mean(np.abs(prev_bg_delta - prev_bg_shift) <= 8.0)) >= 0.65:
+                self._bg += prev_bg_shift
+                np.clip(self._bg, 0.0, 255.0, out=self._bg)
+            self._bg *= gain
+            self._bg += raw_shift
+            np.clip(self._bg, 0.0, 255.0, out=self._bg)
+        self._last_local_delta, self._local_shift = delta, shift
+
         bg_delta = gray - self._bg
         self._last_bg_delta = bg_delta
         bg_diff = np.abs(bg_delta - float(np.median(bg_delta)))
@@ -456,13 +549,17 @@ class MotionGate:
         min_mean: float = 3.0,
     ) -> bool:
         """Return True if local (exposure-compensated) motion occurred inside box_norm."""
-        diff = self._last_local_diff
-        if diff is None:
-            return True
-        x1, y1, x2, y2 = _roi_bounds(diff.shape, box_norm)
-        roi = diff[y1:y2, x1:x2]
-        if roi.size == 0:
+        if self.scene_transition:
             return False
+        delta = self._last_local_delta
+        if delta is None:
+            return True
+        bounds = _roi_bounds(delta.shape, box_norm)
+        x1, y1, x2, y2 = bounds
+        shift = self._local_shift
+        if (x2 - x1) * (y2 - y1) >= delta.size * 0.5:
+            shift = _outside_exposure_shift(delta, bounds)
+        roi = np.abs(delta[y1:y2, x1:x2] - shift)
         if float(np.mean(roi)) >= min_mean:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
@@ -476,24 +573,18 @@ class MotionGate:
         min_core_median: float = 8.0,
     ) -> bool:
         """Return True if the interior core of box_norm differs materially from the static background."""
+        if self.scene_transition:
+            return False
         delta = self._last_bg_delta
         if delta is None:
             return True
-        x1, y1, x2, y2 = _roi_bounds(delta.shape, box_norm)
+        bounds = _roi_bounds(delta.shape, box_norm)
+        x1, y1, x2, y2 = bounds
         mx = int((x2 - x1) * 0.2)
         my = int((y2 - y1) * 0.2)
-        core = delta[y1 + my : max(y1 + my + 1, y2 - my), x1 + mx : max(x1 + mx + 1, x2 - mx)]
-        if core.size == 0:
-            return False
-        box_area = (y2 - y1) * (x2 - x1)
-        if delta.size - box_area >= int(delta.size * 0.05):
-            # Estimate global exposure/IR shift outside the candidate box so an object
-            # covering >50% of the frame does not cancel its own foreground contrast.
-            outside_mask = np.ones(delta.shape, dtype=bool)
-            outside_mask[y1:y2, x1:x2] = False
-            bg_shift = float(np.median(delta[outside_mask]))
-        else:
-            bg_shift = 0.0
+        core = delta[y1 + my : y2 - my, x1 + mx : x2 - mx]
+        # Exclude the candidate so a close-up object cannot cancel its own contrast.
+        bg_shift = _outside_exposure_shift(delta, bounds)
         core_diff = np.abs(core - bg_shift)
         if float(np.median(core_diff)) >= min_core_median:
             return True
@@ -1809,10 +1900,8 @@ class SmartDetectTracker:
                     and (wall_ms - tr.last_seen_ms) > self.stationary_expire_ms
                 ):
                     expired.append(tid)
-            elif (
-                (tr.object_type == "person" and not tr.confirmed)
-                or wall_ms - tr.last_seen_ms > self.leave_grace_ms
-            ):
+            # Tentative hits must be consecutive; only confirmed tracks get occlusion grace.
+            elif not tr.confirmed or wall_ms - tr.last_seen_ms > self.leave_grace_ms:
                 expired.append(tid)
         for tid in expired:
             del self._tracks[tid]

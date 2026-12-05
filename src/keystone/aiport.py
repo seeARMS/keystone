@@ -3073,13 +3073,15 @@ class AiPortService:
                             continue
 
                         package_followup_due = self._package_followup_due(cam, now_mono)
-                        should_infer = (
-                            cam.tracker.needs_inference
+                        tracking = cam.tracker.needs_inference
+                        # Treat an unusable imaging transition as a missed sample for live tracks.
+                        should_infer = not motion_gate.scene_transition and (
+                            tracking
                             or has_motion
                             or package_followup_due
                             or (now_mono - last_forced_infer >= 60.0)
                         )
-                        if not should_infer and not cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch):
+                        if not (should_infer or tracking or cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch)):
                             continue
 
                         with self._live_detection() if should_infer else contextlib.nullcontext():
