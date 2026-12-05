@@ -3601,6 +3601,7 @@ class WorkerService:
         clip_vectors_by_ts: dict[int, list[list[float]]] = {}
         query_embeddings: list[tuple[str | None, list[float]]] = []
         wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
+        extra_wildlife_by_crop: dict[tuple[int, int], WildlifeResult] = {}
         scene_wildlife = None
         clip_embed_ms = 0
         clip_backend = self.config.embeddings.backend.lower() == "clip"
@@ -3687,7 +3688,10 @@ class WorkerService:
                         usable_region = _is_usable_context_region(region)
                         if (kind or "").lower() == "animal" and len(vec) == CLIP_DIM and usable_region:
                             if match := await self._classify_animal(vec):
-                                wildlife_by_crop[tracker, ts] = match
+                                if clip_start <= ts <= clip_end:
+                                    wildlife_by_crop[tracker, ts] = match
+                                else:
+                                    extra_wildlife_by_crop[tracker, ts] = match
                         if usable_region:
                             timestamped_queries.append((ts, kind, vec))
                             if kind:
@@ -3808,6 +3812,7 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         t_vlm_start = time.monotonic()
         wildlife_by_crop, clip_wildlife = consolidate_wildlife_crops(wildlife_by_crop, scene_wildlife)
+        extra_wildlife_by_crop, extra_wildlife_species = consolidate_wildlife_crops(extra_wildlife_by_crop)
         trigger_objects = extract_trigger_objects(body)
         if clip_wildlife:
             if "animal" not in trigger_objects:
@@ -4074,8 +4079,12 @@ class WorkerService:
                 list(reconciled_wildlife.overridden_clip),
                 list(reconciled_wildlife.vlm_species) or ["(none)"],
             )
-        wildlife_species = reconciled_wildlife.species
-        wildlife_by_crop = reconciled_wildlife.by_crop
+        wildlife_species = dict(reconciled_wildlife.species)
+        for species, match in extra_wildlife_species.items():
+            prev = wildlife_species.get(species)
+            if prev is None or match.confidence > prev.confidence:
+                wildlife_species[species] = match
+        wildlife_by_crop = {**reconciled_wildlife.by_crop, **extra_wildlife_by_crop}
 
         # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
         # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.

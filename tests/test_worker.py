@@ -498,6 +498,35 @@ async def test_multi_person_identity_guard_counts_untyped_person_meta_and_bounda
     assert all(s.identities == () for s in worker._recent_sightings)
 
 
+async def test_recognize_preserves_out_of_window_wildlife_during_vlm_reconciliation(
+    worker, long_recognize_event
+):
+    body = {
+        **long_recognize_event,
+        "thumbnailMeta": [
+            object_meta(1, EXPORT_START + 3500, "animal"),
+            object_meta(2, EXPORT_START + 25_000, "animal"),
+        ],
+    }
+    worker.wildlife.classify = AsyncMock(side_effect=[
+        WildlifeResult("dog", 0.45, False, ("dog", "animal")),
+        WildlifeResult("coyote", 0.42, True, ("coyote", "animal")),
+    ])
+    worker.vision.describe.return_value = VisionResult(
+        description="A dog crosses the driveway.",
+        tags=["dog", "driveway"],
+        animals=["dog"],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "dog" in tags_by_id[1] and "coyote" not in tags_by_id[1]
+    assert "coyote" in tags_by_id[2] and "dog" not in tags_by_id[2]
+
+
 async def test_recognize_person_and_wildlife(worker):
     worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("hawk", 0.35, True, ("bird",)))
     await execute(
