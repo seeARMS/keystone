@@ -2178,18 +2178,24 @@ def _max_snapshot_request(cam):
     return {"deviceID": cam.device_id, "quality": "max", "what": "snapshot", "uri": "https://localhost/u"}
 
 
-async def test_max_snapshot_uses_live_analyzer_frame_without_new_rtsp_session(tmp_path, monkeypatch):
+@pytest.mark.parametrize("camera_width", [1920, 3840])
+async def test_max_snapshot_uses_live_analyzer_frame_when_it_is_source_resolution(
+    tmp_path, monkeypatch, camera_width
+):
     svc, cam = _analyzer_camera(tmp_path)
+    cam.width = camera_width  # the analyzer's snapshot output is capped at snapshot_max_width (1920)
     cam.latest_frame = _make_jpeg("red")
     cam.latest_frame_at = aiport.time.monotonic()
     cam.snapshot_frames = SimpleNamespace(latest=_make_jpeg("blue"))
-    launch = AsyncMock()
+    proc = SimpleNamespace(communicate=AsyncMock(return_value=(b"", b"timed out")), returncode=1)
+    launch = AsyncMock(return_value=proc)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     upload = AsyncMock()
     monkeypatch.setattr(svc, "_upload_snapshot", upload)
     assert (await svc._handle_get_request(_max_snapshot_request(cam)))["statusCode"] == 200
+    # A wider camera tries a source-resolution capture first, then falls back to the larger live frame.
+    assert launch.await_count == (camera_width > 1920)
     assert upload.await_args.args[1] == cam.snapshot_frames.latest
-    launch.assert_not_awaited()
 
 
 @pytest.mark.parametrize("analyzer_live", [False, True])

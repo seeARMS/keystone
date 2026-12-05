@@ -2129,21 +2129,27 @@ class AiPortService:
         return {"status": "ok", "statusCode": 200}
 
     async def _max_snapshot(self, cam: PairedCameraState) -> bytes | None:
-        """Full-resolution JPEG for a ``quality=max`` snapshot, from the running analyzer if possible.
+        """Source-resolution JPEG for a ``quality=max`` snapshot, from the running analyzer if possible.
 
         A second RTSP session fails on cameras that cap concurrent sessions or reach a keyframe
-        slower than the capture timeout, so it is only the fallback.
+        slower than the capture timeout, so it is only opened when the analyzer's snapshot output
+        is narrower than the camera.
         """
-        if self._analyzer_frame_fresh(cam) and cam.snapshot_frames and cam.snapshot_frames.latest:
-            return cam.snapshot_frames.latest
+        full, _ = self._live_analyzer_frames(cam)
+        if full and cam.width <= self.config.aiport.snapshot_max_width:
+            return full
         if jpeg := await self._source_snapshot(cam):
             return jpeg
         # A smaller live frame beats a 404; a stalled analyzer's last frame would show an old scene.
-        return cam.latest_frame if self._analyzer_frame_fresh(cam) else None
+        full, detector = self._live_analyzer_frames(cam)
+        return full or detector or None
 
     @staticmethod
-    def _analyzer_frame_fresh(cam: PairedCameraState) -> bool:
-        return bool(cam.latest_frame) and time.monotonic() - cam.latest_frame_at <= LIVE_FRAME_MAX_AGE_S
+    def _live_analyzer_frames(cam: PairedCameraState) -> tuple[bytes, bytes]:
+        """The analyzer's newest (snapshot-size, detector-size) JPEGs; empty once it has stalled."""
+        if time.monotonic() - cam.latest_frame_at > LIVE_FRAME_MAX_AGE_S:
+            return b"", b""
+        return (cam.snapshot_frames.latest if cam.snapshot_frames else b""), cam.latest_frame
 
     async def _source_snapshot(self, cam: PairedCameraState) -> bytes | None:
         """Read one unscaled JPEG over a new RTSP session."""
