@@ -288,6 +288,14 @@ class MediaFetchError(RuntimeError):
         self.status = status
 
 
+class MediaPayloadTooLarge(RuntimeError):
+    """A media response exceeded controller.media_max_bytes and was not buffered."""
+
+    def __init__(self, path: str, limit: int) -> None:
+        super().__init__(f"Protect media GET {path} exceeded the {limit}-byte download limit")
+        self.path = path
+
+
 def _attr_value(raw: Any) -> str | None:
     """Pull a string label from a Protect attribute value ("red" or {"val": "red", ...})."""
     if isinstance(raw, str):
@@ -2921,7 +2929,7 @@ class WorkerService:
                     url, headers=self._controller_headers(), allow_redirects=False
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.read(), resp.headers
+                        return await self._read_media_body(resp, path), resp.headers
                     err = MediaFetchError(path, resp.status)
                     retryable = (
                         (is_video_export and resp.status == 404)
@@ -2944,6 +2952,26 @@ class WorkerService:
             )
         assert last_err is not None
         raise last_err
+
+    async def _read_media_body(self, resp: aiohttp.ClientResponse, path: str) -> bytes:
+        """Buffer a media response, aborting once controller.media_max_bytes is exceeded.
+
+        A declared Content-Length is checked first so an oversized response is rejected
+        without reading it; the running byte count still bounds chunked or misleading
+        responses that understate their size.
+        """
+        limit = int(self.config.controller.media_max_bytes)
+        declared = resp.content_length
+        if declared is not None and declared > limit:
+            raise MediaPayloadTooLarge(path, limit)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.content.iter_chunked(64 * 1024):
+            total += len(chunk)
+            if total > limit:
+                raise MediaPayloadTooLarge(path, limit)
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def _frame_scale_filter(self) -> str:
         if self.faces_active:
