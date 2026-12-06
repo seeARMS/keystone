@@ -453,6 +453,14 @@ keystone faces sync -c config.yaml --force            # re-embed the whole galle
 keystone faces test -c config.yaml frame.jpg clip.mp4 # test matches and scores
 ```
 
+Use the `keystone` user when running CLI commands on `keystone-aio`.
+
+```bash
+docker exec -u keystone Keystone keystone faces list -c /data/config.yaml
+```
+
+Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`.
+
 - **Conservative by default:** Blurry, distant (`min_face_px: 40`), or side-profile faces are skipped, and a person is only named when their match clears `min_similarity` (`0.45`) and beats the runner-up by `min_margin` (`0.10`). The vision model is never allowed to guess a name.
 - **Cross-camera carryover:** When a person is clearly recognized on one camera, Keystone can carry their name to nearby cameras within 90 seconds if the appearance or companion object (car, dog, package) matches with high confidence and no conflicting face is visible.
 - **G6 cameras:** Keystone's face clusters start separate from G6 cameras' built-in clusters in Protect. Merge the same person's groups once in **Protect → Faces** and later sightings follow automatically.

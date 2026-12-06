@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -468,6 +469,27 @@ def test_gallery_cache_reuses_embeddings_and_refreshes_on_change(gallery_setup):
     g3 = FaceGallery(cfg, analyzer)
     g3.sync()
     assert analyzer.embed_calls > first_calls + 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a cache with mode 000")
+def test_gallery_reembeds_if_cache_is_unreadable(gallery_setup, caplog):
+    cfg, analyzer, _gdir, _alice, _bob = gallery_setup
+    original = FaceGallery(cfg, analyzer)
+    original.sync()
+    first_calls = analyzer.embed_calls
+    cache = original.cache_path
+    assert not any(str(cache) in record.message for record in caplog.records)
+    cache.chmod(0o000)
+    gallery = FaceGallery(cfg, analyzer)
+    try:
+        assert gallery.sync() is True
+    finally:
+        cache.chmod(0o600)
+    assert analyzer.embed_calls == 2 * first_calls
+    assert gallery.stats()["perPerson"] == {"Alice": 3, "Bob": 2}
+    warnings = [record for record in caplog.records if str(cache) in record.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelname == "WARNING"
 
 
 def test_gallery_matches_household_and_rejects_strangers(gallery_setup):

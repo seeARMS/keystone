@@ -141,6 +141,8 @@ def aio_run(tmp_path, aio_bash):
     pgdata.mkdir()
     (pgdata / "PG_VERSION").write_text("17\n")
     config_path = tmp_path / "config.yaml"
+    state_path = tmp_path / "state"
+    state_path.mkdir()
     # Point the real startup script at test devices without touching host GPU devices.
     entrypoint = tmp_path / ENTRYPOINT.name
     script = ENTRYPOINT.read_text().replace("/dev/dri/", f"{tmp_path}/dri/")
@@ -149,7 +151,14 @@ def aio_run(tmp_path, aio_bash):
         "install": """printf 'install %s\n' "$*" >> "$ARGV_LOG"
 if [ "$1" != "-d" ]; then cp "$EXAMPLE_CONFIG" "$KEYSTONE_CONFIG"; fi
 """,
-        "chown": "exit 0",
+        "chown": r"""if [ "$1" = "-h" ]; then
+    shift
+    [ "$1" != "--" ] || shift
+    [ "$1" = "keystone:keystone" ] || exit 1
+    shift
+    for entry do printf '%s/%s\n' "$(pwd -P)" "${entry#./}"; done >> "${ARGV_LOG}.chown"
+fi
+""",
         "setpriv": r"""printf 'setpriv %s\n' "$*" >> "$ARGV_LOG"
 is_keystone=false
 if [ "$1" = "--reuid=keystone" ]; then is_keystone=true; fi
@@ -277,7 +286,7 @@ PY
         "SETPRIV_LOG": str(tmp_path / "setpriv.log"),
         "PGDATA": str(pgdata),
         "KEYSTONE_CONFIG": str(config_path),
-        "KEYSTONE_STATE_DIR": str(tmp_path / "state"),
+        "KEYSTONE_STATE_DIR": str(state_path),
         "KEYSTONE_CONTROLLER_HOST": "192.0.2.10",
         "KEYSTONE_DEVICE_ADVERTISE_IP": "192.0.2.11",
         "KEYSTONE_DEVICE_POSTGRES_ADMIN_URL": "postgresql:///postgres?host=/run/postgresql",
@@ -319,6 +328,73 @@ def test_aio_bundled_postgres_keeps_socket_url_and_ensures_role(aio_run):
     assert "hostssl unifi-protect   unifi-protect   192.0.2.10/32" in (
         config_path.with_name("postgres") / "pg_hba.conf"
     ).read_text()
+
+
+def _treat_root_named_entries_as_root_owned(work: Path) -> None:
+    # Substitute only the UID predicate. The system find still traverses and prunes
+    # the fixture, so the test needs neither root access nor a particular local UID.
+    find = work / "bin" / "find"
+    find.write_text("""#!/bin/sh
+exec "$TEST_PYTHON" -c '
+import os
+import sys
+args = sys.argv[1:]
+index = args.index("-uid")
+assert args[index + 1] == "0"
+args[index:index + 2] = ["-name", "root-*"]
+os.execv(os.environ["REAL_FIND"], ["find", *args])
+' "$@"
+""")
+    find.chmod(0o755)
+
+
+def test_aio_repairs_only_root_owned_state_and_skips_postgres_and_config(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    state = work / "data"
+    state.mkdir()
+    config_path = state / "root-config[manual].yaml"
+    config_path.write_bytes(EXAMPLE_CONFIG.read_bytes())
+    pgdata = state / "root-postgres"
+    (work / "postgres").rename(pgdata)
+    (pgdata / "root-file").touch()
+    outside = work / "outside"
+    outside.mkdir()
+    (outside / "root-outside").touch()
+    linked = state / "root-link"
+    linked.symlink_to(outside, target_is_directory=True)
+    gallery = state / "root-gallery"
+    gallery.mkdir()
+    cache = gallery / "root-cache with spaces"
+    cache.touch()
+    (gallery / "smb-owned").touch()
+    (gallery / "keystone-owned").touch()
+
+    _treat_root_named_entries_as_root_owned(work)
+    result = run(
+        KEYSTONE_STATE_DIR=str(state),
+        KEYSTONE_CONFIG=str(config_path),
+        PGDATA=str(pgdata),
+        REAL_FIND=shutil.which("find"),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Gave 3 root-owned files under {state} back to the keystone user" in result.stdout
+    assert set((work / "argv.log.chown").read_text().splitlines()) == {str(gallery), str(cache), str(linked)}
+
+
+
+def test_aio_starts_when_state_repair_fails(aio_run):
+    run, config_path = aio_run
+    work = config_path.parent.resolve()
+    (work / "state" / "root-cache").touch()
+    _treat_root_named_entries_as_root_owned(work)
+    chown = work / "bin" / "chown"
+    chown.write_text('#!/bin/sh\n[ "$1" = -h ] || exit 0\necho "chown: Read-only file system" >&2\nexit 1\n')
+    chown.chmod(0o755)
+    result = run(REAL_FIND=shutil.which("find"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Read-only file system" in result.stderr
+    assert "root-owned files" not in result.stdout
 
 
 def test_aio_external_postgres_requires_password_before_setup(aio_run):
