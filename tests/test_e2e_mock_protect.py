@@ -58,6 +58,7 @@ class _FakeVision:
         self,
         images,
         *,
+        camera_id=None,
         frame_offsets_s=None,
         hint="",
         summary_only=False,

@@ -73,11 +73,13 @@ def test_render_metrics_maps_status_to_prometheus_samples() -> None:
 
 
 def test_render_metrics_exposes_zero_and_nonzero_caption_skips() -> None:
-    for skipped in (0, 3):
-        text = render_metrics({"worker": {"captionsSkipped": {"object_type": skipped}}})
+    for camera, object_type in ((0, 3), (2, 0)):
+        text = render_metrics({"worker": {"captionsSkipped": {"camera": camera, "object_type": object_type}}})
         assert "# HELP keystone_captions_skipped_total " in text
         assert "# TYPE keystone_captions_skipped_total counter" in text
-        assert _samples(text)['keystone_captions_skipped_total{reason="object_type"}'] == skipped
+        samples = _samples(text)
+        assert samples['keystone_captions_skipped_total{reason="camera"}'] == camera
+        assert samples['keystone_captions_skipped_total{reason="object_type"}'] == object_type
 
 
 def test_render_metrics_skips_missing_values_and_declares_each_family_once() -> None:

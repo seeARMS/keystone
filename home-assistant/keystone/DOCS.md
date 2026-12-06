@@ -31,7 +31,7 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 
 Run or host the vision model separately and ensure its endpoint is reachable from Home Assistant OS. After saving a vision configuration and restarting Keystone, enable **AI Summary** in **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or turn on the **AI Summary** icon under **Selected Only**). Open an event and click the **NeXT AI Summary** icon in the player toolbar to view saved descriptions. Search remains local regardless of which vision provider you choose. Event descriptions send selected frames to the configured vision endpoint.
 
-Standalone Keystone installations can limit automatic descriptions by detected object type with `vision.caption_object_types` in `config.yaml`. See [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
+In standalone Keystone installations, `vision.caption_object_types` in `config.yaml` limits automatic descriptions by detected object type. `vision.allowed_cameras` controls which cameras generate automatic descriptions and on-demand AI Summaries. See [Event descriptions](https://github.com/seeARMS/keystone#event-descriptions-ollama-lm-studio-omlx-openai-anthropic).
 
 ### Feature switches
 

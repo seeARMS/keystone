@@ -31,7 +31,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import Config
+from .config import Config, normalize_camera_id
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -85,6 +85,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
+_CAMERA_SUMMARY_DISABLED = "AI Summary is turned off for this camera in Keystone."
 _SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 _INDEX_META_SOURCES = ("thumbnailMeta", "roiMeta", "personMeta", "vehicleMeta")
 _DEFAULT_META_KINDS = {"personMeta": "person", "vehicleMeta": "vehicle"}
@@ -1547,7 +1548,7 @@ class WorkerService:
         self.caption_count = 0
         self.caption_total_ms = 0
         self.last_caption_ms = 0
-        self._captions_skipped: Counter[str] = Counter({"object_type": 0})
+        self._captions_skipped: Counter[str] = Counter({"camera": 0, "object_type": 0})
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=96)
@@ -1558,9 +1559,9 @@ class WorkerService:
         cam = self.config.cameras.get(camera_id)
         if cam is not None:
             return cam
-        norm = camera_id.replace(":", "").replace("-", "").strip().upper()
+        norm = normalize_camera_id(camera_id)
         for key, entry in self.config.cameras.items():
-            if key.replace(":", "").replace("-", "").strip().upper() == norm:
+            if normalize_camera_id(key) == norm:
                 return entry
         return None
 
@@ -1939,6 +1940,8 @@ class WorkerService:
         animals: Sequence[str] | None = None,
         vehicle_interaction: str | None = None,
     ) -> None:
+        if not self.config.vision.allows_camera(camera_id):
+            return
         # Keep stored descriptions for matching heuristics and redact verified names and plates.
         # Prompt appearance hints and verified identity propagation use separate structured fields.
         raw_desc = description.strip()
@@ -2849,9 +2852,13 @@ class WorkerService:
         self.caption_consecutive_failed = 0
         self.caption_last_success_at = int(time.time() * 1000)
 
-    def _caption_skip_reason(self, detected_types: Sequence[str]) -> str | None:
+    def _caption_skip_reason(self, camera_id: str, detected_types: Sequence[str]) -> str | None:
+        if not self.vision.enabled:
+            return None
+        if not self.config.vision.allows_camera(camera_id):
+            return "camera"
         allowed_types = self.config.vision.caption_object_types
-        if self.vision.enabled and allowed_types and set(allowed_types).isdisjoint(detected_types):
+        if allowed_types and set(allowed_types).isdisjoint(detected_types):
             return "object_type"
         return None
 
@@ -4106,7 +4113,7 @@ class WorkerService:
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
         detected_types = sorted(event_detection_types(body).union(trigger_objects))
-        skip_reason = self._caption_skip_reason(detected_types)
+        skip_reason = self._caption_skip_reason(camera_id, detected_types)
         if self.vision.enabled and skip_reason is None:
             async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
@@ -4198,6 +4205,7 @@ class WorkerService:
                     partial(
                         self.vision.describe,
                         vlm_frames,
+                        camera_id=camera_id,
                         frame_offsets_s=vlm_offsets,
                         hint=hint,
                         people=[i.prompt_label() for i in identities],
@@ -4648,7 +4656,7 @@ class WorkerService:
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
         detected_types = sorted(event_detection_types(body))
-        skip_reason = self._caption_skip_reason(detected_types)
+        skip_reason = self._caption_skip_reason(camera_id, detected_types)
         if skip_reason is not None:
             self._record_caption_skip(job, skip_reason, detected_types)
         elif self.vision.enabled:
@@ -4673,6 +4681,7 @@ class WorkerService:
                     partial(
                         self.vision.describe,
                         [img_bytes],
+                        camera_id=camera_id,
                         hint=hint,
                         people=[i.prompt_label() for i in identities],
                         focus_objects=trigger_objects,
@@ -5027,56 +5036,61 @@ class WorkerService:
     async def _run_on_demand(self, job: _QueuedJob) -> None:
         started = job.set_phase("media")
         body = job.payload
-        raw_urls: list[str] = []
+        raw_url = ""
         if isinstance(body.get("videoUrl"), str) and body["videoUrl"]:
-            raw_urls.append(body["videoUrl"])
+            raw_url = body["videoUrl"]
         elif isinstance(body.get("reqUrls"), list):
-            raw_urls.extend(str(u) for u in body["reqUrls"] if u)
+            raw_url = next((str(url) for url in body["reqUrls"] if url), "")
         elif isinstance(body.get("reqUrl"), str) and body["reqUrl"]:
-            raw_urls.append(body["reqUrl"])
+            raw_url = body["reqUrl"]
+
+        resolved = self._resolve_controller_url(raw_url) if raw_url else ""
+        orig_query = dict(parse_qsl(urlsplit(resolved).query))
+        cam_id = str(body.get("cameraId") or body.get("camera") or orig_query.get("camera") or "")
+        evt_id = str(body.get("eventId") or body.get("event") or "?")
+        if not self.config.vision.allows_camera(cam_id):
+            self._captions_skipped["camera"] += 1
+            LOG.info("Skipping AI Summary event=%s cam=%s reason=camera", evt_id, cam_id or "?")
+            job.set_phase("callback")
+            await self._post_json_callback(job.res_url, {"description": _CAMERA_SUMMARY_DISABLED})
+            job.set_phase(None)
+            return
+        if not resolved:
+            raise ValueError("on_demand job provided no usable media")
 
         target_ts = body.get("timestamp")
-        images: list[bytes] = []
         ev_start_ms = 0
         ev_end_ms = 0
-        query_cam_id = ""
-        for raw_url in raw_urls[:1]:
-            resolved = self._resolve_controller_url(raw_url)
-            orig_query = dict(parse_qsl(urlsplit(resolved).query))
-            query_cam_id = orig_query.get("camera", "")
-            window: tuple[int, int] | None = None
+        window: tuple[int, int] | None = None
+        offset_s = 1.0
+        try:
+            start_ms = int(orig_query["start"]) if "start" in orig_query else None
+            end_ms = int(orig_query["end"]) if "end" in orig_query else None
+            if start_ms is not None and end_ms is not None and end_ms > start_ms:
+                ev_start_ms, ev_end_ms = start_ms, end_ms
+                if isinstance(target_ts, (int, float)):
+                    anchor = min(max(int(target_ts), start_ms), end_ms)
+                else:
+                    anchor = (start_ms + end_ms) // 2
+                if end_ms - start_ms > 6000:
+                    w_start = max(start_ms, anchor - 2000)
+                    w_end = min(end_ms, w_start + 4000)
+                    w_start = max(start_ms, w_end - 4000)
+                    window = (w_start, w_end)
+                    eff_start, eff_end = w_start, w_end
+                else:
+                    eff_start, eff_end = start_ms, end_ms
+                offset_s = max(0.0, (anchor - eff_start) / 1000.0)
+                offset_s = min(offset_s, max(0.0, (eff_end - eff_start) / 1000.0 - 0.25))
+        except (ValueError, TypeError):
+            window = None
             offset_s = 1.0
-            try:
-                start_ms = int(orig_query["start"]) if "start" in orig_query else None
-                end_ms = int(orig_query["end"]) if "end" in orig_query else None
-                if start_ms is not None and end_ms is not None and end_ms > start_ms:
-                    ev_start_ms, ev_end_ms = start_ms, end_ms
-                    if isinstance(target_ts, (int, float)):
-                        anchor = min(max(int(target_ts), start_ms), end_ms)
-                    else:
-                        anchor = (start_ms + end_ms) // 2
-                    if end_ms - start_ms > 6000:
-                        w_start = max(start_ms, anchor - 2000)
-                        w_end = min(end_ms, w_start + 4000)
-                        w_start = max(start_ms, w_end - 4000)
-                        window = (w_start, w_end)
-                        eff_start, eff_end = w_start, w_end
-                    else:
-                        eff_start, eff_end = start_ms, end_ms
-                    offset_s = max(0.0, (anchor - eff_start) / 1000.0)
-                    offset_s = min(offset_s, max(0.0, (eff_end - eff_start) / 1000.0 - 0.25))
-            except (ValueError, TypeError):
-                window = None
-                offset_s = 1.0
-            url = rewrite_export_to_mp4(resolved, window=window)
-            data = await self._fetch_bytes(url)
-            if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
-                images.append(data)
-            else:
-                images.append(await self._extract_frame(data, offset_s))
-        if not images:
-            raise ValueError("on_demand job provided no usable media")
-        cam_id = str(body.get("cameraId") or body.get("camera") or query_cam_id or "")
+        url = rewrite_export_to_mp4(resolved, window=window)
+        data = await self._fetch_bytes(url)
+        if data.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+            images = [data]
+        else:
+            images = [await self._extract_frame(data, offset_s)]
         if ev_start_ms == 0 and isinstance(target_ts, (int, float)):
             ev_start_ms = ev_end_ms = int(target_ts)
         query_embeddings: list[tuple[str | None, list[float]]] = []
@@ -5088,7 +5102,6 @@ class WorkerService:
         ):
             [full_vec] = await self.embedder.embed_image_crops(images[0], [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
-        evt_id = str(body.get("eventId") or body.get("event") or "?")
         # Reuse identities already established for this event by recognizeKeyFrames, plus a
         # fresh face scan of the summary frame.
         face_result = await self._scan_faces_images(images)
@@ -5108,6 +5121,7 @@ class WorkerService:
             )
             vlm_result = await self.vision.describe(
                 images,
+                camera_id=cam_id,
                 summary_only=True,
                 hint=hint,
                 people=[i.prompt_label() for i in identities],

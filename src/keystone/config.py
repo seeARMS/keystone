@@ -44,6 +44,11 @@ def normalize_mac(mac: str) -> str:
     return cleaned
 
 
+def normalize_camera_id(camera_id: str) -> str:
+    """Normalize a Protect camera ID for comparison."""
+    return camera_id.replace(":", "").replace("-", "").strip().upper()
+
+
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 
@@ -112,6 +117,15 @@ class VisionConfig:
     multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
     structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
     caption_object_types: list[str] = field(default_factory=list)
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        if not self.allowed_cameras:
+            return True
+        normalized = normalize_camera_id(camera_id or "")
+        return bool(normalized) and any(
+            normalize_camera_id(allowed) == normalized for allowed in self.allowed_cameras
+        )
 
     @property
     def captions_enabled(self) -> bool:
@@ -794,6 +808,21 @@ class Config:
             if kind not in normalized:
                 normalized.append(kind)
         self.vision.caption_object_types = normalized
+        allowed_cameras = self.vision.allowed_cameras
+        if isinstance(allowed_cameras, str):
+            allowed_cameras = allowed_cameras.split(",")
+        if not isinstance(allowed_cameras, list):
+            raise ValueError(
+                f"vision.allowed_cameras must be a list or comma-separated string (got {allowed_cameras!r})"
+            )
+        cameras_by_id: dict[str, str] = {}
+        for value in allowed_cameras:
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError(f"vision.allowed_cameras has invalid camera ID {value!r}")
+            camera_id = str(value).strip()
+            if camera_id:
+                cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
+        self.vision.allowed_cameras = list(cameras_by_id.values())
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.multimodal_content_order = normalize_vision_option(
             "multimodal_content_order",
@@ -980,6 +1009,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
         ("VISION_CAPTION_OBJECT_TYPES", cfg.vision, "caption_object_types", str),
+        ("VISION_ALLOWED_CAMERAS", cfg.vision, "allowed_cameras", str),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_MULTIMODAL_CONTENT_ORDER", cfg.vision, "multimodal_content_order", str),

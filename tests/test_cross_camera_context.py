@@ -118,6 +118,7 @@ class _ScriptedVision:
         self,
         images,
         *,
+        camera_id=None,
         frame_offsets_s=None,
         hint="",
         summary_only=False,
@@ -315,6 +316,9 @@ def test_cross_camera_config_env_and_validation(tmp_path: Path, monkeypatch: pyt
         media_fingerprint="",
     )
     assert "Camera layout (Gate): Top is street." == worker._camera_hint("aabbccddeeff")
+    loaded.cameras["aabbccddeeff"] = CameraContextConfig(name="Exact match")
+    assert worker._camera_label("aabbccddeeff") == "Exact match"
+    assert worker._camera_label("AA-BB-CC-DD-EE-FF") == "Gate"
 
     monkeypatch.setenv("KEYSTONE_VISION_CROSS_CAMERA_RELAXED_SIMILARITY", "0.38")
     monkeypatch.setenv("KEYSTONE_VISION_CROSS_CAMERA_MAX_SIGHTINGS", "5")

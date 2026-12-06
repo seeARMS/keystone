@@ -706,6 +706,7 @@ class _Vision:
         self,
         images,
         *,
+        camera_id=None,
         frame_offsets_s=None,
         hint="",
         summary_only=False,

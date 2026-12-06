@@ -70,6 +70,48 @@ def test_vision_frame_layout_config_and_env(tmp_path: Path, monkeypatch: pytest.
         normalize_frame_layout("collage")
 
 
+def test_vision_allowed_cameras_config_and_env(tmp_path, monkeypatch):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        'vision:\n  allowed_cameras: [" AA-bb ", "", "aa:BB", 123456]\n', encoding="utf-8",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.allowed_cameras == ["AA-bb", "123456"]
+    assert vision.allows_camera("  aa:BB ")
+    assert vision.allows_camera("123456")
+    assert not vision.allows_camera("other")
+    assert not vision.allows_camera(None)
+    assert not vision.allows_camera("  ")
+
+    yml.write_text('vision:\n  allowed_cameras: " Cam-one, CamTwo, camone "\n', encoding="utf-8")
+    assert load_config(yml, use_env=False).vision.allowed_cameras == ["Cam-one", "CamTwo"]
+    monkeypatch.setenv("KEYSTONE_VISION_ALLOWED_CAMERAS", " Cam-three,,CAM:Four,cam-three ")
+    assert load_config(yml).vision.allowed_cameras == ["Cam-three", "CAM:Four"]
+
+
+@pytest.mark.parametrize("value", ["true", "123456", "[false]", "[1.5]", "[null]", "{camera: true}"])
+def test_vision_allowed_cameras_rejects_invalid_entries(tmp_path, value):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(f"vision:\n  allowed_cameras: {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"vision\.allowed_cameras"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_allowed_cameras_defaults_and_separator_only_ids(tmp_path):
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text("vision:\n  allowed_cameras: null\n", encoding="utf-8")
+    vision = load_config(yml, use_env=False).vision
+    assert vision.allowed_cameras == []
+    assert vision.allows_camera(None)
+    assert vision.allows_camera("any")
+
+    yml.write_text('vision:\n  allowed_cameras: ["-:-"]\n', encoding="utf-8")
+    vision = load_config(yml, use_env=False).vision
+    assert not vision.allows_camera(" -:- ")
+    assert not vision.allows_camera("")
+    assert not vision.allows_camera("any")
+
+
 def test_vision_extra_body_config(tmp_path: Path):
     yml = tmp_path / "cfg.yaml"
     yml.write_text(
@@ -446,6 +488,29 @@ async def openai_server() -> AsyncIterator[tuple[VisionClient, list[Reply], list
 async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
     async with _vision_server(*_SERVERS[request.param]) as server:
         yield server
+
+
+@pytest.mark.parametrize("provider", ["ollama", "openai", "openai-compatible", "anthropic"])
+async def test_vision_allowed_cameras_applies_before_image_preparation_and_request(provider):
+    from keystone.vlm import CameraNotAllowedError
+
+    server_key = "openai" if provider == "openai-compatible" else provider
+    _, route, base_path, reply = _SERVERS[server_key]
+    async with _vision_server(provider, route, base_path, reply) as (client, _, payloads):
+        client.config.allowed_cameras = ["AA-BB"]
+        with pytest.raises(CameraNotAllowedError):
+            await client.describe([b"invalid jpeg"], camera_id="denied")
+        with pytest.raises(CameraNotAllowedError):
+            await client.describe([b"invalid jpeg"])
+        with pytest.raises(ValueError, match="At least one image"):
+            await client.describe([])
+        assert payloads == []
+
+        images = [_jpeg((32, 32), (0, 0, 0))]
+        assert (await client.describe(images, camera_id=" aa:bb ")).description == "Dog crosses the driveway."
+        client.config.allowed_cameras = []
+        assert (await client.describe(images)).description == "Dog crosses the driveway."
+        assert len(payloads) == 2
 
 
 @pytest.mark.parametrize(
