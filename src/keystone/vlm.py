@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
@@ -456,6 +457,16 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _openai_chat_url(base_url: str) -> str:
+    """Use the configured API path, defaulting to /v1 for a bare host."""
+    base = urlsplit(base_url)
+    path = base.path.rstrip("/") or "/v1"
+    chat_path = "/chat/completions"
+    if not path.endswith(chat_path):
+        path += chat_path
+    return base._replace(path=path, fragment="").geturl()
+
+
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
@@ -678,8 +689,7 @@ class VisionClient:
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+        url = _openai_chat_url(self.config.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}

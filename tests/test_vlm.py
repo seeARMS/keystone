@@ -24,6 +24,7 @@ from keystone.vlm import (
     DEFAULT_SYSTEM_PROMPT,
     NAME_RULES,
     VisionClient,
+    _openai_chat_url,
     make_frame_strip,
     normalize_frame_layout,
     parse_vision_output,
@@ -549,6 +550,53 @@ async def test_description_language_prompts(
         assert "in French" in instruction and "lowercase English" in instruction
     else:
         assert instruction == ""
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://api.openai.com", "https://api.openai.com/v1/chat/completions"),
+        ("http://192.0.2.10:1234/", "http://192.0.2.10:1234/v1/chat/completions"),
+        ("https://example.org/v1", "https://example.org/v1/chat/completions"),
+        ("https://example.org/v1/", "https://example.org/v1/chat/completions"),
+        ("https://example.org/v2", "https://example.org/v2/chat/completions"),
+        ("https://example.org/v4/", "https://example.org/v4/chat/completions"),
+        ("https://example.org/api/openai", "https://example.org/api/openai/chat/completions"),
+        ("https://example.org/proxy/v1", "https://example.org/proxy/v1/chat/completions"),
+        ("https://example.org/chat/completions", "https://example.org/chat/completions"),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://example.org/api/openai/?api-version=2#fragment",
+            "https://example.org/api/openai/chat/completions?api-version=2",
+        ),
+        (
+            "https://example.org/api/openai/chat/completions/?api-version=2",
+            "https://example.org/api/openai/chat/completions?api-version=2",
+        ),
+    ],
+)
+def test_openai_chat_url(base_url: str, expected: str):
+    assert _openai_chat_url(base_url) == expected
+
+
+@pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
+@pytest.mark.parametrize("summary_only", [False, True])
+async def test_openai_describe_uses_custom_api_path(provider, summary_only):
+    _, _, _, reply = _SERVERS["openai"]
+    async with _vision_server(
+        provider, "/v1beta/openai/chat/completions", "/v1beta/openai/", reply
+    ) as (client, _, payloads):
+        result = await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=summary_only)
+
+    assert result.description == "Dog crosses the driveway."
+    assert len(payloads) == 1
 
 
 @pytest.mark.parametrize("frame_count", [1, 3])

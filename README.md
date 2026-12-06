@@ -309,7 +309,10 @@ vision:
 ```
 
 - **Hosted OpenAI or Anthropic:** set `provider` to `openai` or `anthropic`, `base_url` to `https://api.openai.com/v1` or `https://api.anthropic.com/v1`, plus `model` and `api_key`.
+- **Gemini Developer API:** set `provider: openai-compatible`, `base_url: https://generativelanguage.googleapis.com/v1beta/openai/`, `model: gemini-3.1-flash-lite`, and `api_key: "${GEMINI_API_KEY}"`. Set `GEMINI_API_KEY` in the Keystone service environment. See [Google's OpenAI compatibility guide](https://ai.google.dev/gemini-api/docs/openai).
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
+
+For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL. If your proxy serves chat at `/proxy/v1/chat/completions`, include `/proxy/v1` in `base_url`.
 
 To limit automatic event descriptions to specific detections, set `vision.caption_object_types: [person, animal]` or `KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal`. The valid types are `person`, `vehicle`, `animal`, and `package`. The default `[]` allows all events. With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list. Protect callbacks and configured Find Anything indexing continue for skipped events. On-demand AI Summaries remain available, and skipped events add no cross-camera sightings. The `keystone_captions_skipped_total{reason="object_type"}` counter is available at `/metrics`.
 
@@ -324,7 +327,7 @@ To stop spending compute on expired captions, set `vision.process_past_deadline:
 <details>
 <summary>Extra vision options (single-image models, camera layout hints)</summary>
 
-- OpenAI-compatible servers must accept image inputs and JSON mode (`response_format: {"type": "json_object"}`) on `/v1/chat/completions`.
+- For OpenAI-compatible servers, choose a model that accepts image inputs. Keystone requests JSON mode by default. If your server rejects it, set `vision.structured_output: none` to omit `response_format`.
 - If your model only accepts one image per request (or you want faster descriptions), set `vision.frame_layout: strip` to combine the 3 frames into one image, or `hybrid` for a motion strip plus one full-res keyframe. Lowering `vision.max_image_side` to `640` also speeds up prompt evaluation.
 - You can add optional per-camera layout hints under `cameras:` in [config.example.yaml](config.example.yaml) so descriptions know which way is entering vs. exiting or which road is the public street.
 
