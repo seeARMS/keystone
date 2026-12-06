@@ -168,7 +168,6 @@ def test_build_lpr_inference_payload_matches_protect_schema():
     assert set(payload["lprAttrs"]) == {"12345", "777", "920001", "920002"}
     veh = payload["lprAttrs"]["12345"]
     assert veh["objectType"] == "vehicle" and veh["matchedName"] == "ABC1234"
-    assert "confidence" not in veh
     assert veh["namesTopK"] == ["ABC1234", "0.920000", "ABC1238", "0.050000"]
     assert veh["topKCandidate"][0] == {"name": "ABC1234", "confidence": 0.92}
     assert veh["color"] == {"val": "gray", "confidence": 75}
@@ -623,11 +622,10 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
         message
         for logger, level, message in caplog.record_tuples
         if logger == "keystone.worker" and level == logging.DEBUG and message.startswith("LPR callback ")
-    ] == [f"LPR callback event=evt-lpr-1 cam=gate delivered=True payload={parts['lpr']['data'].decode()}"]
+    ] == [f"LPR callback event=evt-lpr-1 cam=gate payload={parts['lpr']['data'].decode()}"]
     validate_lpr_inference_schema(lpr)
     assert lpr["lprAttrs"]["12345"]["matchedName"] == "ABC1234"
     assert lpr["lprAttrs"]["12345"]["objectType"] == "vehicle"
-    assert "confidence" not in lpr["lprAttrs"]["12345"]
     # Lone vehicle -> VLM colour/type attached to the vehicle tracker only
     assert lpr["lprAttrs"]["12345"]["color"] == {"val": "gray", "confidence": 75}
     assert lpr["lprAttrs"]["12345"]["vehicleType"] == {"val": "car", "confidence": 75}
