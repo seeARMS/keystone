@@ -49,6 +49,21 @@ PROTECT_API_PORT = 443
 
 
 @dataclass
+class SiteConfig:
+    """A remote Protect site whose console adopts this Keystone device."""
+
+    id: str = ""
+    controller_host: str = ""  # console alias (hostname, IP, or [ip]:port) resolvable from Keystone
+    controller_ips: list[str] = field(default_factory=list)  # pre-known console IPs (skips DNS)
+    trusted_peers: list[str] = field(default_factory=list)  # adoption-source CIDRs (e.g. VPN egress)
+    enabled: bool = True
+    mask_prefix: str = ""  # label namespace for this site's cameras (e.g. "Acme")
+    aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[]
+    attach_mac: str = ""  # AI Key MAC to announce site-side (keystone-attach)
+    attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
+
+
+@dataclass
 class ControllerConfig:
     host: str = "192.168.1.1"
     control_port: int = 7442
@@ -405,6 +420,7 @@ class Config:
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
     vehicles: dict[str, str] = field(default_factory=dict)
+    sites: dict[str, SiteConfig] = field(default_factory=dict)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -460,6 +476,7 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        self.validate_sites()
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
@@ -485,6 +502,43 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_sites(self) -> None:
+        """Normalize sites.* entries (ids, peers, pre-known console IPs, attach MACs)."""
+        from ipaddress import ip_address, ip_network
+
+        for site in self.sites.values():
+            if not site.id:
+                raise ValueError("sites: each entry needs a non-empty site id")
+            if not site.controller_host:
+                raise ValueError(f"sites.{site.id}: controller_host is required")
+            try:
+                site.trusted_peers = normalize_trusted_peers(site.trusted_peers)
+            except ValueError as exc:
+                raise ValueError(f"sites.{site.id}.trusted_peers: {exc}") from exc
+            site.controller_ips = [str(ip).strip() for ip in site.controller_ips if str(ip).strip()]
+            for ip in site.controller_ips:
+                try:
+                    canonical = ip_address(ip)
+                except ValueError:
+                    raise ValueError(f"sites.{site.id}.controller_ips: invalid IP {ip!r}") from None
+                if canonical in ip_network("192.0.2.0/24") or canonical in ip_network(
+                    "198.51.100.0/24"
+                ) or canonical in ip_network("203.0.113.0/24"):
+                    raise ValueError(
+                        f"sites.{site.id}.controller_ips: {ip!r} is an RFC 5737 documentation IP; "
+                        "shared configs must use real routable addresses, and private LAN IPs "
+                        "belong behind the site's tunnel, not in this repo"
+                    ) from None
+                if str(canonical) != ip:
+                    raise ValueError(
+                        f"sites.{site.id}.controller_ips: use canonical form {canonical} not {ip!r}"
+                    ) from None
+            site.aliases = [a.strip() for a in site.aliases if a.strip()]
+            if site.attach_mac:
+                site.attach_mac = normalize_mac(site.attach_mac)
+            if site.attach_aiport_mac:
+                site.attach_aiport_mac = normalize_mac(site.attach_aiport_mac)
 
     def validate_web(self) -> None:
         """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
@@ -809,6 +863,33 @@ def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
+    parsed: dict[str, SiteConfig] = {}
+    for site_id, entry in raw.items():
+        key = str(site_id).strip().lower()
+        if entry is None:
+            continue
+        if not key:
+            raise ValueError("sites: each entry needs a non-empty site id")
+        if isinstance(entry, SiteConfig):
+            parsed[key] = entry
+        elif not isinstance(entry, dict):
+            raise ValueError(f"sites.{key}: expected a mapping")
+        else:
+            site = SiteConfig(id=key)
+            for name, value in entry.items():
+                if not hasattr(site, name) or value is None:
+                    raise ValueError(f"sites.{key}: unknown key {name!r}")
+                if isinstance(getattr(site, name), list):
+                    setattr(site, name, [str(v) for v in value] if isinstance(value, list) else [str(value)])
+                elif name == "enabled":
+                    site.enabled = _as_bool(str(value))
+                else:
+                    setattr(site, name, str(value))
+            parsed[key] = site
+    return parsed
+
+
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
     for cam_id, entry in raw.items():
@@ -843,6 +924,8 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
             current = getattr(obj, key)
             if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
                 setattr(obj, key, _parse_cameras(value))
+            elif isinstance(obj, Config) and key == "sites" and isinstance(value, dict):
+                setattr(obj, key, _parse_sites(value))
             elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
                 setattr(obj, key, _parse_vehicles(value))
             elif isinstance(current, Path):

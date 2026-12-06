@@ -29,6 +29,8 @@ from .auth import (
     is_controller_peer,
     matches_controller_hosts,
     resolve_controller_ips,
+    site_allowed,
+    site_hosts_match,
     verify_credential_sync,
 )
 from .config import Config, generate_unicast_mac, normalize_mac
@@ -151,6 +153,42 @@ class DeviceStateStore:
         self._save_state(new_state)
         self.state = new_state
 
+    def site_adopted(self, site_id: str) -> bool:
+        sites = self.state.get("sites")
+        entry = sites.get(site_id) if isinstance(sites, dict) else None
+        return bool(isinstance(entry, dict) and entry.get("adopted"))
+
+    def set_site_adopted(self, site_id: str, *, token: str, hosts: list[str]) -> None:
+        sites = self.state.setdefault("sites", {})
+        sites[site_id] = {
+            "adopted": True,
+            "management": {"token": token, "hosts": hosts, "protocol": "wss"},
+        }
+        self.save()
+
+    def clear_site_adoption(self, site_id: str) -> None:
+        sites = self.state.get("sites")
+        if isinstance(sites, dict):
+            sites.pop(site_id, None)
+
+    def site_management(self, site_id: str) -> dict[str, Any] | None:
+        sites = self.state.get("sites")
+        entry = sites.get(site_id) if isinstance(sites, dict) else None
+        return entry.get("management") if isinstance(entry, dict) else None
+
+    def any_site_ready(self) -> bool:
+        sites = self.state.get("sites")
+        if not isinstance(sites, dict):
+            return False
+        return any(
+            isinstance(e, dict) and (e.get("adopted") or (e.get("management") or {}).get("token"))
+            for e in sites.values()
+        )
+
+    def active_site_ids(self) -> list[str]:
+        sites = self.state.get("sites") or {}
+        return [sid for sid, e in sites.items() if isinstance(e, dict) and e.get("adopted")]
+
     def save(self) -> None:
         self._save_state(self.state)
 
@@ -163,6 +201,13 @@ class DeviceStateStore:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, self.path)
+
+
+def _site_from_path(path: str) -> str | None:
+    if not path.startswith("/api/sites/"):
+        return None
+    tail = path[len("/api/sites/") :].split("/", 1)[0]
+    return tail or None
 
 
 class ControlService:
@@ -220,10 +265,35 @@ class ControlService:
 
     @property
     def control_url(self) -> str:
-        host = self.config.controller.host
+        return self._control_url_for(None)
+
+    def _control_url_for(self, site_id: str | None) -> str:
+        site = self.config.sites.get(site_id) if site_id else None
+        host = (site.controller_host if site and site.controller_host else self.config.controller.host)
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         return f"wss://{host}:{self.config.controller.control_port}/"
+
+    async def _match_site(self, remote: str | None, site_id: str | None) -> tuple[str, set[str]] | None:
+        """Match a remote peer against one configured site by id (or first enabled site)."""
+        from .auth import resolve_controller_ips
+
+        candidates = (site_id,) if site_id else tuple(self.config.sites)
+        for sid in candidates:
+            site = self.config.sites.get(sid)
+            if site is None or not site.enabled:
+                continue
+            ips = set(site.controller_ips)
+            if not ips:
+                ips = set(resolve_controller_ips(site.controller_host))
+            if site_allowed(
+                remote,
+                controller_host=site.controller_host,
+                controller_ips=ips,
+                trusted_peers=site.trusted_peers,
+            ):
+                return sid, ips
+        return None
 
     def _credential_snapshot(self) -> tuple[dict[str, Any] | None, bool]:
         cred = self.store.state.get("credential")
@@ -348,6 +418,9 @@ class ControlService:
         app.router.add_post("/api/info", self._http_info)
         app.router.add_post("/api/adopt", self._http_adopt)
         app.router.add_post("/api/readopt", self._http_adopt)
+        for site_id in self.config.sites:
+            app.router.add_post(f"/api/sites/{site_id}/adopt", self._http_adopt)
+            app.router.add_post(f"/api/sites/{site_id}/readopt", self._http_adopt)
         return app
 
     async def _parse_and_authenticate(
@@ -413,8 +486,14 @@ class ControlService:
 
     async def _http_adopt(self, request: web.Request) -> web.Response:
         controller = self.config.controller
-        controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
-        if not is_controller_peer(
+        site_hint = _site_from_path(request.path)
+        site_match = await self._match_site(request.remote, site_hint) if site_hint else None
+        controller_ips = (
+            set()
+            if site_hint
+            else await asyncio.to_thread(resolve_controller_ips, controller.host)
+        )
+        if site_match is None and site_hint is None and not is_controller_peer(
             request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
         ):
             LOG.warning(
@@ -441,7 +520,20 @@ class ControlService:
                 LOG.warning("Rejected %s from %s: device reset during adoption", request.path, request.remote)
                 return web.json_response({"error": "Device reset"}, status=409)
             is_readopt = request.path.rstrip("/").endswith("/readopt")
-            if self.store.adopted and not is_readopt:
+            if site_hint:
+                if site_match is None:
+                    site = self.config.sites[site_hint]
+                    site_ips = set(site.controller_ips) or await asyncio.to_thread(
+                        resolve_controller_ips, site.controller_host
+                    )
+                    site_match = (site_hint, site_ips)
+                site_id = site_hint
+            else:
+                site_id = None
+            if site_id and self.store.site_adopted(site_id) and not is_readopt:
+                LOG.warning("Rejected %s from %s: site already adopted", request.path, request.remote)
+                return web.json_response({"error": "Already adopted"}, status=409)
+            if not site_id and self.store.adopted and not is_readopt:
                 LOG.warning("Rejected %s from %s: device is already adopted", request.path, request.remote)
                 return web.json_response({"error": "Already adopted"}, status=409)
 
@@ -466,27 +558,53 @@ class ControlService:
                 LOG.warning("Rejected %s from %s: missing adoption hosts list", request.path, request.remote)
                 return web.json_response({"error": "Adoption hosts list required"}, status=400)
 
-            if not matches_controller_hosts(
-                hosts,
-                controller.host,
-                controller.control_port,
-                controller_ips=controller_ips,
-            ):
+            if site_id:
+                site = self.config.sites[site_id]
+                site_ips = set(site.controller_ips) or await asyncio.to_thread(
+                    resolve_controller_ips, site.controller_host
+                )
+                ok = site_hosts_match(
+                    hosts,
+                    controller_host=site.controller_host,
+                    control_port=controller.control_port,
+                    controller_ips=site_ips,
+                    aliases=site.aliases,
+                )
+            else:
+                ok = matches_controller_hosts(
+                    hosts,
+                    controller.host,
+                    controller.control_port,
+                    controller_ips=controller_ips,
+                )
+            if not ok:
                 LOG.warning("Rejected %s: controller host mismatch (%r)", request.path, hosts)
                 return web.json_response({"error": "Controller host mismatch"}, status=400)
 
             if is_readopt:
-                self.store.state["adopted"] = False
+                if site_id:
+                    self.store.clear_site_adoption(site_id)
+                else:
+                    self.store.state["adopted"] = False
             self.store.state.pop("changeAiInferAgentSettings", None)
             self.store.state.pop("protectFaceRecognitionUpdatedAtMs", None)
             self._last_protect_stt_enabled = None
             self._post_vlm_by_camera.clear()
-            self.store.state["management"] = {
-                "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
-                "protocol": "wss",
-                "mode": 0,
-                "token": token,
-            }
+            if site_id:
+                site = self.config.sites[site_id]
+                self.store.set_site_adopted(
+                    site_id,
+                    token=token,
+                    hosts=[f"{site.controller_host}:{self.config.controller.control_port}"],
+                )
+            else:
+                self.store.state["management"] = {
+                    "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
+                    "protocol": "wss",
+                    "mode": 0,
+                    "token": token,
+                }
+                self._wake.set()
             self.store.save()
             self.last_error = None
             self._adoption_generation += 1
@@ -498,12 +616,13 @@ class ControlService:
             await ws_to_close.close()
         return web.json_response({"status": "ok"})
 
-    def _ws_headers(self) -> dict[str, str]:
+    def _ws_headers(self, site_id: str | None = None) -> dict[str, str]:
+        advertise_ip = self.config.device.advertise_ip
         headers = {
             "x-ident": self.store.mac,
             "x-type": self.config.device.model,
             "x-sysid": self.config.device.sysid,
-            "x-ip": self.config.device.advertise_ip,
+            "x-ip": advertise_ip,
             "x-version": self.config.device.firmware_version,
             "x-mode": "0",
             "x-adopted": "true" if self.store.adopted else "false",
@@ -511,6 +630,10 @@ class ControlService:
         token = (self.store.state.get("management") or {}).get("token")
         if token and not self.store.adopted:
             headers["x-token"] = str(token)
+        if site_id:
+            site_mgmt = self.store.site_management(site_id) or {}
+            if site_mgmt.get("token") and not self.store.site_adopted(site_id):
+                headers["x-token"] = str(site_mgmt["token"])
         return headers
 
     async def start(self) -> None:
@@ -607,8 +730,10 @@ class ControlService:
         while not self._stopping:
             async with self._lock:
                 self._wake.clear()
-                ready = self.store.adopted or bool(
-                    (self.store.state.get("management") or {}).get("token")
+                ready = (
+                    self.store.adopted
+                    or bool((self.store.state.get("management") or {}).get("token"))
+                    or self.store.any_site_ready()
                 )
             if not ready:
                 LOG.info(
@@ -660,17 +785,20 @@ class ControlService:
     async def _connect_once(self) -> None:
         assert self._session is not None
         async with self._lock:
-            headers = self._ws_headers()
+            active_sites = self.store.active_site_ids()
+            connect_site = active_sites[0] if not self.store.adopted and active_sites else None
+            headers = self._ws_headers(connect_site)
             self._pending_token = headers.get("x-token")
             generation = self._adoption_generation
             epoch = self._state_epoch
 
         profile = self.config.controller.control_profile
+        ws_target = self._control_url_for(connect_site)
         handlers: set[asyncio.Task[None]] = set()
         try:
             ws = await asyncio.wait_for(
                 self._session.ws_connect(
-                    self.control_url,
+                    ws_target,
                     protocols=("ucp4",),
                     headers=headers,
                     heartbeat=20,

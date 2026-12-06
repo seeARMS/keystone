@@ -514,11 +514,11 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     _setup_logging(cfg.log_level)
 
     host = (args.host or cfg.controller.host or "").strip()
-    if not host:
+    if not host and not getattr(args, "site", None):
         print("announce: no controller host configured (set controller.host or pass --host)", file=sys.stderr)
         return 1
     port = args.port if args.port is not None else cfg.device.discovery_controller_port
-    if not 1 <= int(port) <= 65535:
+    if args.site is None and not 1 <= int(port) <= 65535:
         print(
             "announce: pass --port <UDP_PORT> (or set device.discovery_controller_port). "
             "On the Protect console, find unifi-protect's UDP discovery port with: "
@@ -526,6 +526,75 @@ def _cmd_announce(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+
+    site_id = args.site if getattr(args, "site", None) else None
+    if site_id:
+        site = cfg.sites.get(site_id)
+        if site is None:
+            print(
+                f"announce: unknown site {site_id!r} "
+                f"(known: {', '.join(sorted(cfg.sites)) or 'none configured'})",
+                file=sys.stderr,
+            )
+            return 1
+        if not site.enabled:
+            print(f"announce: site {site_id!r} is disabled", file=sys.stderr)
+            return 1
+        host = (args.host or site.controller_host or "").strip()
+        if not site.attach_mac and not site.attach_aiport_mac:
+            print(
+                f"announce: sites.{site_id} needs attach_mac and/or attach_aiport_mac "
+                "(the MACs to announce on the customer LAN)",
+                file=sys.stderr,
+            )
+            return 1
+        if not 1 <= int(port) <= 65535:
+            print(
+                f"announce: --port <UDP_PORT> required for site {site_id} "
+                "(on the site console: ss -ulpn | grep unifi-protect)",
+                file=sys.stderr,
+            )
+            return 1
+        announced = 0
+        for label, mac, dev_cfg in (
+            ("AI Key", site.attach_mac, cfg.device),
+            ("AI Port", site.attach_aiport_mac, cfg.aiport),
+        ):
+            if not mac:
+                continue
+            target = DiscoveryTarget(
+                mac=mac,
+                advertise_ip=cfg.device.advertise_ip,
+                hostname=f"{dev_cfg.hostname}-{site_id}",
+                info_provider=lambda dev_cfg=dev_cfg, mac=mac: {
+                    "mac": mac,
+                    "type": dev_cfg.model,
+                    "sysid": dev_cfg.sysid,
+                    "version": dev_cfg.firmware_version,
+                    "uptime": 1,
+                },
+                adopted_provider=lambda: False,
+            )
+            try:
+                dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+            except (OSError, ValueError) as exc:
+                print(
+                    f"announce: failed to send discovery packet for {label} at site {site_id}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"Sent v1 discovery announce for site {site_id} {label} "
+                f"(MAC={mac}, IP={target.advertise_ip}) to {dest_ip}:{dest_port}"
+            )
+            announced += 1
+        print(
+            "Next, on the customer site: when Protect posts its adoption handshake to "
+            f"https://<this-keystone>/api/sites/{site_id}/adopt, it is already routed. "
+            "If Protect must reach Keystone over a tunnel, keep that tunnel up for the "
+            "adoption POST and the control socket."
+        )
+        return 0
 
     if args.target == "aikey" and not cfg.device.enabled:
         print("announce: AI Key is disabled in config (device.enabled: false)", file=sys.stderr)
@@ -638,6 +707,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=_RESET_TARGETS,
         default="all",
         help="Which enabled device(s) to announce (default: all)",
+    )
+    p_announce.add_argument(
+        "--site",
+        default=None,
+        metavar="SITE_ID",
+        help="Announce the configured sites.<id> attach MACs to that site's console instead",
     )
 
     p_init = sub.add_parser("init", help="Generate a starter YAML config file")

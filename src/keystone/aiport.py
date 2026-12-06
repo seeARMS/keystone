@@ -69,6 +69,8 @@ from .auth import (
     is_controller_peer,
     matches_controller_hosts,
     resolve_controller_ips,
+    site_allowed,
+    site_hosts_match,
     verify_credential_sync,
 )
 from .config import PROTECT_API_PORT, Config
@@ -438,6 +440,12 @@ class AnalyzerSnapshotFrames:
             self.write_fd = -1
 
 
+def _site_from_path(path: str) -> str | None:
+    if not path.startswith("/api/sites/"):
+        return None
+    return path[len("/api/sites/") :].split("/", 1)[0] or None
+
+
 class AiPortService:
     """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
 
@@ -529,6 +537,7 @@ class AiPortService:
         self._session: aiohttp.ClientSession | None = None
         self._upload_session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._active_site: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
@@ -889,6 +898,8 @@ class AiPortService:
             app.router.add_get(f"/api/{ver}/info", self._http_status)
             app.router.add_post(f"/api/{ver}/info", self._http_status)
         app.router.add_get("/api/info", self._http_status)
+        for site_id in self.config.sites:
+            app.router.add_post(f"/api/sites/{site_id}/manage", self._http_manage)
         return app
 
     def _session_valid(self, request: web.Request) -> bool:
@@ -961,10 +972,27 @@ class AiPortService:
 
     async def _http_manage(self, request: web.Request) -> web.Response:
         controller = self.config.controller
-        controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
-        if not is_controller_peer(
-            request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
-        ):
+        site_id = _site_from_path(request.path)
+        site = self.config.sites.get(site_id) if site_id else None
+        if site is not None and not site.enabled:
+            return web.json_response({"error": "Site disabled"}, status=409)
+        if site is not None:
+            site_ips = set(site.controller_ips) or await asyncio.to_thread(
+                resolve_controller_ips, site.controller_host
+            )
+            peer_ok = site_allowed(
+                request.remote,
+                controller_host=site.controller_host,
+                controller_ips=site_ips,
+                trusted_peers=site.trusted_peers,
+            )
+        else:
+            site_ips = set()
+            controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
+            peer_ok = is_controller_peer(
+                request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
+            )
+        if not peer_ok:
             LOG.warning(
                 "Rejected AI Port %s from unauthorized peer %s (controller %s, trusted peers %s)",
                 request.path,
@@ -1025,23 +1053,42 @@ class AiPortService:
                 LOG.warning("Rejected AI Port /api/1.2/manage from %s: unauthenticated", request.remote)
                 return web.json_response({"error": "Authentication required"}, status=401)
 
-            if self.store.adopted:
-                return web.json_response({"error": "Already adopted"}, status=409)
+            if site_id:
+                if self.store.site_adopted(site_id):
+                    return web.json_response({"error": "Already adopted"}, status=409)
+                if not site_hosts_match(
+                    hosts,
+                    controller_host=site.controller_host,
+                    control_port=controller.control_port,
+                    controller_ips=site_ips,
+                    aliases=site.aliases,
+                ):
+                    LOG.warning("Rejected AI Port site manage: host mismatch (%r)", hosts)
+                    return web.json_response({"error": "Controller host mismatch"}, status=400)
+            else:
+                if self.store.adopted:
+                    return web.json_response({"error": "Already adopted"}, status=409)
+                if not matches_controller_hosts(
+                    hosts,
+                    controller.host,
+                    controller.control_port,
+                    controller_ips=controller_ips,
+                ):
+                    LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
+                    return web.json_response({"error": "Controller host mismatch"}, status=400)
 
-            if not matches_controller_hosts(
-                hosts,
-                controller.host,
-                controller.control_port,
-                controller_ips=controller_ips,
-            ):
-                LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
-                return web.json_response({"error": "Controller host mismatch"}, status=400)
-
-            self.store.state["management"] = {
-                "token": token,
-                "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
-                "protocol": "wss",
-            }
+            if site_id:
+                self.store.set_site_adopted(
+                    site_id,
+                    token=token,
+                    hosts=[f"{site.controller_host}:{self.config.controller.control_port}"],
+                )
+            else:
+                self.store.state["management"] = {
+                    "token": token,
+                    "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
+                    "protocol": "wss",
+                }
             self.store.save()
             self._adoption_generation += 1
             self._wake.set()
@@ -1054,6 +1101,7 @@ class AiPortService:
     async def start(self) -> None:
         if self._task is not None:
             return
+        self._active_site: str | None = None
         self._stopping = False
         cert_path, key_path = ensure_device_certificate(
             self.state_dir, self.mac, self.advertise_ip
@@ -1202,12 +1250,16 @@ class AiPortService:
         return cleanup_ok
 
     def _ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
-        host = self.config.controller.host
+        site = self.config.sites.get(self._active_site) if self._active_site else None
+        host = (site.controller_host if site else self.config.controller.host)
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        token = (self.store.state.get("management") or {}).get("token")
+        if site:
+            token = (self.store.site_management(self._active_site) or {}).get("token")
+        else:
+            token = (self.store.state.get("management") or {}).get("token")
         url = f"wss://{host}:{self.config.controller.control_port}/camera/1.0/ws"
-        if token and not self.adopted:
+        if token and not (self.adopted or (site and self.store.site_adopted(self._active_site))):
             url += f"?token={token}"
         headers = {
             "camera-mac": self.mac,
@@ -1223,7 +1275,11 @@ class AiPortService:
         backoff = 1.0
         while not self._stopping:
             self._wake.clear()
-            has_token = bool((self.store.state.get("management") or {}).get("token"))
+            has_token = bool(
+                (self.store.state.get("management") or {}).get("token")
+            ) or self.store.any_site_ready()
+            active = self.store.active_site_ids()
+            self._active_site = active[0] if not self.adopted and active else None
             if not self.adopted and not has_token:
                 # Wait until Protect calls POST /api/1.2/manage
                 await self._wake.wait()

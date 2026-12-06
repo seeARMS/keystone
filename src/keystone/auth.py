@@ -254,6 +254,53 @@ def is_controller_peer(
     return any(addr in parse_peer_network(peer) for peer in trusted_peers)
 
 
+def _alias_set(aliases: Iterable[str]) -> set[str]:
+    return {normalize_ip(a) or a.strip().lower() for a in aliases if a and a.strip()}
+
+
+def site_allowed(
+    remote: str | None,
+    *,
+    controller_host: str,
+    controller_ips: Iterable[str] = (),
+    trusted_peers: Iterable[str] = (),
+) -> bool:
+    """Check a TCP peer against one configured site: console IPs plus site trusted peers."""
+    return is_controller_peer(remote, controller_host, trusted_peers, controller_ips=set(controller_ips))
+
+
+def site_hosts_match(
+    hosts: list[Any],
+    *,
+    controller_host: str,
+    control_port: int,
+    controller_ips: Iterable[str] = (),
+    aliases: Iterable[str] = (),
+) -> bool:
+    """hosts[] check for one configured site, also accepting its extra tunnel aliases."""
+    extra = _alias_set(aliases) | set(controller_ips)
+    if matches_controller_hosts(
+        hosts, controller_host, control_port, controller_ips=set(controller_ips)
+    ):
+        return True
+    for entry in hosts:
+        if not isinstance(entry, str):
+            continue
+        raw = entry.strip()
+        candidate = raw if "://" in raw else f"wss://{raw}"
+        try:
+            parsed = urlsplit(candidate)
+            port = parsed.port or 7442
+        except ValueError:
+            continue
+        if port != control_port:
+            continue
+        host = normalize_ip(parsed.hostname) or (parsed.hostname or "").lower()
+        if host and host in extra:
+            return True
+    return False
+
+
 def matches_controller_hosts(
     hosts: list[Any],
     controller_host: str,
