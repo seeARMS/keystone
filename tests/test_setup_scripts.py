@@ -1293,7 +1293,11 @@ systemctl() {
 pg() {
     printf 'pg %s\n' "$*" >>"$TRACE"
     [ "$PG_STATE" != offline ] || return 1
-    if [ "${2:-}" = 'SHOW server_encoding' ]; then printf 'SQL_ASCII\n'; fi
+    if [ "${2:-}" = "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'" ] && [ "$PG_STATE" = existing-db ]; then
+        printf '1\n'
+    elif [ "${2:-}" = 'SHOW server_encoding' ]; then
+        if [ "$PG_STATE" = utf8-new ]; then printf 'UTF8\n'; else printf 'SQL_ASCII\n'; fi
+    fi
 }
 ''' + body],
         env={
@@ -1350,6 +1354,35 @@ def test_install_postgres_distinguishes_connection_and_encoding_failures(tmp_pat
             "pg -c SHOW server_encoding",
         ]
         assert "PostgreSQL cluster 17/main isn't UTF-8" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("pg_state", "expected_pg_calls"),
+    [
+        (
+            "utf8-new",
+            [
+                "pg -c SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'",
+                "pg -c SHOW server_encoding",
+                f"pg -f {REPO}/docker/init-protect-db.sql",
+            ],
+        ),
+        (
+            "existing-db",
+            [
+                "pg -c SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'",
+                f"pg -v keystone_roles_only=1 -f {REPO}/docker/init-protect-db.sql",
+            ],
+        ),
+    ],
+)
+def test_install_postgres_uses_shared_init_sql_for_fresh_and_existing_db(
+    tmp_path, pg_state, expected_pg_calls
+):
+    result, actions = _run_install_postgres(tmp_path, device_enabled=1, pg_state=pg_state)
+    assert result.returncode == 0, result.stderr
+    start = "systemctl start postgresql@17-main"
+    assert actions[actions.index(start) + 1 :] == expected_pg_calls
 
 
 @pytest.mark.parametrize(("files_changed", "action"), [(False, "start"), (True, "restart")])

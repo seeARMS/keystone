@@ -149,9 +149,21 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
 
 def _postgres_permissions(dsn: str, psql: str) -> tuple[bool, bool]:
     argv, env = ControlService._build_psql_command(dsn, psql)
+    # Probe the SET ROLE password-rotation path first, then the direct ALTER ROLE
+    # fallback that installs created before the SET-only migration still use.
     role = _probe_process(
-        argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        argv,
+        env=env,
+        stdin=(
+            'BEGIN; SET ROLE "unifi-protect"; '
+            "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'keystone-doctor-probe'; "
+            'RESET ROLE; ROLLBACK;\n'
+        ),
     ) is not None
+    if not role:
+        role = _probe_process(
+            argv, env=env, stdin='BEGIN; ALTER ROLE "unifi-protect" LOGIN; ROLLBACK;\n'
+        ) is not None
 
     # The Homebrew peer role may connect only to postgres. Inspect the database
     # using the original cluster owner, without granting the rotation role more access.

@@ -555,9 +555,9 @@ CONFIG=/etc/keystone/config.yaml
 UNIT=/etc/systemd/system/keystone.service
 # Keystone runs as the `keystone` user and connects over the local socket as the
 # `keystone` role to set the password Protect rotates for its search database
-# (device.sync_postgres_password). PostgreSQL only lets a role with CREATEROLE and
-# ADMIN on `unifi-protect` do that, so the role is not a superuser but can take over
-# `unifi-protect`.
+# (device.sync_postgres_password). Instead of CREATEROLE and ADMIN on `unifi-protect`,
+# the role is a member with SET only: the sync enters `unifi-protect` to change its own
+# password, so the service cannot create roles or grant `unifi-protect` to others.
 ADMIN_URL="postgresql:///postgres?host=/var/run/postgresql"
 
 if [ -n "${KEYSTONE_SETUP_ENV:-}" ] && [ -f "$KEYSTONE_SETUP_ENV" ]; then
@@ -666,21 +666,14 @@ EOF
 
   pg_connection_error="PostgreSQL cluster $pg_major/$pg_cluster isn't accepting connections. See: systemctl status $pg_unit"
   protect_db=$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'") || die "$pg_connection_error"
-  if [ "$protect_db" != 1 ]; then
+  if [ "$protect_db" = 1 ]; then
+    pg -v keystone_roles_only=1 -f "$SRC_DIR/docker/init-protect-db.sql"
+  else
     server_encoding=$(pg -c 'SHOW server_encoding') || die "$pg_connection_error"
     [ "$server_encoding" = UTF8 ] ||
       die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
     pg -f "$SRC_DIR/docker/init-protect-db.sql"
   fi
-  pg <<'EOF'
-SET client_min_messages = warning;
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
-    CREATE ROLE keystone LOGIN CREATEROLE;
-  END IF;
-END $$;
-GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
-EOF
 else
   say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false). If you turn it on later, run this script again."
   if systemctl is-enabled --quiet postgresql 2>/dev/null; then
