@@ -22,8 +22,8 @@
 #   KEYSTONE_FACES_ENABLED    true/false — Face recognition, InsightFace non-commercial (default: N)
 #   KEYSTONE_AIPORT_ENABLED   true/false — Virtual AI Port for ONVIF / legacy cameras (default: N)
 #   KEYSTONE_WEB_BIND_HOST    Dashboard listen IP (default: 127.0.0.1; set 0.0.0.0 for LAN access)
-#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | auto (detect Intel GPU)
-#                             Unset: preserve OpenVINO on upgrades, offer Intel on interactive installs,
+#   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | cuda | auto (detect Intel GPU)
+#                             Unset: preserve CUDA or OpenVINO on upgrades, offer Intel on interactive installs,
 #                             or use CPU packages for new non-interactive installs.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
@@ -88,17 +88,28 @@ keystone_intel_render_node() {
 }
 
 keystone_resolve_accel() {
-  local interactive=$1 has_openvino=$2 requested=${KEYSTONE_ACCEL:-}
+  local interactive=$1 has_openvino=$2 has_cuda=$3 requested=${KEYSTONE_ACCEL:-}
   accel_mode=cpu
   accel_render_node=""
   case "$requested" in
     cpu) return 0 ;;
-    "" | auto | intel | openvino) ;;
-    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, or auto)." ;;
+    cuda | intel | openvino) ;;
+    "" | auto)
+      if [ "$has_cuda" = true ]; then
+        requested=cuda
+      elif [ "$has_openvino" = true ]; then
+        requested=intel
+      elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+        return 0
+      fi
+      ;;
+    *) die "Invalid KEYSTONE_ACCEL: '$requested' (expected cpu, intel, openvino, cuda, or auto)." ;;
   esac
-  if [ "$has_openvino" = true ]; then
-    requested=intel
-  elif [ -z "$requested" ] && [ "$interactive" = 0 ]; then
+  if [ "$requested" = cuda ]; then
+    case "$(uname -sm)" in
+      "Linux x86_64" | "Linux aarch64") accel_mode=cuda ;;
+      *) die "CUDA installation requires Linux x86-64 or ARM64." ;;
+    esac
     return 0
   fi
 
@@ -309,7 +320,7 @@ keystone_collect_setup() {
       web_bind_host="0.0.0.0"
     fi
   fi
-  keystone_resolve_accel "$interactive" "${2:-false}"
+  keystone_resolve_accel "$interactive" "${2:-false}" "${3:-false}"
 }
 
 write_config() {
@@ -398,7 +409,9 @@ if re.search(r"(?m)^web:\n", contents):
 elif bind_host != "127.0.0.1":
     separator = "" if contents.endswith("\n") else "\n"
     contents = f"{contents}{separator}\nweb:\n  bind_host: {bind_yaml}\n"
-if os.environ["_KS_ACCEL"] == "intel":
+if os.environ["_KS_ACCEL"] == "cuda":
+    contents = set_field(contents, "acceleration", "provider", "cuda")
+elif os.environ["_KS_ACCEL"] == "intel":
     contents = set_field(contents, "acceleration", "ffmpeg_hwaccel", "auto")
     if node := os.environ["_KS_RENDER_NODE"]:
         contents = set_field(contents, "acceleration", "ffmpeg_device", quote(node))
@@ -410,9 +423,50 @@ PY
   printf '%s\n' "$contents" | write_if_changed "$CONFIG" 0640 root:keystone
 }
 
+install_keystone_cuda() (
+  local pip="$VENV/bin/pip" cuda_requirements="$SRC_DIR/docker/cuda-requirements.txt"
+  local requirements requirement wheel_dir
+  local app_args=()
+  [ -f "$cuda_requirements" ] || die "The selected Keystone ref has no docker/cuda-requirements.txt. Select a ref with CUDA support."
+  # Keystone's standard dependency is the CPU wheel. Read the remaining requirements
+  # from the selected ref so pip never overlays CPU files onto the installed GPU wheel.
+  requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
+import re
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as file:
+    project = tomllib.load(file)["project"]
+for requirement in project["dependencies"] + project["optional-dependencies"]["mqtt"]:
+    if not re.match(r"onnxruntime(?=$|[\s\[<>=!~;@])", requirement, re.IGNORECASE):
+        print(requirement)
+PY
+  )
+  while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
+
+  wheel_dir=$(mktemp -d)
+  trap 'rm -rf "$wheel_dir"' EXIT
+  "$pip" download --quiet --disable-pip-version-check --only-binary=:all: --dest "$wheel_dir" -r "$cuda_requirements" ||
+    die "Could not download CUDA packages for $("$VENV/bin/python" --version 2>&1); keeping the installed runtime."
+  "$pip" install --quiet --disable-pip-version-check "${app_args[@]}"
+  "$pip" install --quiet --disable-pip-version-check --upgrade --no-deps "${SRC_DIR}[mqtt]"
+  # All three wheels own the same module. Remove their records before reinstalling
+  # CUDA to repair upgrades where two wheels already claimed the same files.
+  "$pip" uninstall -y onnxruntime onnxruntime-openvino onnxruntime-gpu openvino openvino-telemetry
+  "$pip" install --quiet --disable-pip-version-check --no-index --find-links "$wheel_dir" -r "$cuda_requirements"
+)
+
 install_keystone_packages() {
   local pip="$VENV/bin/pip" requirements requirement wheel_dir=""
   local openvino_args=()
+  if [ "$accel_mode" = cuda ]; then
+    install_keystone_cuda
+    return
+  fi
+  if [ "$has_cuda" = true ]; then
+    # Reinstall the CPU wheel below even if CUDA and CPU metadata both exist.
+    "$pip" uninstall -y onnxruntime onnxruntime-gpu
+  fi
   if [ "$accel_mode" = intel ]; then
     requirements=$("$VENV/bin/python" - "$SRC_DIR/pyproject.toml" <<'PY'
 import sys
@@ -482,11 +536,22 @@ disable_openvino_telemetry() {
 }
 
 write_unit() {
-  local group supplementary_groups="" postgres_dependency=""
+  local group supplementary_groups="" postgres_dependency="" cuda_library_path=""
   if [ "$device_enabled" = 1 ]; then
     postgres_dependency=" postgresql.service"
   fi
-  if [ "$accel_mode" = intel ]; then
+  if [ "$accel_mode" = cuda ]; then
+    # Like the CUDA image, make NVIDIA wheel libraries discoverable by the dynamic
+    # loader. Keep the search path local to the Keystone service.
+    cuda_library_path=$("$VENV/bin/python" -I -c '
+from pathlib import Path
+from sysconfig import get_path
+
+nvidia = Path(get_path("purelib")) / "nvidia"
+print(":".join(str(path) for path in sorted(nvidia.rglob("lib")) if path.is_dir()))
+')
+    [ -n "$cuda_library_path" ] || die "Could not find the NVIDIA libraries in the Keystone venv."
+  elif [ "$accel_mode" = intel ]; then
     for group in render video; do
       if getent group "$group" >/dev/null; then
         usermod -aG "$group" keystone
@@ -507,6 +572,7 @@ Wants=network-online.target$postgres_dependency
 User=keystone
 Group=keystone
 ${supplementary_groups:+SupplementaryGroups=$supplementary_groups}
+${cuda_library_path:+Environment=\"LD_LIBRARY_PATH=$cuda_library_path\"}
 Environment=KEYSTONE_CONFIG=$CONFIG
 Environment=KEYSTONE_STATE_DIR=/var/lib/keystone
 Environment=KEYSTONE_DEVICE_SYNC_POSTGRES_PASSWORD=true
@@ -602,13 +668,17 @@ else
 fi
 [ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
 has_openvino=false
+has_cuda=false
 if "$VENV/bin/pip" show onnxruntime-openvino >/dev/null 2>&1; then
   has_openvino=true
 fi
+if "$VENV/bin/pip" show onnxruntime-gpu >/dev/null 2>&1; then
+  has_cuda=true
+fi
 if [ ! -f "$CONFIG" ]; then
-  keystone_collect_setup "$VENV/bin/python" "$has_openvino"
+  keystone_collect_setup "$VENV/bin/python" "$has_openvino" "$has_cuda"
 else
-  keystone_resolve_accel 0 "$has_openvino"
+  keystone_resolve_accel 0 "$has_openvino" "$has_cuda"
 fi
 if [ "$accel_mode" = intel ]; then
   say "Installing Intel GPU runtime packages"
