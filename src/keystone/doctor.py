@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shlex
 import socket
 import ssl
@@ -78,10 +79,10 @@ def _probe_process(
         result = subprocess.run(
             argv, input=stdin, env=env, capture_output=True, text=True, timeout=8
         )
-        if stderr is not None:
-            stderr.append(result.stderr)
         if result.returncode == 0:
             return result.stdout.strip()
+        if stderr is not None:
+            stderr.append(result.stderr)
     except (OSError, subprocess.SubprocessError):
         pass
     return None
@@ -151,10 +152,16 @@ def _postgres_checks(cfg: Config, psql: str) -> tuple[bool, bool, bool]:
     return tls, role, extensions
 
 
+# psql prints connection warnings, such as a collation version mismatch, before the error.
+_PSQL_ERROR_LINE = re.compile(r"\b(?:ERROR|FATAL|PANIC):|^psql: error:|^\\connect:")
+
+
 def _postgres_error_detail(stderr: list[str], env: Mapping[str, str] | None) -> str:
     if not stderr:
         return ""
-    reason = stderr[0].removeprefix("psql: error: ")
+    lines = stderr[0].splitlines()
+    start = next((i for i, line in enumerate(lines) if _PSQL_ERROR_LINE.search(line)), 0)
+    reason = "\n".join(lines[start:]).removeprefix("psql: error: ")
     password = (os.environ if env is None else env).get("PGPASSWORD")
     if password:
         reason = reason.replace(password, "<redacted>")
