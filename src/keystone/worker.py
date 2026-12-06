@@ -1184,10 +1184,14 @@ def select_lpr_timestamps(
     return sorted(chosen)
 
 
+_TRIGGER_META_SOURCES = ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta")
+_DETECTION_ALIASES = {"face": "person", "licenseplate": "vehicle"}
+
+
 def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
     """Return sorted canonical object classes detected in this Protect event."""
     kinds: set[str] = set()
-    for source in ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta"):
+    for source in _TRIGGER_META_SOURCES:
         for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
             k = "person" if source == "faceMeta" else (kind or "").strip().lower()
             if k == "face":
@@ -1197,6 +1201,21 @@ def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
         if kinds and source == "thumbnailMeta":
             break
     return sorted(kinds)
+
+
+def event_detection_types(body: dict[str, Any]) -> set[str]:
+    """Every object class Protect reports for the event, from all metadata and smartDetectTypes.
+
+    Unlike ``extract_trigger_objects`` (the caption focus), this never stops at the thumbnails.
+    """
+    kinds: set[str] = set()
+    for source in _TRIGGER_META_SOURCES:
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            kinds.add("person" if source == "faceMeta" else _meta_object_kind(source, kind))
+    smart_types = body.get("smartDetectTypes")
+    if isinstance(smart_types, list):
+        kinds.update(str(t).strip().lower() for t in smart_types)
+    return {_DETECTION_ALIASES.get(k, k) for k in kinds} & _SNAPSHOT_TYPES
 
 
 def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
@@ -1527,6 +1546,7 @@ class WorkerService:
         self.caption_count = 0
         self.caption_total_ms = 0
         self.last_caption_ms = 0
+        self._captions_skipped: Counter[str] = Counter({"object_type": 0})
         self.recent_events: deque[dict[str, Any]] = deque(maxlen=100)
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=96)
@@ -2828,6 +2848,21 @@ class WorkerService:
         self.caption_consecutive_failed = 0
         self.caption_last_success_at = int(time.time() * 1000)
 
+    def _caption_skip_reason(self, detected_types: Sequence[str]) -> str | None:
+        allowed_types = self.config.vision.caption_object_types
+        if self.vision.enabled and allowed_types and set(allowed_types).isdisjoint(detected_types):
+            return "object_type"
+        return None
+
+    def _record_caption_skip(
+        self, reason: str, camera_id: str, event_id: str, detected_types: Sequence[str],
+    ) -> None:
+        self._captions_skipped[reason] += 1
+        LOG.info(
+            "Skipping caption event=%s cam=%s objects=%s reason=%s",
+            event_id, camera_id, detected_types, reason,
+        )
+
     def status(self) -> dict[str, Any]:
         live_queued = self._queue.qsize()
         retro_queued = self._retro_queue.qsize()
@@ -2870,6 +2905,7 @@ class WorkerService:
             "lastLatencyMs": self.last_caption_ms,
             "captionCount": self.caption_count,
             "captionTotalMs": self.caption_total_ms,
+            "captionsSkipped": dict(self._captions_skipped),
         }
 
     async def start(self) -> None:
@@ -4067,7 +4103,9 @@ class WorkerService:
             or "animal" in trigger_objects
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
-        if self.vision.enabled:
+        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        skip_reason = self._caption_skip_reason(detected_types)
+        if self.vision.enabled and skip_reason is None:
             async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
                     camera_id=camera_id,
@@ -4294,6 +4332,8 @@ class WorkerService:
                     vehicle_interaction=vlm_result.vehicle_interaction,
                 )
         else:
+            if skip_reason is not None:
+                self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
             reconciled_wildlife = reconcile_wildlife_with_vlm(
                 clip_species=clip_wildlife,
                 by_crop=wildlife_by_crop,
@@ -4369,7 +4409,10 @@ class WorkerService:
                 else:
                     if text_vec is None:
                         text_vec = await self.embedder.embed_text(
-                            vlm_result.description or " ".join(vlm_result.tags) or "motion"
+                            vlm_result.description
+                            or " ".join(vlm_result.tags)
+                            or " ".join(trigger_objects)
+                            or "motion"
                         )
                     vectors = [text_vec for _ in objs]
 
@@ -4518,20 +4561,21 @@ class WorkerService:
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
-        LOG.info(
-            "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
-            event_id,
-            camera_id,
-            total_ms / 1000.0,
-            len(vlm_frames),
-            vlm_result.description,
-            tag_names[:8],
-            indexed_objects,
-            f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
-        )
-        self.caption_count += 1
-        self.caption_total_ms += total_ms
-        self.last_caption_ms = total_ms
+        if skip_reason is None:
+            LOG.info(
+                "Captioned event=%s cam=%s in %.1fs (%d frames): %r tags=%s (indexed=%d)%s",
+                event_id,
+                camera_id,
+                total_ms / 1000.0,
+                len(vlm_frames),
+                vlm_result.description,
+                tag_names[:8],
+                indexed_objects,
+                f" identities={[f'{i.name}({i.source})' for i in identities]}" if identities else "",
+            )
+            self.caption_count += 1
+            self.caption_total_ms += total_ms
+            self.last_caption_ms = total_ms
         now_ms = int(time.time() * 1000)
         cam_name = self._camera_label(camera_id)
         event_record: dict[str, Any] = {
@@ -4599,7 +4643,11 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
-        if self.vision.enabled:
+        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        skip_reason = self._caption_skip_reason(detected_types)
+        if skip_reason is not None:
+            self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
+        elif self.vision.enabled:
             has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
             person_identities = [i for i in identities if i.kind == "person"]
             vehicle_identities = [i for i in identities if i.kind == "vehicle"]
@@ -4742,9 +4790,10 @@ class WorkerService:
         )
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, payload, delivered)
-        self.caption_count += 1
-        self.caption_total_ms += elapsed_ms
-        self.last_caption_ms = elapsed_ms
+        if skip_reason is None:
+            self.caption_count += 1
+            self.caption_total_ms += elapsed_ms
+            self.last_caption_ms = elapsed_ms
         await self.record_activity(
             {
                 "kind": "caption",
@@ -4761,13 +4810,14 @@ class WorkerService:
             },
             thumb_jpeg=self._pick_activity_thumb(face_result, None),
         )
-        LOG.info(
-            "Described image event=%s cam=%s in %.1fs: %r",
-            event_id,
-            camera_id,
-            elapsed_ms / 1000.0,
-            vlm_result.description,
-        )
+        if skip_reason is None:
+            LOG.info(
+                "Described image event=%s cam=%s in %.1fs: %r",
+                event_id,
+                camera_id,
+                elapsed_ms / 1000.0,
+                vlm_result.description,
+            )
 
     def _retro_image_url(self, entry: dict[str, Any]) -> str | None:
         """Thumbnail URL for a multipleImages entry: reqUrl if valid, else /image/<imageId>."""

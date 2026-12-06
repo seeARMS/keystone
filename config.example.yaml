@@ -113,6 +113,7 @@ vision:
   frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
   max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
+  # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
   cross_camera_context_seconds: 90  # Share cross-camera sightings within this window (0 disables)
   cross_camera_min_similarity: 0.62 # Strong CLIP cosine similarity match across cameras
   cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)

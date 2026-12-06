@@ -111,6 +111,7 @@ class VisionConfig:
     language: str = ""
     multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
     structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
+    caption_object_types: list[str] = field(default_factory=list)
 
     @property
     def captions_enabled(self) -> bool:
@@ -763,6 +764,7 @@ class Config:
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
         from .vlm import (
+            SUBJECT_TYPES,
             VISION_MULTIMODAL_CONTENT_ORDERS,
             VISION_STRUCTURED_OUTPUTS,
             normalize_frame_layout,
@@ -773,6 +775,25 @@ class Config:
             self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         if isinstance(self.vision.reasoning_first, str):
             self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
+        object_types = self.vision.caption_object_types
+        if isinstance(object_types, str):
+            object_types = object_types.split(",")
+        valid_types = ", ".join(SUBJECT_TYPES)
+        if not isinstance(object_types, list):
+            raise ValueError(
+                f"vision.caption_object_types must be a list or comma-separated string (got {object_types!r}). "
+                f"Valid types: {valid_types}"
+            )
+        normalized = []
+        for value in object_types:
+            kind = value.strip().lower() if isinstance(value, str) else value
+            if kind == "":
+                continue
+            if kind not in SUBJECT_TYPES:
+                raise ValueError(f"vision.caption_object_types has invalid type {value!r}. Valid types: {valid_types}")
+            if kind not in normalized:
+                normalized.append(kind)
+        self.vision.caption_object_types = normalized
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         self.vision.multimodal_content_order = normalize_vision_option(
             "multimodal_content_order",
@@ -958,6 +979,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),
+        ("VISION_CAPTION_OBJECT_TYPES", cfg.vision, "caption_object_types", str),
         ("VISION_MAX_FRAMES", cfg.vision, "max_frames", int),
         ("VISION_FRAME_LAYOUT", cfg.vision, "frame_layout", str),
         ("VISION_MULTIMODAL_CONTENT_ORDER", cfg.vision, "multimodal_content_order", str),

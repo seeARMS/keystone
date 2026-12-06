@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager, closing
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -23,6 +23,7 @@ from keystone.worker import (
     MediaFetchError,
     WorkerService,
     count_person_trackers,
+    event_detection_types,
     export_lead_seconds,
 )
 
@@ -1127,6 +1128,106 @@ def on_demand_request(event="manual"):
             "payload": {"cameraId": "cam", "eventId": event, "videoUrl": "/export"},
         },
     }
+
+
+@pytest.mark.parametrize(("ram_type", "object_type"), [("video", "vehicle"), ("video", None), ("image", "vehicle")])
+async def test_caption_object_type_skip_preserves_callback_and_latency(worker, caplog, ram_type, object_type):
+    worker.config.vision.caption_object_types = ["person", "animal"]
+    worker._vlm_gate.caption = Mock(side_effect=AssertionError("Skipped captions must not reserve a vision slot"))
+    worker.caption_count, worker.caption_total_ms, worker.last_caption_ms = 2, 37, 19
+    request = caption_request("filtered", ram_type)
+    request["payload"]["thumbnailMeta"] = [object_meta(1, 3000, object_type)] if object_type else []
+
+    with caplog.at_level(logging.INFO, logger="keystone.worker"):
+        await execute(worker, request["command"], request["payload"])
+
+    worker._vlm_gate.caption.assert_not_called()
+    worker.vision.describe.assert_not_awaited()
+    worker._post_ram_callback.assert_awaited_once()
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert (payload["eventId"], payload["status"], payload["description"]) == ("filtered", "success", "")
+    if ram_type == "video" and object_type:
+        assert payload["thumbnailTags"][0]["imgEmbed"] == VECTOR
+        assert "vehicle" in {tag["tag"] for tag in payload["thumbnailTags"][0]["tags"]}
+    assert not worker._recent_sightings
+    assert (worker.caption_count, worker.caption_total_ms, worker.last_caption_ms) == (2, 37, 19)
+    assert worker.status()["captionsSkipped"] == {"object_type": 1}
+    objects = [object_type] if object_type else []
+    assert caplog.text.count(f"Skipping caption event=filtered cam=cam-filtered objects={objects} reason=object_type") == 1
+
+
+@pytest.mark.parametrize("wildlife_promotion", [False, True])
+async def test_caption_object_type_matches_mixed_events_and_wildlife(worker, wildlife_promotion):
+    worker.config.vision.caption_object_types = ["animal" if wildlife_promotion else "person"]
+    body = caption_request("allowed")["payload"]
+    if wildlife_promotion:
+        body["smartDetectTypes"] = ["animal"]
+        worker.wildlife.classify = AsyncMock(return_value=WildlifeResult("deer", 0.4, False, ("deer",)))
+    else:
+        body["thumbnailMeta"].append(object_meta(2, 3000, "vehicle"))
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    focus = worker.vision.describe.await_args.kwargs["focus_objects"]
+    assert focus == (["person", "animal"] if wildlife_promotion else ["person", "vehicle"])
+    assert worker.status()["captionsSkipped"] == {"object_type": 0}
+    assert worker.caption_count == 1
+
+
+@pytest.mark.parametrize("source", ["personMeta", "smartDetectTypes"])
+async def test_caption_object_types_see_detections_beyond_thumbnails(worker, source):
+    # The thumbnails list only a vehicle; the person appears in other Protect metadata.
+    worker.config.vision.caption_object_types = ["person"]
+    body = caption_request("hidden-person")["payload"]
+    body["thumbnailMeta"] = [object_meta(1, 3000, "vehicle")]
+    body[source] = [object_meta(2, 3000)] if source == "personMeta" else ["vehicle", "person"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    assert worker.status()["captionsSkipped"] == {"object_type": 0}
+
+
+def test_event_detection_types_reads_all_metadata_and_smart_types():
+    body = {
+        "thumbnailMeta": [object_meta(1, 3000, "vehicle")],
+        "vehicleMeta": [object_meta(2, 3000)],
+        "faceMeta": [object_meta(3, 3000)],
+        "smartDetectTypes": ["licensePlate", "Animal", "smoke"],
+    }
+    assert event_detection_types(body) == {"vehicle", "person", "animal"}
+    assert event_detection_types({"smartDetectTypes": ["face", "package"]}) == {"person", "package"}
+    assert event_detection_types({}) == set()
+
+
+async def test_caption_object_types_do_not_filter_on_demand_summary(worker):
+    worker.config.vision.caption_object_types = ["animal"]
+    request = on_demand_request()
+
+    await execute(worker, request["command"], request["payload"])
+
+    assert worker.vision.describe.await_args.kwargs["summary_only"]
+    assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
+    assert worker.status()["captionsSkipped"] == {"object_type": 0}
+
+
+@pytest.mark.parametrize("vision_enabled", [False, True])
+async def test_non_clip_indexing_embeds_trigger_types_without_caption(worker, vision_enabled):
+    worker.vision.enabled = vision_enabled
+    worker.config.vision.caption_object_types = ["person"]
+    worker.config.embeddings.backend = "ollama"
+    worker.embedder.embed_text = AsyncMock(return_value=VECTOR)
+    body = caption_request("vehicle")["payload"]
+    body["thumbnailMeta"] = [object_meta(1, 3000, "vehicle")]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_not_awaited()
+    worker.embedder.embed_text.assert_awaited_once_with("vehicle")
+    assert worker._post_ram_callback.await_args.args[1]["thumbnailTags"][0]["imgEmbed"] == VECTOR
+    assert worker.status()["captionsSkipped"] == {"object_type": int(vision_enabled)}
+    assert worker.caption_count == int(not vision_enabled)
 
 
 @pytest.fixture
