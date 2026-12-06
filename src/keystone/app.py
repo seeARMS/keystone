@@ -123,11 +123,11 @@ class KeystoneRuntime:
         return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
 
     def _status_cameras(self) -> dict[str, str]:
-        discovered = (
-            getattr(self.aiport, "protect_camera_names", None)
-            if self.aiport is not None
-            else self._protect_camera_display_names
-        ) or {}
+        if self.aiport is not None:
+            attr = "protect_camera_names" if self.config.device.enabled else "paired_protect_camera_names"
+            discovered = getattr(self.aiport, attr, None) or {}
+        else:
+            discovered = self._protect_camera_display_names
         configured_norms = {
             normalize_camera_id(cid)
             for cid, cam in self.config.cameras.items()

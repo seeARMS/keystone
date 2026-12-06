@@ -656,7 +656,7 @@ class AiPortService:
     def _camera_name(self, device_id: str) -> str:
         return (
             _lookup_configured_camera_name(self.config.cameras, device_id)
-            or self._protect_camera_names.get(normalize_camera_id(device_id), "")
+            or self.lookup_protect_camera_name(device_id)
         )
 
     def lookup_protect_camera_name(self, camera_id: str) -> str:
@@ -666,14 +666,19 @@ class AiPortService:
     def protect_camera_names(self) -> dict[str, str]:
         return dict(self._protect_camera_display_names)
 
+    @property
+    def paired_protect_camera_names(self) -> dict[str, str]:
+        paired = {normalize_camera_id(cid) for cid in self._cameras}
+        return {
+            cid: name
+            for cid, name in self._protect_camera_display_names.items()
+            if normalize_camera_id(cid) in paired
+        }
+
     def _update_camera_names(self, cameras: Any) -> None:
         self._protect_camera_names, self._protect_camera_display_names = (
             parse_protect_camera_names(cameras, self.config.cameras)
         )
-
-    async def _camera_names_loop(self) -> None:
-        """Refresh display names off the pairing path; the stream-control RPCs carry only MACs."""
-        await poll_protect_camera_names(self.config, self._update_camera_names)
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -1208,7 +1213,8 @@ class AiPortService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
-                self._camera_names_loop(), name="keystone-aiport-camera-names"
+                poll_protect_camera_names(self.config, self._update_camera_names),
+                name="keystone-aiport-camera-names",
             )
 
     async def stop(self) -> bool:

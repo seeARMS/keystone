@@ -209,9 +209,11 @@ async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):
             assert await asyncio.wait_for(requests.get(), 3) == "example-key"
             cameras = [
                 {"id": "camera-1", "mac": "02:11:22:33:44:aa", "name": "North Door"},
-                {"mac": "02:11:22:33:44:bb", "name": "Other AI Port"},
+                {"id": "camera-2", "mac": "02:11:22:33:44:bb", "name": "Other AI Port"},
             ]
             assert await serve(web.json_response(cameras)) == [(camera.device_id, "North Door")]
+            # Standalone AI Ports only expose paired cameras in status, never unpaired inventory.
+            assert svc.paired_protect_camera_names == {"0211223344AA": "North Door"}
             assert await serve(web.Response(status=503)) == [(camera.device_id, "North Door")]
             assert await serve(web.Response(status=302, headers={"Location": "/redirect"})) == [
                 (camera.device_id, "North Door")
