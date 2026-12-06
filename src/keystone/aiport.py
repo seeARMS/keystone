@@ -2847,7 +2847,9 @@ class AiPortService:
             tid = plate.vehicle_tracker_id
             if tid is None:
                 continue
-            voter = cam.plate_votes.setdefault(tid, PlateVoteTracker())
+            voter = cam.plate_votes.setdefault(
+                tid, PlateVoteTracker(plate_format=self.config.lpr.plate_format)
+            )
             voter.add(plate)
             chosen = voter.consensus() or plate
             if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):

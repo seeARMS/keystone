@@ -926,6 +926,45 @@ def test_format_requires_close_positional_evidence(original, corrected):
     assert lpr_mod.aggregate_plate_reads([_plate("ARMSRNG", 0.99, 1)]).text == "ARMSRNG"
 
 
+@pytest.mark.parametrize(("original", "corrected"), [
+    ("BA0123", "BAO123"),  # the case from #207: O misread as 0 before the number
+    ("DDX01", "DDXO1"),  # the number cannot start with 0
+    ("S1A123", "SIA123"),  # digit inside the letter block
+    ("MA81234", "MAB1234"),  # 5-digit number impossible, single fix
+    ("MAB1234", "MAB1234"),  # already valid
+    ("HHA8123E", "HHA8123E"),  # valid as is (HHA 8123 E)
+    ("0123", "0123"),  # digits only (diplomatic-style plates)
+    ("Y123456", "Y123456"),  # Bundeswehr-style, no valid single-fix reading
+    ("BAO12X", "BAO12X"),  # two substitutions needed: left alone
+])
+def test_correct_de_plate_fixes_position_lookalikes(original, corrected):
+    assert lpr_mod.correct_de_plate(original) == corrected
+
+
+def test_de_plate_format_correction_is_opt_in():
+    reads = [_plate("BA0123", 0.9, 3), _plate("BA0123", 0.88, 3, ts=1_796_230_001_000)]
+    assert lpr_mod.aggregate_plate_reads(reads).text == "BA0123"  # default unchanged
+    assert lpr_mod.aggregate_plate_reads(reads, plate_format="de").text == "BAO123"
+    assert lpr_mod.apply_plate_format("BA0123", "") == "BA0123"
+
+    tracker = lpr_mod.PlateVoteTracker(plate_format="de")
+    for read in reads:
+        tracker.add(read)
+    assert tracker.consensus().text == "BAO123"
+
+
+def test_lpr_plate_format_normalization_and_validation(tmp_path: Path):
+    cfg = Config(state_dir=tmp_path / "s")
+    cfg.lpr.plate_format = "DE"
+    cfg.resolve_defaults()
+    assert cfg.lpr.plate_format == "de"
+
+    bad_cfg = Config(state_dir=tmp_path / "s")
+    bad_cfg.lpr.plate_format = "fr"
+    with pytest.raises(ValueError, match="lpr.plate_format"):
+        bad_cfg.resolve_defaults()
+
+
 def test_crop_quality_weights_can_overturn_count():
     poor = _plate("ABC1234", 0.70, 9)
     poor.det_score = 0.55

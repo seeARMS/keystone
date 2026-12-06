@@ -156,6 +156,17 @@ def normalize_ocr_model(name: str) -> str:
     return key
 
 
+PLATE_FORMATS = ("", "de")
+
+
+def normalize_plate_format(name: str) -> str:
+    """``""`` (no format correction) | ``de`` (German letter/digit positions). Case-insensitive."""
+    key = (name or "").strip().lower().replace("-", "_")
+    if key not in PLATE_FORMATS:
+        raise ValueError(f"lpr.plate_format must be one of {sorted(PLATE_FORMATS)} (got {name!r})")
+    return key
+
+
 # --------------------------------------------------------------------------------------------
 # Text helpers
 # --------------------------------------------------------------------------------------------
@@ -311,7 +322,59 @@ def _disambiguate(text: str, slots: list[Counter[str]]) -> str:
     return corrections[0] if len(corrections) == 1 else text
 
 
-def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection | None:
+_DE_PLATE = re.compile(r"[A-Z]{2,5}[1-9][0-9]{0,3}[EH]?")
+_TO_LETTER = {"0": "O", "1": "I", "8": "B", "5": "S", "2": "Z", "6": "G"}
+_TO_DIGIT = {v: k for k, v in _TO_LETTER.items()}
+
+
+def _valid_de(text: str) -> bool:
+    core = text[:-1] if text[-1:] in ("E", "H") and text[-2:-1].isdigit() else text
+    return bool(_DE_PLATE.fullmatch(text)) and len(core) <= 8
+
+
+def correct_de_plate(text: str, max_subs: int = 1) -> str:
+    """Position-aware 0/O, 1/I, 8/B ... look-alike fix for German plates.
+
+    German plates are strictly letters then digits (FZV Anlage 1; number ranges start at 1, so
+    the number never has a leading zero), so a digit inside the letter block maps back to its
+    look-alike letter and a letter inside the number maps to its look-alike digit. Returns
+    ``text`` unchanged when it is already valid or when no single best (fewest substitutions)
+    valid reading exists. Diplomatic (digits-only) and Bundeswehr ``Y`` plates fall outside the
+    pattern and stay untouched.
+    """
+    if not text or _valid_de(text) or not any(c.isalpha() for c in text):
+        return text  # already valid, empty, or digits only (e.g. diplomatic plates)
+    best: dict[str, int] = {}
+    for suffix in ("", "E", "H"):
+        if suffix and not text.endswith(suffix):
+            continue
+        body = text[: len(text) - len(suffix)]
+        for split in range(1, len(body)):
+            letters = "".join(_TO_LETTER.get(c, c) for c in body[:split])
+            digits = "".join(_TO_DIGIT.get(c, c) for c in body[split:])
+            cand = letters + digits + suffix
+            subs = sum(a != b for a, b in zip(cand, text, strict=True))
+            if subs <= max_subs and _valid_de(cand):
+                best[cand] = min(subs, best.get(cand, subs))
+    if not best:
+        return text
+    fewest = min(best.values())
+    winners = [c for c, s in best.items() if s == fewest]
+    return winners[0] if len(winners) == 1 else text
+
+
+_FORMAT_CORRECTORS = {"de": correct_de_plate}
+
+
+def apply_plate_format(text: str, plate_format: str) -> str:
+    """Apply the opt-in format-aware correction for ``plate_format`` (``""`` = unchanged)."""
+    correct = _FORMAT_CORRECTORS.get(plate_format or "")
+    return correct(text) if correct else text
+
+
+def _consensus(
+    votes: Sequence[tuple[PlateDetection, float]], *, plate_format: str = ""
+) -> PlateDetection | None:
     if not votes:
         return None
     lengths = Counter()
@@ -344,7 +407,7 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
         if support > lengths[length] / 2:
             chars[i] = char
         slot.update(alternatives[i])
-    text = _disambiguate("".join(chars), slots)
+    text = apply_plate_format(_disambiguate("".join(chars), slots), plate_format)
 
     # Keep a real observation's crop, timestamp and geometry together. Prefer an
     # exact read, or the closest supporting frame for a reconstructed string.
@@ -369,19 +432,22 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
     return replace(best, text=text, confidence=confidence, candidates=top)
 
 
-def aggregate_plate_reads(reads: Iterable[PlateDetection]) -> PlateDetection | None:
+def aggregate_plate_reads(
+    reads: Iterable[PlateDetection], *, plate_format: str = ""
+) -> PlateDetection | None:
     """Vote observations of one vehicle, one read per frame. Return None without evidence."""
     votes = [(read, _vote_weight(read)) for read in reads if read.text]
-    return _consensus([(read, w) for read, w in votes if w > 0])
+    return _consensus([(read, w) for read, w in votes if w > 0], plate_format=plate_format)
 
 
 class PlateVoteTracker:
     """Rolling window for one tracked vehicle. Call add once per frame."""
 
-    def __init__(self, max_reads: int = 16) -> None:
+    def __init__(self, max_reads: int = 16, *, plate_format: str = "") -> None:
         if max_reads < 1:
             raise ValueError("max_reads must be positive")
         self._votes: deque[tuple[PlateDetection, float]] = deque(maxlen=max_reads)
+        self.plate_format = plate_format
 
     def add(self, read: PlateDetection) -> None:
         weight = _vote_weight(read)
@@ -389,7 +455,7 @@ class PlateVoteTracker:
             self._votes.append((read, weight))
 
     def consensus(self) -> PlateDetection | None:
-        return _consensus(list(self._votes))
+        return _consensus(list(self._votes), plate_format=self.plate_format)
 
 
 @dataclass
@@ -880,7 +946,7 @@ class LicensePlateRecognizer:
                     locked.add(det.vehicle_tracker_id)
 
         for reads in votes.values():
-            winner = aggregate_plate_reads(reads)
+            winner = aggregate_plate_reads(reads, plate_format=self.config.plate_format)
             if winner is not None:
                 result.plates.append(winner)
         result.plates.sort(key=lambda d: -d.confidence)
@@ -907,7 +973,7 @@ class LicensePlateRecognizer:
             detections = await self.detect_plates_in_frame(frame, [vehicle_region] if vehicle_region else None)
             if len(detections) == 1:
                 reads.append(detections[0])
-        return aggregate_plate_reads(reads)
+        return aggregate_plate_reads(reads, plate_format=self.config.plate_format)
 
     def status(self) -> dict[str, Any]:
         return {

@@ -292,6 +292,7 @@ class LprConfig:
     ocr_model: str = "cct_s_v2"  # cct_s_v2 (5 MB) | cct_xs_v2 (3 MB) fast-plate-ocr global models
     model_dir: str = ""  # Defaults to <state_dir>/models/lpr
     auto_download: bool = True
+    plate_format: str = ""  # "" = no format correction | "de" = German letter/digit positions
     threads: int = 2
     min_det_score: float = 0.45
     min_ocr_confidence: float = 0.65
@@ -549,7 +550,7 @@ class Config:
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
-        from .lpr import normalize_detector, normalize_ocr_model
+        from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_format
 
         lpr = self.lpr
         for key in ("enabled", "native_protect", "auto_download"):
@@ -557,6 +558,7 @@ class Config:
                 setattr(lpr, key, _as_bool(getattr(lpr, key)))
         lpr.detector = normalize_detector(lpr.detector)
         lpr.ocr_model = normalize_ocr_model(lpr.ocr_model)
+        lpr.plate_format = normalize_plate_format(lpr.plate_format)
         lpr.threads = int(lpr.threads)
         if not 1 <= lpr.threads <= 16:
             raise ValueError("lpr.threads must be between 1 and 16")
