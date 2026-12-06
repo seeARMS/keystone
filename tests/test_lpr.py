@@ -908,6 +908,62 @@ async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagati
     assert worker.recent_events[0]["identities"] == []
 
 
+@pytest.mark.parametrize("first_succeeds", [True, False], ids=["first_delivered", "first_failed"])
+async def test_concurrent_jobs_coordinate_stationary_plate_suppression(
+    tmp_path: Path, lpr_callback_server, first_succeeds: bool,
+):
+    import asyncio
+
+    parked = _plate("ABC1234", 0.93, 12345)
+    url, received = lpr_callback_server
+    worker, _fake, vision = _lpr_worker(tmp_path / str(first_succeeds), [parked])
+    worker.config.vision.max_concurrency = 2
+    worker._vlm_gate = type(worker._vlm_gate)(2)
+
+    first_in_vlm = asyncio.Event()
+    release_first_vlm = asyncio.Event()
+    orig_describe = vision.describe
+
+    async def gated_describe(images, **kwargs):
+        if not first_in_vlm.is_set():
+            first_in_vlm.set()
+            await release_first_vlm.wait()
+        return await orig_describe(images, **kwargs)
+
+    vision.describe = gated_describe  # type: ignore[method-assign]
+
+    first = _vehicle_body()
+    second = _vehicle_body()
+    second["event"] = "evt-lpr-concurrent-2"
+    first_url = url if first_succeeds else "http://127.0.0.1:1/fail"
+    first_deadline = 1e12 if first_succeeds else 0.0
+
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        t1 = asyncio.create_task(
+            worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", first, first_url, 0.0, first_deadline))
+        )
+        await first_in_vlm.wait()
+        t2 = asyncio.create_task(
+            worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", second, url, 0.0, 1e12))
+        )
+        await asyncio.sleep(0.05)
+        # Job 2 must wait for Job 1's in-flight plate claim before invoking the VLM.
+        assert len(vision.calls) == 0
+        release_first_vlm.set()
+        await asyncio.gather(t1, t2)
+
+    if first_succeeds:
+        assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}, {"ram"}]
+        assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+        assert vision.calls[1]["people"] == []
+        assert worker.status()["lprUploads"] == 1
+    else:
+        assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}]
+        assert vision.calls[1]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+        assert worker.status()["lprUploads"] == 1
+
+
 async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path, caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.DEBUG, logger="keystone.worker")
     calls: list[dict[str, Any]] = []

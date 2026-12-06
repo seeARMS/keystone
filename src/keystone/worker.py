@@ -1493,6 +1493,7 @@ class WorkerService:
         self.stt = stt
         self.lpr = lpr
         self._stationary_plates = StationaryPlateFilter(config.lpr.stationary_cooldown_seconds)
+        self._lpr_inflight: dict[tuple[str, str], asyncio.Event] = {}
         self.detector = detector
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.camera_name_lookup: Callable[[str], str] | None = None
@@ -2180,19 +2181,64 @@ class WorkerService:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
             return None
-        result.plates, result.suppressed_plates = self._stationary_plates.filter_plates(
-            camera_id, result.plates, record=False
-        )
-        if result.suppressed_plates:
-            LOG.debug(
-                "LPR suppressed stationary event=%s cam=%s plates=%s",
-                body.get("event"),
-                body.get("camera"),
-                [f"{p.text}:{p.confidence:.2f}" for p in result.suppressed_plates],
-            )
         self.lpr_events += 1
-        self.lpr_plates += len(result.plates)
         return result
+
+    def _release_lpr_claim(
+        self, claim: list[tuple[list[tuple[str, str]], asyncio.Event]]
+    ) -> None:
+        while claim:
+            keys, event = claim.pop()
+            for key in keys:
+                if self._lpr_inflight.get(key) is event:
+                    del self._lpr_inflight[key]
+            event.set()
+
+    async def _filter_and_claim_plates(
+        self,
+        camera_id: str,
+        event_id: str,
+        body: dict[str, Any],
+        result: PlateEventResult,
+        claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
+    ) -> None:
+        cam_key = normalize_camera_id(camera_id) or camera_id.strip()
+        if self._stationary_plates.cooldown_seconds > 0 and cam_key and result.plates:
+            while True:
+                pending = {
+                    ev
+                    for plate in result.plates
+                    if plate.text and (ev := self._lpr_inflight.get((cam_key, plate.text))) is not None
+                }
+                if not pending:
+                    break
+                await asyncio.gather(*(ev.wait() for ev in pending))
+            result.plates, result.suppressed_plates = self._stationary_plates.filter_plates(
+                camera_id, result.plates, record=False
+            )
+            if result.suppressed_plates:
+                LOG.debug(
+                    "LPR suppressed stationary event=%s cam=%s plates=%s",
+                    event_id,
+                    camera_id,
+                    [f"{p.text}:{p.confidence:.2f}" for p in result.suppressed_plates],
+                )
+            can_record = (
+                not self.config.lpr.native_protect
+                or body.get("ramType") == "videoWithRecognition"
+                or bool(body.get("vehicleMeta"))
+            )
+            if can_record and result.plates:
+                event = asyncio.Event()
+                keys: list[tuple[str, str]] = []
+                for plate in result.plates:
+                    if plate.text and (cam_key, plate.text) not in self._lpr_inflight:
+                        key = (cam_key, plate.text)
+                        self._lpr_inflight[key] = event
+                        keys.append(key)
+                if keys:
+                    claim.append((keys, event))
+        self.lpr_plates += len(result.plates)
 
     def _plate_identities(self, result: PlateEventResult | None) -> list[Identity]:
         if result is None:
@@ -3851,6 +3897,17 @@ class WorkerService:
             return None
 
     async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
+        lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]] = []
+        try:
+            await self._run_recognize_keyframes_impl(job, lpr_claim)
+        finally:
+            self._release_lpr_claim(lpr_claim)
+
+    async def _run_recognize_keyframes_impl(
+        self,
+        job: _QueuedJob,
+        lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
+    ) -> None:
         started = time.monotonic()
         body = job.payload
         camera_id = str(body["camera"])
@@ -4072,6 +4129,8 @@ class WorkerService:
             fallback_ts=chosen,
         )
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
+        if plate_result is not None:
+            await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
         if plate_result is not None and plate_result.plates:
             LOG.info(
                 "LPR event=%s cam=%s plates=%s (%d frames, %dms)",
@@ -4610,6 +4669,7 @@ class WorkerService:
                 plates_to_record.extend(plate_result.plates)
             if plates_to_record:
                 self._stationary_plates.record_plates(camera_id, plates_to_record)
+        self._release_lpr_claim(lpr_claim)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]
