@@ -682,9 +682,9 @@ END $$;
 GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
 else
-  say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false)"
+  say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false). If you turn it on later, run this script again."
   if systemctl is-enabled --quiet postgresql 2>/dev/null; then
-    say "Keystone no longer starts PostgreSQL. You can turn it off with: systemctl disable --now postgresql"
+    say "Keystone no longer starts PostgreSQL. If nothing else on this host uses it, you can turn it off with: systemctl disable --now postgresql"
   fi
 fi
 
