@@ -9,7 +9,7 @@ from tokenizers import Tokenizer
 
 from keystone import embedder
 from keystone.config import EmbeddingsConfig, load_config
-from keystone.embedder import ClipOnnxEmbedder
+from keystone.embedder import ClipOnnxEmbedder, OllamaTextEmbedder, create_embedder
 from keystone.ort_runtime import CUDA_EP
 from keystone.ram_tags import RamTagVocabulary
 from keystone.semantic_search import SemanticTagIndex
@@ -33,12 +33,37 @@ def test_clip_profile_config_defaults_and_env(tmp_path, monkeypatch):
 
     path.write_text("embeddings:\n  model: laion\n  hf_repo: org/custom-clip\n")
     monkeypatch.delenv("KEYSTONE_EMBEDDINGS_MODEL")
+    custom_default = load_config(path)
+    custom_dir = Path(custom_default.embeddings.model_dir)
+    assert custom_dir.parent == tmp_path / "models"
+    assert custom_dir.name.startswith("clip-vit-l-14-laion2b-")
+    assert custom_dir != tmp_path / "models/clip-vit-l-14-laion2b"
+
+    path.write_text("embeddings:\n  model: laion\n  hf_repo: org/other-clip\n")
+    other_default = load_config(path)
+    assert Path(other_default.embeddings.model_dir) != custom_dir
+
+    path.write_text("embeddings:\n  model: laion\n  hf_repo: org/custom-clip\n")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_MODEL_DIR", str(tmp_path / "custom"))
     cfg = load_config(path)
     clip = ClipOnnxEmbedder(cfg.embeddings)
     assert clip.clip_model == "laion-vit-l-14"
     assert clip.hf_repo == cfg.embeddings.hf_repo == "org/custom-clip"
     assert clip.model_dir == tmp_path / "custom"
+
+
+def test_laion_rejects_ollama_backend(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("KEYSTONE_EMBEDDINGS_BACKEND", "ollama")
+    cfg = load_config()
+    assert isinstance(create_embedder(cfg.embeddings), OllamaTextEmbedder)
+
+    monkeypatch.setenv("KEYSTONE_EMBEDDINGS_MODEL", "laion-vit-l-14")
+    with pytest.raises(ValueError, match="laion-vit-l-14.*embeddings.backend: clip"):
+        load_config()
+
+    with pytest.raises(ValueError, match="laion-vit-l-14.*embeddings.backend: clip"):
+        create_embedder(EmbeddingsConfig(backend="ollama", model="laion-vit-l-14"))
 
 
 @pytest.mark.parametrize(
@@ -200,3 +225,31 @@ def test_clip_semantic_cache_isolates_profile_and_repo_in_shared_directory(tmp_p
 
     assert cache_path("openai") == cache_path("openai-vit-l-14", "Xenova/clip-vit-large-patch14")
     assert len({cache_path("openai"), cache_path("laion"), cache_path("laion", "org/custom-clip")}) == 3
+
+
+async def test_clip_semantic_cache_tracks_text_weights_on_disk(tmp_path):
+    clip = ClipOnnxEmbedder(EmbeddingsConfig(model="laion", model_dir=str(tmp_path)))
+    vocab = RamTagVocabulary(tags={"person"})
+    index = SemanticTagIndex(vocab, clip, cache_dir=clip.model_dir)
+
+    async def fake_embed(texts, *, batch_size=64):
+        clip._text_path.parent.mkdir(parents=True, exist_ok=True)
+        if not clip._text_path.is_file():
+            clip._text_path.write_bytes(b"custom-weights")
+        if not clip._tokenizer_path.is_file():
+            clip._tokenizer_path.write_bytes(b"custom-tok")
+        return [[1.0] + [0.0] * 767 for _ in texts]
+
+    clip.embed_texts_batch = fake_embed  # type: ignore[method-assign]
+    assert await index.prepare() is True
+    assert index.cache_hit is False
+    custom_cache = index._cache_path(["person"])
+
+    # Reload with the same weights on disk -> cache hit.
+    index2 = SemanticTagIndex(vocab, clip, cache_dir=clip.model_dir)
+    assert await index2.prepare() is True
+    assert index2.cache_hit is True
+
+    # Replacing the text model weights in the same directory invalidates the cache key.
+    clip._text_path.write_bytes(b"pinned-immich-weights-replaced")
+    assert index._cache_path(["person"]) != custom_cache

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -579,19 +580,23 @@ class Config:
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
         from .embedder import (
-            CLIP_DEFAULT_REPOS,
+            CLIP_MODEL_SOURCES,
             LAION_CLIP_MODEL,
             normalize_clip_model,
             normalize_quantization,
         )
 
         emb = self.embeddings
-        emb.model = normalize_clip_model(emb.model)
+        emb.backend = str(emb.backend or "clip").strip().lower()
+        emb.model = normalize_clip_model(emb.model, backend=emb.backend)
         emb.quantization = normalize_quantization(emb.quantization, model=emb.model)
-        if not emb.hf_repo:
-            emb.hf_repo = CLIP_DEFAULT_REPOS[emb.model]
+        default_repo = CLIP_MODEL_SOURCES[emb.model][0]
+        emb.hf_repo = str(emb.hf_repo or "").strip() or default_repo
         if not emb.model_dir:
             dirname = "clip-vit-l-14-laion2b" if emb.model == LAION_CLIP_MODEL else "clip-vit-l-14"
+            if emb.hf_repo != default_repo:
+                repo_hash = hashlib.sha256(emb.hf_repo.encode("utf-8")).hexdigest()[:12]
+                dirname = f"{dirname}-{repo_hash}"
             emb.model_dir = str(self.state_dir / "models" / dirname)
         coreai_model = str(self.embeddings.coreai_vision_model or "").strip()
         self.embeddings.coreai_vision_model = (

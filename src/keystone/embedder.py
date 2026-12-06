@@ -43,10 +43,6 @@ OPENAI_CLIP_MODEL = "openai-vit-l-14"
 LAION_CLIP_MODEL = "laion-vit-l-14"
 DEFAULT_CLIP_HF_REPO = "Xenova/clip-vit-large-patch14"
 LAION_CLIP_HF_REPO = "immich-app/ViT-L-14__laion2b-s32b-b82k"
-CLIP_DEFAULT_REPOS = {
-    OPENAI_CLIP_MODEL: DEFAULT_CLIP_HF_REPO,
-    LAION_CLIP_MODEL: LAION_CLIP_HF_REPO,
-}
 CLIP_HF_REVISION = "c307790166907339eed5a9a53a249af534102536"
 CLIP_FILE_SHA256: dict[str, str] = {
     "tokenizer.json": "72ed5c96db5729294468543e4bc75fce14ca63f58e37300290189ba1c1e52b85",
@@ -69,9 +65,9 @@ LAION_CLIP_FILE_SHA256 = {
     "textual/model.onnx": "6e2f5898775541b21035d50926d98adefbf289d1416c2076bced0eae0d08c386",
     "visual/model.onnx": "8c9582839bf76c0dbfc1b3a06aabb75cc88a00b50a6ce2d964c5f98d9e4b6ad4",
 }
-_PINNED_CLIP_REPOS = {
-    DEFAULT_CLIP_HF_REPO: (CLIP_HF_REVISION, CLIP_FILE_SHA256),
-    LAION_CLIP_HF_REPO: (LAION_CLIP_HF_REVISION, LAION_CLIP_FILE_SHA256),
+CLIP_MODEL_SOURCES: dict[str, tuple[str, str, dict[str, str]]] = {
+    OPENAI_CLIP_MODEL: (DEFAULT_CLIP_HF_REPO, CLIP_HF_REVISION, CLIP_FILE_SHA256),
+    LAION_CLIP_MODEL: (LAION_CLIP_HF_REPO, LAION_CLIP_HF_REVISION, LAION_CLIP_FILE_SHA256),
 }
 _CLIP_CONTEXT = 77
 _CLIP_BOS_ID = 49406
@@ -98,13 +94,19 @@ CLIP_QUANTIZATIONS: dict[str, str] = {
 _QUANTIZATION_ALIASES = {"float32": "fp32", "float16": "fp16", "": "fp32"}
 
 
-def normalize_clip_model(value: str) -> str:
+def normalize_clip_model(value: str, *, backend: str = "clip") -> str:
     """Normalize the profile name, including ViT-L/14 and underscore spellings."""
     key = str(value).strip().lower().replace("_", "-").replace("/", "-")
     key = {"openai": OPENAI_CLIP_MODEL, "laion": LAION_CLIP_MODEL}.get(key, key)
-    if key not in CLIP_DEFAULT_REPOS:
+    if key not in CLIP_MODEL_SOURCES:
         raise ValueError(
-            f"Unsupported embeddings.model {value!r}; choose one of {', '.join(CLIP_DEFAULT_REPOS)}"
+            f"Unsupported embeddings.model {value!r}; choose one of {', '.join(CLIP_MODEL_SOURCES)}"
+        )
+    normalized_backend = str(backend or "clip").strip().lower()
+    if key != OPENAI_CLIP_MODEL and normalized_backend != "clip":
+        raise ValueError(
+            f"embeddings.model {key!r} requires embeddings.backend: clip "
+            "(KEYSTONE_EMBEDDINGS_BACKEND=clip)"
         )
     return key
 
@@ -293,7 +295,8 @@ class ClipOnnxEmbedder:
         self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
         self.clip_model = normalize_clip_model(config.model)
-        self.hf_repo = config.hf_repo or CLIP_DEFAULT_REPOS[self.clip_model]
+        default_repo = CLIP_MODEL_SOURCES[self.clip_model][0]
+        self.hf_repo = str(config.hf_repo or "").strip() or default_repo
         self.quantization = normalize_quantization(config.quantization, model=self.clip_model)
         self.lazy_text_model = bool(getattr(config, "lazy_text_model", False))
         self.text_idle_unload_seconds = max(
@@ -368,8 +371,9 @@ class ClipOnnxEmbedder:
             self._ready = True
 
     def _ensure_files_sync(self) -> None:
-        is_pinned = self.hf_repo == CLIP_DEFAULT_REPOS[self.clip_model]
-        revision, hashes = _PINNED_CLIP_REPOS[self.hf_repo] if is_pinned else ("main", {})
+        default_repo, pinned_revision, pinned_hashes = CLIP_MODEL_SOURCES[self.clip_model]
+        is_pinned = self.hf_repo == default_repo
+        revision, hashes = (pinned_revision, pinned_hashes) if is_pinned else ("main", {})
         for rel in self._files:
             target = self.model_dir / rel
             if not target.is_file():
@@ -720,9 +724,10 @@ class OllamaTextEmbedder:
 def create_embedder(
     config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
 ) -> Embedder:
-    backend = config.backend.lower()
+    backend = str(config.backend or "clip").strip().lower()
     if backend == "clip":
         return ClipOnnxEmbedder(config, acceleration=acceleration)
     if backend == "ollama":
+        normalize_clip_model(config.model, backend=backend)
         return OllamaTextEmbedder(config)
     raise ValueError(f"Unsupported embeddings backend: {config.backend!r}")
