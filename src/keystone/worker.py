@@ -1184,10 +1184,14 @@ def select_lpr_timestamps(
     return sorted(chosen)
 
 
+_TRIGGER_META_SOURCES = ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta")
+_DETECTION_ALIASES = {"face": "person", "licenseplate": "vehicle"}
+
+
 def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
     """Return sorted canonical object classes detected in this Protect event."""
     kinds: set[str] = set()
-    for source in ("thumbnailMeta", "personMeta", "vehicleMeta", "faceMeta", "roiMeta"):
+    for source in _TRIGGER_META_SOURCES:
         for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
             k = "person" if source == "faceMeta" else (kind or "").strip().lower()
             if k == "face":
@@ -1197,6 +1201,21 @@ def extract_trigger_objects(body: dict[str, Any]) -> list[str]:
         if kinds and source == "thumbnailMeta":
             break
     return sorted(kinds)
+
+
+def event_detection_types(body: dict[str, Any]) -> set[str]:
+    """Every object class Protect reports for the event, from all metadata and smartDetectTypes.
+
+    Unlike ``extract_trigger_objects`` (the caption focus), this never stops at the thumbnails.
+    """
+    kinds: set[str] = set()
+    for source in _TRIGGER_META_SOURCES:
+        for _tr, _ts, _coord, kind, _conf in extract_meta_regions(body.get(source)):
+            kinds.add("person" if source == "faceMeta" else _meta_object_kind(source, kind))
+    smart_types = body.get("smartDetectTypes")
+    if isinstance(smart_types, list):
+        kinds.update(str(t).strip().lower() for t in smart_types)
+    return {_DETECTION_ALIASES.get(k, k) for k in kinds} & _SNAPSHOT_TYPES
 
 
 def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
@@ -2829,19 +2848,19 @@ class WorkerService:
         self.caption_consecutive_failed = 0
         self.caption_last_success_at = int(time.time() * 1000)
 
-    def _caption_skip_reason(self, trigger_objects: Sequence[str]) -> str | None:
+    def _caption_skip_reason(self, detected_types: Sequence[str]) -> str | None:
         allowed_types = self.config.vision.caption_object_types
-        if self.vision.enabled and allowed_types and set(allowed_types).isdisjoint(trigger_objects):
+        if self.vision.enabled and allowed_types and set(allowed_types).isdisjoint(detected_types):
             return "object_type"
         return None
 
     def _record_caption_skip(
-        self, reason: str, camera_id: str, event_id: str, trigger_objects: Sequence[str],
+        self, reason: str, camera_id: str, event_id: str, detected_types: Sequence[str],
     ) -> None:
         self._captions_skipped[reason] += 1
         LOG.info(
             "Skipping caption event=%s cam=%s objects=%s reason=%s",
-            event_id, camera_id, trigger_objects, reason,
+            event_id, camera_id, detected_types, reason,
         )
 
     def status(self) -> dict[str, Any]:
@@ -4084,7 +4103,8 @@ class WorkerService:
             or "animal" in trigger_objects
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
-        skip_reason = self._caption_skip_reason(trigger_objects)
+        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        skip_reason = self._caption_skip_reason(detected_types)
         if self.vision.enabled and skip_reason is None:
             async with self._vlm_gate.caption(camera_id, event_id) as slot:
                 hint, matched_episodes = self._build_context_hint_with_episodes(
@@ -4313,7 +4333,7 @@ class WorkerService:
                 )
         else:
             if skip_reason is not None:
-                self._record_caption_skip(skip_reason, camera_id, event_id, trigger_objects)
+                self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
             reconciled_wildlife = reconcile_wildlife_with_vlm(
                 clip_species=clip_wildlife,
                 by_crop=wildlife_by_crop,
@@ -4623,9 +4643,10 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
-        skip_reason = self._caption_skip_reason(trigger_objects)
+        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        skip_reason = self._caption_skip_reason(detected_types)
         if skip_reason is not None:
-            self._record_caption_skip(skip_reason, camera_id, event_id, trigger_objects)
+            self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
         elif self.vision.enabled:
             has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
             person_identities = [i for i in identities if i.kind == "person"]

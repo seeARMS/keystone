@@ -23,6 +23,7 @@ from keystone.worker import (
     MediaFetchError,
     WorkerService,
     count_person_trackers,
+    event_detection_types,
     export_lead_seconds,
 )
 
@@ -1172,6 +1173,32 @@ async def test_caption_object_type_matches_mixed_events_and_wildlife(worker, wil
     assert focus == (["person", "animal"] if wildlife_promotion else ["person", "vehicle"])
     assert worker.status()["captionsSkipped"] == {"object_type": 0}
     assert worker.caption_count == 1
+
+
+@pytest.mark.parametrize("source", ["personMeta", "smartDetectTypes"])
+async def test_caption_object_types_see_detections_beyond_thumbnails(worker, source):
+    # The thumbnails list only a vehicle; the person appears in other Protect metadata.
+    worker.config.vision.caption_object_types = ["person"]
+    body = caption_request("hidden-person")["payload"]
+    body["thumbnailMeta"] = [object_meta(1, 3000, "vehicle")]
+    body[source] = [object_meta(2, 3000)] if source == "personMeta" else ["vehicle", "person"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_awaited_once()
+    assert worker.status()["captionsSkipped"] == {"object_type": 0}
+
+
+def test_event_detection_types_reads_all_metadata_and_smart_types():
+    body = {
+        "thumbnailMeta": [object_meta(1, 3000, "vehicle")],
+        "vehicleMeta": [object_meta(2, 3000)],
+        "faceMeta": [object_meta(3, 3000)],
+        "smartDetectTypes": ["licensePlate", "Animal", "smoke"],
+    }
+    assert event_detection_types(body) == {"vehicle", "person", "animal"}
+    assert event_detection_types({"smartDetectTypes": ["face", "package"]}) == {"person", "package"}
+    assert event_detection_types({}) == set()
 
 
 async def test_caption_object_types_do_not_filter_on_demand_summary(worker):
