@@ -157,7 +157,7 @@ The Proxmox installer maps the Intel render node and its card node when availabl
 
 In the Unraid web UI, open **Apps**, search for **Keystone**, and click **Install**. [View Keystone in Unraid Community Apps](https://ca.unraid.net/apps/keystone-00kvmzc0p9mclg).
 
-Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Template fields override the matching settings in `config.yaml`.
+Set **Network Type** to `br0` with a fixed LAN IP. Enter your Protect controller's IP and, if you want event descriptions, configure a vision provider and server URL. Click **Apply**. Keystone stores its data in `/mnt/user/appdata/keystone`. Leave optional fields blank to use the matching values from `config.yaml`. Keystone logs each template override at startup.
 
 The container uses bundled PostgreSQL by default. To connect an existing server, see [Use an existing PostgreSQL server with keystone-aio](#use-an-existing-postgresql-server-with-keystone-aio).
 
@@ -317,6 +317,8 @@ vision:
 - **Skip descriptions:** set `vision.provider: disabled`. Find Anything search and detections still work with no vision server.
 
 For `openai` and `openai-compatible`, a bare host uses `/v1/chat/completions`. Keystone appends `/chat/completions` to an explicitly configured API path and also accepts the full endpoint URL. For older proxy configs such as `/proxy`, a 404 triggers a retry at `/proxy/v1/chat/completions`. Set the full API path (such as `/proxy/v1`) to reach that route directly.
+
+Set `vision.custom_prompt` to replace the built-in event caption prompt, for example to name local carriers. Start with `DEFAULT_SYSTEM_PROMPT` in [`src/keystone/vlm.py`](src/keystone/vlm.py) or the [example configuration](config.example.yaml). Keep the compact single-line JSON instruction and its schema and field instructions for captions and tags, including `subjects`, `vehicle_interaction`, and `attributes`. On-demand AI Summaries use a separate fixed prompt.
 
 To limit automatic event descriptions to specific detections, set `vision.caption_object_types: [person, animal]` or `KEYSTONE_VISION_CAPTION_OBJECT_TYPES=person,animal`. The valid types are `person`, `vehicle`, `animal`, and `package`. The default `[]` allows all events. With a nonempty list, an event qualifies when at least one detected type matches. Keystone skips events with no detected type, along with events whose types are all outside the list. Protect callbacks and configured Find Anything indexing continue for skipped events. On-demand AI Summaries remain available, and skipped events add no cross-camera sightings. The `keystone_captions_skipped_total{reason="object_type"}` counter is available at `/metrics`.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -963,9 +964,33 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 setattr(obj, key, value)
 
 
-def load_config(config_path: str | Path | None = None, *, use_env: bool = True) -> Config:
-    """Load config from YAML file (if present) and overlay environment variables."""
+# Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
+# value is empty, as older templates' blank-first provider fields did. Booleans are
+# covered by their cast function.
+_UNRAID_DROPDOWN_ENV = {"VISION_PROVIDER", "ACCEL_PROVIDER", "ACCEL_FFMPEG_HWACCEL", "WEB_BIND_HOST"}
+
+
+def _format_override_value(attr: str, value: Any) -> str:
+    if (
+        attr in {"api_key", "password", "token", "postgres_admin_url", "webhook_url"}
+        or (attr.endswith(("_api_key", "_password", "_token")) and attr != "sync_postgres_password")
+    ):
+        return "***"
+    text = str(value).lower() if isinstance(value, bool) else str(value)
+    if attr.endswith("_url"):
+        text = re.sub(r"^(\s*(?:(?:[\w+.-]+:)?//)?)[^/?#]*@", r"\1", text, count=1)
+    return text.replace("\r", r"\r").replace("\n", r"\n")
+
+
+def load_config(
+    config_path: str | Path | None = None,
+    *,
+    use_env: bool = True,
+    env_messages: list[tuple[int, str]] | None = None,
+) -> Config:
+    """Load YAML and environment values, optionally collecting sanitized startup messages."""
     cfg = Config()
+    raw: dict[str, Any] = {}
     path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
     if path_str:
         path = Path(path_str).expanduser()
@@ -1201,9 +1226,35 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
     ]
+    sections = {id(value): key for key, value in vars(cfg).items()}
     for suffix, target, attr, cast in env_map:
-        raw_val = os.environ.get(env_var(suffix))
-        if raw_val is not None and raw_val != "":
-            setattr(target, attr, cast(raw_val))
+        name = env_var(suffix)
+        raw_val = os.environ.get(name)
+        if not raw_val:
+            continue
+        ignored = "|" in raw_val and (cast is _as_bool or suffix in _UNRAID_DROPDOWN_ENV)
+        value = None if ignored else cast(raw_val)
+        old = getattr(target, attr)
+        if env_messages is not None and (ignored or value != old):
+            section = "" if target is cfg else sections[id(target)]
+            key = f"{section}.{attr}" if section else attr
+            yaml_section = raw.get(section) if section else raw
+            in_yaml = isinstance(yaml_section, dict) and yaml_section.get(attr) is not None
+            if ignored:
+                source = "config.yaml" if in_yaml else "its default"
+                env_messages.append((
+                    logging.WARNING,
+                    f"Ignoring {name} because its value looks like an Unraid option list. "
+                    f"Using {key} from {source}.",
+                ))
+            else:
+                source = "config.yaml" if in_yaml else "default"
+                env_messages.append((
+                    logging.INFO,
+                    f"{key}={_format_override_value(attr, value)} from {name} "
+                    f"({source}: {_format_override_value(attr, old)})",
+                ))
+        if not ignored:
+            setattr(target, attr, value)
 
     return cfg.resolve_defaults()

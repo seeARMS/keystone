@@ -1,5 +1,6 @@
 import inspect
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,11 @@ UNRAID_TEMPLATE = ROOT / "unraid/keystone.xml"
 VISION_URL = "http://192.0.2.50:11434"
 POSTGRES_SETUP = ROOT / "docker/init-protect-db.sql"
 TEST_PG_PASSWORD = "test-only !@:/% password"
+UNRAID_PROVIDER_OPTIONS = {
+    "KEYSTONE_VISION_PROVIDER": ("ollama", "openai-compatible", "openai", "anthropic", "disabled"),
+    "KEYSTONE_ACCEL_PROVIDER": ("auto", "cpu", "openvino", "cuda", "migraphx"),
+    "KEYSTONE_ACCEL_FFMPEG_HWACCEL": ("auto", "vaapi", "none"),
+}
 
 
 def test_aio_entrypoint_bash_syntax():
@@ -60,20 +66,9 @@ def test_unraid_template_variables():
     assert variables.keys() <= config_env | entrypoint_env
     assert variables["KEYSTONE_CONTROLLER_HOST"].get("Required") == "true"
 
-    provider = variables["KEYSTONE_VISION_PROVIDER"]
-    assert provider.attrib["Default"].split("|") == [
-        "",
-        "ollama",
-        "openai-compatible",
-        "openai",
-        "anthropic",
-        "disabled",
-    ]
-    assert not provider.text
-
     for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         assert variables[f"KEYSTONE_VISION_{target}"].get("Required") == "false"
-    for target in ("BASE_URL", "MODEL", "API_KEY"):
+    for target in ("PROVIDER", "BASE_URL", "MODEL", "API_KEY"):
         field = variables[f"KEYSTONE_VISION_{target}"]
         assert field.get("Default") == ""
         assert not field.text
@@ -103,20 +98,57 @@ def test_unraid_template_variables():
     assert aiport.get("Default") == "false|true"
     assert aiport.text == "false"
 
-    for target, default in {
-        "PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
-        "OPENVINO_DEVICE": "",
-        "FFMPEG_HWACCEL": "|auto|vaapi|none",
-    }.items():
+    for target in ("PROVIDER", "OPENVINO_DEVICE", "FFMPEG_HWACCEL"):
         field = variables[f"KEYSTONE_ACCEL_{target}"]
-        assert field.get("Default") == default
+        assert field.get("Default") == ""
         assert field.get("Display") == "advanced"
         assert field.get("Required") == "false"
         assert not field.text
 
+    for target, options in UNRAID_PROVIDER_OPTIONS.items():
+        description = variables[target].attrib["Description"]
+        assert "Leave blank to use config.yaml" in description
+        for option in options:
+            assert re.search(rf"(?<![\w-]){re.escape(option)}(?![\w-])", description)
+    for field in variables.values():
+        if "|" in field.attrib["Default"]:
+            assert field.text and field.text in field.attrib["Default"].split("|"), field.attrib
+
     assert container.findtext("Repository") == "ghcr.io/seearms/keystone-aio:latest"
     assert "ghcr.io/seearms/keystone-aio:latest-intel" in container.findtext("Overview", "")
     assert not container.findall("./Config[@Type='Device']")
+
+
+def test_unraid_option_lists_use_yaml(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    config = yaml.safe_load(EXAMPLE_CONFIG.read_text())
+    config["faces"]["enabled"] = True
+    config["device"]["advertise_ip"] = "192.0.2.10"
+    config_path.write_text(yaml.safe_dump(config))
+    expected = load_config(config_path, use_env=False)
+    option_lists = {
+        field.attrib["Target"]: field.attrib["Default"]
+        for field in ET.parse(UNRAID_TEMPLATE).getroot().findall("./Config[@Type='Variable']")
+        if "|" in field.attrib["Default"]
+    }
+    option_lists.update({
+        "KEYSTONE_VISION_PROVIDER": "|ollama|openai-compatible|openai|anthropic|disabled",
+        "KEYSTONE_ACCEL_PROVIDER": "|auto|openvino|cuda|migraphx|cpu",
+        "KEYSTONE_ACCEL_FFMPEG_HWACCEL": "|auto|vaapi|none",
+    })
+    for target, options in option_lists.items():
+        monkeypatch.setenv(target, options)
+    assert load_config(config_path) == expected
+
+    messages = []
+    assert load_config(config_path, env_messages=messages) == expected
+    assert len(messages) == len(option_lists)
+    for target in option_lists:
+        assert any(
+            level == logging.WARNING and target in msg
+            and "option list" in msg and "ignoring" in msg.lower()
+            for level, msg in messages
+        ), target
 
 
 @pytest.fixture(scope="module")
