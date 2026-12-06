@@ -453,7 +453,7 @@ def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, p
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     marker = '\n[ -x "$VENV/bin/python" ]'
     _, start, tail = installer.partition(marker)
-    body, end, _ = tail.partition("\nwrite_unit\n")
+    body, end, _ = tail.partition("\n# Read settings back through Keystone's own loader")
     assert start and end
     venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
@@ -485,7 +485,7 @@ install() { mkdir -p "${@: -1}"; }
 runuser() { shift 3; "$@"; }
 usermod() { printf 'usermod %s\n' "$*" >>"$TRACE"; }
 write_if_changed() { cat >"$1"; }
-''' + start + body + end],
+''' + start + body + "\nwrite_unit\n"],
         env={
             **os.environ,
             **({"KEYSTONE_ACCEL": mode} if mode else {}),
@@ -497,6 +497,7 @@ write_if_changed() { cat >"$1"; }
             "STATE_DIR": str(tmp_path / "state"),
             "UNIT": str(tmp_path / "keystone.service"),
             "ADMIN_URL": "postgresql:///postgres",
+            "device_enabled": "1",
             "KEYSTONE_CONTROLLER_IP": CONTROLLER,
             "KEYSTONE_VISION_PROVIDER": "disabled",
         },
@@ -1188,20 +1189,27 @@ source "$1"
 @pytest.mark.parametrize(
     ("peers", "expected_peers"), [([], ""), (["192.0.2.1", "2001:db8::/64"], "192.0.2.1/32,2001:db8::/64")]
 )
-def test_install_config_readback_ignores_shell_env_and_reads_trusted_peers(tmp_path, peers, expected_peers):
+@pytest.mark.parametrize("device_enabled", [False, True])
+def test_install_config_readback_ignores_shell_env_and_reads_trusted_peers(
+    tmp_path, peers, expected_peers, device_enabled
+):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     _, start, tail = installer.partition(
-        "\nread -r controller web_host web_port web_enabled vision_provider trusted_peers < <("
+        "\nread -r device_enabled controller web_host web_port web_enabled vision_provider trusted_peers < <("
     )
     line_end = tail.find('|| die "Could not read $CONFIG."')
     assert start and line_end != -1
-    snippet = f"{start}{tail[:line_end]}|| exit 1\nprintf '%s|%s\\n' \"$vision_provider\" \"$trusted_peers\"\n"
+    snippet = (
+        f"{start}{tail[:line_end]}|| exit 1\n"
+        """printf '%s|%s|%s\\n' "$vision_provider" "$device_enabled" "$trusted_peers"\n"""
+    )
 
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         f"state_dir: {tmp_path / 'state'}\n"
         f'controller:\n  host: "{CONTROLLER}"\n  trusted_peers: {peers!r}\n'
-        'device:\n  advertise_ip: "192.0.2.11"\n'
+        f'device:\n  advertise_ip: "192.0.2.11"\n  enabled: {str(device_enabled).lower()}\n'
+        f"aiport:\n  enabled: {str(not device_enabled).lower()}\n"
         "vision:\n  provider: ollama\n  base_url: http://192.0.2.30:11434\n",
         encoding="utf-8",
     )
@@ -1214,12 +1222,147 @@ def test_install_config_readback_ignores_shell_env_and_reads_trusted_peers(tmp_p
             "VENV": str(fake_venv),
             "CONFIG": str(config_path),
             "KEYSTONE_VISION_PROVIDER": "disabled",
+            "KEYSTONE_DEVICE_ENABLED": str(not device_enabled).lower(),
         },
         capture_output=True,
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == f"ollama|{expected_peers}"
+    assert result.stdout.strip() == f"ollama|{int(device_enabled)}|{expected_peers}"
+
+
+@pytest.mark.parametrize(("device_enabled", "dependency"), [(0, ""), (1, " postgresql.service")])
+def test_install_unit_wants_postgres_only_with_ai_key(device_enabled, dependency):
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+write_if_changed() { cat; }
+write_unit
+'''],
+        env={
+            **os.environ,
+            "accel_mode": "cpu",
+            "device_enabled": str(device_enabled),
+            "UNIT": "/etc/systemd/system/keystone.service",
+            "CONFIG": "/etc/keystone/config.yaml",
+            "VENV": "/opt/keystone/venv",
+            "ADMIN_URL": "postgresql:///postgres?host=/var/run/postgresql",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert [line for line in result.stdout.splitlines() if line.startswith(("After=", "Wants="))] == [
+        f"After=network-online.target{dependency}",
+        f"Wants=network-online.target{dependency}",
+    ]
+
+
+def _run_install_postgres(tmp_path, *, device_enabled, pg_state, files_changed=False):
+    installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
+    _, start, tail = installer.partition('\nsay "Installing packages"\n')
+    packages, packages_end, _ = tail.partition('\nsay "Installing Keystone"\n')
+    _, readback_end, tail = installer.partition('|| die "Could not read $CONFIG."\n')
+    setup, setup_end, _ = tail.partition('\nsay "Starting Keystone')
+    assert start and packages_end and readback_end and setup_end
+    pg_conf = tmp_path / "etc/postgresql/17/main"
+    pg_conf.mkdir(parents=True)
+    (pg_conf / "pg_hba.conf").touch()
+    trace = tmp_path / "trace"
+    body = (start + packages + setup).replace("/etc/postgresql", "$TEST_ETC/postgresql")
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _source_install_lib() + r'''
+apt-get() { printf 'apt-get %s\n' "$*" >>"$TRACE"; }
+pg_lsclusters() {
+    printf 'pg_lsclusters %s\n' "$*" >>"$TRACE"
+    printf '17 main 5432 down postgres\n'
+}
+write_unit() { :; }
+write_if_changed() {
+    printf 'write_if_changed %s\n' "$*" >>"$TRACE"
+    cat >/dev/null
+    [ "$FILES_CHANGED" = true ]
+}
+systemctl() {
+    printf 'systemctl %s\n' "$*" >>"$TRACE"
+    if [ "$1" = is-enabled ]; then
+        [ "$PG_STATE" = enabled ]
+    else
+        [ "$PG_STATE" != masked ]
+    fi
+}
+pg() {
+    printf 'pg %s\n' "$*" >>"$TRACE"
+    [ "$PG_STATE" != offline ] || return 1
+    if [ "${2:-}" = 'SHOW server_encoding' ]; then printf 'SQL_ASCII\n'; fi
+}
+''' + body],
+        env={
+            **os.environ,
+            "TEST_ETC": str(tmp_path / "etc"),
+            "TRACE": str(trace),
+            "device_enabled": str(device_enabled),
+            "PG_STATE": pg_state,
+            "FILES_CHANGED": str(files_changed).lower(),
+            "controller": CONTROLLER,
+            "trusted_peers": "",
+            "VENV": str(_make_fake_venv(tmp_path)),
+            "SRC_DIR": str(REPO),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, trace.read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize("pg_state", ["disabled", "enabled"])
+def test_install_ai_port_only_skips_postgres(tmp_path, pg_state):
+    result, actions = _run_install_postgres(tmp_path, device_enabled=0, pg_state=pg_state)
+    assert result.returncode == 0, result.stderr
+    assert actions == [
+        "apt-get update -qq",
+        "apt-get install -y -qq --no-install-recommends ca-certificates curl ffmpeg git python3 python3-venv",
+        "systemctl is-enabled --quiet postgresql",
+    ]
+    assert not (tmp_path / "etc/postgresql-common").exists()
+    assert "Skipping PostgreSQL setup" in result.stdout
+    assert "device.enabled: false" in result.stdout
+    assert ("systemctl disable --now postgresql" in result.stdout) == (pg_state == "enabled")
+
+
+@pytest.mark.parametrize("pg_state", ["offline", "wrong-encoding"])
+def test_install_postgres_distinguishes_connection_and_encoding_failures(tmp_path, pg_state):
+    result, actions = _run_install_postgres(tmp_path, device_enabled=1, pg_state=pg_state)
+    assert result.returncode == 1
+    start = "systemctl start postgresql@17-main"
+    if pg_state == "offline":
+        assert actions[actions.index(start):] == [
+            start,
+            "pg -c SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'",
+        ]
+        assert "PostgreSQL cluster 17/main isn't accepting connections" in result.stderr
+        assert "systemctl status postgresql@17-main" in result.stderr
+        assert "isn't UTF-8" not in result.stderr
+    else:
+        assert actions[actions.index(start):] == [
+            start,
+            "pg -c SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'",
+            "pg -c SHOW server_encoding",
+        ]
+        assert "PostgreSQL cluster 17/main isn't UTF-8" in result.stderr
+
+
+@pytest.mark.parametrize(("files_changed", "action"), [(False, "start"), (True, "restart")])
+def test_install_postgres_reports_cluster_start_failure(tmp_path, files_changed, action):
+    result, actions = _run_install_postgres(
+        tmp_path, device_enabled=1, pg_state="masked", files_changed=files_changed
+    )
+    assert result.returncode == 1
+    assert actions[-1] == f"systemctl {action} postgresql@17-main"
+    assert "PostgreSQL couldn't be started" in result.stderr
+    assert "postgresql@17-main" in result.stderr
+    assert "AI Key needs it for Find Anything" in result.stderr
+    assert "device.enabled: false" in result.stderr
 
 
 @pytest.mark.parametrize("provider", ["disabled", "openai-compatible"])

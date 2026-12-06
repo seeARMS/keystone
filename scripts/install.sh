@@ -4,9 +4,10 @@
 #
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
 #
-# It installs PostgreSQL with pgvector for Find Anything, Keystone in /opt/keystone,
-# its settings in /etc/keystone/config.yaml, and a `keystone` systemd service. Run it
-# again to update: it keeps your config, database and state.
+# It installs Keystone in /opt/keystone, its settings in /etc/keystone/config.yaml,
+# and a `keystone` systemd service. It sets up PostgreSQL with pgvector for Find
+# Anything only when the AI Key is on. Run it again to update and keep your config,
+# database and state.
 #
 # Optional environment variables (for non-interactive installs):
 #   KEYSTONE_CONTROLLER_IP    UniFi Protect's IPv4 address (asked on first install)
@@ -481,7 +482,10 @@ disable_openvino_telemetry() {
 }
 
 write_unit() {
-  local group supplementary_groups=""
+  local group supplementary_groups="" postgres_dependency=""
+  if [ "$device_enabled" = 1 ]; then
+    postgres_dependency=" postgresql.service"
+  fi
   if [ "$accel_mode" = intel ]; then
     for group in render video; do
       if getent group "$group" >/dev/null; then
@@ -496,8 +500,8 @@ write_unit() {
 [Unit]
 Description=Keystone, a virtual AI Key and AI Port for UniFi Protect
 Documentation=https://github.com/seeARMS/keystone
-After=network-online.target postgresql.service
-Wants=network-online.target postgresql.service
+After=network-online.target$postgres_dependency
+Wants=network-online.target$postgres_dependency
 
 [Service]
 User=keystone
@@ -574,18 +578,8 @@ esac
 say "Installing packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-# Debian creates the PostgreSQL cluster in the system locale, which a fresh container
-# often leaves as C (SQL_ASCII). Protect's search database needs UTF-8.
-mkdir -p /etc/postgresql-common/createcluster.d
-echo "initdb_options = '--encoding=UTF8 --locale=C.UTF-8'" >/etc/postgresql-common/createcluster.d/keystone.conf
-# ssl-cert first, so the PostgreSQL cluster is created with its TLS certificate.
-apt-get install -y -qq --no-install-recommends ssl-cert >/dev/null
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl ffmpeg git postgresql python3 python3-venv >/dev/null
-# Protect connects to port 5432, so use the cluster there.
-read -r pg_major pg_cluster < <(pg_lsclusters --no-header | awk '$3 == 5432 {print $1, $2; exit}') ||
-  die "No PostgreSQL cluster uses port 5432, which Protect connects to. See: pg_lsclusters"
-apt-get install -y -qq --no-install-recommends "postgresql-$pg_major-pgvector" >/dev/null
+  ca-certificates curl ffmpeg git python3 python3-venv >/dev/null
 
 say "Installing Keystone"
 id keystone >/dev/null 2>&1 ||
@@ -628,20 +622,33 @@ if [ ! -f "$CONFIG" ]; then
   write_config
 fi
 
-write_unit
-
 # Read settings back through Keystone's own loader with a clean environment so shell
 # KEYSTONE_* variables can't differ from what the systemd unit will actually load.
-read -r controller web_host web_port web_enabled vision_provider trusted_peers < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
+read -r device_enabled controller web_host web_port web_enabled vision_provider trusted_peers < <(env -i PATH="$PATH" KEYSTONE_CONFIG="$CONFIG" "$VENV/bin/python" -c '
 from keystone.config import load_config
 c = load_config()
-print(c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower(), ",".join(c.controller.trusted_peers))
+print(int(c.device.enabled), c.controller.host, c.web.bind_host or "127.0.0.1", c.web.port, int(c.web.enabled), c.vision.provider.lower(), ",".join(c.controller.trusted_peers))
 ') || die "Could not read $CONFIG."
 
-say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
-pg_conf=/etc/postgresql/$pg_major/$pg_cluster
-restart_pg=false
-write_if_changed "$pg_conf/conf.d/keystone.conf" 0644 postgres:postgres <<'EOF' && restart_pg=true
+write_unit
+
+if [ "$device_enabled" = 1 ]; then
+  # Debian creates the PostgreSQL cluster in the system locale, which a fresh container
+  # often leaves as C (SQL_ASCII). Protect's search database needs UTF-8.
+  mkdir -p /etc/postgresql-common/createcluster.d
+  echo "initdb_options = '--encoding=UTF8 --locale=C.UTF-8'" >/etc/postgresql-common/createcluster.d/keystone.conf
+  # ssl-cert first, so the PostgreSQL cluster is created with its TLS certificate.
+  apt-get install -y -qq --no-install-recommends ssl-cert >/dev/null
+  apt-get install -y -qq --no-install-recommends postgresql >/dev/null
+  # Protect connects to port 5432, so use the cluster there.
+  read -r pg_major pg_cluster < <(pg_lsclusters --no-header | awk '$3 == 5432 {print $1, $2; exit}') ||
+    die "No PostgreSQL cluster uses port 5432, which Protect connects to. See: pg_lsclusters"
+  apt-get install -y -qq --no-install-recommends "postgresql-$pg_major-pgvector" >/dev/null
+
+  say "Setting up PostgreSQL $pg_major/$pg_cluster for Find Anything"
+  pg_conf=/etc/postgresql/$pg_major/$pg_cluster
+  pg_action=start
+  write_if_changed "$pg_conf/conf.d/keystone.conf" 0644 postgres:postgres <<'EOF' && pg_action=restart
 # Managed by Keystone's install.sh. Protect connects over TLS on 5432 for Find Anything.
 listen_addresses = '*'
 ssl = on
@@ -649,19 +656,23 @@ ssl_min_protocol_version = 'TLSv1.2'
 ssl_cert_file = '/etc/ssl/certs/ssl-cert-snakeoil.pem'
 ssl_key_file = '/etc/ssl/private/ssl-cert-snakeoil.key'
 EOF
-{
-  sed '/^# BEGIN keystone/,/^# END keystone/d' "$pg_conf/pg_hba.conf"
-  keystone_pg_hba_block "$controller" "$trusted_peers"
-} | write_if_changed "$pg_conf/pg_hba.conf" 0640 postgres:postgres && restart_pg=true
-if $restart_pg; then
-  systemctl restart "postgresql@$pg_major-$pg_cluster"
-fi
-if [ "$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'")" != 1 ]; then
-  [ "$(pg -c 'SHOW server_encoding')" = UTF8 ] ||
-    die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
-  pg -f "$SRC_DIR/docker/init-protect-db.sql"
-fi
-pg <<'EOF'
+  {
+    sed '/^# BEGIN keystone/,/^# END keystone/d' "$pg_conf/pg_hba.conf"
+    keystone_pg_hba_block "$controller" "$trusted_peers"
+  } | write_if_changed "$pg_conf/pg_hba.conf" 0640 postgres:postgres && pg_action=restart
+  pg_unit="postgresql@$pg_major-$pg_cluster"
+  systemctl "$pg_action" "$pg_unit" ||
+    die "PostgreSQL couldn't be started ($pg_unit). The AI Key needs it for Find Anything. Set device.enabled: false for an AI-Port-only instance."
+
+  pg_connection_error="PostgreSQL cluster $pg_major/$pg_cluster isn't accepting connections. See: systemctl status $pg_unit"
+  protect_db=$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'") || die "$pg_connection_error"
+  if [ "$protect_db" != 1 ]; then
+    server_encoding=$(pg -c 'SHOW server_encoding') || die "$pg_connection_error"
+    [ "$server_encoding" = UTF8 ] ||
+      die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
+    pg -f "$SRC_DIR/docker/init-protect-db.sql"
+  fi
+  pg <<'EOF'
 SET client_min_messages = warning;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
@@ -670,6 +681,12 @@ DO $$ BEGIN
 END $$;
 GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
 EOF
+else
+  say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false)"
+  if systemctl is-enabled --quiet postgresql 2>/dev/null; then
+    say "Keystone no longer starts PostgreSQL. You can turn it off with: systemctl disable --now postgresql"
+  fi
+fi
 
 say "Starting Keystone (the first start downloads about 1.6 GB of models)"
 systemctl daemon-reload
