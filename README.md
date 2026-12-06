@@ -350,6 +350,8 @@ Set the camera's main stream to **H.264 (AVC)** before pairing. The virtual AI P
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
 
+Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096×1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
+
 **Nest and other cloud cameras:** Protect only adds third-party cameras that speak ONVIF. Use [Scrypted](https://scrypted.app) (with its Google Device Access and ONVIF plugins) to expose each Nest camera to Protect as an ONVIF camera, then pair it with Keystone's AI Port like any other third-party camera. UniFi and ONVIF cameras don't need Scrypted.
 
 <details>
