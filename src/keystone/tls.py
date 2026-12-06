@@ -28,6 +28,10 @@ class PeerCertificateError(OSError):
     """A network or TLS failure while fetching a peer certificate."""
 
 
+class PeerCertificateTimeoutError(PeerCertificateError, TimeoutError):
+    """A timeout while fetching a peer certificate."""
+
+
 def format_endpoint(host: str, port: int) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
@@ -131,7 +135,9 @@ def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -
                     raise PeerCertificateError(f"Peer {endpoint} presented no TLS certificate")
                 return der
     except TimeoutError as exc:
-        raise TimeoutError(f"Timed out fetching TLS certificate from {endpoint} ({exc})") from exc
+        raise PeerCertificateTimeoutError(
+            f"Timed out fetching TLS certificate from {endpoint} ({exc})"
+        ) from exc
     except PeerCertificateError:
         raise
     except OSError as exc:

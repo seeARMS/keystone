@@ -349,7 +349,7 @@ class KeystoneRuntime:
                 configured_fingerprint=controller.control_fingerprint,
                 auto_pin=controller.auto_pin_tls,
             )
-        except (PeerCertificateError, TimeoutError) as exc:
+        except PeerCertificateError as exc:
             endpoint = format_endpoint(controller.host, controller.control_port)
             reason = str(exc.__cause__ or exc)
             msg = (
