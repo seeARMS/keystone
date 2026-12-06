@@ -1493,6 +1493,7 @@ class WorkerService:
         self.lpr = lpr
         self.detector = detector
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
+        self.camera_name_lookup: Callable[[str], str] | None = None
         self.history = history
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
@@ -1569,6 +1570,10 @@ class WorkerService:
         cam = self._lookup_camera_config(camera_id)
         if cam and cam.name:
             return cam.name
+        if self.camera_name_lookup is not None:
+            name = self.camera_name_lookup(camera_id)
+            if name:
+                return name
         return camera_id
 
     async def record_activity(

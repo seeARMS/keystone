@@ -558,14 +558,14 @@ If OpenVINO or VA-API fails to initialize, Keystone logs a warning and falls bac
 
 The CUDA build can run the AI Port YOLOX detector, CLIP image and text encoders, face detector and recognizer, plate detector and OCR, and GFPGAN face enhancer on an NVIDIA GPU. It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) with the default FP32 CLIP models. The host needs a CUDA 13.0-compatible NVIDIA driver, Docker Compose 2.30 or newer, and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
-From a Keystone repository checkout, prepare your configuration and start the stack:
+For **Docker Compose** on a Linux amd64 host, run these commands in your Keystone Compose directory to pull the prebuilt CUDA image:
 
 ```bash
-python3 scripts/setup-compose.py
-docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d --build
+curl -fsSLO https://raw.githubusercontent.com/seeARMS/keystone/main/docker-compose.cuda.yml
+docker compose -f docker-compose.yml -f docker-compose.cuda.yml up -d
 ```
 
-The override builds a local image, exposes the GPU and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. On amd64, `ghcr.io/seearms/keystone:latest-cuda` and `keystone-aio:latest-cuda` are prebuilt; run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
+In a repository checkout, use the included override after running `python3 scripts/setup-compose.py`. Keep both `-f` options on later Compose commands, including image updates. The override pulls `ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda` (set `KEYSTONE_IMAGE_TAG=edge` in `.env` to pull `:edge-cuda` before the next versioned release is tagged), exposes the GPU, and sets `KEYSTONE_ACCEL_PROVIDER=cuda`. On Linux ARM64 (or for a local build), build the `cuda` target locally (`docker build --target cuda -t keystone-cuda:local .`) and point `image:` in `docker-compose.cuda.yml` at `keystone-cuda:local`. Prebuilt `keystone-aio:latest-cuda` images are also published for amd64; run them with `--gpus all` and `KEYSTONE_ACCEL_PROVIDER=cuda`. Native installations with a compatible ONNX Runtime GPU wheel and libraries can select `acceleration.provider: cuda` in `config.yaml`. Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs. The dashboard shows the active provider for each loaded model. The text encoder can show **Unloaded** until its first search.
 
 For local Whisper, set `stt.cuda_encoder: true` and `stt.quantization: fp32` with `acceleration.provider: cuda` to opt in. The environment equivalents are `KEYSTONE_STT_CUDA_ENCODER=true`, `KEYSTONE_STT_QUANTIZATION=fp32`, and `KEYSTONE_ACCEL_PROVIDER=cuda`. FP32 needs more RAM and a larger download (about 278 MiB for the Whisper base ONNX weights versus 75 MiB for INT8). The FP32 encoder uses the same CPU fallback as other CUDA models. The decoder runs on CPU.
 

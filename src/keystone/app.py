@@ -10,10 +10,10 @@ from typing import Any
 from aiohttp import web
 
 from .acceleration import acceleration_diagnostics
-from .aiport import AiPortService
+from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
 from .brand import APP_NAME, APP_VERSION
-from .config import Config
-from .control import ControlService, DeviceStateStore
+from .config import Config, normalize_camera_id
+from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
@@ -110,6 +110,38 @@ class KeystoneRuntime:
         self.discovery: DiscoveryService | None = None
         self._mgmt_runner: web.AppRunner | None = None
         self._web_runner: web.AppRunner | None = None
+        self._camera_names_task: asyncio.Task[None] | None = None
+        self._protect_camera_names: dict[str, str] = {}
+        self._protect_camera_display_names: dict[str, str] = {}
+
+    def _update_camera_names(self, cameras: Any) -> None:
+        self._protect_camera_names, self._protect_camera_display_names = (
+            parse_protect_camera_names(cameras, self.config.cameras)
+        )
+
+    def _lookup_protect_camera_name(self, camera_id: str) -> str:
+        return self._protect_camera_names.get(normalize_camera_id(camera_id), "")
+
+    def _status_cameras(self) -> dict[str, str]:
+        discovered = (
+            getattr(self.aiport, "protect_camera_names", None)
+            if self.aiport is not None
+            else self._protect_camera_display_names
+        ) or {}
+        configured_norms = {
+            normalize_camera_id(cid)
+            for cid, cam in self.config.cameras.items()
+            if cam.name
+        }
+        cameras = {
+            cid: name
+            for cid, name in discovered.items()
+            if name and normalize_camera_id(cid) not in configured_norms
+        }
+        for cid, cam in self.config.cameras.items():
+            if cam.name:
+                cameras[cid] = cam.name
+        return cameras
 
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
@@ -168,9 +200,7 @@ class KeystoneRuntime:
                     else {}
                 ),
             },
-            "cameras": {
-                cid: cam.name for cid, cam in self.config.cameras.items() if cam.name
-            },
+            "cameras": self._status_cameras(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -531,7 +561,17 @@ class KeystoneRuntime:
             if self.worker is not None:
                 self.worker.detector = getattr(self.aiport, "detector", None)
                 self.worker.wait_for_live_detection = self.aiport.wait_for_detection_idle
+                self.worker.camera_name_lookup = getattr(
+                    self.aiport, "lookup_protect_camera_name", None
+                )
             await self.aiport.start()
+        elif self.config.controller.api_key:
+            if self.worker is not None:
+                self.worker.camera_name_lookup = self._lookup_protect_camera_name
+            self._camera_names_task = asyncio.create_task(
+                poll_protect_camera_names(self.config, self._update_camera_names),
+                name="keystone-camera-names",
+            )
 
         if self.config.device.discovery_enabled:
             targets: list[DiscoveryTarget] = []
@@ -596,6 +636,11 @@ class KeystoneRuntime:
         if self.discovery is not None:
             await self.discovery.stop()
             self.discovery = None
+        camera_names_task = getattr(self, "_camera_names_task", None)
+        if camera_names_task is not None:
+            camera_names_task.cancel()
+            await join_cancelled_task(camera_names_task)
+            self._camera_names_task = None
         if self.aiport is not None:
             aiport_cleanup_ok = await self.aiport.stop()
             if aiport_cleanup_ok:

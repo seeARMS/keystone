@@ -26,6 +26,7 @@ from keystone.aiport import AiPortService, PairedCameraState
 from keystone.app import KeystoneRuntime
 from keystone.config import CameraContextConfig, Config, load_config
 from keystone.tls import build_server_ssl_context, ensure_device_certificate
+from keystone.worker import WorkerService
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -230,6 +231,87 @@ async def test_aiport_reads_protect_names_by_mac(tmp_path, monkeypatch):
             assert await serve(web.json_response([])) == [(camera.device_id, "")]
         finally:
             await svc.stop()
+
+
+async def test_protect_camera_names_label_worker_captions_and_status(tmp_path, monkeypatch):
+    responses = asyncio.Queue()
+    requests = asyncio.Queue()
+
+    async def list_cameras(request):
+        requests.put_nowait(request.headers.get("X-API-KEY"))
+        return await responses.get()
+
+    app = web.Application()
+    app.router.add_get("/proxy/protect/integration/v1/cameras", list_cameras)
+    cert, key = ensure_device_certificate(tmp_path / "console", "020000000001", "127.0.0.1")
+    server = TestServer(app)
+    await server.start_server(ssl=build_server_ssl_context(cert, key))
+    async with server:
+        monkeypatch.setattr(aiport_mod, "PROTECT_API_PORT", server.port)
+        monkeypatch.setattr(aiport_mod, "CAMERA_NAME_REFRESH_SECONDS", 0)
+        monkeypatch.setenv("KEYSTONE_CONTROLLER_API_KEY", "example-key")
+        monkeypatch.setenv("KEYSTONE_CONTROLLER_HOST", server.host)
+        monkeypatch.setenv("KEYSTONE_STATE_DIR", str(tmp_path / "state"))
+
+        cfg = load_config()
+        cfg.device.enabled = True
+        cfg.device.discovery_enabled = False
+        cfg.aiport.enabled = False
+        cfg.web.enabled = False
+        cfg.embeddings.enabled = False
+        cfg.faces.enabled = False
+        cfg.enhance.enabled = False
+        cfg.stt.enabled = False
+        cfg.lpr.enabled = False
+        cfg.vision.provider = "disabled"
+
+        runtime = KeystoneRuntime(cfg)
+        runtime.worker = WorkerService(
+            cfg,
+            runtime.store,
+            runtime.vision,
+            runtime.embedder,
+            runtime.vocab,
+            runtime.notifier,
+            client_ssl_context=None,
+            media_fingerprint=None,
+        )
+        runtime.worker.camera_name_lookup = runtime._lookup_protect_camera_name
+        runtime._camera_names_task = asyncio.create_task(
+            aiport_mod.poll_protect_camera_names(cfg, runtime._update_camera_names)
+        )
+        try:
+            assert await asyncio.wait_for(requests.get(), 3) == "example-key"
+            cameras = [
+                {
+                    "id": "6b039e9301c6cf03e415a5a9",
+                    "mac": "02:11:22:33:44:aa",
+                    "name": "tp-link Tapo C217",
+                },
+                {
+                    "id": "6b039e9301c6cf03e415a5b0",
+                    "name": "Front Porch",
+                },
+            ]
+            responses.put_nowait(web.json_response(cameras))
+            assert await asyncio.wait_for(requests.get(), 3) == "example-key"
+
+            # Worker caption labels and /api/status cameras resolve 24-char Protect IDs.
+            assert runtime.worker._camera_label("6b039e9301c6cf03e415a5a9") == "tp-link Tapo C217"
+            assert runtime.worker._camera_label("6b039e9301c6cf03e415a5b0") == "Front Porch"
+            status_cams = runtime.get_status()["cameras"]
+            assert status_cams["6b039e9301c6cf03e415a5a9"] == "tp-link Tapo C217"
+            assert status_cams["6b039e9301c6cf03e415a5b0"] == "Front Porch"
+
+            # Configured aliases take precedence even when casing differs.
+            cfg.cameras["6B039E9301C6CF03E415A5A9"] = CameraContextConfig(name="Living Room")
+            assert runtime.worker._camera_label("6b039e9301c6cf03e415a5a9") == "Living Room"
+            status_cams = runtime.get_status()["cameras"]
+            assert status_cams["6B039E9301C6CF03E415A5A9"] == "Living Room"
+            assert "6b039e9301c6cf03e415a5a9" not in status_cams
+        finally:
+            await runtime.stop()
+            assert runtime._camera_names_task is None
 
 
 async def test_aiport_port_443_conflict_gives_actionable_error_and_non_443_warns(

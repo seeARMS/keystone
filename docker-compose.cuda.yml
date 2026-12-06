@@ -1,10 +1,10 @@
 services:
   keystone:
-    image: keystone-cuda:local
-    build:
-      context: .
-      target: cuda
-    pull_policy: build
+    # Prebuilt -cuda images are published for amd64.
+    # Set KEYSTONE_IMAGE_TAG=edge in .env to pull :edge-cuda before the next versioned release is tagged.
+    image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda
+    # For ARM64 or a local build, run docker build --target cuda -t keystone-cuda:local .
+    # and set image: keystone-cuda:local above.
     gpus: all
     environment:
       KEYSTONE_ACCEL_PROVIDER: ${KEYSTONE_ACCEL_PROVIDER:-cuda}

@@ -106,3 +106,13 @@ def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(d
     assert "NVIDIA_VISIBLE_DEVICES=all" in cuda
     # Unraid passes blank template fields, which would hide an image default.
     assert "KEYSTONE_ACCEL_PROVIDER" not in contents
+
+
+def test_cuda_compose_override_pulls_prebuilt_image():
+    compose = yaml.safe_load((ROOT / "docker-compose.cuda.yml").read_text())
+    keystone = compose["services"]["keystone"]
+    assert keystone["image"] == "ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda"
+    assert "build" not in keystone
+    assert "pull_policy" not in keystone
+    assert keystone["gpus"] == "all"
+    assert keystone["environment"]["KEYSTONE_ACCEL_PROVIDER"] == "${KEYSTONE_ACCEL_PROVIDER:-cuda}"
