@@ -5049,6 +5049,7 @@ class WorkerService:
         cam_id = str(body.get("cameraId") or body.get("camera") or orig_query.get("camera") or "")
         evt_id = str(body.get("eventId") or body.get("event") or "?")
         if not self.config.vision.allows_camera(cam_id):
+            job.caption_skipped = True
             self._captions_skipped["camera"] += 1
             LOG.info("Skipping AI Summary event=%s cam=%s reason=camera", evt_id, cam_id or "?")
             job.set_phase("callback")

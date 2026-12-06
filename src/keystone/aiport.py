@@ -71,7 +71,7 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, Config
+from .config import PROTECT_API_PORT, Config, normalize_camera_id
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -94,10 +94,6 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
-
-
-def _camera_key(device_id: str) -> str:
-    return device_id.replace(":", "").replace("-", "").strip().upper()
 
 
 @dataclass
@@ -561,9 +557,9 @@ class AiPortService:
         cam = self.config.cameras.get(device_id)
         if cam and cam.name:
             return cam.name
-        norm = _camera_key(device_id)
+        norm = normalize_camera_id(device_id)
         for key, entry in self.config.cameras.items():
-            if entry.name and _camera_key(key) == norm:
+            if entry.name and normalize_camera_id(key) == norm:
                 return entry.name
         return self._protect_camera_names.get(norm, "")
 
@@ -579,7 +575,7 @@ class AiPortService:
             alias = self.config.cameras.get(camera_id) if isinstance(camera_id, str) else None
             name = (alias and alias.name) or camera.get("name")
             if isinstance(name, str):
-                names[_camera_key(camera["mac"])] = name.strip()
+                names[normalize_camera_id(camera["mac"])] = name.strip()
         self._protect_camera_names = names
 
     async def _camera_names_loop(self) -> None:

@@ -1144,6 +1144,19 @@ def on_demand_request(event="manual"):
     }
 
 
+async def test_vision_allowed_cameras_summary_denial_leaves_caption_health_alone(worker):
+    worker.config.vision.allowed_cameras = ["AA-bb"]
+    worker._record_job_failure("on_demand", "cam", "provider down")
+
+    async with running(worker):
+        await worker.submit(on_demand_request())
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    status = worker.status()
+    assert (status["completed"], status["captionsSkipped"]["camera"]) == (1, 1)
+    assert (status["captionConsecutiveFailed"], status["captionLastSuccessAt"]) == (1, None)
+
+
 @pytest.mark.parametrize("ram_type", ["video", "image"])
 @pytest.mark.parametrize("object_types", [[], ["vehicle"]])
 async def test_vision_allowed_cameras_skips_event_before_object_filter(worker, caplog, ram_type, object_types):
