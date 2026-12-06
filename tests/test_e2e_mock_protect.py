@@ -238,6 +238,7 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
     cfg.notifier.webhook_url = f"http://127.0.0.1:{webhook_port}/hook"
     cfg.web.bind_host = "127.0.0.1"
     cfg.web.port = _free_port()
+    cfg.web.mdns = False  # No multicast from the test run
     from keystone.config import CameraContextConfig
 
     cfg.cameras = {
@@ -255,6 +256,10 @@ async def test_full_protect_lifecycle_adopt_caption_search_webhook(tmp_path: Pat
     await runtime.start()
 
     try:
+        # The AI Key polls dashboard peers; none are configured here.
+        assert runtime.peers is not None
+        assert runtime.get_status()["peers"] == []
+
         # 1. Adopt via HTTPS POST /api/adopt
         insecure_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         insecure_ctx.check_hostname = False

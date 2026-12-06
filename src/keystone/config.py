@@ -10,6 +10,7 @@ import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -318,6 +319,10 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    # Other Keystone dashboards (base URLs) this instance polls for its status page, on top of
+    # the ones found over mDNS. mdns also controls announcing this dashboard.
+    peers: list[str] = field(default_factory=list)
+    mdns: bool = True
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -517,11 +522,15 @@ class Config:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
 
     def validate_web(self) -> None:
-        """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
+        """Normalize web.allowed_clients and web.peers (raises ValueError on invalid entries)."""
         try:
             self.web.allowed_clients = normalize_trusted_peers(self.web.allowed_clients)
         except ValueError as exc:
             raise ValueError(f"web.allowed_clients: {exc}") from exc
+        try:
+            self.web.peers = normalize_dashboard_urls(self.web.peers)
+        except ValueError as exc:
+            raise ValueError(f"web.peers: {exc}") from exc
 
     def validate_stt(self) -> None:
         """Normalize stt.* settings (raises ValueError on invalid values)."""
@@ -892,6 +901,34 @@ class Config:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
 
 
+def normalize_dashboard_urls(value: str | list[str]) -> list[str]:
+    """Normalize dashboard base URLs (``http://192.0.2.31:8088``), dropping duplicates."""
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
+        raise ValueError("expected a list or comma-separated string of http(s) URLs")
+
+    urls: list[str] = []
+    for raw in value:
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            parts = urlsplit(entry)
+            port = parts.port  # Raises ValueError on a malformed port
+        except ValueError as exc:
+            raise ValueError(f"invalid entry {entry!r}: {exc}") from exc
+        if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+            raise ValueError(f"invalid entry {entry!r}: expected an http(s) URL with a host")
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise ValueError(f"invalid entry {entry!r}: credentials, query and fragment are not allowed")
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        url = f"{parts.scheme.lower()}://{host}{f':{port}' if port else ''}{parts.path.rstrip('/')}"
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1175,6 +1212,8 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_PEERS", cfg.web, "peers", str),
+        ("WEB_MDNS", cfg.web, "mdns", _as_bool),
     ]
     for suffix, target, attr, cast in env_map:
         raw_val = os.environ.get(env_var(suffix))
