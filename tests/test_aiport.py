@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import shutil
 import socket
@@ -106,6 +107,30 @@ class _FakeDetector:
 
     async def detect(self, image_bytes: bytes) -> list[Detection]:
         return []
+
+
+async def test_aiport_start_warns_once_for_unavailable_explicit_decode(tmp_path, monkeypatch, caplog):
+    cfg = Config(state_dir=tmp_path)
+    cfg.device.bind_host = cfg.device.advertise_ip = "127.0.0.1"
+    cfg.aiport.enabled = True
+    cfg.aiport.mgmt_port = 0
+    cfg.acceleration.ffmpeg_hwaccel = "videotoolbox"
+    cfg.resolve_defaults()
+    monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+
+    await svc.start()
+    try:
+        await svc.start()
+        warnings = [
+            record.getMessage() for record in caplog.records
+            if record.name == aiport.__name__ and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        assert "acceleration.ffmpeg_hwaccel=videotoolbox" in warnings[0]
+        assert "decode video in software" in warnings[0]
+    finally:
+        await svc.stop()
 
 
 def test_flv_clock_sync_and_destination_parser():

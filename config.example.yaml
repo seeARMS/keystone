@@ -152,6 +152,7 @@ acceleration:
   migraphx_precision: FP32          # FP32 | FP16 (AMD MIGraphX)
   # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
   ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
+  # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
   ffmpeg_device: /dev/dri/renderD128 # VA-API only
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the

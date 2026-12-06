@@ -32,6 +32,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
+from .acceleration import explicit_decode_warning
 from .aiport_animal import AnimalDecision, AnimalVerifier
 from .aiport_audio import (
     ALL_PROTECT_AUDIO_TYPES,
@@ -1134,6 +1135,12 @@ class AiPortService:
             if self.config.aiport.mgmt_use_tls
             else None
         )
+
+        decode_warning = await asyncio.to_thread(
+            explicit_decode_warning, self.config.acceleration, self.config.ffmpeg_path,
+        )
+        if decode_warning:
+            LOG.warning("%s", decode_warning)
 
         # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
         await self.detector.prepare()
