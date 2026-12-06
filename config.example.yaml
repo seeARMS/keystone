@@ -172,9 +172,10 @@ acceleration:
 embeddings:
   enabled: true
   backend: clip                     # clip (768-dim CLIP ViT-L/14 ONNX) | ollama (nomic-embed-text)
-  auto_download: true               # Downloads Xenova/clip-vit-large-patch14 ONNX weights once
-  quantization: fp32                # fp32 | int8 (recommended for 2-4 GiB hosts, ~1.2 GB less RAM) | fp16 (GPU EPs only)
-  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, default fp32 CLIP
+  model: openai-vit-l-14            # Use laion-vit-l-14 for Built-in AI Controller compatibility
+  auto_download: true               # Downloads the selected profile's ONNX weights once
+  quantization: fp32                # Required for LAION. OpenAI also supports int8 (low RAM) and fp16 (GPU).
+  # coreai_vision_model: /path/to/image_encoder.aimodel  # Optional, macOS 27+ Apple Silicon, OpenAI fp32 only
   # coreai_python: /path/to/venv/bin/python             # Optional for Homebrew, installed with coreai-core
   lazy_text_model: true             # Load the CLIP text encoder on the first Find Anything / reverify query
   # Find Anything uses lexical tag matching while an uncached semantic tag index builds in the background.

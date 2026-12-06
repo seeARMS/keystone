@@ -8,6 +8,12 @@ configuration:
       Full uses full-precision search models and about 1.5 GB more RAM. Balanced (default) uses less memory with
       int8 search. Lite also reduces AI Port memory and CPU use at a possible cost to detection
       accuracy, and unloads the search text model after five idle minutes.
+  embeddings_model:
+    name: Find Anything model
+    description: >-
+      OpenAI is the default. Select LAION for compatibility with a Built-in AI Controller.
+      LAION requires full-precision weights with every memory profile. Switching models
+      requires re-indexing older Keystone events for them to match the new model.
   vision_provider:
     name: Vision provider
     description: Choose a provider for optional event descriptions.

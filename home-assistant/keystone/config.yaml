@@ -19,6 +19,7 @@ timeout: 60
 backup: cold
 options:
   memory_profile: balanced
+  embeddings_model: openai-vit-l-14
   vision_provider: ollama
   speech_to_text: true
   license_plate_recognition: true
@@ -28,6 +29,7 @@ options:
 schema:
   controller_ip: str
   memory_profile: list(full|balanced|lite)
+  embeddings_model: list(openai-vit-l-14|laion-vit-l-14)
   vision_provider: list(ollama|openai-compatible|openai|anthropic|disabled)
   vision_base_url: url?
   vision_model: str?

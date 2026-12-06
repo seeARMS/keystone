@@ -278,10 +278,14 @@ class SemanticTagIndex:
         hasher = hashlib.sha256()
         hasher.update(_CACHE_VERSION.encode("ascii"))
         hasher.update(b"\0")
-        hasher.update(str(getattr(self.embedder, "model_name", "clip")).encode("utf-8"))
-        hasher.update(b"\0")
-        hasher.update(str(getattr(self.embedder, "quantization", "fp32")).encode("utf-8"))
-        hasher.update(b"\0")
+        for attr, default in (
+            ("model_name", "clip"),
+            ("quantization", "fp32"),
+            ("clip_model", ""),
+            ("hf_repo", ""),
+        ):
+            hasher.update(str(getattr(self.embedder, attr, default)).encode("utf-8"))
+            hasher.update(b"\0")
         for tag in sorted_tags:
             hasher.update(tag.encode("utf-8"))
             hasher.update(b"\n")

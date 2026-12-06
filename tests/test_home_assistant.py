@@ -91,6 +91,15 @@ def test_console_address_must_be_one_ipv4_address(address):
             ("int8", 2, 300, 640, "yolox_tiny"),
             id="lite",
         ),
+        pytest.param(
+            {"memory_profile": "lite", "embeddings_model": "laion-vit-l-14"},
+            LITE_MEMORY_OVERRIDES | {
+                "KEYSTONE_EMBEDDINGS_MODEL": "laion-vit-l-14",
+                "KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32",
+            },
+            ("fp32", 2, 300, 640, "yolox_tiny"),
+            id="laion-lite",
+        ),
     ],
 )
 def test_memory_profile_environment_and_effective_config(profile_options, overrides, tuning, monkeypatch):
@@ -99,6 +108,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
         **ENABLED_FEATURES,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
+        "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         **overrides,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": "disabled",
@@ -109,6 +119,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     config = load_config(APP_DIR.parents[1] / "config.example.yaml")
+    assert config.embeddings.model == profile_options.get("embeddings_model", "openai-vit-l-14")
     assert (
         config.embeddings.quantization,
         config.embeddings.threads,
@@ -127,6 +138,8 @@ def test_manifest_defaults_memory_profile_to_balanced():
     manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
     assert manifest["options"]["memory_profile"] == "balanced"
     assert manifest["schema"]["memory_profile"] == "list(full|balanced|lite)"
+    assert manifest["options"]["embeddings_model"] == "openai-vit-l-14"
+    assert manifest["schema"]["embeddings_model"] == "list(openai-vit-l-14|laion-vit-l-14)"
 
 
 def test_app_requests_gpu_access():
@@ -213,6 +226,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         **ENABLED_FEATURES,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
+        "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,
     }
