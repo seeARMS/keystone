@@ -182,8 +182,25 @@ test "$PGPASSWORD" = "$TEST_PG_PASSWORD" || exit 1
 test -z "${KEYSTONE_POSTGRES_PASSWORD+x}" || exit 1
 test "$HOME" = "$KEYSTONE_STATE_DIR" || exit 1
 case "$(cat)" in
-    *ROLLBACK*) test "${TEST_PG_FAIL:-}" != role ;;
-    *pg_extension*) if [ "${TEST_PG_FAIL:-}" != extensions ]; then echo 3; fi ;;
+    *'SET ROLE "'*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            printf 'psql: error: permission denied to set role "unifi-protect"\nDETAIL:\tcredential=%s %0320d\n' \
+                "$PGPASSWORD" 0 >&2
+            exit 3
+        fi ;;
+    *ROLLBACK*)
+        if [ "${TEST_PG_FAIL:-}" = role ]; then
+            echo 'ERROR: permission denied to alter role. Only roles with CREATEROLE may alter this role.' >&2
+            exit 3
+        fi ;;
+    *pg_extension*)
+        case "${TEST_PG_FAIL:-}" in
+            extensions)
+                printf 'FATAL: permission denied for database "unifi-protect"\nDETAIL:\tUser lacks CONNECT.\n' >&2
+                exit 3 ;;
+            extension-count) echo 2 ;;
+            *) echo 3 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 """,
@@ -398,6 +415,37 @@ def test_aio_external_postgres_exits_when_a_requirement_fails(aio_run, tls, fail
     assert not config_path.with_name("forwarder.log").exists()
 
 
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("role", 'permission denied to set role "unifi-protect" DETAIL: credential=<redacted>'),
+        ("extensions", 'FATAL: permission denied for database "unifi-protect" DETAIL: User lacks CONNECT.'),
+        ("extension-count", None),
+    ],
+)
+def test_aio_external_postgres_reports_the_psql_error(aio_run, failure, reason):
+    run, _ = aio_run
+    result = run(
+        KEYSTONE_POSTGRES_HOST="192.0.2.20",
+        KEYSTONE_POSTGRES_PASSWORD=TEST_PG_PASSWORD,
+        TEST_PG_FAIL=failure,
+    )
+    assert result.returncode == 1
+    assert TEST_PG_PASSWORD not in result.stdout + result.stderr
+    startup_error, = (line for line in result.stderr.splitlines() if line.startswith("ERROR:"))
+    assert "permission denied to alter role" not in result.stderr
+    message, separator, diagnostic = startup_error.partition(" PostgreSQL said: ")
+    assert message.endswith("apply docker/init-protect-db.sql" + (" as a superuser." if failure == "role" else "."))
+    if reason is None:
+        assert not separator
+    elif failure == "role":
+        assert diagnostic.startswith(reason)
+        assert diagnostic.endswith("...")
+        assert len(diagnostic) == 300
+    else:
+        assert diagnostic == reason
+
+
 def test_aio_external_postgres_starts_after_bounded_retry(aio_run):
     run, config_path = aio_run
     result = run(
@@ -423,7 +471,9 @@ def test_external_postgres_check_waits_for_a_server_that_is_starting(monkeypatch
     calls = []
     monkeypatch.setattr(doctor, "_postgres_accepting", lambda *_: calls.append("ready") or next(accepting))
     monkeypatch.setattr(doctor, "_postgres_tls", lambda *_: True)
-    monkeypatch.setattr(doctor, "_postgres_permissions", lambda *_: calls.append("permissions") or (True, True))
+    monkeypatch.setattr(
+        doctor, "_postgres_permissions", lambda *_a, **_kw: calls.append("permissions") or (True, True)
+    )
     monkeypatch.setattr(doctor.time, "sleep", lambda _: None)
     doctor.check_external_postgres("postgresql://keystone@192.0.2.20:5432/postgres?sslmode=require")
     assert calls == ["ready", "ready", "ready", "permissions"]
