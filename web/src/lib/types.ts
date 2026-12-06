@@ -339,6 +339,7 @@ export interface FeedEvent {
   packageCount?: number
   indexedObjects?: number
   elapsedMs?: number
+  captionSkipped?: string
   thumbnail?: string
   backend?: string
   [key: string]: unknown

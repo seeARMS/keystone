@@ -579,6 +579,7 @@ export function captionLatencies(worker: WorkerStatus, events: FeedEvent[]): { a
     .filter(
       (e) =>
         !["speechtotext", "stt", "audio"].includes(str(e?.type || e?.kind).toLowerCase()) &&
+        !e?.captionSkipped &&
         num(e?.elapsedMs) > 0,
     )
     .map((e) => num(e.elapsedMs))

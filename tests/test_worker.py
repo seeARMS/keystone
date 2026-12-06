@@ -1152,8 +1152,22 @@ async def test_caption_object_type_skip_preserves_callback_and_latency(worker, c
     assert not worker._recent_sightings
     assert (worker.caption_count, worker.caption_total_ms, worker.last_caption_ms) == (2, 37, 19)
     assert worker.status()["captionsSkipped"] == {"object_type": 1}
+    assert next(e for e in worker.recent_activity if e["eventId"] == "filtered")["captionSkipped"] == "object_type"
     objects = [object_type] if object_type else []
     assert caplog.text.count(f"Skipping caption event=filtered cam=cam-filtered objects={objects} reason=object_type") == 1
+
+
+async def test_caption_skips_leave_the_caption_health_streak_alone(worker):
+    worker.config.vision.caption_object_types = ["animal"]
+    worker._record_job_failure("recognizeKeyFrames", "cam-x", "provider down")
+
+    async with running(worker):
+        await worker.submit(caption_request("skipped"))
+        await asyncio.wait_for(worker._queue.join(), 1)
+
+    status = worker.status()
+    assert (status["completed"], status["captionsSkipped"]) == (1, {"object_type": 1})
+    assert (status["captionConsecutiveFailed"], status["captionLastSuccessAt"]) == (1, None)
 
 
 @pytest.mark.parametrize("wildlife_promotion", [False, True])
@@ -1228,6 +1242,23 @@ async def test_non_clip_indexing_embeds_trigger_types_without_caption(worker, vi
     assert worker._post_ram_callback.await_args.args[1]["thumbnailTags"][0]["imgEmbed"] == VECTOR
     assert worker.status()["captionsSkipped"] == {"object_type": int(vision_enabled)}
     assert worker.caption_count == int(not vision_enabled)
+
+
+async def test_non_clip_indexing_embeds_untyped_metadata_classes(worker):
+    worker.config.vision.caption_object_types = ["person"]
+    worker.config.embeddings.backend = "ollama"
+    worker.embedder.embed_text = AsyncMock(return_value=VECTOR)
+    body = caption_request("untyped")["payload"]
+    body["thumbnailMeta"] = []
+    body["vehicleMeta"] = [object_meta(1, 3000)]
+    frame = BytesIO()
+    Image.new("RGB", (100, 100), "red").save(frame, format="JPEG")
+    worker._extract_frame.return_value = frame.getvalue()
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_not_awaited()
+    worker.embedder.embed_text.assert_awaited_once_with("vehicle")
 
 
 @pytest.fixture

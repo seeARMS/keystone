@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
+  captionLatencies,
   countCategories,
   deriveCameras,
   deriveServices,
@@ -44,6 +45,18 @@ describe("formatters", () => {
     expect(fmtLatency(4210)).toBe("4.2s")
     expect(fmtRelative(1000, 19_000)).toBe("18s ago")
     expect(fmtRelative(0, 1)).toBe("—")
+  })
+})
+
+describe("captionLatencies", () => {
+  it("ignores events whose caption Keystone skipped", () => {
+    const feed: FeedEvent[] = [
+      { kind: "caption", elapsedMs: 300, captionSkipped: "object_type" },
+      { kind: "caption", elapsedMs: 9000 },
+      { kind: "speechToText", elapsedMs: 5000 },
+    ]
+    expect(captionLatencies({}, feed)).toEqual({ avg: 9000, last: 9000 })
+    expect(captionLatencies({}, [feed[0]])).toEqual({ avg: 0, last: 0 })
   })
 })
 

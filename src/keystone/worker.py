@@ -455,6 +455,7 @@ class _QueuedJob:
     admitted_at: float = field(compare=False)
     deadline: float = field(compare=False)
     timings: dict[str, float] = field(default_factory=dict, compare=False)
+    caption_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
@@ -2854,10 +2855,10 @@ class WorkerService:
             return "object_type"
         return None
 
-    def _record_caption_skip(
-        self, reason: str, camera_id: str, event_id: str, detected_types: Sequence[str],
-    ) -> None:
+    def _record_caption_skip(self, job: _QueuedJob, reason: str, detected_types: Sequence[str]) -> None:
+        job.caption_skipped = True
         self._captions_skipped[reason] += 1
+        camera_id, event_id = _job_camera_event(job.payload)
         LOG.info(
             "Skipping caption event=%s cam=%s objects=%s reason=%s",
             event_id, camera_id, detected_types, reason,
@@ -3185,7 +3186,8 @@ class WorkerService:
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
                 self.completed += 1
-                self._record_job_success(job.operation)
+                if not job.caption_skipped:
+                    self._record_job_success(job.operation)
                 ok = True
             except asyncio.CancelledError:
                 raise
@@ -4333,7 +4335,7 @@ class WorkerService:
                 )
         else:
             if skip_reason is not None:
-                self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
+                self._record_caption_skip(job, skip_reason, detected_types)
             reconciled_wildlife = reconcile_wildlife_with_vlm(
                 clip_species=clip_wildlife,
                 by_crop=wildlife_by_crop,
@@ -4411,7 +4413,7 @@ class WorkerService:
                         text_vec = await self.embedder.embed_text(
                             vlm_result.description
                             or " ".join(vlm_result.tags)
-                            or " ".join(trigger_objects)
+                            or " ".join(detected_types)
                             or "motion"
                         )
                     vectors = [text_vec for _ in objs]
@@ -4596,6 +4598,8 @@ class WorkerService:
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
+        if skip_reason is not None:
+            event_record["captionSkipped"] = skip_reason
         self.recent_events.appendleft(event_record)
         await self.record_activity(
             {**event_record, "kind": "caption"},
@@ -4643,10 +4647,10 @@ class WorkerService:
         vlm_result = VisionResult(description="", tags=[], attributes={})
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
-        detected_types = sorted(event_detection_types(body).union(trigger_objects))
+        detected_types = sorted(event_detection_types(body))
         skip_reason = self._caption_skip_reason(detected_types)
         if skip_reason is not None:
-            self._record_caption_skip(skip_reason, camera_id, event_id, detected_types)
+            self._record_caption_skip(job, skip_reason, detected_types)
         elif self.vision.enabled:
             has_unknown_face = bool(face_result and face_result.unknown_quality_faces)
             person_identities = [i for i in identities if i.kind == "person"]
@@ -4794,22 +4798,22 @@ class WorkerService:
             self.caption_count += 1
             self.caption_total_ms += elapsed_ms
             self.last_caption_ms = elapsed_ms
-        await self.record_activity(
-            {
-                "kind": "caption",
-                "subtype": "image",
-                "protectCallbackDelivered": delivered,
-                "cameraId": camera_id,
-                "cameraName": self._camera_label(camera_id),
-                "eventId": event_id,
-                "description": vlm_result.description,
-                "tags": [t["tag"] for t in ram_tags],
-                "identities": [i.to_dict() for i in identities],
-                "faces": face_result.to_dict() if face_result else None,
-                "elapsedMs": elapsed_ms,
-            },
-            thumb_jpeg=self._pick_activity_thumb(face_result, None),
-        )
+        activity: dict[str, Any] = {
+            "kind": "caption",
+            "subtype": "image",
+            "protectCallbackDelivered": delivered,
+            "cameraId": camera_id,
+            "cameraName": self._camera_label(camera_id),
+            "eventId": event_id,
+            "description": vlm_result.description,
+            "tags": [t["tag"] for t in ram_tags],
+            "identities": [i.to_dict() for i in identities],
+            "faces": face_result.to_dict() if face_result else None,
+            "elapsedMs": elapsed_ms,
+        }
+        if skip_reason is not None:
+            activity["captionSkipped"] = skip_reason
+        await self.record_activity(activity, thumb_jpeg=self._pick_activity_thumb(face_result, None))
         if skip_reason is None:
             LOG.info(
                 "Described image event=%s cam=%s in %.1fs: %r",
