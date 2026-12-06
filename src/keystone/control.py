@@ -1265,13 +1265,13 @@ class ControlService:
         direct ALTER ROLE when PostgreSQL denies SET ROLE (SQLSTATE 42501).
         """
         escaped = new_password.replace("'", "''")
+        direct_sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
         set_role_sql = (
             "\\set VERBOSITY verbose\n"
             'SET ROLE "unifi-protect";\n'
-            f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
+            f"{direct_sql}"
             "RESET ROLE;\n"
         )
-        direct_sql = f"ALTER ROLE \"unifi-protect\" WITH PASSWORD '{escaped}';\n"
         cmd, env = self._build_psql_command(
             self.config.device.postgres_admin_url, self.config.device.psql_path
         )

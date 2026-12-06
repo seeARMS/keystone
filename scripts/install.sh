@@ -666,13 +666,27 @@ EOF
 
   pg_connection_error="PostgreSQL cluster $pg_major/$pg_cluster isn't accepting connections. See: systemctl status $pg_unit"
   protect_db=$(pg -c "SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'") || die "$pg_connection_error"
-  if [ "$protect_db" = 1 ]; then
-    pg -v keystone_roles_only=1 -f "$SRC_DIR/docker/init-protect-db.sql"
-  else
+  init_sql=$SRC_DIR/docker/init-protect-db.sql
+  if [ "$protect_db" != 1 ]; then
     server_encoding=$(pg -c 'SHOW server_encoding') || die "$pg_connection_error"
     [ "$server_encoding" = UTF8 ] ||
       die "PostgreSQL cluster $pg_major/$pg_cluster isn't UTF-8. Recreate it with: pg_dropcluster --stop $pg_major $pg_cluster && pg_createcluster --locale C.UTF-8 --start $pg_major $pg_cluster"
-    pg -f "$SRC_DIR/docker/init-protect-db.sql"
+    pg -f "$init_sql"
+  elif grep -q 'keystone_roles_only' "$init_sql"; then
+    pg -v keystone_roles_only=1 -f "$init_sql"
+  fi
+  if ! grep -q 'keystone_roles_only' "$init_sql"; then
+    # Older pinned releases (<= v0.1.7) leave keystone role creation to the installer
+    # and rotate passwords with direct ALTER ROLE.
+    pg <<'EOF'
+SET client_min_messages = warning;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'keystone') THEN
+    CREATE ROLE keystone LOGIN CREATEROLE;
+  END IF;
+END $$;
+GRANT "unifi-protect" TO keystone WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+EOF
   fi
 else
   say "Skipping PostgreSQL setup because the AI Key is off (device.enabled: false). If you turn it on later, run this script again."

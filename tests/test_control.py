@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -1758,59 +1759,54 @@ async def test_sync_postgres_password_uses_set_role_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     ctrl = _make_pg_sync_control(tmp_path)
-    sent: list[str] = []
+    run_sql = AsyncMock(return_value=(0, ""))
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
 
-    async def fake_run(_cmd: list[str], _env: dict[str, str] | None, sql: str) -> tuple[int, str]:
-        sent.append(sql)
-        return 0, ""
-
-    monkeypatch.setattr(ctrl, "_run_psql_password_sql", fake_run)
     await ctrl._sync_postgres_password("pa'ss")
 
-    assert len(sent) == 1
-    assert "\\set VERBOSITY verbose\n" in sent[0]
-    assert 'SET ROLE "unifi-protect";\n' in sent[0]
-    assert "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'pa''ss';\n" in sent[0]
-    assert sent[0].endswith("RESET ROLE;\n")
+    assert run_sql.await_count == 1
+    sql = run_sql.await_args_list[0].args[2]
+    assert "\\set VERBOSITY verbose\n" in sql
+    assert 'SET ROLE "unifi-protect";\n' in sql
+    assert "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'pa''ss';\n" in sql
+    assert sql.endswith("RESET ROLE;\n")
 
 
 async def test_sync_postgres_password_falls_back_on_sqlstate_42501(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     ctrl = _make_pg_sync_control(tmp_path)
-    sent: list[str] = []
-    responses = [
-        (1, 'ERROR:  42501: permission denied to set role "unifi-protect"\nLOCATION: guc.c'),
-        (0, ""),
-    ]
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"\nLOCATION: guc.c'),
+            (0, ""),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
 
-    async def fake_run(_cmd: list[str], _env: dict[str, str] | None, sql: str) -> tuple[int, str]:
-        sent.append(sql)
-        return responses.pop(0)
-
-    monkeypatch.setattr(ctrl, "_run_psql_password_sql", fake_run)
     await ctrl._sync_postgres_password("rotated-secret")
 
-    assert len(sent) == 2
-    assert 'SET ROLE "unifi-protect";\n' in sent[0]
-    assert sent[1] == "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'rotated-secret';\n"
+    assert run_sql.await_count == 2
+    assert 'SET ROLE "unifi-protect";\n' in run_sql.await_args_list[0].args[2]
+    assert (
+        run_sql.await_args_list[1].args[2]
+        == "ALTER ROLE \"unifi-protect\" WITH PASSWORD 'rotated-secret';\n"
+    )
 
 
 async def test_sync_postgres_password_does_not_retry_non_permission_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     ctrl = _make_pg_sync_control(tmp_path)
-    sent: list[str] = []
+    run_sql = AsyncMock(
+        return_value=(2, "psql: error: connection to server failed: Connection refused")
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
 
-    async def fake_run(_cmd: list[str], _env: dict[str, str] | None, sql: str) -> tuple[int, str]:
-        sent.append(sql)
-        return 2, "psql: error: connection to server failed: Connection refused"
-
-    monkeypatch.setattr(ctrl, "_run_psql_password_sql", fake_run)
     with pytest.raises(CommandError, match="exited 2"):
         await ctrl._sync_postgres_password("secret-pw")
 
-    assert len(sent) == 1
+    assert run_sql.await_count == 1
 
 
 async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
@@ -1818,19 +1814,18 @@ async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
 ):
     ctrl = _make_pg_sync_control(tmp_path)
     secret = "s'ecret-999"
-    responses = [
-        (1, 'ERROR:  42501: permission denied to set role "unifi-protect"'),
-        (1, f"ERROR:  permission denied for ALTER ROLE 's''ecret-999' ({secret})"),
-    ]
+    run_sql = AsyncMock(
+        side_effect=[
+            (1, 'ERROR:  42501: permission denied to set role "unifi-protect"'),
+            (1, f"ERROR:  permission denied for ALTER ROLE 's''ecret-999' ({secret})"),
+        ]
+    )
+    monkeypatch.setattr(ctrl, "_run_psql_password_sql", run_sql)
 
-    async def fake_run(_cmd: list[str], _env: dict[str, str] | None, _sql: str) -> tuple[int, str]:
-        return responses.pop(0)
-
-    monkeypatch.setattr(ctrl, "_run_psql_password_sql", fake_run)
     with caplog.at_level("WARNING"), pytest.raises(CommandError, match="exited 1"):
         await ctrl._sync_postgres_password(secret)
 
-    assert not responses
+    assert run_sql.await_count == 2
     assert secret not in caplog.text
     assert "s''ecret-999" not in caplog.text
     assert "<redacted>" in caplog.text

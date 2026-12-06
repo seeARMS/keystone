@@ -470,8 +470,9 @@ def test_postgres_setup_sql_is_shared_and_safe_to_rerun():
     sql = POSTGRES_SETUP.read_text()
     statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--"))
     assert "PASSWORD" not in statements.upper()
+    assert 'RAISE EXCEPTION \'Role "unifi-protect" has incompatible privileges\';' in statements
     assert "ALTER ROLE keystone NOCREATEROLE;" in statements
-    assert "CREATEROLE" not in statements.upper().replace("NOCREATEROLE", "")
+    assert "CREATEROLE" not in statements.upper().replace("NOCREATEROLE", "").replace("ROLCREATEROLE", "")
     assert 'REVOKE "unifi-protect" FROM keystone GRANTED BY %I CASCADE' in statements
     assert 'GRANT "unifi-protect" TO keystone WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;' in statements
     assert statements.count("WHERE NOT EXISTS") == 3  # Two roles and the database

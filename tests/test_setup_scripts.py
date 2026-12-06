@@ -1257,7 +1257,7 @@ write_unit
     ]
 
 
-def _run_install_postgres(tmp_path, *, device_enabled, pg_state, files_changed=False):
+def _run_install_postgres(tmp_path, *, device_enabled, pg_state, files_changed=False, src_dir=REPO):
     installer = (SCRIPTS / "install.sh").read_text(encoding="utf-8")
     _, start, tail = installer.partition('\nsay "Installing packages"\n')
     packages, packages_end, _ = tail.partition('\nsay "Installing Keystone"\n')
@@ -1310,7 +1310,7 @@ pg() {
             "controller": CONTROLLER,
             "trusted_peers": "",
             "VENV": str(_make_fake_venv(tmp_path)),
-            "SRC_DIR": str(REPO),
+            "SRC_DIR": str(src_dir),
         },
         capture_output=True,
         text=True,
@@ -1383,6 +1383,25 @@ def test_install_postgres_uses_shared_init_sql_for_fresh_and_existing_db(
     assert result.returncode == 0, result.stderr
     start = "systemctl start postgresql@17-main"
     assert actions[actions.index(start) + 1 :] == expected_pg_calls
+
+
+def test_install_postgres_provisions_legacy_role_for_older_pinned_release(tmp_path):
+    legacy_src = tmp_path / "legacy-src"
+    (legacy_src / "docker").mkdir(parents=True)
+    (legacy_src / "docker/init-protect-db.sql").write_text(
+        'SELECT \'CREATE ROLE "unifi-protect" WITH LOGIN\'\n', encoding="utf-8"
+    )
+    result, actions = _run_install_postgres(
+        tmp_path, device_enabled=1, pg_state="utf8-new", src_dir=legacy_src
+    )
+    assert result.returncode == 0, result.stderr
+    start = "systemctl start postgresql@17-main"
+    assert actions[actions.index(start) + 1 :] == [
+        "pg -c SELECT 1 FROM pg_database WHERE datname = 'unifi-protect'",
+        "pg -c SHOW server_encoding",
+        f"pg -f {legacy_src}/docker/init-protect-db.sql",
+        "pg ",
+    ]
 
 
 @pytest.mark.parametrize(("files_changed", "action"), [(False, "start"), (True, "restart")])

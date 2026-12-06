@@ -6,6 +6,17 @@ SELECT 'CREATE ROLE "unifi-protect" WITH LOGIN'
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'unifi-protect')
 \gexec
 
+DO $$ BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname = 'unifi-protect' AND (
+      rolsuper OR rolreplication OR rolbypassrls OR rolcreatedb OR rolcreaterole OR NOT rolcanlogin
+    )
+  ) THEN
+    RAISE EXCEPTION 'Role "unifi-protect" has incompatible privileges';
+  END IF;
+END $$;
+
 -- Keystone rotates the unifi-protect password by entering that role, which needs
 -- membership with SET only (no CREATEROLE and no ADMIN option).
 SELECT 'CREATE ROLE keystone LOGIN'
