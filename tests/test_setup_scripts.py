@@ -483,6 +483,7 @@ printf '%s\n' "$accel_mode"
         ("cuda", "onnxruntime-openvino", "cuda"),
         ("cpu", "onnxruntime-gpu onnxruntime", "cpu"),
         ("intel", "onnxruntime-gpu", "intel"),
+        ("", "onnxruntime-gpu onnxruntime-openvino", "intel"),
     ],
 )
 def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, preinstalled, expected):
@@ -499,10 +500,17 @@ def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, p
             [venv / "bin/python", "-I", "-c", 'import sysconfig; print(sysconfig.get_path("purelib"))'],
             text=True,
         ).strip())
-        for package in ("cu13", "cudnn"):
-            lib_dir = site_packages / "nvidia" / package / "lib"
-            lib_dir.mkdir(parents=True)
-            cuda_lib_dirs.append(str(lib_dir))
+        if preinstalled != "onnxruntime-gpu":  # Also cover system-wide CUDA libraries.
+            for package in ("cu13", "cudnn"):
+                lib_dir = site_packages / "nvidia" / package / "lib"
+                lib_dir.mkdir(parents=True)
+                cuda_lib_dirs.append(str(lib_dir))
+        if "onnxruntime-gpu" in preinstalled:
+            metadata_dir = site_packages / "onnxruntime_gpu-1.26.0.dist-info"
+            metadata_dir.mkdir()
+            (metadata_dir / "METADATA").write_text(
+                "Name: onnxruntime-gpu\nVersion: 1.26.0\n", encoding="utf-8",
+            )
     else:
         venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
@@ -515,6 +523,7 @@ def test_native_install_selects_onnx_runtime_and_device_groups(tmp_path, mode, p
         '  done\n'
         '  exit 1\n'
         'fi\n'
+        'if [ "$1" = wheel ]; then touch "$5/keystone-test.whl"; fi\n'
         'printf "pip %s\\n" "$*" >>"$TRACE"\n',
         encoding="utf-8",
     )
@@ -567,20 +576,30 @@ write_if_changed() { cat >"$1"; }
     unit = (tmp_path / "keystone.service").read_text(encoding="utf-8")
     assert "User=keystone\n" in unit
     assert "NoNewPrivileges=true\n" in unit
-    cleanup_cuda = ["pip uninstall -y onnxruntime onnxruntime-gpu"] if "onnxruntime-gpu" in preinstalled else []
-    assert ('Environment="LD_LIBRARY_PATH=' in unit) == (expected == "cuda")
+    assert ('Environment="LD_LIBRARY_PATH=' in unit) == bool(cuda_lib_dirs)
     with (REPO / "pyproject.toml").open("rb") as file:
         project = tomllib.load(file)["project"]
     if expected == "intel":
-        req_str = " ".join(project["optional-dependencies"]["openvino"])
         driver_install, *actions = actions
         assert driver_install == (
             "apt-get install -y -qq --no-install-recommends "
             "intel-media-va-driver intel-opencl-icd ocl-icd-libopencl1 libva-drm2"
         )
-        prefix = [*cleanup_cuda, base_install]
-        assert actions[:len(prefix)] == prefix
-        download, *actions = actions[len(prefix):]
+    if expected != "cuda" and "onnxruntime-gpu" in preinstalled:
+        prep, uninstall, *actions = actions
+        assert prep.startswith("pip wheel --quiet --disable-pip-version-check --wheel-dir ")
+        assert prep.endswith(f" {REPO}[mqtt]")
+        wheel_dir = prep.split("--wheel-dir ", 1)[1].split(" ", 1)[0]
+        assert not Path(wheel_dir).exists()
+        assert uninstall == "pip uninstall -y keystone onnxruntime onnxruntime-gpu"
+        base_install = (
+            "pip install --quiet --disable-pip-version-check --upgrade --no-index "
+            f"--find-links {wheel_dir} {wheel_dir}/keystone-test.whl[mqtt]"
+        )
+    if expected == "intel":
+        req_str = " ".join(project["optional-dependencies"]["openvino"])
+        app_install, download, *actions = actions
+        assert app_install == base_install
         assert download.startswith("pip download --quiet --disable-pip-version-check --dest ")
         assert download.endswith(f" {req_str}")
         wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
@@ -594,29 +613,41 @@ write_if_changed() { cat >"$1"; }
         assert "SupplementaryGroups=render video\n" in unit
         assert (tmp_path / "state/intel/openvino_telemetry").read_text(encoding="ascii") == "0\n"
     elif expected == "cuda":
-        requirements_file = REPO / "docker/cuda-requirements.txt"
-        download, *actions = actions
-        assert download.startswith("pip download --quiet --disable-pip-version-check --only-binary=:all: --dest ")
-        assert download.endswith(f" -r {requirements_file}")
-        wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
         deps = " ".join(
             req for req in project["dependencies"] + project["optional-dependencies"]["mqtt"]
             if not req.startswith("onnxruntime")
         )
-        assert actions == [
+        app_install = [
             f"pip install --quiet --disable-pip-version-check {deps}",
-            f"pip install --quiet --disable-pip-version-check --upgrade --no-deps {REPO}[mqtt]",
-            "pip uninstall -y onnxruntime onnxruntime-openvino onnxruntime-gpu openvino openvino-telemetry",
-            f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} -r {requirements_file}",
+            f"pip install --quiet --disable-pip-version-check --upgrade --no-deps {REPO}",
         ]
-        assert not Path(wheel_dir).exists()
-        assert f'Environment="LD_LIBRARY_PATH={":".join(cuda_lib_dirs)}"\n' in unit
+        if mode == "cuda" or "onnxruntime" in preinstalled.split():
+            download, *actions = actions
+            assert download.startswith("pip download --quiet --disable-pip-version-check --only-binary=:all: --dest ")
+            reqs = (
+                f"-r {REPO / 'docker/cuda-requirements.txt'}" if mode == "cuda"
+                else "--no-deps onnxruntime-gpu==1.26.0"
+            )
+            assert download.endswith(f" {reqs}")
+            wheel_dir = download.split("--dest ", 1)[1].split(" ", 1)[0]
+            cleanup = "pip uninstall -y onnxruntime onnxruntime-gpu"
+            if mode == "cuda":
+                cleanup += " onnxruntime-openvino openvino openvino-telemetry"
+            assert actions == [
+                *app_install, cleanup,
+                f"pip install --quiet --disable-pip-version-check --no-index --find-links {wheel_dir} {reqs}",
+            ]
+            assert not Path(wheel_dir).exists()
+        else:
+            assert actions == app_install
+        if cuda_lib_dirs:
+            assert f'Environment="LD_LIBRARY_PATH={":".join(cuda_lib_dirs)}"\n' in unit
     else:
         cleanup_openvino = (
             ["pip uninstall -y onnxruntime onnxruntime-openvino openvino openvino-telemetry"]
             if preinstalled == "onnxruntime-openvino" else []
         )
-        assert actions == [*cleanup_cuda, *cleanup_openvino, base_install]
+        assert actions == [*cleanup_openvino, base_install]
         assert "SupplementaryGroups=" not in unit
         assert not (tmp_path / "state/intel/openvino_telemetry").exists()
     if preinstalled:
@@ -715,14 +746,21 @@ CONFIG="/etc/keystone/config.yaml"
     assert "Check controller.host" not in result.stderr
 
 
-@pytest.mark.parametrize("mode", ["intel", "cuda"])
-def test_native_install_keeps_runtime_when_backend_download_fails(tmp_path, mode):
+@pytest.mark.parametrize(
+    ("mode", "has_cuda", "failing_command"), [
+        ("intel", False, "download"),
+        ("cuda", True, "download"),
+        ("cpu", True, "wheel"),
+        ("intel", True, "wheel"),
+    ],
+)
+def test_native_install_keeps_runtime_when_backend_download_fails(tmp_path, mode, has_cuda, failing_command):
     venv = _make_fake_venv(tmp_path)
     pip = venv / "bin/pip"
     pip.write_text(
         '#!/bin/sh\n'
         'printf "pip %s\\n" "$*" >>"$TRACE"\n'
-        'if [ "$1" = download ]; then exit 1; fi\n',
+        'if [ "$1" = "$FAILING_COMMAND" ]; then exit 1; fi\n',
         encoding="utf-8",
     )
     pip.chmod(0o755)
@@ -735,8 +773,10 @@ def test_native_install_keeps_runtime_when_backend_download_fails(tmp_path, mode
             "VENV": str(venv),
             "SRC_DIR": str(REPO),
             "accel_mode": mode,
+            "KEYSTONE_ACCEL": mode,
+            "FAILING_COMMAND": failing_command,
             "has_openvino": "false",
-            "has_cuda": str(mode == "cuda").lower(),
+            "has_cuda": str(has_cuda).lower(),
         },
         capture_output=True,
         text=True,
@@ -744,14 +784,14 @@ def test_native_install_keeps_runtime_when_backend_download_fails(tmp_path, mode
     )
     assert result.returncode != 0
     actions = trace.read_text(encoding="utf-8").splitlines()
-    if mode == "intel":
+    if not has_cuda:
         assert "keeping the installed CPU runtime" in result.stderr
         assert len(actions) == 2
         assert actions[0] == f"pip install --quiet --disable-pip-version-check --upgrade {REPO}[mqtt]"
     else:
         assert "keeping the installed runtime" in result.stderr
         assert len(actions) == 1
-    assert actions[-1].startswith("pip download ")
+    assert actions[-1].startswith(f"pip {failing_command} ")
     assert not any("uninstall" in line for line in actions)
 
 
