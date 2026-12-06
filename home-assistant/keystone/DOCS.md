@@ -12,7 +12,7 @@
 1. In Home Assistant, go to **Settings → Apps → Install app → ⋮ → Repositories** and add `https://github.com/seeARMS/keystone`.
 2. Select **Keystone → Install**. Open **Configuration**, enter the Protect console's IPv4 address, and review the [feature switches](#feature-switches) before starting. Keep the vision URL blank with the default Ollama provider to skip event descriptions. Save your changes.
 3. Start Keystone from **Info** and watch the **Log** tab for startup and model downloads. In **UniFi Protect → UniFi Devices**, find the **AI Key** at your Home Assistant OS host's IP and select **Adopt**. Initial credentials are `ubnt` / `ubnt` if prompted. Protect rotates them during adoption.
-4. In Protect, enable **Settings → Intelligence → Basic Understanding** *(Protect 7.3: Basic Object Recognition)* and Smart Detections on the camera you want to search. On Protect 7.4+, **Basic Understanding** bundles Object Indexing, AI Summary, and Speech to Text in one card and can appear **On (All)** right after adoption while AI Summary and Speech to Text are still off underneath — toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes** (or switch to **Selected Only** to pick features per camera). Trigger a new smart detection, then search for it with **Find Anything**. The first query may take longer while the text model loads. Older events are outside this initial test because historical indexing is off by default.
+4. In Protect, enable **Settings → Intelligence → Basic Understanding** *(Protect 7.3: Basic Object Recognition)* and Smart Detections on the camera you want to search. On Protect 7.4+, **Basic Understanding** bundles Object Indexing, AI Summary, and Speech to Text in one card and can appear **On (All)** right after adoption while AI Summary and Speech to Text are still off underneath — toggle **Basic Understanding** **Off**, then back **On**, and click **Apply Changes** (or switch to **Selected Only** to pick features per camera). Trigger a new smart detection, then search for it with **Find Anything**. The first query may take longer while the text model loads. Older events are outside this initial test because [backfill](#backfill-older-events) is off by default.
 
 To check Keystone's status, select **Open Web UI** on the app's **Info** tab, or turn on **Show in sidebar** there. The dashboard opens inside Home Assistant through Ingress, so it uses your Home Assistant login and also works remotely. It is not published on a LAN port, so `http://<host-ip>:8088` does not open it.
 
@@ -45,6 +45,10 @@ All five switches start on. Change them on Keystone's **Configuration** tab, sel
 | **Enhance Face** (`enhance_face`) | Select **Enhance** on a face crop in Protect. |
 | **Face Recognition** (`face_recognition`) | On G4/G5 cameras, enable **Legacy Camera Enhancement → Face Recognition**. For cameras paired to the AI Port, enable **Face** smart detection. |
 | **AI Port** (`ai_port`) | Adopt **AI Port** in **UniFi Devices** at the Home Assistant OS host's IP, pair your ONVIF cameras, then choose their smart detections in Protect. |
+
+### Backfill older events
+
+Find Anything only finds events that Keystone has indexed. To also index events recorded before adoption, turn on **Backfill older events** (`backfill_older_events`) on the **Configuration** tab, select **Save**, and restart the app. Backfill needs Protect 7.3.74 or later. Protect then sends older events in batches, and Keystone indexes new events first. A large recording history can take hours. The dashboard's **Find Anything** card shows the progress.
 
 ### Hardware acceleration
 
