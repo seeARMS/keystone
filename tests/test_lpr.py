@@ -29,6 +29,7 @@ from keystone.lpr import (
     LicensePlateRecognizer,
     PlateDetection,
     PlateEventResult,
+    StationaryPlateFilter,
     build_lpr_inference_payload,
     decode_plate_slots,
     ensure_lpr_model,
@@ -143,6 +144,86 @@ def _plate(text: str, conf: float, vid: int | None, ts: int = 1_796_230_000_000)
         timestamp_ms=ts,
         vehicle_tracker_id=vid,
     )
+
+
+def test_stationary_plate_filter_matches_position_across_tracker_ids_and_crop_jitter():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, 50)
+    jittered = dataclasses.replace(parked, box_norm=(0.405, 0.554, 0.601, 0.735), vehicle_tracker_id=51)
+
+    assert plate_filter.filter_plates("cam-01", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("CAM:01", [parked], now=1) == ([], [parked])
+    assert plate_filter.filter_plates("cam-01", [jittered], now=2) == ([], [jittered])
+
+
+def test_stationary_plate_filter_refreshes_cooldown_and_expires():
+    plate_filter = StationaryPlateFilter(10)
+    parked = _plate("ABC1234", 0.95, None)
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [parked], now=8) == ([], [parked])
+    assert plate_filter.filter_plates("gate", [parked], now=18) == ([], [parked])
+    assert plate_filter.filter_plates("gate", [parked], now=29) == ([parked], [])
+
+
+def test_stationary_plate_filter_anchors_position_until_a_plate_moves():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    drift = dataclasses.replace(parked, box_norm=(0.43, 0.56, 0.63, 0.73))
+    moved = dataclasses.replace(parked, box_norm=(0.46, 0.56, 0.66, 0.73))
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [drift], now=1) == ([], [drift])
+    assert plate_filter.filter_plates("gate", [moved], now=2) == ([moved], [])
+    assert plate_filter.filter_plates("gate", [moved], now=3) == ([], [moved])
+
+
+@pytest.mark.parametrize(
+    "original,new_box",
+    [
+        ((0.10, 0.30, 0.13, 0.32), (0.13, 0.30, 0.16, 0.32)),
+        ((0.10, 0.30, 0.60, 0.50), (0.16, 0.30, 0.66, 0.50)),
+    ],
+    ids=["low_iou_small_shift", "high_iou_large_shift"],
+)
+def test_stationary_plate_filter_reports_movement(original, new_box):
+    plate_filter = StationaryPlateFilter(60)
+    parked = dataclasses.replace(_plate("ABC1234", 0.95, None), box_norm=original)
+    moved = dataclasses.replace(parked, box_norm=new_box)
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [moved], now=1) == ([moved], [])
+
+
+def test_stationary_plate_filter_keeps_cameras_and_plate_text_separate():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    visitor = _plate("XYZ789", 0.95, None)
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("alley", [parked], now=1) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [parked, visitor], now=2) == ([visitor], [parked])
+
+
+@pytest.mark.parametrize(("cooldown", "camera", "text"), [(0, "gate", "ABC1234"), (60, " ", "ABC1234"), (60, "gate", "")])
+def test_stationary_plate_filter_passes_through_when_disabled_or_key_is_missing(cooldown, camera, text):
+    plate_filter = StationaryPlateFilter(cooldown)
+    read = _plate(text, 0.95, None)
+
+    assert plate_filter.filter_plates(camera, [read], now=0) == ([read], [])
+    assert plate_filter.filter_plates(camera, [read], now=1) == ([read], [])
+
+
+def test_stationary_plate_filter_evicts_least_recently_seen_plate():
+    plate_filter = StationaryPlateFilter(60, max_entries=2)
+    first = _plate("ABC1234", 0.95, None)
+    second = _plate("DEF5678", 0.95, None)
+    third = _plate("GHI9012", 0.95, None)
+
+    assert plate_filter.filter_plates("gate", [first, second], now=0) == ([first, second], [])
+    assert plate_filter.filter_plates("gate", [first], now=1) == ([], [first])
+    assert plate_filter.filter_plates("gate", [third], now=2) == ([third], [])
+    assert plate_filter.filter_plates("gate", [first, second], now=3) == ([second], [first])
 
 
 # ----------------------------------------------------------------------------------------------
@@ -520,7 +601,7 @@ class _FakeLpr:
         self.plates = plates
         self.frames: list[Any] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, **_kw):
         self.frames = list(frames)
         return PlateEventResult(plates=list(self.plates), frames_scanned=len(frames), infer_ms=40)
 
@@ -546,11 +627,14 @@ def _vehicle_body(ram_type: str = "videoWithRecognition") -> dict[str, Any]:
     }
 
 
-def _lpr_worker(tmp_path: Path, plates: list[PlateDetection], *, native: bool = True):
+def _lpr_worker(
+    tmp_path: Path, plates: list[PlateDetection], *, native: bool = True, stationary_cooldown_seconds: int = 3600
+):
     config = Config(state_dir=tmp_path / "state")
     config.embeddings.enabled = False
     config.lpr.enabled = True
     config.lpr.native_protect = native
+    config.lpr.stationary_cooldown_seconds = stationary_cooldown_seconds
     config.vehicles = {"ABC1234": "Colin's Tesla"}
     config.resolve_defaults()
     fake = _FakeLpr(plates)
@@ -571,10 +655,8 @@ def _lpr_worker(tmp_path: Path, plates: list[PlateDetection], *, native: bool = 
     return worker, fake, vision
 
 
-async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
-):
-    caplog.set_level(logging.DEBUG, logger="keystone.worker")
+@pytest.fixture
+async def lpr_callback_server():
     received: list[dict[str, Any]] = []
 
     async def handler(request: web.Request) -> web.Response:
@@ -596,17 +678,23 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-
-    worker, fake, vision = _lpr_worker(tmp_path, [_plate("ABC1234", 0.93, 12345)])
-    worker._session = aiohttp.ClientSession()
+    host, port = runner.addresses[0]
     try:
-        url = f"http://127.0.0.1:{port}/internal/aiprocessors/recognize-anything"
+        yield f"http://{host}:{port}/internal/aiprocessors/recognize-anything", received
+    finally:
+        await runner.cleanup()
+
+
+async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, lpr_callback_server,
+):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
+    url, received = lpr_callback_server
+    worker, fake, vision = _lpr_worker(tmp_path, [_plate("ABC1234", 0.93, 12345)])
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
         job = _QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), url, 0.0, 1e12)
         await worker._run_recognize_keyframes(job)
-    finally:
-        await worker._session.close()
-        await runner.cleanup()
 
     assert len(received) == 1, "ram + lpr + crops must arrive in a single POST"
     parts = received[0]["parts"]
@@ -638,6 +726,186 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
     assert worker.recent_events[0]["identities"][0] == {
         "name": "Colin's Tesla", "source": "lpr", "kind": "vehicle", "plate": "ABC1234", "similarity": 0.93,
     }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "case,cooldown,expected_plates",
+    [("repeat", 3600, []), ("visitor", 3600, ["VIS789"]), ("moved", 3600, ["ABC1234"]), ("repeat", 0, ["ABC1234"])],
+    ids=["stationary", "parked_and_visitor", "moved", "disabled"],
+)
+async def test_recognize_keyframes_filters_stationary_plates(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, lpr_callback_server, case, cooldown, expected_plates,
+):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
+    parked = _plate("ABC1234", 0.93, 12345)
+    worker, recognizer, vision = _lpr_worker(tmp_path, [parked], stationary_cooldown_seconds=cooldown)
+    url, received = lpr_callback_server
+    first, second = _vehicle_body(), _vehicle_body()
+    second_event = first["event"] + "-next"
+    for key in ("start", "end"):
+        second[key] += 5_000
+    second["keyMoments"] = [second["start"] + 1_000]
+    second["vehicleMeta"][0]["ts"] = second["keyMoments"][0]
+    second["event"] = second_event
+    next_reads = [dataclasses.replace(parked, timestamp_ms=second["keyMoments"][0])]
+    if case == "visitor":
+        next_reads.append(_plate("VIS789", 0.93, 12346, ts=second["keyMoments"][0]))
+    if case == "moved":
+        next_reads[0] = dataclasses.replace(
+            next_reads[0], box_norm=(0.7, 0.56, 0.9, 0.73), box_1000=(700, 560, 200, 170),
+        )
+
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", first, url, 0.0, 1e12))
+        recognizer.plates = next_reads
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", second, url, 0.0, 1e12))
+
+    assert len(received) == 2
+    assert set(received[0]["parts"]) == {"ram", "lpr", "920001"}
+    assert json.loads(received[0]["parts"]["lpr"]["data"])["lprSnapshots"][0]["smartDetectSnapshotName"] == "ABC1234"
+    parts = received[1]["parts"]
+    assert json.loads(parts["ram"]["data"])["eventId"] == second_event
+    if expected_plates:
+        assert set(parts) == {"ram", "lpr", "920001"}
+        lpr = json.loads(parts["lpr"]["data"])
+        validate_lpr_inference_schema(lpr)
+        assert [snap["smartDetectSnapshotName"] for snap in lpr["lprSnapshots"]] == expected_plates
+        assert {attrs["matchedName"] for attrs in lpr["lprAttrs"].values()} == set(expected_plates)
+        if case == "visitor":
+            assert "color" not in lpr["lprAttrs"]["12346"]
+            assert "vehicleType" not in lpr["lprAttrs"]["12346"]
+        elif case == "moved":
+            assert lpr["lprAttrs"]["12345"]["color"] == {"val": "gray", "confidence": 75}
+            assert lpr["lprAttrs"]["12345"]["vehicleType"] == {"val": "car", "confidence": 75}
+    else:
+        assert set(parts) == {"ram"}
+
+    prompt_labels = {
+        "ABC1234": "Colin's Tesla (vehicle identified by license plate ABC1234)",
+        "VIS789": "the vehicle with license plate VIS789 (read by license plate recognition)",
+    }
+    assert vision.calls[-1]["people"] == [prompt_labels[plate] for plate in expected_plates]
+    recent = worker.recent_events[0]
+    assert [identity["plate"] for identity in recent["identities"]] == expected_plates
+    assert [entry["plate"] for entry in recent["plates"]["plates"]] == expected_plates
+    assert worker.status()["lprEvents"] == 2
+    assert worker.status()["lprPlates"] == 1 + len(expected_plates)
+    assert worker.status()["lprUploads"] == 1 + bool(expected_plates)
+    if cooldown and case != "moved":
+        assert f"LPR suppressed stationary event={second_event} cam=gate plates=['ABC1234:0.93']" in caplog.messages
+
+
+async def test_stationary_cooldown_waits_for_eligible_delivered_upload(tmp_path: Path, lpr_callback_server):
+    parked = _plate("ABC1234", 0.93, 12345)
+    url, received = lpr_callback_server
+
+    # Failed first callback must not suppress the first successful LPR upload.
+    worker, _fake, _vision = _lpr_worker(tmp_path / "failed", [parked])
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        first = _vehicle_body()
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", first, "http://127.0.0.1:1/fail", 0.0, 0.0))
+        assert worker.recent_events[0]["protectCallbackDelivered"] is False
+        second = _vehicle_body()
+        second["event"] = "evt-lpr-2"
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", second, url, 0.0, 1e12))
+    assert len(received) == 1 and set(received[0]["parts"]) == {"ram", "lpr", "920001"}
+    assert worker.status()["lprUploads"] == 1
+
+    # Ineligible plain "video" roiMeta-only event must not suppress the next eligible upload.
+    received.clear()
+    worker2, _fake2, _vision2 = _lpr_worker(tmp_path / "ineligible", [parked])
+    ineligible = _vehicle_body("video")
+    ineligible["roiMeta"] = ineligible.pop("vehicleMeta")
+    ineligible["roiMeta"][0]["roi"][0]["objectType"] = "vehicle"
+    eligible = _vehicle_body("videoWithRecognition")
+    eligible["event"] = "evt-lpr-eligible"
+    async with aiohttp.ClientSession() as session:
+        worker2._session = session
+        await worker2._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", ineligible, url, 0.0, 1e12))
+        await worker2._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", eligible, url, 0.0, 1e12))
+    assert [set(item["parts"]) for item in received] == [{"ram"}, {"ram", "lpr", "920001"}]
+
+    # Caption-only mode (native_protect=False) still suppresses stationary repeats.
+    received.clear()
+    worker3, _fake3, vision3 = _lpr_worker(tmp_path / "caption_only", [parked], native=False)
+    async with aiohttp.ClientSession() as session:
+        worker3._session = session
+        await worker3._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), url, 0.0, 1e12))
+        repeat = _vehicle_body()
+        repeat["event"] = "evt-lpr-repeat"
+        await worker3._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", repeat, url, 0.0, 1e12))
+    assert vision3.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert vision3.calls[1]["people"] == []
+
+
+async def test_analyze_frames_unlocks_moving_vehicle_track_for_stationary_plate():
+    rec = _ready_recognizer()
+    plate_filter = StationaryPlateFilter(3600)
+    parked_region = (0.10, 0.20, 0.40, 0.60)
+    moved_region = (0.55, 0.20, 0.85, 0.60)
+
+    first = await rec.analyze_frames([(1000, _frame(), [(55, parked_region)])])
+    kept, suppressed = plate_filter.filter_plates("gate", first.plates, now=0)
+    assert [p.text for p in kept] == ["ABC1234"] and not suppressed
+
+    # Truly stationary tracker still locks after one frame.
+    still = await rec.analyze_frames(
+        [(2000, _frame(), [(55, parked_region)]), (3000, _frame(), [(55, parked_region)])],
+        is_stationary=lambda p: plate_filter.is_stationary("gate", p, now=5),
+    )
+    assert still.frames_scanned == 1
+    assert plate_filter.filter_plates("gate", still.plates, now=5, record=False)[0] == []
+
+    # Pulling-out tracker starts parked on frame 1 and moves on frame 2 -> scans frame 2 and reports.
+    pullout = await rec.analyze_frames(
+        [(4000, _frame(), [(55, parked_region)]), (5000, _frame(), [(55, moved_region)])],
+        is_stationary=lambda p: plate_filter.is_stationary("gate", p, now=10),
+    )
+    assert pullout.frames_scanned == 2
+    assert len(pullout.plates) == 1 and len(pullout.plates[0].observed_boxes) == 2
+    kept2, suppressed2 = plate_filter.filter_plates("gate", pullout.plates, now=10)
+    assert [p.text for p in kept2] == ["ABC1234"] and not suppressed2
+
+
+async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagation(
+    tmp_path: Path, lpr_callback_server,
+):
+    plate_a = _plate("PLATEA1", 0.95, 10)
+    plate_b = _plate("PLATEB2", 0.95, 20)
+    url, _received = lpr_callback_server
+    worker, fake, vision = _lpr_worker(tmp_path, [plate_a])
+    worker.config.embeddings.enabled = True
+    worker.config.faces.propagate = True
+    worker.config.faces.propagation_seconds = 90
+    worker.config.vision.cross_camera_context_seconds = 90
+    worker.config.vehicles = {}
+
+    def _event(cam: str, event_id: str, start: int, tid: int) -> dict[str, Any]:
+        return {
+            "camera": cam,
+            "event": event_id,
+            "start": start,
+            "end": start + 4_000,
+            "keyMoments": [start + 1_000],
+            "ramType": "videoWithRecognition",
+            "reqUrl": "/internal/aiprocessors/video/export?camera=x&start=1&end=2&format=ubv",
+            "vehicleMeta": [
+                {"ts": start + 1_000, "roi": [{"trackerId": tid, "coord": [200, 250, 500, 600], "confidence": 0.9}]}
+            ],
+        }
+
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _event("cam_a", "e1", 1_000_000, 10), url, 0.0, 1e12))
+        fake.plates = [plate_b]
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", _event("cam_b", "e2", 1_010_000, 20), url, 0.0, 1e12))
+        fake.plates = [dataclasses.replace(plate_a, timestamp_ms=1_021_000)]
+        await worker._run_recognize_keyframes(_QueuedJob(2, 2, "recognizeKeyFrames", _event("cam_a", "e3", 1_020_000, 10), url, 0.0, 1e12))
+
+    assert vision.calls[-1]["people"] == []
+    assert worker.recent_events[0]["identities"] == []
 
 
 async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path, caplog: pytest.LogCaptureFixture):
@@ -707,6 +975,7 @@ def test_lpr_config_defaults_validation_and_env(tmp_path: Path, monkeypatch):
     assert cfg.lpr.enabled is False and cfg.lpr.native_protect is True
     assert cfg.lpr.model_dir == str(cfg.state_dir / "models" / "lpr")
     assert (cfg.lpr.detector, cfg.lpr.ocr_model) == ("yolox_tiny", "cct_s_v2")
+    assert cfg.lpr.stationary_cooldown_seconds == 3600
     assert (cfg.lpr.min_det_score, cfg.lpr.min_ocr_confidence) == (0.45, 0.65)
     assert (cfg.lpr.min_plate_chars, cfg.lpr.max_plate_chars, cfg.lpr.min_plate_px, cfg.lpr.max_frames) == (
         3, 10, 24, 6,
@@ -735,12 +1004,21 @@ def test_lpr_config_defaults_validation_and_env(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("KEYSTONE_LPR_THREADS", "3")
     monkeypatch.setenv("KEYSTONE_LPR_MIN_OCR_CONFIDENCE", "0.8")
     monkeypatch.setenv("KEYSTONE_LPR_MAX_FRAMES", "4")
+    monkeypatch.setenv("KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS", "0")
     monkeypatch.setenv("KEYSTONE_LPR_MODEL_DIR", str(tmp_path / "m"))
     env_cfg = load_config()
     assert env_cfg.lpr.enabled is True and env_cfg.lpr.native_protect is False
     assert env_cfg.lpr.detector == "yolox_s" and env_cfg.lpr.ocr_model == "cct_xs_v2"
     assert env_cfg.lpr.threads == 3 and env_cfg.lpr.min_ocr_confidence == 0.8
     assert env_cfg.lpr.max_frames == 4 and env_cfg.lpr.model_dir == str(tmp_path / "m")
+    assert env_cfg.lpr.stationary_cooldown_seconds == 0
+
+
+@pytest.mark.parametrize("invalid", [True, False, -1, -0.5, "-5"])
+def test_lpr_config_rejects_invalid_stationary_cooldowns(invalid):
+    cfg = Config(lpr=LprConfig(stationary_cooldown_seconds=invalid))
+    with pytest.raises(ValueError, match=r"^lpr\.stationary_cooldown_seconds must be >= 0$"):
+        cfg.validate_lpr()
 
 
 def test_lpr_config_from_yaml(tmp_path: Path, monkeypatch):
@@ -749,11 +1027,13 @@ def test_lpr_config_from_yaml(tmp_path: Path, monkeypatch):
             monkeypatch.delenv(key, raising=False)
     path = tmp_path / "c.yaml"
     path.write_text(
-        f"state_dir: {tmp_path / 'y'}\nlpr:\n  enabled: true\n  min_plate_px: 30\n  detector: yolox_s\n",
+        f"state_dir: {tmp_path / 'y'}\nlpr:\n  enabled: true\n  min_plate_px: 30\n"
+        '  detector: yolox_s\n  stationary_cooldown_seconds: "90"\n',
         encoding="utf-8",
     )
     cfg = load_config(path)
     assert cfg.lpr.enabled is True and cfg.lpr.min_plate_px == 30 and cfg.lpr.detector == "yolox_s"
+    assert cfg.lpr.stationary_cooldown_seconds == 90
 
 
 # ----------------------------------------------------------------------------------------------

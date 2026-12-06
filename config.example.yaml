@@ -275,6 +275,7 @@ lpr:
   max_plate_chars: 10
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
+  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per camera on AI Key (0 disables)
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags

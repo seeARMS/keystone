@@ -103,7 +103,7 @@ class _FakeLpr:
     def __init__(self) -> None:
         self.script: list[PlateEventResult] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, **_kw):
         return self.script.pop(0) if self.script else PlateEventResult(frames_scanned=len(frames))
 
 

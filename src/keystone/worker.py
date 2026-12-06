@@ -41,6 +41,7 @@ from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateEventResult,
+    StationaryPlateFilter,
     build_lpr_inference_payload,
     vehicle_attrs_from_vlm,
 )
@@ -1491,6 +1492,7 @@ class WorkerService:
         self.enhancer = enhancer
         self.stt = stt
         self.lpr = lpr
+        self._stationary_plates = StationaryPlateFilter(config.lpr.stationary_cooldown_seconds)
         self.detector = detector
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.camera_name_lookup: Callable[[str], str] | None = None
@@ -2153,6 +2155,12 @@ class WorkerService:
         else:
             timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
         frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        camera_id = str(body.get("camera") or "")
+        is_stationary = (
+            partial(self._stationary_plates.is_stationary, camera_id)
+            if self._stationary_plates.cooldown_seconds > 0
+            else None
+        )
         try:
             for ts in timestamps:
                 # Plates need pixels: decode LPR frames at up to 2560px instead of the 1280px
@@ -2167,11 +2175,21 @@ class WorkerService:
                 frames.append((ts, data, regions))
             if not frames:
                 return None
-            result = await self.lpr.analyze_frames(frames)
+            result = await self.lpr.analyze_frames(frames, is_stationary=is_stationary)
         except Exception as exc:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
             return None
+        result.plates, result.suppressed_plates = self._stationary_plates.filter_plates(
+            camera_id, result.plates, record=False
+        )
+        if result.suppressed_plates:
+            LOG.debug(
+                "LPR suppressed stationary event=%s cam=%s plates=%s",
+                body.get("event"),
+                body.get("camera"),
+                [f"{p.text}:{p.confidence:.2f}" for p in result.suppressed_plates],
+            )
         self.lpr_events += 1
         self.lpr_plates += len(result.plates)
         return result
@@ -4193,7 +4211,8 @@ class WorkerService:
                                 prop_person_origin = None
                         if propagated_person is not None:
                             identities = [*identities, propagated_person]
-                if not any(i.kind == "vehicle" for i in identities):
+                has_suppressed_plates = bool(plate_result and plate_result.suppressed_plates)
+                if not any(i.kind == "vehicle" for i in identities) and not has_suppressed_plates:
                     found_v = self._find_vehicle_identity_propagation_with_origin(
                         camera_id=camera_id,
                         start_ms=start_ms,
@@ -4544,7 +4563,10 @@ class WorkerService:
             # VLM colour/type describe the scene, so only attach them to a lone vehicle.
             vehicle_attrs = (
                 {next(iter(vehicle_tids)): vlm_vehicle_attrs}
-                if len(vehicle_tids) == 1 and None not in vehicle_tids and vlm_vehicle_attrs
+                if len(vehicle_tids) == 1
+                and None not in vehicle_tids
+                and not plate_result.suppressed_plates
+                and vlm_vehicle_attrs
                 else None
             )
             lpr_payload, lpr_images = build_lpr_inference_payload(
@@ -4580,6 +4602,14 @@ class WorkerService:
             indexed_objects = 0
         elif "lpr" in extra_parts:
             self.lpr_uploads += 1
+        if plate_result is not None:
+            plates_to_record = list(plate_result.suppressed_plates)
+            if plate_result.plates and (
+                not self.config.lpr.native_protect or (delivered and "lpr" in extra_parts)
+            ):
+                plates_to_record.extend(plate_result.plates)
+            if plates_to_record:
+                self._stationary_plates.record_plates(camera_id, plates_to_record)
 
         tag_names = [t["tag"] for t in scene_ram_tags]
         identity_dicts = [i.to_dict() for i in identities]

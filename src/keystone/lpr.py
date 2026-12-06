@@ -26,9 +26,10 @@ import hashlib
 import logging
 import math
 import re
+import threading
 import time
 import urllib.request
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -41,6 +42,7 @@ from PIL import Image
 if TYPE_CHECKING:
     from .config import AccelerationConfig, LprConfig
 
+from .config import normalize_camera_id
 from .enhancer import enhance_plate_crop, laplacian_variance
 from .ort_runtime import create_onnx_session, session_provider_label
 
@@ -54,6 +56,9 @@ LPR_TRACKER_ID_BASE = 920_000
 # AI Port stops re-scanning a vehicle track once a read at least this confident is locked in.
 LPR_LOCK_CONFIDENCE = 0.88
 LPR_TOP_K = 3
+STATIONARY_PLATE_IOU = 0.45
+STATIONARY_PLATE_MAX_SHIFT = 0.05
+STATIONARY_PLATE_MAX_ENTRIES = 512
 
 
 @dataclass(frozen=True)
@@ -261,6 +266,7 @@ class PlateDetection:
     timestamp_ms: int | None = None
     vehicle_tracker_id: int | None = None
     crop_quality: float | None = None  # measured before thumbnail compression or enhancement
+    observed_boxes: tuple[tuple[float, float, float, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -366,7 +372,8 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
             candidates[name] = max(score, candidates.get(name, 0.0))
     ranked = sorted(candidates.items(), key=lambda item: -item[1])
     top = [(text, confidence)] + [(alt, c) for alt, c in ranked if alt != text][:LPR_TOP_K - 1]
-    return replace(best, text=text, confidence=confidence, candidates=top)
+    observed = tuple(read.box_norm for read, _ in group if matches(read) >= max(1, length - 1))
+    return replace(best, text=text, confidence=confidence, candidates=top, observed_boxes=observed or (best.box_norm,))
 
 
 def aggregate_plate_reads(reads: Iterable[PlateDetection]) -> PlateDetection | None:
@@ -395,6 +402,7 @@ class PlateVoteTracker:
 @dataclass
 class PlateEventResult:
     plates: list[PlateDetection] = field(default_factory=list)
+    suppressed_plates: list[PlateDetection] = field(default_factory=list)
     frames_scanned: int = 0
     detections: int = 0
     infer_ms: int = 0
@@ -519,6 +527,134 @@ def _px_box(box: tuple[float, float, float, float], w: int, h: int) -> tuple[int
     x2 = max(x1 + 1, int(math.ceil(box[2] * w)))
     y2 = max(y1 + 1, int(math.ceil(box[3] * h)))
     return x1, y1, min(w, x2), min(h, y2)
+
+
+def _box_center_shift(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> float:
+    return math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
+
+
+def _is_stationary_plate_box(
+    prev_box: tuple[float, float, float, float], cur_box: tuple[float, float, float, float]
+) -> bool:
+    return (
+        _iou(prev_box, cur_box) >= STATIONARY_PLATE_IOU
+        and _box_center_shift(prev_box, cur_box) <= STATIONARY_PLATE_MAX_SHIFT
+    )
+
+
+def _plate_boxes(plate: PlateDetection) -> tuple[tuple[float, float, float, float], ...]:
+    return plate.observed_boxes or (plate.box_norm,)
+
+
+def _tracker_moves_later(
+    frames: Sequence[FrameInput],
+    start_idx: int,
+    tid: int,
+    cur_box: tuple[float, float, float, float],
+) -> bool:
+    for _ts, _data, later_regions in frames[start_idx + 1 :]:
+        for later_tid, later_box in later_regions:
+            if later_tid == tid and (
+                _iou(cur_box, later_box) < 0.80 or _box_center_shift(cur_box, later_box) >= 0.035
+            ):
+                return True
+    return False
+
+
+@dataclass
+class _StationaryPlateSighting:
+    box_norm: tuple[float, float, float, float]
+    last_seen: float
+
+
+class StationaryPlateFilter:
+    """Suppress recently seen plates at the same position on each camera."""
+
+    def __init__(self, cooldown_seconds: int, max_entries: int = STATIONARY_PLATE_MAX_ENTRIES) -> None:
+        self.cooldown_seconds = cooldown_seconds
+        self.max_entries = max_entries
+        self._lock = threading.Lock()
+        self._sightings: OrderedDict[tuple[str, str], _StationaryPlateSighting] = OrderedDict()
+
+    @staticmethod
+    def _camera_key(camera_id: str) -> str:
+        return normalize_camera_id(camera_id) or str(camera_id).strip()
+
+    def _prune_locked(self, ts: float) -> None:
+        expired = [key for key, sighting in self._sightings.items() if ts - sighting.last_seen > self.cooldown_seconds]
+        for key in expired:
+            del self._sightings[key]
+
+    def _matches_sighting_locked(self, cam_key: str, plate: PlateDetection, ts: float) -> bool:
+        if not plate.text:
+            return False
+        sighting = self._sightings.get((cam_key, plate.text))
+        if sighting is None or ts - sighting.last_seen > self.cooldown_seconds:
+            return False
+        return all(_is_stationary_plate_box(sighting.box_norm, box) for box in _plate_boxes(plate))
+
+    def _record_locked(self, cam_key: str, plates: Sequence[PlateDetection], ts: float) -> None:
+        for plate in plates:
+            if not plate.text:
+                continue
+            key = (cam_key, plate.text)
+            boxes = _plate_boxes(plate)
+            sighting = self._sightings.get(key)
+            if sighting is not None and all(_is_stationary_plate_box(sighting.box_norm, box) for box in boxes):
+                # Refresh the cooldown and keep the original box so gradual movement breaks out.
+                sighting.last_seen = ts
+            else:
+                self._sightings[key] = _StationaryPlateSighting(boxes[-1], ts)
+            self._sightings.move_to_end(key)
+            if len(self._sightings) > self.max_entries:
+                self._sightings.popitem(last=False)
+
+    def is_stationary(self, camera_id: str, plate: PlateDetection, *, now: float | None = None) -> bool:
+        cam_key = self._camera_key(camera_id)
+        if self.cooldown_seconds <= 0 or not cam_key:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            return self._matches_sighting_locked(cam_key, plate, ts)
+
+    def record_plates(
+        self, camera_id: str, plates: Sequence[PlateDetection], *, now: float | None = None
+    ) -> None:
+        cam_key = self._camera_key(camera_id)
+        if self.cooldown_seconds <= 0 or not plates or not cam_key:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            self._record_locked(cam_key, plates, ts)
+
+    def filter_plates(
+        self,
+        camera_id: str,
+        plates: Sequence[PlateDetection],
+        *,
+        now: float | None = None,
+        record: bool = True,
+    ) -> tuple[list[PlateDetection], list[PlateDetection]]:
+        cam_key = self._camera_key(camera_id)
+        if self.cooldown_seconds <= 0 or not plates or not cam_key:
+            return list(plates), []
+
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            kept: list[PlateDetection] = []
+            suppressed: list[PlateDetection] = []
+            for plate in plates:
+                if self._matches_sighting_locked(cam_key, plate, ts):
+                    suppressed.append(plate)
+                else:
+                    kept.append(plate)
+            if record:
+                self._record_locked(cam_key, [*kept, *suppressed], ts)
+        return kept, suppressed
 
 
 # --------------------------------------------------------------------------------------------
@@ -839,18 +975,25 @@ class LicensePlateRecognizer:
             finally:
                 self.last_infer_ms = round((time.monotonic() - started) * 1000)
 
-    def analyze_frames_sync(self, frames: Sequence[FrameInput]) -> PlateEventResult:
+    def analyze_frames_sync(
+        self,
+        frames: Sequence[FrameInput],
+        *,
+        is_stationary: Callable[[PlateDetection], bool] | None = None,
+    ) -> PlateEventResult:
         """Scan ``(ts, jpeg, [(vehicle_tracker_id, (x1,y1,x2,y2)), ...])`` frames; vote per vehicle.
 
         Reads are grouped per vehicle tracker (or per text when no tracker is known). Within a
         group, vote by detector, OCR and original crop quality. Later frames skip vehicles
-        with a locked read (>= ``LPR_LOCK_CONFIDENCE``).
+        with a locked read (>= ``LPR_LOCK_CONFIDENCE``), unless the read matches a stationary
+        plate and that vehicle tracker moves in a later frame.
         """
         started = time.monotonic()
         result = PlateEventResult()
         votes: dict[int | str, list[PlateDetection]] = {}
         locked: set[int] = set()
-        for ts, data, regions in list(frames)[: max(1, int(self.config.max_frames))]:
+        scan_frames = list(frames)[: max(1, int(self.config.max_frames))]
+        for idx, (ts, data, regions) in enumerate(scan_frames):
             todo = [(tid, box) for tid, box in regions if tid not in locked]
             if regions and not todo:
                 continue
@@ -874,10 +1017,20 @@ class LicensePlateRecognizer:
                 group = det.vehicle_tracker_id if det.vehicle_tracker_id is not None else f"text:{det.text}"
                 if group not in frame_best or _vote_weight(det) > _vote_weight(frame_best[group]):
                     frame_best[group] = det
+            region_by_tid = dict(todo)
             for group, det in frame_best.items():
                 votes.setdefault(group, []).append(det)
-                if det.vehicle_tracker_id is not None and det.confidence >= LPR_LOCK_CONFIDENCE:
-                    locked.add(det.vehicle_tracker_id)
+                tid = det.vehicle_tracker_id
+                if tid is not None and det.confidence >= LPR_LOCK_CONFIDENCE:
+                    cur_box = region_by_tid.get(tid)
+                    if (
+                        is_stationary is not None
+                        and cur_box is not None
+                        and is_stationary(det)
+                        and _tracker_moves_later(scan_frames, idx, tid, cur_box)
+                    ):
+                        continue
+                    locked.add(tid)
 
         for reads in votes.values():
             winner = aggregate_plate_reads(reads)
@@ -889,10 +1042,17 @@ class LicensePlateRecognizer:
         self.events_analyzed += 1
         return result
 
-    async def analyze_frames(self, frames: Sequence[FrameInput]) -> PlateEventResult:
+    async def analyze_frames(
+        self,
+        frames: Sequence[FrameInput],
+        *,
+        is_stationary: Callable[[PlateDetection], bool] | None = None,
+    ) -> PlateEventResult:
         await self._ensure_ready()
         async with self._infer_sem:
-            return await asyncio.to_thread(self.analyze_frames_sync, frames)
+            return await asyncio.to_thread(
+                self.analyze_frames_sync, frames, is_stationary=is_stationary
+            )
 
     async def recognize_frames_voted(
         self, frames: Iterable[bytes], *, vehicle_region: tuple[float, float, float, float] | None = None,

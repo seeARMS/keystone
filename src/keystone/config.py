@@ -301,6 +301,7 @@ class LprConfig:
     max_plate_chars: int = 10
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
+    stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
 
 
 @dataclass
@@ -576,6 +577,12 @@ class Config:
         lpr.max_frames = int(lpr.max_frames)
         if not 1 <= lpr.max_frames <= 32:
             raise ValueError("lpr.max_frames must be between 1 and 32")
+        cooldown = lpr.stationary_cooldown_seconds
+        if isinstance(cooldown, str):
+            cooldown = int(cooldown)
+        if isinstance(cooldown, bool) or cooldown < 0:
+            raise ValueError("lpr.stationary_cooldown_seconds must be >= 0")
+        lpr.stationary_cooldown_seconds = int(cooldown)
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -1182,6 +1189,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("LPR_MAX_PLATE_CHARS", cfg.lpr, "max_plate_chars", int),
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
+        ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),
