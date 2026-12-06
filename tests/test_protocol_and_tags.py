@@ -349,6 +349,41 @@ def test_review_hardening_ucp4_config_cli_control(tmp_path):
     assert _filter_attributes_for_object(attrs, "vehicle") == {"vehicle_color": "red", "vehicle_make": "Tesla"}
 
 
+def test_caption_object_types_normalizes_yaml_and_env(tmp_path, monkeypatch):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        'vision:\n  caption_object_types: [" Person ", VEHICLE, "", person, " Package "]\n',
+        encoding="utf-8",
+    )
+    assert load_config(use_env=False).vision.caption_object_types == []
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["person", "vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", " Animal,, PERSON,animal, ")
+    assert load_config(config_file).vision.caption_object_types == ["animal", "person"]
+
+    config_file.write_text('vision:\n  caption_object_types: " Vehicle, package, vehicle "\n', encoding="utf-8")
+    assert load_config(config_file, use_env=False).vision.caption_object_types == ["vehicle", "package"]
+
+    monkeypatch.setenv("KEYSTONE_VISION_CAPTION_OBJECT_TYPES", "person, bogus")
+    with pytest.raises(ValueError, match=r"vision\.caption_object_types.*bogus.*person, vehicle, animal, package"):
+        load_config(config_file)
+
+
+@pytest.mark.parametrize(
+    ("value", "invalid"),
+    [("[person, bogus]", "bogus"), ("[person, 42]", "42"), ("true", "True")],
+)
+def test_caption_object_types_rejects_invalid_yaml(tmp_path, value, invalid):
+    from keystone.config import load_config
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(f"vision:\n  caption_object_types: {value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"vision\.caption_object_types.*{invalid}.*person, vehicle, animal, package"):
+        load_config(config_file, use_env=False)
+
+
 def test_camera_hints_and_cross_camera_clip_context(tmp_path):
     from keystone.config import CameraContextConfig, Config, load_config
     from keystone.control import DeviceStateStore

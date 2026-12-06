@@ -201,6 +201,12 @@ def render_metrics(status: Mapping[str, Any]) -> str:
         "Duration of the most recent event caption.",
         _seconds(worker.get("lastLatencyMs")),
     )
+    out.family(
+        "keystone_captions_skipped_total",
+        "counter",
+        "Event captions skipped by Keystone, by reason.",
+        [({"reason": reason}, count) for reason, count in sorted(_sub(worker, "captionsSkipped").items())],
+    )
     out.gauge(
         "keystone_caption_consecutive_failures",
         "Caption jobs failed in a row since the last success.",
