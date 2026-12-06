@@ -4569,6 +4569,12 @@ class WorkerService:
         delivered = await self._deliver_event_caption(job, callback)
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, ram_payload, delivered)
+            if "lpr" in extra_parts:
+                LOG.debug(
+                    "LPR callback event=%s cam=%s delivered=%s payload=%s",
+                    event_id, camera_id, delivered,
+                    json.dumps(extra_parts["lpr"], separators=(",", ":"), ensure_ascii=False),
+                )
         if not delivered:
             indexed_objects = 0
         elif "lpr" in extra_parts:

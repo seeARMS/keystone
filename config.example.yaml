@@ -255,8 +255,10 @@ stt:
 
 # Native UniFi Protect License Plate Recognition (local YOLOX plate detector + fast-plate-ocr).
 # AI Key: advertises supportLicensePlateRecognition, so Legacy Camera Enhancement -> License Plate
-# Recognition works for older G4/G5 cameras (plates land on the vehicle detection and in
-# "Known Vehicles"). AI Port: advertises "licensePlate" for paired ONVIF/Nest cameras. Both share
+# Recognition works for older G4/G5 cameras. Plate text and "Known Vehicles" grouping attach to
+# a vehicle detection Protect already has for that tracker. Without one (e.g. a parked car in a
+# person event), Protect shows a license-plate crop with its confidence only.
+# AI Port: advertises "licensePlate" for paired ONVIF/Nest cameras. Both share
 # one ~25 MB model set (Apache-2.0 detector + MIT OCR), downloaded once and SHA-256 verified.
 # Recognized plates are also mapped through `vehicles:` above so captions can say "Alice's sedan".
 lpr:
