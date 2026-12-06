@@ -1010,24 +1010,50 @@ python3() { "$PYTHON" "$@"; }
 '''
 
 
+LATEST_RELEASE_URL = "https://github.com/seeARMS/keystone/releases/latest"
+RELEASE_TAG_URL = "https://github.com/seeARMS/keystone/releases/tag/"
+
+
 @pytest.mark.parametrize(
     ("overrides", "lookup", "download", "guest_ref", "error"),
     [
-        pytest.param({"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", "v0.1.8", "", id="explicit"),
-        pytest.param({}, "tags", "v0.1.10", "v0.1.10", "", id="newest-tag"),
+        pytest.param({"KEYSTONE_REF": "v0.1.8"}, None, "v0.1.8", "v0.1.8", "", id="explicit-tag"),
+        pytest.param(
+            {"KEYSTONE_REF": "release/0.2"}, None, "release/0.2", "release/0.2", "", id="explicit-branch",
+        ),
+        pytest.param({}, RELEASE_TAG_URL + "v0.1.10", "v0.1.10", "v0.1.10", "", id="latest-release-without-git"),
         pytest.param(
             {"KEYSTONE_INSTALL_URL": "https://installer.example.invalid/install.sh"},
-            "missing", "https://installer.example.invalid/install.sh", None, "", id="url-override",
+            None, "https://installer.example.invalid/install.sh", None, "", id="url-override",
         ),
         pytest.param(
             {"KEYSTONE_INSTALL_SCRIPT": "installer.sh", "KEYSTONE_INSTALL_URL": "ignored", "KEYSTONE_REF": "v0.1.8"},
-            "missing", None, "v0.1.8", "", id="local-override",
+            None, None, "v0.1.8", "", id="local-override",
         ),
-        pytest.param({}, "failed", None, None, "Could not look up Keystone release tags", id="lookup-failed"),
-        pytest.param({}, "empty", None, None, "No Keystone release tags matched v*", id="no-tags"),
-        pytest.param({}, "missing", None, None, "Git is required", id="no-git"),
+        pytest.param({}, "failed", None, None, "Could not look up the latest Keystone release", id="lookup-failed"),
+        pytest.param({}, "", None, None, "GitHub did not return a Keystone release tag", id="no-redirect"),
         pytest.param(
-            {"KEYSTONE_REF": "v0.1.8"}, "missing", "v0.1.8", None,
+            {}, "https://example.invalid/seeARMS/keystone/releases/tag/v0.1.10", None, None,
+            "GitHub did not return a Keystone release tag", id="unexpected-redirect",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.1.10-rc.1", None, None,
+            "GitHub did not return a Keystone release tag", id="prerelease-tag",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.01.10", None, None,
+            "GitHub did not return a Keystone release tag", id="invalid-semver",
+        ),
+        pytest.param(
+            {}, RELEASE_TAG_URL + "v0.1.10?x=1", None, None,
+            "GitHub did not return a Keystone release tag", id="noncanonical-release-url",
+        ),
+        pytest.param(
+            {"KEYSTONE_REF": "main/../../other"}, None, None, None,
+            "KEYSTONE_REF cannot be used in the installer download URL", id="unsafe-explicit-ref",
+        ),
+        pytest.param(
+            {"KEYSTONE_REF": "v0.1.8"}, None, "v0.1.8", None,
             "Could not download install.sh", id="download-failed",
         ),
     ],
@@ -1035,7 +1061,7 @@ python3() { "$PYTHON" "$@"; }
 def test_proxmox_installer_release_selection(tmp_path, overrides, lookup, download, guest_ref, error):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name in ("awk", "cp", "grep", "head", "mktemp", "rm", "sed", "seq", "sort", "tail", "tr"):
+    for name in ("awk", "cp", "grep", "head", "mktemp", "rm", "seq", "sort", "tail", "tr"):
         utility = shutil.which(name)
         assert utility is not None
         (bin_dir / name).symlink_to(utility)
@@ -1049,16 +1075,14 @@ def test_proxmox_installer_release_selection(tmp_path, overrides, lookup, downlo
     )
     result = subprocess.run(
         [bash, "-euo", "pipefail", "-c", PROXMOX_COMMANDS + r'''
-if [ "$LOOKUP" != missing ]; then
-    git() {
-        printf '%s\n' "$*" >>git.log
-        if [ "$LOOKUP" = empty ]; then return 0; fi
-        printf '1\trefs/tags/v0.1.10\n2\trefs/tags/v0.1.8\n3\trefs/tags/v0.1.9\n'
-        [ "$LOOKUP" != failed ]
-    }
-fi
+! command -v git || exit 99
 curl() {
-    printf '%s\n' "$2" >>curl.log
+    printf '%s\n' "${!#}" >>curl.log
+    if [ "${!#}" = "$LATEST_RELEASE_URL" ]; then
+        [ "$LOOKUP" != failed ] || return 28
+        printf '%s' "$LOOKUP"
+        return
+    fi
     cp installer.sh "$4"
     [ "$DOWNLOAD_FAILS" = 0 ]
 }
@@ -1082,7 +1106,8 @@ source "$1"
             "KEYSTONE_ACCEL": "cpu",
             "PYTHON": sys.executable,
             "TRACE": "wrapper.log",
-            "LOOKUP": lookup,
+            "LATEST_RELEASE_URL": LATEST_RELEASE_URL,
+            "LOOKUP": lookup if lookup is not None else "failed",
             "DOWNLOAD_FAILS": "1" if error == "Could not download install.sh" else "0",
             **overrides,
         },
@@ -1091,23 +1116,19 @@ source "$1"
         timeout=15,
     )
 
-    git_log = tmp_path / "git.log"
-    if lookup == "missing":
-        assert not git_log.exists()
-    else:
-        assert git_log.read_text() == "ls-remote --tags --refs https://github.com/seeARMS/keystone.git v*\n"
-    curl_log = tmp_path / "curl.log"
-    if download is None:
-        assert not curl_log.exists()
-    else:
-        url = download if download.startswith("https:") else (
+    requested_urls = [] if lookup is None else [LATEST_RELEASE_URL]
+    if download is not None:
+        requested_urls.append(download if download.startswith("https:") else (
             f"https://raw.githubusercontent.com/seeARMS/keystone/{download}/scripts/install.sh"
-        )
-        assert curl_log.read_text() == f"{url}\n"
+        ))
+    curl_log = tmp_path / "curl.log"
+    assert (curl_log.read_text().splitlines() if curl_log.exists() else []) == requested_urls
 
     if error:
         assert result.returncode != 0
         assert error in result.stderr
+        if lookup is not None:
+            assert "KEYSTONE_REF=vX.Y.Z" in result.stderr
         assert not (tmp_path / "wrapper.log").exists()
     else:
         assert result.returncode == 0, result.stderr
