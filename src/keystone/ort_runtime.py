@@ -285,8 +285,23 @@ _REGISTRY: dict[str, weakref.WeakSet[GuardedSession]] = {}
 _REGISTRY_LOCK = threading.Lock()
 
 
+#: A CUDA or MIGraphX session that fell back to CPU during inference retries the GPU
+#: after this delay. Each failed retry, or a new fallback within the maximum delay of
+#: recovering, doubles it up to the maximum.
+_GPU_RETRY_INITIAL_S = 300.0
+_GPU_RETRY_MAX_S = 3600.0
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _start_background(target: Callable[[], None], name: str) -> None:
+    threading.Thread(target=target, name=name, daemon=True).start()
 
 
 class GuardedSession:
@@ -305,9 +320,20 @@ class GuardedSession:
         requested_provider: str = "",
         fallback_reason: str | None = None,
         openvino_require_finite: bool = False,
+        accelerated_factory: Callable[[], Any] | None = None,
     ) -> None:
         self._backend = (session, cpu_fallback)
         self._openvino_require_finite = openvino_require_finite
+        # Rebuilds the accelerated session after an inference fallback (CUDA and
+        # MIGraphX only). It raises unless the new session activates ``provider``.
+        self._gpu_provider = provider
+        self._gpu_factory = accelerated_factory
+        self._cpu_fallback = cpu_fallback
+        self._cpu_session: Any = None
+        self._retry_at: float | None = None
+        self._retry_delay = _GPU_RETRY_INITIAL_S
+        self._retrying = False
+        self._recovered_at: float | None = None
         self.label = label
         self.provider = provider
         self.requested_provider = requested_provider or provider
@@ -324,6 +350,8 @@ class GuardedSession:
             _REGISTRY.setdefault(label, weakref.WeakSet()).add(self)
 
     def run(self, *args: Any, check_openvino_outputs: bool = True, **kwargs: Any) -> Any:
+        if self._gpu_factory is not None:
+            self._maybe_return_to_gpu()
         # Snapshot the provider with the backend so a concurrent fallback does
         # not misattribute an in-flight OpenVINO error to CPU.
         with self._lock:
@@ -385,11 +413,73 @@ class GuardedSession:
             session, cpu_fallback = self._backend
             if session is failed_session and cpu_fallback is not None:
                 LOG.warning("%s failed on %s: %s; switching to CPU", self.label, self.provider, reason)
-                session = cpu_fallback()
+                if self._cpu_session is None:
+                    self._cpu_session = cpu_fallback()
+                session = self._cpu_session
                 self._backend = (session, None)
                 self.provider = CPU_EP
                 self.fallback_reason = f"Inference failed: {reason}"[:_MAX_ERROR_CHARS]
+                if self._gpu_factory is not None:
+                    now = _monotonic()
+                    recovered = self._recovered_at
+                    if recovered is not None and now - recovered < _GPU_RETRY_MAX_S:
+                        self._retry_delay = min(self._retry_delay * 2, _GPU_RETRY_MAX_S)
+                    else:
+                        self._retry_delay = _GPU_RETRY_INITIAL_S
+                    self._retry_at = now + self._retry_delay
+                    LOG.info("%s retries %s in %d s", self.label, self._gpu_provider,
+                             self._retry_delay)
+            elif self._cpu_session is not None:
+                # Another run already switched, and may since have returned to the GPU.
+                session = self._cpu_session
             return session
+
+    def _maybe_return_to_gpu(self) -> None:
+        """Past the cooldown, rebuild the accelerated session in the background.
+
+        Runs keep using CPU until the new session is ready.
+        """
+        with self._lock:
+            if (
+                self._retry_at is None
+                or self._retrying
+                or _monotonic() < self._retry_at
+                or GPU_WATCHDOG.suspended
+            ):
+                return
+            self._retrying = True
+        try:
+            _start_background(self._return_to_gpu, f"gpu-retry {self.label}")
+        except Exception as exc:
+            self._finish_gpu_retry(None, exc)
+
+    def _return_to_gpu(self) -> None:
+        session = error = None
+        try:
+            session = self._gpu_factory()
+        except Exception as exc:
+            error = exc
+        finally:
+            self._finish_gpu_retry(session, error)
+
+    def _finish_gpu_retry(self, session: Any, error: BaseException | None) -> None:
+        with self._lock:
+            self._retrying = False
+            now = _monotonic()
+            if session is None:
+                self._retry_delay = delay = min(self._retry_delay * 2, _GPU_RETRY_MAX_S)
+                self._retry_at = now + delay
+            else:
+                self._backend = (session, self._cpu_fallback)
+                self.provider = self._gpu_provider
+                self.fallback_reason = None
+                self._retry_at = None
+                self._recovered_at = now
+        if session is None:
+            LOG.warning("%s is still on CPU, %s did not start (%s); retrying in %d s",
+                        self.label, self._gpu_provider, error, delay)
+        else:
+            LOG.info("%s is back on %s", self.label, self._gpu_provider)
 
     def _record_ort_cpu_switch(self, session: Any) -> None:
         with self._lock:
@@ -399,6 +489,11 @@ class GuardedSession:
                 self.fallback_reason = (
                     self.fallback_reason or "ONNX Runtime switched to CPU during inference."
                 )
+
+    @property
+    def gpu_retry_provider(self) -> str | None:
+        """The provider this session returns to after an inference fallback, if any."""
+        return self._gpu_provider if self._gpu_factory is not None else None
 
     @property
     def fell_back(self) -> bool:
@@ -905,7 +1000,8 @@ def create_onnx_session(
         elif GPU_WATCHDOG.suspended and ep != COREML_EP:
             fallback_reason = "The GPU watchdog suspended acceleration after repeated device losses."
         else:
-            try:
+
+            def create(*, retry: bool = False) -> tuple[Any, str]:
                 session = ort.InferenceSession(
                     path_str,
                     _make_session_options(ort, n_threads),
@@ -917,7 +1013,22 @@ def create_onnx_session(
                     session.disable_fallback()
                     if ep == MIGRAPHX_EP:
                         session = _SerializedSession(session)
-                    return GuardedSession(session, label=tag, provider=active, cpu_fallback=create_cpu), active
+                elif retry:
+                    raise RuntimeError(f"ONNX Runtime did not activate {ep}")
+                return session, active
+
+            try:
+                session, active = create()
+                if active == ep:
+                    # A GPU shared with other processes can run out of memory for a
+                    # while, so CUDA and MIGraphX try the GPU again after a fallback.
+                    rebuild = (
+                        (lambda: create(retry=True)[0]) if ep in {CUDA_EP, MIGRAPHX_EP} else None
+                    )
+                    return GuardedSession(
+                        session, label=tag, provider=active, cpu_fallback=create_cpu,
+                        accelerated_factory=rebuild,
+                    ), active
                 fallback_reason = f"ONNX Runtime did not activate {ep}." if active == CPU_EP else None
                 LOG.warning("%s session for %s initialized on %s", ep, tag, active)
                 return GuardedSession(

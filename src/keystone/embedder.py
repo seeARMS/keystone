@@ -509,8 +509,10 @@ class ClipOnnxEmbedder:
 
     def _run_vision(self, batch: np.ndarray) -> np.ndarray:
         sess = self._vision_sess
-        if len(batch) > 1 and session_provider_label(sess) == MIGRAPHX_EP:
-            # MIGraphX compiles a program per input shape, so keep the batch size at 1
+        providers = (session_provider_label(sess), getattr(sess, "gpu_retry_provider", None))
+        if len(batch) > 1 and MIGRAPHX_EP in providers:
+            # MIGraphX compiles a program per input shape, so keep the batch size at 1, also
+            # on a CPU fallback that can return to MIGraphX before this batch runs
             return np.concatenate(
                 [sess.run(["image_embeds"], {"pixel_values": image[None]})[0] for image in batch]
             )
