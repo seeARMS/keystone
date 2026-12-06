@@ -121,6 +121,12 @@ def _lookup_configured_camera_name(
     return ""
 
 
+def _lpr_plate_format(recognizer: object) -> str:
+    """Plate format configured on a recognizer, or "" for a stub without a config."""
+    config = getattr(recognizer, "config", None)
+    return str(getattr(config, "plate_format", "") or "")
+
+
 def parse_protect_camera_names(
     cameras: Any,
     configured_cameras: Mapping[str, CameraContextConfig],
@@ -2925,7 +2931,9 @@ class AiPortService:
             tid = plate.vehicle_tracker_id
             if tid is None:
                 continue
-            voter = cam.plate_votes.setdefault(tid, PlateVoteTracker())
+            voter = cam.plate_votes.setdefault(
+                tid, PlateVoteTracker(plate_format=_lpr_plate_format(self.lpr))
+            )
             voter.add(plate)
             chosen = voter.consensus() or plate
             if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):

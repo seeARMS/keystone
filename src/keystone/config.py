@@ -299,6 +299,7 @@ class LprConfig:
     min_ocr_confidence: float = 0.65
     min_plate_chars: int = 3
     max_plate_chars: int = 10
+    plate_format: str = ""  # "de" fixes position-implied look-alikes; empty keeps OCR text
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
 
@@ -1178,6 +1179,7 @@ def load_config(config_path: str | Path | None = None, *, use_env: bool = True) 
         ("LPR_THREADS", cfg.lpr, "threads", int),
         ("LPR_MIN_DET_SCORE", cfg.lpr, "min_det_score", float),
         ("LPR_MIN_OCR_CONFIDENCE", cfg.lpr, "min_ocr_confidence", float),
+        ("LPR_PLATE_FORMAT", cfg.lpr, "plate_format", str),
         ("LPR_MIN_PLATE_CHARS", cfg.lpr, "min_plate_chars", int),
         ("LPR_MAX_PLATE_CHARS", cfg.lpr, "max_plate_chars", int),
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),

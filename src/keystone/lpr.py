@@ -278,6 +278,57 @@ _SERIAL_FORMAT = re.compile(r"(?:[0-9][A-Z]{3}[0-9]{3}|[0-9][A-Z]{2}[0-9]{4}|[0-
 _CONFUSABLE = dict(zip("0O1I8B5S2Z6G", "O0I1B8S5Z2G6", strict=True))
 
 
+# --------------------------------------------------------------------------------------------
+# Plate format correction
+# --------------------------------------------------------------------------------------------
+
+# German plates are letters followed by digits, and FZV Anlage 1 starts the number ranges at 1
+# ("A 1 - A 999" through "AA 1000 - AA 9999"), so a number never begins with 0. A digit inside the
+# letter block, or a leading 0 in the number, can therefore only be a misread look-alike.
+# https://www.gesetze-im-internet.de/fzv_2023/anlage_1.html
+_PLATE_FORMATS = frozenset({"de"})
+# In FE-Schrift the glyphs differ, but at camera resolution the OCR confuses these pairs.
+_DE_DIGIT_TO_LETTER = {"0": "O", "1": "I", "8": "B", "5": "S", "2": "Z", "6": "G"}
+_DE_LETTER_TO_DIGIT = {letter: digit for digit, letter in _DE_DIGIT_TO_LETTER.items()}
+_DE_SUFFIX_CHARS = frozenset("EH")  # electric and historic plates
+# 1-3 letter district code plus a 1-2 letter group, then a number from 1 to 9999.
+_DE_PLATE_RE = re.compile(r"[A-Z]{2,5}[1-9][0-9]{0,3}")
+
+
+def _valid_de_plate(text: str) -> bool:
+    body = text[:-1] if len(text) > 1 and text[-1] in _DE_SUFFIX_CHARS else text
+    return _DE_PLATE_RE.fullmatch(body) is not None
+
+
+def correct_plate_format(text: str, plate_format: str = "") -> str:
+    """Fix look-alike characters whose position a known plate format rules out.
+
+    Returns ``text`` unchanged when the format is unknown, the text is already valid, or more
+    than one single-substitution reading is valid.
+    """
+    if (plate_format or "").strip().lower() not in _PLATE_FORMATS or not text:
+        return text
+    if _valid_de_plate(text):
+        return text
+    suffix = text[-1] if len(text) > 1 and text[-1] in _DE_SUFFIX_CHARS else ""
+    body = text[: -len(suffix)] if suffix else text
+    readings: dict[str, int] = {}
+    for split in range(1, len(body)):
+        head = "".join(_DE_DIGIT_TO_LETTER.get(c, c) for c in body[:split])
+        tail = "".join(_DE_LETTER_TO_DIGIT.get(c, c) for c in body[split:])
+        reading = head + tail + suffix
+        if not _valid_de_plate(reading):
+            continue
+        substitutions = sum(a != b for a, b in zip(reading, text, strict=True))
+        if substitutions <= 1:
+            readings[reading] = min(substitutions, readings.get(reading, substitutions))
+    if not readings:
+        return text
+    fewest = min(readings.values())
+    winners = [reading for reading, count in readings.items() if count == fewest]
+    return winners[0] if len(winners) == 1 else text
+
+
 def _crop_quality(crop: Image.Image) -> float:
     # Saturating factors keep very large crops or compression noise from dominating.
     sharpness = min(1.0, math.sqrt(laplacian_variance(crop) / 400))
@@ -311,7 +362,9 @@ def _disambiguate(text: str, slots: list[Counter[str]]) -> str:
     return corrections[0] if len(corrections) == 1 else text
 
 
-def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection | None:
+def _consensus(
+    votes: Sequence[tuple[PlateDetection, float]], plate_format: str = ""
+) -> PlateDetection | None:
     if not votes:
         return None
     lengths = Counter()
@@ -364,24 +417,30 @@ def _consensus(votes: Sequence[tuple[PlateDetection, float]]) -> PlateDetection 
     for read, _ in votes:
         for name, score in [(read.text, read.confidence), *read.candidates]:
             candidates[name] = max(score, candidates.get(name, 0.0))
+    # The format correction is an inference from position, not new evidence, so the
+    # confidence above stays as the votes produced it.
+    text = correct_plate_format(text, plate_format)
     ranked = sorted(candidates.items(), key=lambda item: -item[1])
     top = [(text, confidence)] + [(alt, c) for alt, c in ranked if alt != text][:LPR_TOP_K - 1]
     return replace(best, text=text, confidence=confidence, candidates=top)
 
 
-def aggregate_plate_reads(reads: Iterable[PlateDetection]) -> PlateDetection | None:
+def aggregate_plate_reads(
+    reads: Iterable[PlateDetection], plate_format: str = ""
+) -> PlateDetection | None:
     """Vote observations of one vehicle, one read per frame. Return None without evidence."""
     votes = [(read, _vote_weight(read)) for read in reads if read.text]
-    return _consensus([(read, w) for read, w in votes if w > 0])
+    return _consensus([(read, w) for read, w in votes if w > 0], plate_format)
 
 
 class PlateVoteTracker:
     """Rolling window for one tracked vehicle. Call add once per frame."""
 
-    def __init__(self, max_reads: int = 16) -> None:
+    def __init__(self, max_reads: int = 16, plate_format: str = "") -> None:
         if max_reads < 1:
             raise ValueError("max_reads must be positive")
         self._votes: deque[tuple[PlateDetection, float]] = deque(maxlen=max_reads)
+        self._plate_format = plate_format
 
     def add(self, read: PlateDetection) -> None:
         weight = _vote_weight(read)
@@ -389,7 +448,7 @@ class PlateVoteTracker:
             self._votes.append((read, weight))
 
     def consensus(self) -> PlateDetection | None:
-        return _consensus(list(self._votes))
+        return _consensus(list(self._votes), self._plate_format)
 
 
 @dataclass

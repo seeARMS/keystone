@@ -980,3 +980,34 @@ def test_consensus_excludes_other_lengths_from_positional_vote():
     reads = [_plate(s, 0.8, 1) for s in ["ARMSRNG", "ARMSRNG", "ARMSRN"]]
     result = lpr_mod.aggregate_plate_reads(reads)
     assert result.text == "ARMSRNG" and "ARMSRN" in dict(result.candidates)
+
+
+@pytest.mark.parametrize(
+    ("ocr_text", "expected"),
+    [
+        ("BA0123", "BAO123"),  # the O before the number, from the report
+        ("DDX01", "DDXO1"),  # a number cannot start at 0
+        ("S1A123", "SIA123"),  # digit inside the letter block
+        ("MA81234", "MAB1234"),  # five-digit number impossible
+        ("MAB1234", "MAB1234"),  # already valid
+        ("HHA8123E", "HHA8123E"),  # valid with an electric suffix
+        ("0123", "0123"),  # digits only, left alone
+        ("Y123456", "Y123456"),  # no single valid reading
+    ],
+)
+def test_correct_plate_format_german(ocr_text, expected):
+    assert lpr_mod.correct_plate_format(ocr_text, "de") == expected
+
+
+def test_correct_plate_format_is_off_without_a_known_format():
+    """The correction has to stay opt-in, so an empty or unknown format changes nothing."""
+    for plate_format in ("", None, "xx"):
+        assert lpr_mod.correct_plate_format("BA0123", plate_format) == "BA0123"
+
+
+def test_lpr_plate_format_comes_from_the_environment(monkeypatch):
+    from keystone.config import load_config
+
+    monkeypatch.setenv("KEYSTONE_CONFIG", "")
+    monkeypatch.setenv("KEYSTONE_LPR_PLATE_FORMAT", "de")
+    assert load_config().lpr.plate_format == "de"
