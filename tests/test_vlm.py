@@ -24,7 +24,7 @@ from keystone.vlm import (
     DEFAULT_SYSTEM_PROMPT,
     NAME_RULES,
     VisionClient,
-    _openai_chat_url,
+    _openai_chat_urls,
     make_frame_strip,
     normalize_frame_layout,
     parse_vision_output,
@@ -583,7 +583,8 @@ async def test_description_language_prompts(
     ],
 )
 def test_openai_chat_url(base_url: str, expected: str):
-    assert _openai_chat_url(base_url) == expected
+    url, _ = _openai_chat_urls(base_url)
+    assert url == expected
 
 
 @pytest.mark.parametrize("provider", ["openai", "openai-compatible"])
@@ -597,6 +598,46 @@ async def test_openai_describe_uses_custom_api_path(provider, summary_only):
 
     assert result.description == "Dog crosses the driveway."
     assert len(payloads) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "legacy_status"), [(404, 200), (404, 404), (429, 200), (500, 200)]
+)
+async def test_openai_legacy_proxy_path_fallback(status, legacy_status):
+    primary = "/proxy/chat/completions"
+    legacy = "/proxy/v1/chat/completions"
+    requests: list[str] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        requests.append(request.path_qs)
+        response_status = status if request.path == primary else legacy_status
+        if response_status == 200:
+            return web.json_response(_SERVERS["openai"][-1])
+        return web.Response(status=response_status, text=request.path)
+
+    app = web.Application()
+    app.router.add_post(primary, handler)
+    app.router.add_post(legacy, handler)
+    async with TestServer(app) as server:
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=str(server.make_url("/proxy?api-version=2")),
+            )
+        )
+        images = [_jpeg((32, 32), (0, 0, 0))]
+        try:
+            if status == 404 and legacy_status == 200:
+                assert (await client.describe(images)).description == "Dog crosses the driveway."
+                await client.describe(images, summary_only=True)
+                expected_paths = [primary, legacy, legacy]
+            else:
+                with pytest.raises(RuntimeError, match=f"HTTP {status}: {primary}"):
+                    await client.describe(images)
+                expected_paths = [primary, legacy] if status == 404 else [primary]
+            assert requests == [f"{path}?api-version=2" for path in expected_paths]
+        finally:
+            await client.close()
 
 
 @pytest.mark.parametrize("frame_count", [1, 3])
