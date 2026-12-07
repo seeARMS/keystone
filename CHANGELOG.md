@@ -19,6 +19,7 @@ Pulls each AI Port camera over one RTSP session, lets you limit captions to chos
 - **keystone-aio:** On start, files under the state directory that root owns are given back to `keystone`, so running `keystone faces` through `docker exec` no longer turns off face recognition. An unreadable face cache is rebuilt instead. (#282) When the external PostgreSQL check fails, the error includes PostgreSQL's reason. (#258)
 - **Installers and PostgreSQL:** The runtime role no longer has `CREATEROLE` or `ADMIN`. (#247) `install.sh` skips PostgreSQL when the AI Key is off. (#227) The Proxmox installer no longer needs Git on the host. (#253)
 - **Startup diagnostics:** `keystone run` logs each `KEYSTONE_*` variable that overrides a setting, with secrets masked. (#283) When Keystone can't reach Protect's control port on startup, the error names the address and port and suggests firewall rules. (#265)
+- **Support:** The README, dashboard footer, Home Assistant app docs and Unraid template link to the new [support page](https://keystone.armstr.ng/support/), where you can leave a tip on Ko-fi or sponsor Keystone on GitHub. (#285)
 
 ## 0.1.9
 
