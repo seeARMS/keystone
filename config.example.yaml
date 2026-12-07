@@ -208,7 +208,7 @@ embeddings:
   # events recorded before Keystone was adopted. Protect then sends historical events in batches
   # of up to 50; this can take hours on large NVRs. Live events always run first.
   retroactive_processing: false
-  retroactive_max_queued: 32        # Retroactive events held at once (separate from max_queue_size)
+  retroactive_max_queued: 50        # Holds one full Protect batch at idle (separate from max_queue_size)
   retroactive_batch_delay_ms: 0     # Pause after each retroactive event (e.g. 200 on low-power hosts)
   max_objects_per_event: 8
 

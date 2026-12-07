@@ -54,6 +54,9 @@ def normalize_camera_id(camera_id: str) -> str:
 
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
+# Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
+# UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
+PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
 
 
 @dataclass
@@ -208,8 +211,8 @@ class EmbeddingsConfig:
     ollama_model: str = "nomic-embed-text"
     # Opt-in: lets Protect 7.3.74+ backfill Find Anything embeddings for historical events.
     retroactive_processing: bool = False
-    # Max retroactive (multipleImages) jobs held at once; live jobs use a separate queue.
-    retroactive_max_queued: int = 32
+    # Target max queued retroactive (multipleImages) jobs. The default holds one full Protect batch.
+    retroactive_max_queued: int = PROTECT_RETRO_BUDGET_PER_PROCESSOR
     # Optional pause after each retroactive event so low-power hosts keep CPU headroom.
     retroactive_batch_delay_ms: int = 0
     reverification: bool = True
