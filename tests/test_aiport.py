@@ -1441,6 +1441,38 @@ async def test_aiport_send_msg_handles_closing_transport_and_terminate_process(t
     assert proc.returncode is not None
 
 
+@pytest.mark.parametrize("wait_to_cancel", [1, 2], ids=["sigterm", "sigkill"])
+async def test_terminate_process_cancels_pending_wait(wait_to_cancel):
+    waiting = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+    proc = Mock(spec=asyncio.subprocess.Process, returncode=None)
+
+    async def wait():
+        if proc.wait.await_count == wait_to_cancel:
+            waiting.set()
+            return await pending
+        if proc.wait.await_count == 1:
+            await asyncio.get_running_loop().create_future()  # Let SIGTERM time out.
+        proc.returncode = -9
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    timeout = 1.0 if wait_to_cancel == 1 else 0.01
+    caller = asyncio.create_task(aiport_flv.terminate_process(proc, timeout=timeout))
+
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        caller.cancel()
+        await asyncio.wait_for(caller, timeout=1)
+        assert pending.cancelled()
+        assert proc.wait.await_count == 2
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+    finally:
+        if not pending.done():
+            pending.set_result(-9)
+
+
 def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
     import struct
 

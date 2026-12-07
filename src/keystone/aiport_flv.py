@@ -84,14 +84,14 @@ async def terminate_process(
     with contextlib.suppress(ProcessLookupError):
         proc.terminate()
     try:
-        await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=timeout))
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError):
         pass
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         with contextlib.suppress(TimeoutError, asyncio.CancelledError, ProcessLookupError):
-            await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=2.0))
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 def _amf0_key(name: str) -> bytes:
