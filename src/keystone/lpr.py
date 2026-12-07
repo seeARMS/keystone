@@ -752,6 +752,10 @@ def _plate_matches_anchor(anchor: tuple[float, float, float, float], plate: Plat
     return all(_is_stationary_plate_box(anchor, box) for box in _plate_boxes(plate))
 
 
+def _reads_at(anchor: tuple[float, float, float, float], reads: dict[int, PlateDetection]) -> bool:
+    return all(_is_stationary_plate_box(anchor, read.box_norm) for read in reads.values())
+
+
 def same_plate_text(first: str, second: str) -> bool:
     """Test whether two OCR reads are within the shorter plate's Levenshtein limit."""
     if first == second:
@@ -831,10 +835,13 @@ class StationaryPlateFilter:
                 continue
             key = self._find_sighting_locked(cam_key, plate, ts)
             if key is None:
-                # A new position replaces old anchors for this exact text on this camera.
+                # The plate moved, so drop its old sightings on this camera. A sighting this batch
+                # already refreshed is a neighbouring car with a similar plate, so it stays.
                 old_keys = [
                     old_key for old_key, sighting in self._sightings.items()
-                    if old_key[0] == cam_key and plate.text in sighting.texts
+                    if old_key[0] == cam_key
+                    and sighting.last_seen < ts
+                    and any(same_plate_text(plate.text, text) for text in sighting.texts)
                 ]
                 for old_key in old_keys:
                     del self._sightings[old_key]
@@ -963,12 +970,13 @@ def _aggregate_event_plates(
     groups: list[list[tuple[PlateDetection, dict[int, PlateDetection]]]] = []
     for winner, reads in winners:
         for group in groups:
-            # Check every member so a middle spelling or position cannot bridge two plates.
+            # Check every member so a middle spelling or position cannot bridge two plates, and
+            # every read rather than observed_boxes, which drops reads the vote disagreed with.
             if all(
                 same_plate_text(member.text, winner.text)
-                and _plate_matches_anchor(member.box_norm, member)
-                and _plate_matches_anchor(member.box_norm, winner)
-                for member, _ in group
+                and _reads_at(member.box_norm, member_reads)
+                and _reads_at(member.box_norm, reads)
+                for member, member_reads in group
             ):
                 group.append((winner, reads))
                 break
@@ -985,9 +993,13 @@ def _aggregate_event_plates(
                     best = best_by_frame.get(frame)
                     if best is None or _vote_weight(read) > _vote_weight(best):
                         best_by_frame[frame] = read
-            winner = aggregate_plate_reads(
+            merged = aggregate_plate_reads(
                 (best_by_frame[frame] for frame in sorted(best_by_frame)), formats
-            ) or winner
+            )
+            assert merged is not None  # every group voted, so each frame keeps a weighted read
+            # Keep every merged read's position, so a spelling the vote outweighed still shows movement.
+            boxes = tuple(read.box_norm for _, reads in group for read in reads.values())
+            winner = replace(merged, observed_boxes=boxes)
         yield winner
 
 

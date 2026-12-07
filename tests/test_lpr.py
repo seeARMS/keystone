@@ -188,6 +188,17 @@ def test_stationary_plate_filter_reports_return_to_original_position():
     assert plate_filter.filter_plates("gate", [parked], now=2) == ([parked], [])
 
 
+def test_stationary_plate_filter_reports_return_after_the_spelling_changes():
+    plate_filter = StationaryPlateFilter(60)
+    parked = _plate("ABC1234", 0.95, None)
+    moved = dataclasses.replace(_plate("ABC123X", 0.95, None), box_norm=(0.66, 0.56, 0.86, 0.73))
+    returned = _plate("ABC123X", 0.95, None)
+
+    assert plate_filter.filter_plates("gate", [parked], now=0) == ([parked], [])
+    assert plate_filter.filter_plates("gate", [moved], now=1) == ([moved], [])
+    assert plate_filter.filter_plates("gate", [returned], now=2) == ([returned], [])
+
+
 def test_stationary_plate_filter_keeps_near_identical_parked_neighbors():
     plate_filter = StationaryPlateFilter(60)
     left = _plate("ABC1234", 0.95, None)
@@ -640,7 +651,46 @@ def test_analyze_frames_merged_trackers_use_only_best_read_from_each_frame(monke
 
     plates = rec.analyze_frames_sync(frames).plates
 
-    assert plates == [lpr_mod.aggregate_plate_reads([best, next_read], rec.plate_formats)]
+    expected = lpr_mod.aggregate_plate_reads([best, next_read], rec.plate_formats)
+    boxes = (duplicate.box_norm, next_read.box_norm, best.box_norm)
+    assert plates == [dataclasses.replace(expected, observed_boxes=boxes)]
+
+
+def test_merged_spellings_keep_every_read_position_for_the_stationary_filter(monkeypatch):
+    rec = _ready_recognizer()
+    plate_filter = StationaryPlateFilter(60)
+    anchor = dataclasses.replace(_plate("ABC1234", 0.9, None), box_norm=(0.38, 0.56, 0.58, 0.73))
+    plate_filter.record_plates("gate", [anchor], now=0)
+    near = dataclasses.replace(_plate("ABC1234", 0.86, None), box_norm=(0.40, 0.56, 0.60, 0.73))
+    drifted = dataclasses.replace(_plate("ABX1235", 0.80, None), box_norm=(0.44, 0.56, 0.64, 0.73))
+    reads = iter([[near], [drifted]])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+
+    plates = rec.analyze_frames_sync([(None, b"frame", []), (None, b"frame", [])]).plates
+
+    # The outvoted spelling's box is past the anchor, so the plate counts as moved.
+    assert [p.text for p in plates] == ["ABC1234"]
+    assert plates[0].observed_boxes == (near.box_norm, drifted.box_norm)
+    assert plate_filter.filter_plates("gate", plates, now=1) == (plates, [])
+
+
+def test_analyze_frames_keeps_a_track_with_an_outvoted_far_read_separate(monkeypatch):
+    rec = _ready_recognizer()
+    parked = _plate("ARMSRNG", 0.8, 1)
+    passing = [
+        dataclasses.replace(_plate("ARMSRNG", 0.8, 2), box_norm=(0.41, 0.56, 0.61, 0.73)),
+        dataclasses.replace(_plate("ARMSRNG", 0.8, 2), box_norm=(0.39, 0.56, 0.59, 0.73)),
+        dataclasses.replace(_plate("ARMSRNGX", 0.7, 2), box_norm=(0.70, 0.56, 0.90, 0.73)),
+    ]
+    reads = iter([[parked], *([read] for read in passing)])
+    monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
+    roi = (0.2, 0.2, 0.95, 0.9)
+    frames = [(None, b"frame", [(1, roi)])] + [(None, b"frame", [(2, roi)])] * 3
+
+    plates = rec.analyze_frames_sync(frames).plates
+
+    # Track 2's vote leaves its far read out of observed_boxes, but that read still shows it moved.
+    assert sorted(p.vehicle_tracker_id for p in plates) == [1, 2]
 
 
 def test_collect_vehicle_regions_and_timestamp_selection():
