@@ -231,6 +231,7 @@ class PairedCameraState:
     substream_fallback_task: asyncio.Task[None] | None = None
     analyzer_task: asyncio.Task[None] | None = None
     tracker: SmartDetectTracker | None = None
+    stream_requested_at: float = field(default_factory=time.monotonic)
     latest_frame: bytes = b""
     latest_frame_at: float = 0.0  # monotonic seconds when the analyzer stored latest_frame
     snapshot_frames: AnalyzerSnapshotFrames | None = None  # running analyzer's snapshot_max_width output
@@ -264,6 +265,7 @@ FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
+ANALYZER_STALL_SECONDS = 180
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -765,6 +767,7 @@ class AiPortService:
         }
 
     def status(self) -> dict[str, Any]:
+        now = time.monotonic()
         return {
             "enabled": True,
             "model": self.config.aiport.model,
@@ -819,6 +822,10 @@ class AiPortService:
                         and cam.substream_relay.running
                     ),
                     "framesAnalyzed": cam.frames_analyzed,
+                    "analyzerStalled": (
+                        not cam.stopping_pipelines
+                        and now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
+                    ),
                     "eventsEmitted": cam.events_emitted,
                     "enabledTypes": sorted(cam.enabled_types),
                     "audioSpeakEnabled": cam.audio_speak_enabled,
@@ -1931,6 +1938,7 @@ class AiPortService:
             cam.hwaccel_disabled = False
             cam.latest_frame = b""
             cam.latest_frame_at = 0.0
+            cam.stream_requested_at = time.monotonic()
             cam.stopping_pipelines = False
 
         cam.width = int(payload.get("width") or cam.width or 1920)

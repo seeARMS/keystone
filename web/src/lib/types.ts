@@ -235,6 +235,7 @@ export interface PairedCamera {
   enabledAudioTypes?: string[]
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
+  analyzerStalled?: boolean
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number
