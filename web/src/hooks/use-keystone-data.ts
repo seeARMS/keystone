@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { DemoConfig } from "@/lib/demo"
 import { advanceDemo, applyDemoEvent, shiftTimestamps } from "@/lib/demo"
 import { num } from "@/lib/format"
-import type { FeedEvent, InitialPayload, KeystoneStatus } from "@/lib/types"
+import { readAdminToken, saveAdminToken } from "@/lib/admin-token"
+import type { FeedEvent, InitialPayload, KeystoneStatus, Site } from "@/lib/types"
 
 export const POLL_INTERVAL_MS = 3000
 const HISTORY_LIMIT = 40
@@ -36,6 +37,10 @@ export interface KeystoneData {
   live: boolean
   setLive: (live: boolean) => void
   refresh: () => void
+  toggleSite: (id: string, enabled: boolean) => Promise<boolean>
+  /** Site-admin token from web.admin_token; empty means site writes are off. */
+  adminToken: string
+  setAdminToken: (token: string) => void
 }
 
 function readSeed(): InitialPayload {
@@ -134,6 +139,7 @@ export function useKeystoneData(): KeystoneData {
   const [everLoaded, setEverLoaded] = useState(hasSeed)
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
+  const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
   const demoTick = useRef(0)
@@ -245,6 +251,56 @@ export function useKeystoneData(): KeystoneData {
   else if (!everLoaded) connection = "connecting"
   else connection = "live"
 
+  const setAdminToken = useCallback((next: string) => {
+    saveAdminToken(next)
+    setAdminTokenState(next.trim())
+  }, [])
+
+  // The full site view (console hosts, IPs, adoption CIDRs) is gated exactly like
+  // a write, so it is only fetched once an admin token is present.
+  useEffect(() => {
+    if (!pollable || !adminToken) return
+    let cancelled = false
+    const load = async () => {
+      try {
+        const res = await fetch("api/sites", {
+          cache: "no-store",
+          headers: { "x-token": adminToken },
+        })
+        if (!res.ok) return
+        const body = (await res.json()) as { sites?: Site[] }
+        if (cancelled || !Array.isArray(body.sites)) return
+        setStatus((s) => ({ ...s, sites: body.sites }))
+      } catch {
+        // A bad token just leaves the redacted view in place.
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [pollable, adminToken])
+
+  const toggleSite = useCallback(
+    (id: string, enabled: boolean): Promise<boolean> => {
+      // Send ONLY this site's patch. The dashboard holds the redacted snapshot
+      // (id/enabled/mask_prefix), so echoing the whole map would rewrite every
+      // other site's entry and drop host fields the client never received.
+      // The server requires the admin token for any site write.
+      const headers: Record<string, string> = { "content-type": "application/json" }
+      if (adminToken) headers["x-token"] = adminToken
+      return fetch("api/sites", {
+        method: "PUT",
+        cache: "no-store",
+        headers,
+        body: JSON.stringify({ sites: { [id]: { enabled } } }),
+      })
+        .then((res) => res.ok)
+        .catch(() => false)
+    },
+    [adminToken],
+  )
+
   return {
     status,
     events,
@@ -257,5 +313,8 @@ export function useKeystoneData(): KeystoneData {
     live,
     setLive,
     refresh: poll,
+    toggleSite,
+    adminToken,
+    setAdminToken,
   }
 }

@@ -288,6 +288,8 @@ export interface KeystoneStatus {
   mac?: string
   advertiseIp?: string
   controllerHost?: string
+  sites?: Site[]
+  sitesWritable?: boolean
   cameras?: Record<string, string | { name?: string }>
   acceleration?: AccelerationStatus
   control?: ControlStatus
@@ -359,6 +361,17 @@ export interface FeedEvent {
   captionSkipped?: string
   thumbnail?: string
   backend?: string
+  [key: string]: unknown
+}
+
+export interface Site {
+  id: string
+  enabled?: boolean
+  controller_host?: string
+  controller_ips?: string[]
+  trusted_peers?: string[]
+  mask_prefix?: string
+  aliases?: string[]
   [key: string]: unknown
 }
 

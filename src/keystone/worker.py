@@ -21,6 +21,7 @@ import unicodedata
 from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
@@ -31,7 +32,12 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import PROTECT_RETRO_BUDGET_PER_PROCESSOR, Config, normalize_camera_id
+from .config import (
+    PROTECT_RETRO_BUDGET_PER_PROCESSOR,
+    Config,
+    normalize_camera_id,
+    normalize_console_host,
+)
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -74,7 +80,7 @@ from .text_utils import (
     redact_names,
     tokenize_words,
 )
-from .tls import PinnedTCPConnector
+from .tls import PinnedTCPConnector, load_or_pin_fingerprint
 from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
     EMPTY_SCENE_PHRASES,
@@ -88,6 +94,11 @@ if TYPE_CHECKING:
     from .aiport_detector import YoloxDetector
 
 LOG = logging.getLogger(__name__)
+
+# Which joined site's console a job belongs to (None = the primary console).
+# Jobs arrive on a site's own control socket; media URLs in their payloads must
+# resolve against THAT site's console, never the primary's.
+_JOB_SITE: ContextVar[str | None] = ContextVar("keystone_job_site", default=None)
 
 _CAMERA_SUMMARY_DISABLED = "AI Summary is turned off for this camera in Keystone."
 _SNAPSHOT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
@@ -462,6 +473,7 @@ class _QueuedJob:
     timings: dict[str, float] = field(default_factory=dict, compare=False)
     caption_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
+    site_id: str | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
         now = time.monotonic()
@@ -1536,6 +1548,7 @@ class WorkerService:
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
         self._session: aiohttp.ClientSession | None = None
+        self._site_sessions: dict[str, aiohttp.ClientSession] = {}
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
@@ -2898,12 +2911,23 @@ class WorkerService:
             result.elapsed_ms,
         )
 
-    @property
-    def media_origin(self) -> str:
-        host = self.config.controller.host
+    def _origin_for_site(self, site_id: str | None) -> str:
+        if site_id:
+            site = self.config.sites.get(site_id)
+            if site is None:
+                # Fail closed: an unknown site must never fall back to the primary
+                # console, or a site socket could name primary media paths.
+                raise ValueError(f"Refusing media URL for unknown site: {site_id!r}")
+            host = site.controller_host or self.config.controller.host
+        else:
+            host = self.config.controller.host
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         return f"https://{host}:{self.config.controller.media_port}"
+
+    @property
+    def media_origin(self) -> str:
+        return self._origin_for_site(_JOB_SITE.get())
 
     def _controller_headers(self) -> dict[str, str]:
         return {
@@ -2913,12 +2937,19 @@ class WorkerService:
         }
 
     def _resolve_controller_url(self, raw: str) -> str:
+        site_id = _JOB_SITE.get()
+        allowed_host = self.config.controller.host
+        if site_id:
+            site = self.config.sites.get(site_id)
+            if site is None:
+                raise ValueError(f"Refusing media URL for unknown site: {site_id!r}")
+            allowed_host = site.controller_host or allowed_host
         if raw.startswith("https://") or raw.startswith("http://"):
             parsed = urlsplit(raw)
-            if parsed.hostname and parsed.hostname.lower() != self.config.controller.host.lower():
+            if parsed.hostname and parsed.hostname.lower() != allowed_host.lower():
                 raise ValueError(f"Refusing non-controller URL host: {parsed.hostname}")
             return raw
-        return urljoin(self.media_origin + "/", raw.lstrip("/"))
+        return urljoin(self._origin_for_site(site_id) + "/", raw.lstrip("/"))
 
     def _record_job_failure(self, operation: str, camera_id: str | None, cause: str) -> None:
         if operation not in _CAPTION_OPERATIONS:
@@ -3014,12 +3045,60 @@ class WorkerService:
                 asyncio.create_task(self._worker_loop(), name=f"keystone-worker-{idx}")
             )
 
+    async def _session_for(self, site_id: str | None) -> aiohttp.ClientSession:
+        """Return the HTTP session pinned to the console that owns this job.
+
+        Each joined site console presents its OWN certificate, so a session pinned
+        to the primary's fingerprint would fail closed on every site media fetch.
+        One session per site, keyed by that site's fingerprint, selected by _JOB_SITE.
+        """
+        if site_id is None:
+            if self._session is None:
+                raise RuntimeError("worker session not started")
+            return self._session
+        cached = self._site_sessions.get(site_id)
+        if cached is not None and not cached.closed:
+            return cached
+        site = self.config.sites.get(site_id)
+        if site is None:
+            raise ValueError(f"Refusing media fetch for unknown site: {site_id!r}")
+        host = site.controller_host or self.config.controller.host
+        # Media is served on controller.media_port (7444) with the console's
+        # Protect cert — NOT the UniFi OS 443 cert that api_fingerprint pins.
+        # Using the 443 pin here rejects every media fetch on a correct site.
+        fingerprint, _ = await asyncio.to_thread(
+            load_or_pin_fingerprint,
+            self.config.state_dir,
+            "media",
+            normalize_console_host(host),
+            self.config.controller.media_port,
+            configured_fingerprint=site.media_fingerprint,
+            # Honour the operator setting: with auto_pin_tls off and no pin
+            # configured, fail closed instead of silently trusting a cert.
+            auto_pin=self.config.controller.auto_pin_tls,
+            # Never adopt the primary console's legacy host-less pin here.
+            adopt_legacy=False,
+        )
+        session = aiohttp.ClientSession(
+            connector=PinnedTCPConnector(
+                ssl_context=self.client_ssl_context,
+                expected_fingerprint=fingerprint,
+            ),
+            timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
+        )
+        self._site_sessions[site_id] = session
+        return session
+
     async def stop(self) -> None:
         for task in self._tasks:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        for session in list(self._site_sessions.values()):
+            if not session.closed:
+                await session.close()
+        self._site_sessions.clear()
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -3028,6 +3107,14 @@ class WorkerService:
         """Admit a Protect control command into the bounded priority queue."""
         cmd = envelope.get("command")
         body = envelope.get("payload") or {}
+        site_id = envelope.get("site_id")
+        token = _JOB_SITE.set(site_id)
+        try:
+            return await self._submit(cmd, body, site_id)
+        finally:
+            _JOB_SITE.reset(token)
+
+    async def _submit(self, cmd: Any, body: dict[str, Any], site_id: str | None) -> dict[str, Any]:
         now = time.monotonic()
 
         if cmd == "recognizeKeyFrames":
@@ -3059,6 +3146,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + budget,
+                site_id=site_id,
             )
         elif cmd == "RequestAI":
             target = str(body.get("targetUri") or "")
@@ -3091,6 +3179,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + min(timeout_ms / 1000.0, 120.0),
+                site_id=site_id,
             )
         elif cmd == "enhanceImage":
             job = self._admit_enhance(body, now)
@@ -3111,6 +3200,7 @@ class WorkerService:
                 res_url=res_url,
                 admitted_at=now,
                 deadline=now + _STT_BUDGET_SECONDS,
+                site_id=site_id,
             )
         else:
             raise ValueError(f"Unsupported worker command={cmd!r}")
@@ -3193,6 +3283,7 @@ class WorkerService:
             res_url=res_url,
             admitted_at=now,
             deadline=now + _ENHANCE_BUDGET_SECONDS,
+            site_id=_JOB_SITE.get(),
         )
 
     @property
@@ -3273,7 +3364,11 @@ class WorkerService:
                     self._record_job_failure(job.operation, cam_id, "expired before it could run")
                     continue
                 async with asyncio.timeout(remaining):
-                    await self._execute(job)
+                    site_token = _JOB_SITE.set(job.site_id)
+                    try:
+                        await self._execute(job)
+                    finally:
+                        _JOB_SITE.reset(site_token)
                 self.completed += 1
                 if not job.caption_skipped:
                     self._record_job_success(job.operation)
@@ -3335,7 +3430,7 @@ class WorkerService:
         return clip
 
     async def _fetch_media(self, url: str) -> tuple[bytes, Mapping[str, str]]:
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         path = urlsplit(url).path
         is_video_export = path == _VIDEO_EXPORT_PATH
         delays = self._export_retry_delays if is_video_export else (0.0,)
@@ -3344,7 +3439,7 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                async with self._session.get(
+                async with session.get(
                     url, headers=self._controller_headers(), allow_redirects=False
                 ) as resp:
                     if resp.status == 200:
@@ -3542,7 +3637,7 @@ class WorkerService:
         extra_json_parts: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """POST the multipart ``ram`` JSON (+ optional JSON parts such as ``face``) and JPEGs."""
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         ram_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         extra_bytes = [
             (name, json.dumps(part, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
@@ -3570,7 +3665,7 @@ class WorkerService:
             for name, img_bytes in images or []:
                 form.add_field(name, img_bytes, filename=f"{name}.jpg", content_type="image/jpeg")
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=self._controller_headers(), data=form, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:
@@ -3626,7 +3721,7 @@ class WorkerService:
         return True
 
     async def _post_json_callback(self, url: str, payload: dict[str, Any]) -> None:
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         headers = {
             **self._controller_headers(),
             "Content-Type": "application/json",
@@ -3638,7 +3733,7 @@ class WorkerService:
             if delay > 0:
                 await asyncio.sleep(delay)
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=headers, data=body, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:
@@ -3671,7 +3766,7 @@ class WorkerService:
         self, url: str, *, camera: str, obj_id: str, jpeg: bytes
     ) -> None:
         """POST multipart {camera, type, smartDetectObject, file} to Protect's enhanced route."""
-        assert self._session is not None
+        session = await self._session_for(_JOB_SITE.get())
         retry_delays = (0.0, 1.0, 3.0)
         last_err: Exception | None = None
         for attempt, delay in enumerate(retry_delays, start=1):
@@ -3686,7 +3781,7 @@ class WorkerService:
             form.add_field("smartDetectObject", obj_id, content_type="text/plain")
             form.add_field("file", jpeg, filename="enhanced.jpg", content_type="image/jpeg")
             try:
-                async with self._session.post(
+                async with session.post(
                     url, headers=self._controller_headers(), data=form, allow_redirects=False
                 ) as resp:
                     if 200 <= resp.status < 300:

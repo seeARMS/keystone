@@ -329,7 +329,7 @@ async def test_control_dispatches_speech_to_text(tmp_path):
     body = {"camera": "cam1", "event": "evt1", "reqUrl": "/x", "resUrl": "/y"}
     out = await ctl._dispatch_command("speechToText", body)
     assert out == {"status": "queued", "operation": "speechToText"}
-    assert seen == [{"command": "speechToText", "payload": body}]
+    assert seen == [{"command": "speechToText", "payload": body, "site_id": None}]
 
     cfg.stt.enabled = False
     with pytest.raises(CommandError) as err:

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
+import { Sites } from "@/components/sites"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
@@ -59,6 +60,7 @@ export default function App() {
           setTheme={setPreference}
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
+            { id: "sites", label: "Sites" },
             { id: "cameras", label: "Cameras" },
             { id: "activity", label: "Activity", count: history.counts?.all },
           ]}
@@ -77,6 +79,13 @@ export default function App() {
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+          <Sites
+            sites={status.sites ?? []}
+            canWrite={Boolean(status.sitesWritable) && Boolean(data.adminToken)}
+            onToggle={data.toggleSite}
+            adminToken={data.adminToken}
+            onTokenChange={data.setAdminToken}
+          />
           <Cameras
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}

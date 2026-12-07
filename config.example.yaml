@@ -26,7 +26,23 @@ device:
   username: ubnt
   password: ubnt                    # Initial adoption password (Protect rotates it on adoption)
   sync_postgres_password: false     # Sync rotated password to PostgreSQL 'unifi-protect' role (for Find Anything)
-  # postgres_admin_url: postgresql://postgres:keystone@127.0.0.1:5432/postgres  # Used with docker-compose pgvector service
+  # postgres_admin_url: postgresql://postgres:***@127.0.0.1:5432/postgres  # Used with docker-compose pgvector service
+
+# sites:                         # Join remote Protect sites to this Keystone (multi-site routing).
+#   acme:                        # Site id (lowercase); dashboard Sites panel edits persist to state_dir/sites.json
+#     controller_host: 10.0.5.1  # The site's console as reachable from Keystone (tunnel DNS name or [ip]:port)
+#     controller_ips: []         # Pre-known console IPs (must be REAL routable IPs — RFC 5737 doc IPs are rejected)
+#     trusted_peers: []          # Adoption-source CIDRs (e.g. the site's VPN egress range)
+#     aliases: []                # Extra wss hostnames accepted from the console (tunnel DNS names)
+#     mask_prefix: Acme          # Namespaces this site's camera names so joined sites never collide
+#     enabled: true              # Toggle from the dashboard only when web.admin_token is set (sitesWritable)
+#     api_key: ""                # THIS console's own Protect integration key — never the primary's; a site without one is not polled
+#     api_fingerprint: ""        # THIS console's UniFi OS HTTPS (443) fingerprint (TOFU-pinned when empty)
+#     media_fingerprint: ""      # THIS console's Protect control/media (7442/7444) cert — a DIFFERENT cert from 443
+#     attach_mac: ""             # Optional: AI Key MAC to announce to this site (keystone announce --site acme)
+#     attach_aiport_mac: ""      # Optional: AI Port MAC to announce to this site
+# Discovery multicast never crosses NAT: run `keystone announce --site <id>` once per site,
+# or keep a tunnel lane (NetBird/Tailscale/S2S VPN) with Keystone's listeners reachable.
 
 aiport:
   enabled: false                    # Enable built-in virtual UP AI PORT X (0xa5f5) for ONVIF cameras
@@ -332,4 +348,7 @@ web:
   enabled: true
   bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
   port: 8088
-  allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client
+  allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client (site join topology visible to LAN)
+  admin_token: ""                   # Token for dashboard site edits (GET-full/PUT /api/sites). NOT controller.api_key:
+                                    # the browser sends this over plain HTTP and joined sites receive their own keys.
+                                    # PUT additionally requires a loopback connection or TLS. Empty disables site editing.

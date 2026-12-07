@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -20,6 +21,8 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+LOG = logging.getLogger(__name__)
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -53,12 +56,53 @@ def normalize_camera_id(camera_id: str) -> str:
     return camera_id.replace(":", "").replace("-", "").strip().upper()
 
 
+def normalize_console_host(raw: str) -> str:
+    """Canonical bare host for a console alias (unwraps [host] and [ip]:port forms).
+
+    Used consistently by poll targets, _poll_host stamps and mask matching so a
+    bracketed IPv6-style controller_host works end to end.
+    """
+    host = raw.strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if "]" in host:  # [::1]:7442 — keep only the host part
+        host = host.split("]", 1)[0]
+    elif ":" in host and host.count(":") == 1:  # hostname:port (not bare IPv6)
+        host = host.split(":", 1)[0]
+    return host.strip("[]").strip().lower()
+
+
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
 # Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
+
+
+@dataclass
+class SiteConfig:
+    """A remote Protect site whose console adopts this Keystone device."""
+
+    id: str = ""
+    controller_host: str = ""  # console alias (hostname, IP, or [ip]:port) resolvable from Keystone
+    controller_ips: list[str] = field(default_factory=list)  # pre-known console IPs (skips DNS)
+    trusted_peers: list[str] = field(default_factory=list)  # adoption-source CIDRs (e.g. VPN egress)
+    enabled: bool = True
+    mask_prefix: str = ""  # label namespace applied to this site's camera names (e.g. "Acme")
+    aliases: list[str] = field(default_factory=list)  # extra wss hostnames accepted in hosts[] (tunnel DNS names)
+    attach_mac: str = ""  # AI Key MAC to announce site-side (keystone announce --site)
+    attach_aiport_mac: str = ""  # AI Port MAC to announce site-side
+    api_key: str = field(default="", repr=False)  # this console's own integration API key
+    api_fingerprint: str = ""  # this console's UniFi OS HTTPS (443) fingerprint
+    # The console's Protect control/media (7442/7444) certificate — a DIFFERENT
+    # cert from the UniFi OS 443 one above. Empty means trust-on-first-use,
+    # which still honours controller.auto_pin_tls.
+    media_fingerprint: str = ""
+    # Optional distinct pin for the Protect control socket (7442). Protect can
+    # serve different certificates on control (7442) vs media (7444); when set,
+    # this is the value the control socket pins instead of media_fingerprint.
+    control_fingerprint: str = ""
 
 
 @dataclass
@@ -365,6 +409,10 @@ class WebConfig:
     bind_host: str = "127.0.0.1"
     port: int = 8088
     allowed_clients: list[str] = field(default_factory=list)  # Empty allows any client
+    # Token for the dashboard's site-admin endpoints (GET(full)/PUT /api/sites).
+    # Deliberately NOT controller.api_key: that is the Protect Integration API key,
+    # which the browser must send over plain HTTP and which joined sites receive.
+    admin_token: str = field(default="", repr=False)
 
 
 MIN_ANALYZE_WIDTH = 320
@@ -484,6 +532,10 @@ class Config:
     web: WebConfig = field(default_factory=WebConfig)
     cameras: dict[str, CameraContextConfig] = field(default_factory=dict)
     vehicles: dict[str, str] = field(default_factory=dict)
+    sites: dict[str, SiteConfig] = field(default_factory=dict)
+    # Raw config.yaml `sites:` mapping, kept so a dashboard PUT (which writes only
+    # the sites.json overlay) cannot drop hand-written sites.
+    sites_file_mapping: dict[str, dict[str, Any]] = field(default_factory=dict, repr=False)
     max_video_duration_ms: int = 120_000
     caption_window_ms: int = 15_000
     max_queue_size: int = 64
@@ -540,6 +592,7 @@ class Config:
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
+        self.validate_sites()
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
@@ -566,6 +619,72 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_sites(self) -> None:
+        """Normalize sites.* entries (ids, peers, pre-known console IPs, attach MACs)."""
+        from ipaddress import ip_address, ip_network
+
+        seen_hosts: dict[str, str] = {}
+        for site in self.sites.values():
+            if not site.id:
+                raise ValueError("sites: each entry needs a non-empty site id")
+            if site.id != site.id.strip().lower() or not re.fullmatch(r"[a-z0-9._-]{1,64}", site.id):
+                raise ValueError(
+                    f"sites: site id {site.id!r} must be 1-64 chars of lowercase letters, digits, '.', '_', '-'"
+                )
+            if not site.controller_host:
+                raise ValueError(f"sites.{site.id}: controller_host is required")
+            # A site whose normalized host equals the primary's would share the
+            # primary's control pin file and overwrite it with its own
+            # configured_fingerprint (load_or_pin_fingerprint writes the pin
+            # for every host it serves). Refuse at validation.
+            normalized_host = normalize_console_host(site.controller_host)
+            if normalized_host == normalize_console_host(self.controller.host):
+                raise ValueError(
+                    f"sites.{site.id}: controller_host {site.controller_host!r} resolves to the "
+                    "primary controller host; a site must point at a different console so it "
+                    "keeps its own control pin"
+                )
+            # Two sites on the same console host would also share one pin file
+            # and overwrite each other's pin; refuse duplicates.
+            if normalized_host in seen_hosts:
+                raise ValueError(
+                    f"sites.{site.id}: controller_host {site.controller_host!r} is already "
+                    f"used by site {seen_hosts[normalized_host]!r}; each site needs its own console"
+                )
+            seen_hosts[normalized_host] = site.id
+            try:
+                site.trusted_peers = normalize_trusted_peers(site.trusted_peers)
+            except ValueError as exc:
+                raise ValueError(f"sites.{site.id}.trusted_peers: {exc}") from exc
+            site.controller_ips = [str(ip).strip() for ip in site.controller_ips if str(ip).strip()]
+            for ip in site.controller_ips:
+                try:
+                    canonical = ip_address(ip)
+                except ValueError:
+                    raise ValueError(f"sites.{site.id}.controller_ips: invalid IP {ip!r}") from None
+                if canonical in ip_network("192.0.2.0/24") or canonical in ip_network(
+                    "198.51.100.0/24"
+                ) or canonical in ip_network("203.0.113.0/24"):
+                    raise ValueError(
+                        f"sites.{site.id}.controller_ips: {ip!r} is an RFC 5737 documentation IP; "
+                        "shared configs must use real routable addresses, and private LAN IPs "
+                        "belong behind the site's tunnel, not in this repo"
+                    ) from None
+                if str(canonical) != ip:
+                    raise ValueError(
+                        f"sites.{site.id}.controller_ips: use canonical form {canonical} not {ip!r}"
+                    ) from None
+            site.aliases = [a.strip() for a in site.aliases if a.strip()]
+            site.mask_prefix = site.mask_prefix.strip()
+            if site.mask_prefix and not re.fullmatch(r"[A-Za-z0-9 .#_-]{1,32}", site.mask_prefix):
+                raise ValueError(
+                    f"sites.{site.id}.mask_prefix must be 1-32 chars of letters, digits, space, ., #, _, -"
+                ) from None
+            if site.attach_mac:
+                site.attach_mac = normalize_mac(site.attach_mac)
+            if site.attach_aiport_mac:
+                site.attach_aiport_mac = normalize_mac(site.attach_aiport_mac)
 
     def validate_web(self) -> None:
         """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
@@ -1074,6 +1193,37 @@ def _validate_search_ollama_url(value: str) -> None:
     raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
 
 
+def _parse_sites(raw: dict[str, Any]) -> dict[str, SiteConfig]:
+    parsed: dict[str, SiteConfig] = {}
+    for site_id, entry in raw.items():
+        key = str(site_id).strip().lower()
+        if entry is None:
+            continue
+        if not key:
+            raise ValueError("sites: each entry needs a non-empty site id")
+        if isinstance(entry, SiteConfig):
+            parsed[key] = entry
+        elif not isinstance(entry, dict):
+            raise ValueError(f"sites.{key}: expected a mapping")
+        else:
+            site = SiteConfig(id=key)
+            for name, value in entry.items():
+                if name == "id":
+                    continue  # the dict key is authoritative; entry.id is ignored
+                if not hasattr(site, name):
+                    raise ValueError(f"sites.{key}: unknown key {name!r}")
+                if value is None:
+                    continue  # blank YAML value keeps the field's default
+                if isinstance(getattr(site, name), list):
+                    setattr(site, name, [str(v) for v in value] if isinstance(value, list) else [str(value)])
+                elif name == "enabled":
+                    site.enabled = _as_bool(str(value))
+                else:
+                    setattr(site, name, str(value))
+            parsed[key] = site
+    return parsed
+
+
 def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
     for cam_id, entry in raw.items():
@@ -1108,6 +1258,8 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
             current = getattr(obj, key)
             if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
                 setattr(obj, key, _parse_cameras(value))
+            elif isinstance(obj, Config) and key == "sites" and isinstance(value, dict):
+                setattr(obj, key, _parse_sites(value))
             elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
                 setattr(obj, key, _parse_vehicles(value))
             elif isinstance(current, Path):
@@ -1118,6 +1270,139 @@ def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
                 raise ValueError(f"search configuration section {key!r} must be a mapping")
             else:
                 setattr(obj, key, value)
+
+
+def sites_overlay_path(state_dir: Path) -> Path:
+    # expanduser matters: load_config applies the overlay BEFORE resolve_defaults()
+    # expands state_dir, so a literal "~/..." must still find the real file.
+    return Path(state_dir).expanduser() / "sites.json"
+
+
+def read_sites_overlay(state_dir: Path) -> dict[str, Any]:
+    """Return the persisted GUI-managed sites mapping ({} when absent or unreadable)."""
+    path = sites_overlay_path(Path(state_dir))
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    sites = raw.get("sites") if isinstance(raw, dict) else None
+    return {k: v for k, v in sites.items() if isinstance(v, dict)} if isinstance(sites, dict) else {}
+
+
+def write_sites_overlay(state_dir: Path, sites: dict[str, Any]) -> None:
+    """Atomically persist the sites overlay (temp file + rename) for the GUI to own."""
+    path = sites_overlay_path(Path(state_dir))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    payload = json.dumps({"sites": sites}, indent=2, sort_keys=True).encode("utf-8")
+    # 0o600 like DeviceStateStore._save_state: sites.json carries console
+    # IPs, adoption CIDRs and MACs that must not be world-readable.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def sites_from_mapping(mapping: dict[str, Any]) -> dict[str, SiteConfig]:
+    return _parse_sites(mapping)
+
+
+CREDENTIAL_FIELDS = ("api_key", "api_fingerprint", "media_fingerprint", "control_fingerprint")
+# Console-addressing fields an overlay must not change for a site whose
+# credentials come from config.yaml: the key would follow the new host, and
+# trusted_peers is the adoption allowlist itself — widening it decides who may
+# adopt the site, so it stays pinned to the file too.
+ADDRESS_FIELDS = ("controller_host", "controller_ips", "aliases", "trusted_peers")
+
+
+def merge_site_mappings(
+    base: dict[str, Any], overlay: dict[str, Any]
+) -> dict[str, Any]:
+    """Overlay GUI-managed site entries on top of config-file site entries.
+
+    config.yaml defines the sites an operator wrote by hand; sites.json holds what
+    the dashboard last saved. Neither may erase the other: a site that exists only
+    in config.yaml must survive a dashboard PUT, and a site that is disabled in the
+    dashboard must still be disabled after a restart.
+
+    A site whose credentials live in config.yaml keeps its console address from
+    config.yaml too. An older dashboard client wrote whole entries into the
+    overlay, so a stale sites.json may carry a different controller_host; merging
+    that would send the config.yaml API key to a host the file never named.
+    """
+    merged: dict[str, dict[str, Any]] = {}
+    for site_id, entry in base.items():
+        if isinstance(entry, dict):
+            merged[str(site_id).strip().lower()] = dict(entry)
+    for site_id, entry in overlay.items():
+        if not isinstance(entry, dict):
+            continue
+        key = str(site_id).strip().lower()
+        target = merged.setdefault(key, {})
+        patch = dict(entry)
+        if any(target.get(f) for f in CREDENTIAL_FIELDS):
+            for field in ADDRESS_FIELDS:
+                patch.pop(field, None)
+        for field in CREDENTIAL_FIELDS:
+            # Credentials only ever come from the config file.
+            patch.pop(field, None)
+        target.update(patch)
+    return merged
+
+
+def sanitize_sites_overlay(
+    base: dict[str, Any], overlay: dict[str, Any]
+) -> dict[str, Any]:
+    """Strip fields from a stored overlay that would contradict config.yaml.
+
+    Returns the overlay as it should be persisted: no credentials (they belong in
+    config.yaml) and no console address for a site whose credentials come from the
+    file.
+    """
+    cleaned: dict[str, Any] = {}
+    for site_id, entry in overlay.items():
+        if not isinstance(entry, dict):
+            continue
+        key = str(site_id).strip().lower()
+        kept = {k: v for k, v in entry.items() if k not in CREDENTIAL_FIELDS}
+        base_entry = base.get(key) if isinstance(base, dict) else None
+        if isinstance(base_entry, dict) and any(base_entry.get(f) for f in CREDENTIAL_FIELDS):
+            for field in ADDRESS_FIELDS:
+                kept.pop(field, None)
+        if kept:
+            cleaned[key] = kept
+    return cleaned
+
+
+def _apply_sites_overlay(cfg: Config) -> None:
+    """Merge the persisted sites overlay over the config-file sites."""
+    overlay = read_sites_overlay(cfg.state_dir)
+    if not overlay:
+        return
+    # A sites.json written by an older whole-map client can carry credentials and
+    # a console address that contradict config.yaml. Clean it once so the bad
+    # state does not survive on disk.
+    cleaned = sanitize_sites_overlay(cfg.sites_file_mapping, overlay)
+    if cleaned != overlay:
+        try:
+            write_sites_overlay(cfg.state_dir, cleaned)
+            LOG.warning(
+                "Sanitised %s: removed per-site credentials or a console address "
+                "that contradicted config.yaml",
+                sites_overlay_path(cfg.state_dir),
+            )
+        except OSError:
+            LOG.warning("Could not rewrite %s after sanitising", sites_overlay_path(cfg.state_dir))
+    merged = merge_site_mappings(cfg.sites_file_mapping, cleaned)
+    cfg.sites = sites_from_mapping(merged)
 
 
 # Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
@@ -1159,8 +1444,14 @@ def load_config(
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
         _merge_dict(cfg, raw)
+        cfg.sites_file_mapping = {
+            str(k).strip().lower(): dict(v)
+            for k, v in (raw.get("sites") or {}).items()
+            if isinstance(v, dict)
+        }
 
     if not use_env:
+        _apply_sites_overlay(cfg)
         return cfg.resolve_defaults()
 
     # Environment variable overrides (all keyed through brand.env_var)
@@ -1401,6 +1692,7 @@ def load_config(
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),
         ("WEB_ALLOWED_CLIENTS", cfg.web, "allowed_clients", str),
+        ("WEB_ADMIN_TOKEN", cfg.web, "admin_token", str),
     ]
     # Dotted paths of every nested section, so an option such as search.translation.enabled
     # can be reported; a top-level-only map raised KeyError for those at startup.
@@ -1444,4 +1736,5 @@ def load_config(
         if not ignored:
             setattr(target, attr, value)
 
+    _apply_sites_overlay(cfg)
     return cfg.resolve_defaults()

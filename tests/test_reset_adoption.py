@@ -27,8 +27,9 @@ def test_standalone_trust_pins_api_without_contacting_search(tmp_path, monkeypat
 
     monkeypatch.setattr("keystone.cli.fetch_peer_certificate_der", fetch_certificate)
     assert cli_main(["trust", "--pin"]) == 0
-    assert (tmp_path / "controller-control.sha256").is_file()
-    assert (tmp_path / "controller-api.sha256").is_file()
+    # Pin files are keyed by channel AND host so joined sites cannot collide.
+    assert (tmp_path / "controller-control-192.0.2.10.sha256").is_file()
+    assert (tmp_path / "controller-api-192.0.2.10.sha256").is_file()
 
 
 def _seed_state(state_dir: Path) -> None:

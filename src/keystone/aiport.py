@@ -77,9 +77,17 @@ from .auth import (
     is_controller_peer,
     matches_controller_hosts,
     resolve_controller_ips,
+    site_allowed,
+    site_hosts_match,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_camera_id
+from .config import (
+    PROTECT_API_PORT,
+    CameraContextConfig,
+    Config,
+    normalize_camera_id,
+    normalize_console_host,
+)
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -124,9 +132,29 @@ def _lookup_configured_camera_name(
     return ""
 
 
+def _site_mask_for_camera(config: Config, camera: dict) -> str:
+    """Mask prefix of the joined site whose console is serving this camera poll.
+
+    A joined site's Protect console answers the camera-name poll through its
+    own tunnel host (its controller_host or an alias), so the poll source
+    identifies which site's cameras need label namespacing.
+    """
+    poll_host = normalize_console_host(str(camera.get("_poll_host") or ""))
+    if not poll_host:
+        return ""
+    for site in config.sites.values():
+        if not site.enabled or not site.mask_prefix:
+            continue
+        hosts = (site.controller_host, *site.aliases)
+        if poll_host in {normalize_console_host(h) for h in hosts if h}:
+            return site.mask_prefix
+    return ""
+
+
 def parse_protect_camera_names(
     cameras: Any,
     configured_cameras: Mapping[str, CameraContextConfig],
+    site_mask_for_camera: Callable[[dict], str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Map Protect camera IDs and MACs to display names, keeping configured aliases ahead."""
     if not isinstance(cameras, list):
@@ -149,6 +177,13 @@ def parse_protect_camera_names(
         clean_name = raw_name.strip()
         if not clean_name:
             continue
+        if alias is None or alias == "":
+            # Only names the console itself reports get namespaced by the
+            # site that served the poll, so joined-site cameras never collide
+            # with the primary site's cameras.
+            mask = site_mask_for_camera(camera) if site_mask_for_camera else ""
+            if mask and not clean_name.startswith(f"{mask} "):
+                clean_name = f"{mask} {clean_name}"
         if camera_mac:
             norm_mac = normalize_camera_id(camera_mac)
             normalized[norm_mac] = clean_name
@@ -159,46 +194,101 @@ def parse_protect_camera_names(
     return normalized, display
 
 
+def protect_poll_targets(config: Config) -> list[tuple[str, str, str, bool]]:
+    """Hosts to poll for camera names, each with ITS OWN credentials.
+
+    A site console must never receive the primary's integration API key (that key
+    is a full credential for the primary console). A site with no api_key is
+    skipped rather than polled with the wrong key.
+    """
+    targets: list[tuple[str, str, str, bool]] = [
+        (
+            normalize_console_host(config.controller.host),
+            config.controller.api_key,
+            config.controller.api_fingerprint,
+            config.controller.auto_pin_tls,
+        )
+    ]
+    seen = {targets[0][0]}
+    for site in config.sites.values():
+        if not site.enabled or not site.controller_host:
+            continue
+        host = normalize_console_host(site.controller_host)
+        if not host or host in seen:
+            continue
+        if not site.api_key:
+            LOG.debug(
+                "Skipping Protect camera name poll for site %s: no sites.%s.api_key configured",
+                site.id,
+                site.id,
+            )
+            continue
+        targets.append((host, site.api_key, site.api_fingerprint, config.controller.auto_pin_tls))
+        seen.add(host)
+    return targets
+
+
 async def poll_protect_camera_names(
     config: Config,
     on_cameras: Callable[[Any], None],
 ) -> None:
-    """Periodically refresh Protect camera names via the Integration API."""
-    controller = config.controller
-    host = controller.host.strip("[]")
-    url = URL.build(
-        scheme="https",
-        host=host,
-        port=PROTECT_API_PORT,
-        path="/proxy/protect/integration/v1/cameras",
-    )
-    fingerprint = None
+    """Periodically refresh Protect camera names via the Integration API.
+
+    Polls the primary controller plus every enabled joined site's console (via
+    its tunnel host), stamping each camera with its poll source host so per-site
+    label masking (sites.*.mask_prefix) can namespace joined-site cameras.
+    """
+    targets = protect_poll_targets(config)
+    fingerprints: dict[str, aiohttp.Fingerprint] = {}
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
         while True:
-            try:
-                if fingerprint is None:
-                    digest, _ = await asyncio.to_thread(
-                        load_or_pin_fingerprint,
-                        config.state_dir,
-                        "api",
+            for host, api_key, api_fingerprint, auto_pin in targets:
+                try:
+                    fingerprint = fingerprints.get(host)
+                    if fingerprint is None:
+                        digest, _ = await asyncio.to_thread(
+                            load_or_pin_fingerprint,
+                            config.state_dir,
+                            "api",
+                            host,
+                            PROTECT_API_PORT,
+                            configured_fingerprint=api_fingerprint,
+                            auto_pin=auto_pin,
+                            # Only the primary console may adopt the pre-multi-site
+                            # host-less pin file; a joined site has its own cert.
+                            adopt_legacy=(host == normalize_console_host(config.controller.host)),
+                        )
+                        fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
+                        fingerprints[host] = fingerprint
+                    async with session.get(
+                        URL.build(
+                            scheme="https",
+                            host=host,
+                            port=PROTECT_API_PORT,
+                            path="/proxy/protect/integration/v1/cameras",
+                        ),
+                        headers={"X-API-KEY": api_key},
+                        ssl=fingerprint,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status != 200:
+                            LOG.warning(
+                                "Protect camera name lookup (%s) returned HTTP %d",
+                                host,
+                                response.status,
+                            )
+                        else:
+                            cameras = await response.json()
+                            for camera in cameras if isinstance(cameras, list) else []:
+                                if isinstance(camera, dict):
+                                    camera["_poll_host"] = host
+                            on_cameras(cameras)
+                except (OSError, ValueError, aiohttp.ClientError) as exc:
+                    LOG.warning(
+                        "Protect camera name lookup failed (%s): %s",
                         host,
-                        PROTECT_API_PORT,
-                        configured_fingerprint=controller.api_fingerprint,
-                        auto_pin=controller.auto_pin_tls,
+                        type(exc).__name__,
                     )
-                    fingerprint = aiohttp.Fingerprint(bytes.fromhex(digest))
-                async with session.get(
-                    url,
-                    headers={"X-API-KEY": controller.api_key},
-                    ssl=fingerprint,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status != 200:
-                        LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
-                    else:
-                        on_cameras(await response.json())
-            except (OSError, ValueError, aiohttp.ClientError) as exc:
-                LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
 
 
@@ -555,6 +645,12 @@ class AnalyzerSnapshotFrames:
             self.write_fd = -1
 
 
+def _site_from_path(path: str) -> str | None:
+    if not path.startswith("/api/sites/"):
+        return None
+    return path[len("/api/sites/") :].split("/", 1)[0] or None
+
+
 class AiPortService:
     """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
 
@@ -647,6 +743,7 @@ class AiPortService:
         self._session: aiohttp.ClientSession | None = None
         self._upload_session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._active_site: str | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
@@ -700,7 +797,11 @@ class AiPortService:
 
     def _update_camera_names(self, cameras: Any) -> None:
         self._protect_camera_names, self._protect_camera_display_names = (
-            parse_protect_camera_names(cameras, self.config.cameras)
+            parse_protect_camera_names(
+                cameras,
+                self.config.cameras,
+                lambda camera: _site_mask_for_camera(self.config, camera),
+            )
         )
 
     @property
@@ -985,6 +1086,8 @@ class AiPortService:
             app.router.add_get(f"/api/{ver}/info", self._http_status)
             app.router.add_post(f"/api/{ver}/info", self._http_status)
         app.router.add_get("/api/info", self._http_status)
+        for site_id in self.config.sites:
+            app.router.add_post(f"/api/sites/{site_id}/manage", self._http_manage)
         return app
 
     def _session_valid(self, request: web.Request) -> bool:
@@ -1057,10 +1160,27 @@ class AiPortService:
 
     async def _http_manage(self, request: web.Request) -> web.Response:
         controller = self.config.controller
-        controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
-        if not is_controller_peer(
-            request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
-        ):
+        site_id = _site_from_path(request.path)
+        site = self.config.sites.get(site_id) if site_id else None
+        if site is not None and not site.enabled:
+            return web.json_response({"error": "Site disabled"}, status=409)
+        if site is not None:
+            site_ips = set(site.controller_ips) or await asyncio.to_thread(
+                resolve_controller_ips, site.controller_host
+            )
+            peer_ok = site_allowed(
+                request.remote,
+                controller_host=site.controller_host,
+                controller_ips=site_ips,
+                trusted_peers=site.trusted_peers,
+            )
+        else:
+            site_ips = set()
+            controller_ips = await asyncio.to_thread(resolve_controller_ips, controller.host)
+            peer_ok = is_controller_peer(
+                request.remote, controller.host, controller.trusted_peers, controller_ips=controller_ips
+            )
+        if not peer_ok:
             LOG.warning(
                 "Rejected AI Port %s from unauthorized peer %s (controller %s, trusted peers %s)",
                 request.path,
@@ -1121,23 +1241,53 @@ class AiPortService:
                 LOG.warning("Rejected AI Port /api/1.2/manage from %s: unauthenticated", request.remote)
                 return web.json_response({"error": "Authentication required"}, status=401)
 
-            if self.store.adopted:
-                return web.json_response({"error": "Already adopted"}, status=409)
+            if site_id:
+                if self.store.site_adopted(site_id):
+                    return web.json_response({"error": "Already adopted"}, status=409)
+                # One AI Port serves a single avclient WSS: the first active
+                # adoption wins; a second site would be recorded but never
+                # connected, so reject it instead of going silently dark.
+                primary_pending = bool(
+                    (self.store.state.get("management") or {}).get("token")
+                ) and not self.store.adopted
+                if primary_pending or self.store.any_site_ready():
+                    return web.json_response(
+                        {"error": "AI Port serves one site console (multi-console joining is for the AI Key)"},
+                        status=409,
+                    )
+                if not site_hosts_match(
+                    hosts,
+                    controller_host=site.controller_host,
+                    control_port=controller.control_port,
+                    controller_ips=site_ips,
+                    aliases=site.aliases,
+                ):
+                    LOG.warning("Rejected AI Port site manage: host mismatch (%r)", hosts)
+                    return web.json_response({"error": "Controller host mismatch"}, status=400)
+            else:
+                if self.store.adopted:
+                    return web.json_response({"error": "Already adopted"}, status=409)
+                if not matches_controller_hosts(
+                    hosts,
+                    controller.host,
+                    controller.control_port,
+                    controller_ips=controller_ips,
+                ):
+                    LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
+                    return web.json_response({"error": "Controller host mismatch"}, status=400)
 
-            if not matches_controller_hosts(
-                hosts,
-                controller.host,
-                controller.control_port,
-                controller_ips=controller_ips,
-            ):
-                LOG.warning("Rejected AI Port /api/1.2/manage: host mismatch (%r)", hosts)
-                return web.json_response({"error": "Controller host mismatch"}, status=400)
-
-            self.store.state["management"] = {
-                "token": token,
-                "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
-                "protocol": "wss",
-            }
+            if site_id:
+                self.store.set_site_adopted(
+                    site_id,
+                    token=token,
+                    hosts=[f"{site.controller_host}:{self.config.controller.control_port}"],
+                )
+            else:
+                self.store.state["management"] = {
+                    "token": token,
+                    "hosts": [f"{self.config.controller.host}:{self.config.controller.control_port}"],
+                    "protocol": "wss",
+                }
             self.store.save()
             self._adoption_generation += 1
             self._wake.set()
@@ -1150,6 +1300,7 @@ class AiPortService:
     async def start(self) -> None:
         if self._task is not None:
             return
+        self._active_site: str | None = None
         self._stopping = False
         cert_path, key_path = ensure_device_certificate(
             self.state_dir, self.mac, self.advertise_ip
@@ -1306,12 +1457,16 @@ class AiPortService:
         return cleanup_ok
 
     def _ws_url_and_headers(self) -> tuple[str, dict[str, str]]:
-        host = self.config.controller.host
+        site = self.config.sites.get(self._active_site) if self._active_site else None
+        host = (site.controller_host if site else self.config.controller.host)
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        token = (self.store.state.get("management") or {}).get("token")
+        if site:
+            token = (self.store.site_management(self._active_site) or {}).get("token")
+        else:
+            token = (self.store.state.get("management") or {}).get("token")
         url = f"wss://{host}:{self.config.controller.control_port}/camera/1.0/ws"
-        if token and not self.adopted:
+        if token and not (self.adopted or (site and self.store.site_adopted(self._active_site))):
             url += f"?token={token}"
         headers = {
             "camera-mac": self.mac,
@@ -1327,7 +1482,11 @@ class AiPortService:
         backoff = 1.0
         while not self._stopping:
             self._wake.clear()
-            has_token = bool((self.store.state.get("management") or {}).get("token"))
+            has_token = bool(
+                (self.store.state.get("management") or {}).get("token")
+            ) or self.store.any_site_ready()
+            active = self.store.active_site_ids()
+            self._active_site = active[0] if not self.adopted and active else None
             if not self.adopted and not has_token:
                 # Wait until Protect calls POST /api/1.2/manage
                 await self._wake.wait()

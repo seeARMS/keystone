@@ -227,7 +227,7 @@ async def test_dispatch_enhance_image_forwards_to_worker(tmp_path):
     body = {"imageId": "img1", "type": "face", "smartDetectObject": "obj1", "reqUrl": "/x"}
     out = await svc._dispatch_command("enhanceImage", body)
     assert out == {"status": "queued", "operation": "enhanceImage"}
-    assert seen == [{"command": "enhanceImage", "payload": body}]
+    assert seen == [{"command": "enhanceImage", "payload": body, "site_id": None}]
 
     disabled = _control(tmp_path, enabled=False, handler=handler)
     with pytest.raises(CommandError) as err:

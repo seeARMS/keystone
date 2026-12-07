@@ -11,8 +11,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import html
 import json
+import logging
+import math
 import re
 import sqlite3
 import time
@@ -26,13 +29,25 @@ from typing import Any
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
-from .auth import normalize_ip
+from .auth import AuthRateLimiter, normalize_ip
 from .brand import APP_NAME
+from .config import (
+    ADDRESS_FIELDS,
+    CREDENTIAL_FIELDS,
+    Config,
+    _merge_dict,
+    merge_site_mappings,
+    read_sites_overlay,
+    sites_from_mapping,
+    write_sites_overlay,
+)
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+
+LOG = logging.getLogger(__name__)
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -241,6 +256,7 @@ def create_status_app(
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
+    config: Config | None = None,
     history: HistoryStore | None = None,
     allowed_clients: Iterable[str] = (),
 ) -> web.Application:
@@ -344,7 +360,201 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
+    def _sites_snapshot(*, full: bool = False) -> list[dict[str, Any]]:
+        if config is None:
+            return []
+        merged = read_sites_overlay(config.state_dir)
+        for site in config.sites.values():
+            entry = {
+                "id": site.id,
+                "enabled": site.enabled,
+                "controller_host": site.controller_host,
+                "controller_ips": list(site.controller_ips),
+                "mask_prefix": site.mask_prefix,
+                "aliases": list(site.aliases),
+                "trusted_peers": list(site.trusted_peers),
+            }
+            merged[site.id] = entry | (merged.get(site.id) or {})
+        # Per-site integration keys are credentials: they are never returned to a
+        # browser, not even to an authorized reader (the overlay stores them for
+        # the poller, the API does not echo them back).
+        for entry in merged.values():
+            entry.pop("api_key", None)
+            entry.pop("api_fingerprint", None)
+        if not full:
+            # Console topology (hosts, IPs, adoption CIDRs) only for authorized
+            # readers — LAN exposure must not leak the adoption guard.
+            keep = ("id", "enabled", "mask_prefix")
+            return [{k: v for k, v in merged[k].items() if k in keep} for k in sorted(merged)]
+        return [merged[k] for k in sorted(merged)]
+
+    async def api_sites(request: web.Request) -> web.Response:
+        # The full view carries console hosts, IPs and adoption CIDRs, so it is
+        # gated exactly like a write: loopback/TLS AND the admin token. Otherwise
+        # the topology would cross the network in clear text on a plain read.
+        full = _sites_write_allowed_from(request) and await _sites_token_ok(request)
+        return web.json_response(
+            {"sites": _sites_snapshot(full=full)},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    sites_write_lock = asyncio.Lock()
+    sites_token_limiter = AuthRateLimiter()
+
+    async def _sites_token_ok(request: web.Request) -> bool:
+        """Rate-limited x-token check shared by GET(full)/PUT /api/sites.
+
+        Only a PRESENT-but-wrong token counts as a failure: a tokenless read is
+        the normal dashboard poll, and behind a shared proxy IP (Home Assistant
+        ingress) recording those would lock out writes for everyone. A non-ASCII
+        token must answer 401, not raise TypeError out of compare_digest.
+        """
+        got = str(request.headers.get("x-token") or "").strip()
+        if not got:
+            return False
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            raise web.HTTPTooManyRequests(
+                text="Too many site token attempts",
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        expected = ((config.web.admin_token if config else "") or "").strip()
+        ok = bool(expected) and hmac.compare_digest(
+            got.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+        )
+        if ok:
+            sites_token_limiter.record_success(request.remote)
+        else:
+            sites_token_limiter.record_failure(request.remote)
+        return ok
+
+    def _sites_write_allowed_from(request: web.Request) -> bool:
+        """Site topology reads/writes require loopback or TLS.
+
+        A same-host plain-HTTP reverse proxy appears as 127.0.0.1, so any request
+        carrying a proxy marker header is treated as remote unless it arrived over
+        TLS: HTTPS is required behind a proxy, or bind Keystone to loopback and
+        reach it through an SSH tunnel instead.
+        """
+        if request.secure:
+            return True
+        if any(
+            request.headers.get(h)
+            for h in (
+                "X-Forwarded-For",
+                "Forwarded",
+                "X-Real-IP",
+                "Via",
+                "X-Forwarded-Proto",
+                "X-Forwarded-Host",
+            )
+        ):
+            return False
+        peer = normalize_ip(request.remote or "")
+        return peer in {"127.0.0.1", "::1"}
+
+    async def api_sites_write(request: web.Request) -> web.Response:
+        if config is None or not config.web.admin_token:
+            raise web.HTTPServiceUnavailable(
+                text="Set web.admin_token to allow dashboard site edits"
+            )
+        if not _sites_write_allowed_from(request):
+            raise web.HTTPForbidden(
+                text="Site edits require a loopback connection or TLS"
+            )
+        if not await _sites_token_ok(request):
+            raise web.HTTPUnauthorized(text="Missing or incorrect dashboard write token")
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        sites_raw = payload.get("sites")
+        if not isinstance(sites_raw, dict):
+            raise web.HTTPBadRequest(text="'sites' must be an object keyed by site id")
+        merged = read_sites_overlay(config.state_dir)
+        for site_id, entry in sites_raw.items():
+            if not isinstance(entry, dict):
+                raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object")
+            # Credentials are never accepted from the browser: per-site keys and
+            # pins belong in config.yaml, and accepting them here would both store
+            # them in the overlay and echo them back through the site list.
+            # Imported from config so this guard cannot drift from the fields
+            # merge_site_mappings strips.
+            for secret in CREDENTIAL_FIELDS:
+                if secret in entry:
+                    raise web.HTTPBadRequest(
+                        text=f"sites.{site_id}.{secret} cannot be set from the dashboard; "
+                        "configure it in config.yaml"
+                    )
+            # A site defined in config.yaml carries its credentials from there.
+            # Repointing it at a different console through the dashboard would
+            # send that key (and its pin) to a host the browser chose, and
+            # widening trusted_peers would change who may adopt it.
+            file_entry = config.sites_file_mapping.get(str(site_id).strip().lower()) or {}
+            if any(file_entry.get(f) for f in CREDENTIAL_FIELDS):
+                for field in ADDRESS_FIELDS:
+                    if field in entry and entry[field] != file_entry.get(field):
+                        raise web.HTTPBadRequest(
+                            text=f"sites.{site_id}.{field} cannot be changed from the dashboard "
+                            "while this site's credentials come from config.yaml; edit "
+                            "config.yaml instead"
+                        )
+            # Merge the patch into the existing entry instead of replacing it: the
+            # dashboard only knows id/enabled/mask_prefix, so a wholesale replace
+            # would drop controller_host, controller_ips, aliases and trusted_peers.
+            existing = merged.get(str(site_id))
+            base_entry = dict(existing) if isinstance(existing, dict) else {}
+            base_entry.update(entry)
+            merged[str(site_id)] = base_entry
+        candidate = Config()
+        # Carry the LIVE primary host into validation: a bare Config() defaults
+        # controller.host to 192.168.1.1, so a site pointing at the real primary
+        # would slip past the primary-host guard and overwrite its pin.
+        candidate.controller.host = config.controller.host
+        _merge_dict(candidate, {"sites": merged})
+        try:
+            candidate.validate_sites()
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+        async with sites_write_lock:
+            # Re-read and re-merge inside the lock so two concurrent PUTs
+            # cannot each clobber the other's sites.
+            current = read_sites_overlay(config.state_dir)
+            final: dict[str, dict[str, Any]] = {
+                str(k): dict(v) for k, v in current.items() if isinstance(v, dict)
+            }
+            # Patch semantics: the dashboard sends only the fields it owns
+            # (usually just `enabled`), so merge into the stored entry rather
+            # than replacing it and losing controller_host and friends.
+            for site_id, patch in sites_raw.items():
+                key = str(site_id)
+                if patch is None:
+                    final.pop(key, None)
+                    continue
+                base = dict(final.get(key) or {})
+                base.update(patch)
+                final[key] = base
+            # config.yaml sites are not part of the overlay: keep them in the live
+            # config so a dashboard save cannot drop them (their _site_connect
+            # loops would otherwise end).
+            live = merge_site_mappings(config.sites_file_mapping, final)
+            recheck = Config()
+            recheck.controller.host = config.controller.host  # live primary host, not the default
+            _merge_dict(recheck, {"sites": live})
+            try:
+                recheck.validate_sites()
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+            await asyncio.to_thread(write_sites_overlay, config.state_dir, final)
+            config.sites = sites_from_mapping(live)
+        LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
+        return web.json_response({"sites": _sites_snapshot()}, headers={"Cache-Control": "no-store"})
+
     app.router.add_get("/", index)
+    app.router.add_get("/api/sites", api_sites)
+    app.router.add_put("/api/sites", api_sites_write)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/activity", api_activity)
