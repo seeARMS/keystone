@@ -35,6 +35,7 @@ If you use Home Assistant Container, run Keystone separately using [Docker Compo
 | Option | What to enter |
 | --- | --- |
 | `controller_ip` | Required. Enter Protect's IPv4 address, for example `192.0.2.10`. |
+| `trusted_peers` | Optional. Comma-separated extra IP addresses or CIDRs allowed to adopt Keystone and query its PostgreSQL search database (for example a UniFi gateway's IP on Home Assistant's VLAN, `198.51.100.1`). Leave blank if Protect connects directly from `controller_ip`. |
 | `memory_profile` | `balanced` (default) uses `int8` search models. `full` uses full-precision search models, which need about 1.5 GB more RAM; consider it on x86 hosts with spare memory. `lite` uses a smaller AI Port detector and lower analysis resolution to reduce memory and CPU use, with a possible drop in detection accuracy. It also unloads the search text model after five idle minutes. |
 | `embeddings_model` | `openai-vit-l-14` (default) keeps existing Keystone search vectors compatible. Choose `laion-vit-l-14` for a Built-in AI Controller. It uses `fp32` with every memory profile. Switching models changes which vectors match new queries. See [Find Anything with a Built-in AI Controller](https://github.com/seeARMS/keystone#find-anything-with-a-built-in-ai-controller). |
 | `vision_provider` | Defaults to `ollama`. Other choices are `openai-compatible`, `openai`, `anthropic`, `openvino`, and `disabled`. `openvino` runs a built-in caption model inside Keystone (amd64 only; Intel GPU when present, otherwise CPU) and needs no endpoint or key. |
@@ -100,7 +101,7 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Protect ↔ Home Assistant OS | `10001/UDP` | LAN discovery |
 | Home Assistant OS → Protect | `<Protect ephemeral port>/UDP` | Optional unicast cross-VLAN discovery (`keystone announce` / `device.discovery_controller_port`, initial adoption only) |
 | Protect → Home Assistant OS | `8080/TCP` | AI Key adoption and management over HTTPS |
-| Protect → Home Assistant OS | `5432/TCP` | Find Anything's PostgreSQL connection over TLS, restricted to `controller_ip` |
+| Protect → Home Assistant OS | `5432/TCP` | Find Anything's PostgreSQL connection over TLS, restricted to `controller_ip` (and `trusted_peers`, if set) |
 | Protect → Home Assistant OS | `443/TCP` | AI Port adoption and management over HTTPS, when **AI Port** is on |
 | Home Assistant OS → Protect | `7442–7444/TCP` | Protect control, search and media connections |
 | Home Assistant OS → Protect | `7550–7551/TCP` | AI Port video ingest, when **AI Port** is on |
@@ -135,25 +136,21 @@ First start Keystone and verify your firewall allows the TCP ports in the table 
 
   2. On Home Assistant OS, running `keystone` directly in a terminal returns `unknown command` because the terminal shell runs in its own container, not inside Keystone's container. Open the **Advanced SSH & Web Terminal** community app (the basic Terminal & SSH app does not expose `docker`) with **Protection mode** turned **Off** on its **Info** tab, and restart that terminal app after toggling Protection mode.
 
-  3. Find Keystone's container name and run `keystone announce` inside it. Replace `192.0.2.10` with your Protect console's IPv4 address and `<PROTECT_UDP_PORT>` with the port from step 1. Omit `-e KEYSTONE_AIPORT_ENABLED=true` if you turned **AI Port** off in Configuration:
+  3. Find Keystone's container name and run `keystone announce` inside it, replacing `<PROTECT_UDP_PORT>` with the port from step 1:
 
      ```bash
      container=$(docker ps --filter name=keystone --format '{{.Names}}')
      echo "$container"   # confirm one container name, e.g. addon_b38078ff_keystone
-     docker exec -u keystone \
-       -e KEYSTONE_CONTROLLER_HOST=192.0.2.10 \
-       -e KEYSTONE_AIPORT_ENABLED=true \
-       "$container" \
-       keystone announce --port <PROTECT_UDP_PORT>
+     docker exec "$container" keystone announce --port <PROTECT_UDP_PORT>
      ```
 
-     `docker exec` does not inherit the options set on Home Assistant's **Configuration** tab — without `-e KEYSTONE_CONTROLLER_HOST`, `keystone announce` falls back to the sample `controller.host` address in `/data/config.yaml` and sends the packet to the wrong address. Confirm that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port.
+     The container's `keystone` wrapper inherits your **Configuration** options (`controller_ip`, `ai_port`, etc.) and drops to the `keystone` user automatically. Confirm that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port. *(On app version `0.1.10` and earlier, pass `-u keystone -e KEYSTONE_CONTROLLER_HOST=192.0.2.10` — plus `-e KEYSTONE_AIPORT_ENABLED=true` when AI Port is on — before `"$container"` because `docker exec` did not inherit the UI options.)*
 
   4. Adopt the **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, then turn **Protection mode** back **On** in **Advanced SSH & Web Terminal** and restart it.
 
 If you prefer a config setting over `keystone announce`, add `discovery_controller_port: <PROTECT_UDP_PORT>` under `device:` in `/data/config.yaml` (see [Advanced settings](#advanced-settings)) and restart Keystone; Keystone stops sending unicast announces once all enabled devices are adopted.
 
-> **When Protect also routes Home Assistant's VLAN (UDM / UCG):** A gateway running Protect may connect to Home Assistant from its gateway IP on Home Assistant's VLAN rather than from `controller_ip`. Keystone logs that as `Rejected /api/adopt from unauthorized peer <IP>`, and its bundled PostgreSQL also checks the connecting IP against `controller_ip`. The Home Assistant app does not currently expose `trusted_peers` in its Configuration UI, so if Protect connects from a different source IP than `controller_ip`, place Home Assistant on Protect's VLAN or deploy Keystone on a host where `KEYSTONE_CONTROLLER_TRUSTED_PEERS` can be set (see [Adopting across VLANs](https://github.com/seeARMS/keystone#adopting-across-vlans)).
+> **When Protect also routes Home Assistant's VLAN (UDM / UCG):** A gateway running Protect may connect to Home Assistant from its gateway IP on Home Assistant's VLAN rather than from `controller_ip`. If Keystone logs `Rejected /api/adopt from unauthorized peer <IP>` (or Find Anything returns no results), keep `controller_ip` set to Protect's address, add that gateway IP to **Trusted peer IPs** (`trusted_peers`) on Keystone's **Configuration** tab, and restart Keystone. Both adoption and the bundled PostgreSQL search database allow the configured trusted peers.
 
 ## Update, back up and verify persistence
 
