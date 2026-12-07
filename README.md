@@ -58,10 +58,10 @@ Pick the install method that matches your setup. Every method sets up both Keyst
 [![Open Keystone in Home Assistant](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=b38078ff_keystone&repository_url=https%3A%2F%2Fgithub.com%2FseeARMS%2Fkeystone)
 
 1. Open Keystone with the badge and confirm adding the app repository if prompted. You can also add `https://github.com/seeARMS/keystone` under **Settings → Apps → Install app → ⋮ → Repositories**.
-2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Review the [feature switches and model terms](home-assistant/keystone/DOCS.md#feature-switches), then save and start the app.
-3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address and follow the [Find Anything setup](#after-adopting-in-protect).
+2. Select **Keystone** and choose **Install**. In **Configuration**, enter your Protect console's IPv4 address and optionally configure a vision endpoint for event descriptions. Review the [feature switches and model terms](home-assistant/keystone/DOCS.md#feature-switches); on a **Home Assistant Green** or other 4 GB ARM host, switch **Memory profile** to `lite` and turn off unused features first ([Home Assistant Green setup](home-assistant/keystone/DOCS.md#home-assistant-green-and-4-gb-arm-hosts)). Save and start the app.
+3. In **UniFi Protect → UniFi Devices**, adopt the **AI Key** at your Home Assistant host's LAN address (or follow [Adopting across VLANs](home-assistant/keystone/DOCS.md#adopting-across-vlans) if Protect is on another VLAN), then follow the [Find Anything setup](#after-adopting-in-protect).
 
-Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for hardware sizing, port conflicts and troubleshooting.
+Install updates from **Settings → Apps → Keystone**. Home Assistant keeps Keystone's settings, adoption state and search database across updates. See the [app documentation](home-assistant/keystone/DOCS.md) for sizing, advanced `/data/config.yaml` settings, port conflicts and troubleshooting.
 
 If you use **Home Assistant Container**, run Keystone alongside it with [Docker Compose](#docker-compose).
 
@@ -788,7 +788,7 @@ See [Dutch Find Anything search](docs/dutch-search.md) for language setup and ex
 - **Dashboard**: Binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy. To limit who can open it, list client IPs or CIDRs in `web.allowed_clients` (or comma-separated in `KEYSTONE_WEB_ALLOWED_CLIENTS`); other clients get `403` everywhere except `/healthz`. Keystone checks the connecting address, so behind a reverse proxy list the proxy and restrict browsers at the proxy. The Home Assistant app uses this to serve the dashboard only through Ingress. The page is fully self-contained (no CDN or remote fonts) and is served with a hash-pinned Content-Security-Policy that only allows its own scripts and same-origin API calls.
 - **TLS pinning**: Controller control/media (`:7442`/`:7444`), search (`:7443`), and encrypted FLV relays enforce exact leaf SHA-256 pins (TOFU by default, or pre-verified via `keystone trust --pin --control-fingerprint ...`).
 - **Enrollment credentials**: Setting a custom `device.password` or `aiport.password` disables factory `ubnt`/`ui` fallbacks. Protect rotates credentials on adoption, after which Keystone rejects factory credentials. Password verification runs off the event loop with per-IP backoff.
-- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh`, `keystone macos setup`, and `keystone-aio` also allow these sources in `pg_hba.conf`. For other PostgreSQL setups, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
+- **Adoption sources**: Keystone accepts adoption requests from `controller.host` by default. Opt in to additional source IPs or CIDRs with `controller.trusted_peers` (YAML list or comma-separated string) or `KEYSTONE_CONTROLLER_TRUSTED_PEERS`. Wildcard `/0` networks are rejected. Adoption still requires the configured controller in the payload. `install.sh` and `keystone macos setup` read `controller.trusted_peers` when updating `pg_hba.conf`; `keystone-aio` reads `KEYSTONE_CONTROLLER_TRUSTED_PEERS` from its container environment. For other PostgreSQL setups, place any additional source rules before the relevant rejection rules in `pg_hba.conf`.
 
 ### Required network ports (for segmented VLANs)
 
@@ -812,17 +812,45 @@ See [Dutch Find Anything search](docs/dutch-search.md) for language setup and ex
 UniFi Protect only populates an unadopted AI Key's IP address from UDP `10001` discovery (connections on `:7442` before adoption are rejected before Protect stores the IP). **On a separate VLAN, nothing will appear in the Protect UI until discovery reaches Protect** using one of the two options below. Discovery is only needed **once** for initial adoption — afterward, Keystone reconnects across VLANs over TCP (`:7442`/`:7443`/`:7444`) permanently.
 
 1. **UDP `10001` broadcast/multicast relay (automatic):** Relay UDP `10001` (`233.89.188.1` / broadcast) between Protect's VLAN and Keystone's VLAN (for example with `udp-broadcast-relay-redux`). Keystone replies unicast to Protect's ephemeral source port.
-2. **Unicast announce (no relay needed):** Find `unifi-protect`'s current ephemeral UDP discovery port on your Protect console (`ss -ulpn | grep unifi-protect`), allow UDP from Keystone → Protect on that port, and send a discovery packet while Keystone is running:
+2. **Unicast announce (no relay needed):** SSH into your Protect console and run `ss -ulpn | grep unifi-protect` to find `unifi-protect`'s current ephemeral UDP discovery port (the non-loopback UDP port in the local address column, e.g. `*:54321` → `54321`; this port changes if `unifi-protect` restarts). Allow UDP from Keystone → Protect on that port, and send a discovery packet while Keystone is running:
 
 ```bash
-keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
-# or in Docker:
+# Docker Compose (prefix with sudo on TrueNAS SCALE)
 docker exec keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Unraid (keystone-aio)
+docker exec -u keystone Keystone keystone announce --port <PROTECT_UDP_PORT>
+
+# Home Assistant OS (including HA Green) — in Advanced SSH & Web Terminal with Protection mode off.
+# Replace 192.0.2.10 with your Protect IP; omit KEYSTONE_AIPORT_ENABLED if AI Port is off.
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+docker exec -u keystone \
+  -e KEYSTONE_CONTROLLER_HOST=192.0.2.10 \
+  -e KEYSTONE_AIPORT_ENABLED=true \
+  "$container" keystone announce --port <PROTECT_UDP_PORT>
+
+# Linux / Proxmox LXC (systemd)
+KEYSTONE_STATE_DIR=/var/lib/keystone /opt/keystone/venv/bin/keystone announce -c /etc/keystone/config.yaml --port <PROTECT_UDP_PORT>
+
+# macOS Homebrew
+keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT_UDP_PORT>
+
+# Manual Python install
+keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
 ```
 
-You can also set `device.discovery_controller_port` (`KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT`) temporarily while adopting; Keystone stops sending unicast discovery packets automatically once all enabled targets are adopted. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
+Check that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port. On **Home Assistant OS** (including HA Green), `keystone` is not installed in the Home Assistant terminal shell, and `docker exec` does not inherit options from the app's **Configuration** tab — see the [Home Assistant OS cross-VLAN walkthrough](home-assistant/keystone/DOCS.md#adopting-across-vlans) for step-by-step instructions.
 
-**When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup`, or restart `keystone-aio`, after changing it.
+Alternatively, instead of running `keystone announce`, add `discovery_controller_port` under `device:` in your `config.yaml` (`./config.yaml` for Docker Compose, `/etc/keystone/config.yaml` for Linux/Proxmox LXC, `$(brew --prefix)/etc/keystone/config.yaml` for macOS Homebrew, `/mnt/user/appdata/keystone/config.yaml` for Unraid, or [`/data/config.yaml` in the Home Assistant app](home-assistant/keystone/DOCS.md#advanced-settings)) — or set `KEYSTONE_DEVICE_DISCOVERY_CONTROLLER_PORT=<PROTECT_UDP_PORT>` in a container's environment — and restart Keystone:
+
+```yaml
+device:
+  discovery_controller_port: 54321  # replace with your Protect UDP port; remove after adopting
+```
+
+Keystone sends periodic unicast discovery packets while unadopted and stops automatically once all enabled targets are adopted. In most setups, the one-shot `keystone announce` command above is simpler because it needs no file edits or restart. When `aiport.enabled: true`, the same announce covers both the AI Key and the AI Port — verify both in Protect's UniFi Devices list or Keystone's dashboard/`/api/status`.
+
+**When the Protect console is also the router for Keystone's VLAN** (for example a UDM or UCG), Protect connects to Keystone from the console's address on that VLAN, not from `controller.host`. Keep `controller.host` set to Protect's address and add the console's VLAN address to `controller.trusted_peers` (Keystone logs it as `Rejected /api/adopt from unauthorized peer <IP>`). PostgreSQL needs the same address, or Find Anything returns nothing while adoption and captions work. Rerun `install.sh` or `keystone macos setup` after editing `config.yaml`; on `keystone-aio`, set `KEYSTONE_CONTROLLER_TRUSTED_PEERS` in the container environment and restart it (the Home Assistant app does not currently expose `trusted_peers` in its UI).
 To allow Keystone to reach Protect on `7442–7444/TCP` across VLANs, add a rule targeting the **Gateway** zone (**LAN Local** on older UniFi setups) alongside any inter-VLAN rules.
 
 ### Kubernetes & dedicated-IP deployments
