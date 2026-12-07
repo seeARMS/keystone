@@ -147,7 +147,7 @@ First start Keystone and verify your firewall allows the TCP ports in the table 
        keystone announce --port <PROTECT_UDP_PORT>
      ```
 
-     `docker exec` does not inherit the options set on Home Assistant's **Configuration** tab — without `-e KEYSTONE_CONTROLLER_HOST`, `keystone announce` falls back to the sample `192.168.1.1` in `/data/config.yaml` and sends the packet to the wrong address. Confirm that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port.
+     `docker exec` does not inherit the options set on Home Assistant's **Configuration** tab — without `-e KEYSTONE_CONTROLLER_HOST`, `keystone announce` falls back to the sample `controller.host` address in `/data/config.yaml` and sends the packet to the wrong address. Confirm that the printed `... to <IP>:<PORT>` line shows your Protect console's IP and UDP port.
 
   4. Adopt the **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, then turn **Protection mode** back **On** in **Advanced SSH & Web Terminal** and restart it.
 
