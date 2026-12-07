@@ -721,7 +721,8 @@ async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
     assert lpr["lprAttrs"]["920001"]["confidence"] == 93
     # LPR scanned the vehicle region, and the known plate named the VLM subject
     assert fake.frames[0][2] == [(12345, pytest.approx((0.2, 0.25, 0.7, 0.85)))]
-    assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert vision.calls[0]["people"] == []
+    assert vision.calls[0]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
     assert worker.status()["lprUploads"] == 1
     assert worker.recent_events[0]["identities"][0] == {
         "name": "Colin's Tesla", "source": "lpr", "kind": "vehicle", "plate": "ABC1234", "similarity": 0.93,
@@ -785,7 +786,8 @@ async def test_recognize_keyframes_filters_stationary_plates(
         "ABC1234": "Colin's Tesla (vehicle identified by license plate ABC1234)",
         "VIS789": "the vehicle with license plate VIS789 (read by license plate recognition)",
     }
-    assert vision.calls[-1]["people"] == [prompt_labels[plate] for plate in expected_plates]
+    assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == [prompt_labels[plate] for plate in expected_plates]
     recent = worker.recent_events[0]
     assert [identity["plate"] for identity in recent["identities"]] == expected_plates
     assert [entry["plate"] for entry in recent["plates"]["plates"]] == expected_plates
@@ -836,8 +838,10 @@ async def test_stationary_cooldown_waits_for_eligible_delivered_upload(tmp_path:
         repeat = _vehicle_body()
         repeat["event"] = "evt-lpr-repeat"
         await worker3._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", repeat, url, 0.0, 1e12))
-    assert vision3.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert vision3.calls[0]["people"] == []
+    assert vision3.calls[0]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
     assert vision3.calls[1]["people"] == []
+    assert vision3.calls[1]["vehicles"] == []
 
 
 async def test_analyze_frames_unlocks_moving_vehicle_track_for_stationary_plate():
@@ -926,6 +930,7 @@ async def test_suppressed_stationary_plate_blocks_cross_camera_vehicle_propagati
         await worker._run_recognize_keyframes(_QueuedJob(2, 2, "recognizeKeyFrames", _event("cam_a", "e3", 1_020_000, 10), url, 0.0, 1e12))
 
     assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == []
     assert worker.recent_events[0]["identities"] == []
 
 
@@ -976,12 +981,15 @@ async def test_concurrent_jobs_coordinate_stationary_plate_suppression(
 
     if first_succeeds:
         assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}, {"ram"}]
-        assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+        assert vision.calls[0]["people"] == []
+        assert vision.calls[0]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
         assert vision.calls[1]["people"] == []
+        assert vision.calls[1]["vehicles"] == []
         assert worker.status()["lprUploads"] == 1
     else:
         assert [set(item["parts"]) for item in received] == [{"ram", "lpr", "920001"}]
-        assert vision.calls[1]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+        assert vision.calls[1]["people"] == []
+        assert vision.calls[1]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
         assert worker.status()["lprUploads"] == 1
 
 
@@ -1003,7 +1011,8 @@ async def test_lpr_part_omitted_without_plates_or_native_protect(tmp_path: Path,
     worker._post_ram_callback = capture  # type: ignore[method-assign]
     await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), "u", 0.0, 1e12))
     assert calls[-1]["extra"] is None
-    assert vision.calls[0]["people"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
+    assert vision.calls[0]["people"] == []
+    assert vision.calls[0]["vehicles"] == ["Colin's Tesla (vehicle identified by license plate ABC1234)"]
     assert not any(message.startswith("LPR callback ") for message in caplog.messages)
 
     # Plain "video" ramType with vehicleMeta still carries the lpr part

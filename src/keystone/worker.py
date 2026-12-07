@@ -1459,6 +1459,15 @@ def rewrite_export_to_mp4(url: str, window: tuple[int, int] | None = None) -> st
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(updated), parsed.fragment))
 
 
+def _split_identity_prompt_labels(identities: Sequence[Identity]) -> tuple[list[str], list[str]]:
+    people: list[str] = []
+    vehicles: list[str] = []
+    for identity in identities:
+        labels = vehicles if identity.kind == "vehicle" else people
+        labels.append(identity.prompt_label())
+    return people, vehicles
+
+
 class WorkerService:
     """Executes Protect AI Key jobs (recognizeKeyFrames, on-demand summaries, reverification)."""
 
@@ -4283,6 +4292,7 @@ class WorkerService:
                         propagated_vehicle, v_origin_ms, v_origin_rec = found_v
                         prop_vehicle_origin = (v_origin_ms, v_origin_rec)
                         identities = [*identities, propagated_vehicle]
+                people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
                 vlm_result = await self._vlm_gate.describe_caption(
                     slot,
                     partial(
@@ -4291,7 +4301,8 @@ class WorkerService:
                         camera_id=camera_id,
                         frame_offsets_s=vlm_offsets,
                         hint=hint,
-                        people=[i.prompt_label() for i in identities],
+                        people=people_labels,
+                        vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
                     ),
                 )
@@ -4778,6 +4789,7 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
+                people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
                 vlm_result = await self._vlm_gate.describe_caption(
                     slot,
                     partial(
@@ -4785,7 +4797,8 @@ class WorkerService:
                         [img_bytes],
                         camera_id=camera_id,
                         hint=hint,
-                        people=[i.prompt_label() for i in identities],
+                        people=people_labels,
+                        vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
                     ),
                 )
@@ -5213,6 +5226,7 @@ class WorkerService:
             list(self._event_identities.get(evt_id, [])),
             face_result.identities if face_result else [],
         )
+        people_labels, vehicle_labels = _split_identity_prompt_labels(identities)
         job.set_phase("vlm_wait")
         async with self._vlm_gate.summary(evt_id):
             job.set_phase("inference")
@@ -5227,7 +5241,8 @@ class WorkerService:
                 camera_id=cam_id,
                 summary_only=True,
                 hint=hint,
-                people=[i.prompt_label() for i in identities],
+                people=people_labels,
+                vehicles=vehicle_labels,
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         job.set_phase("callback")

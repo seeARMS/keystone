@@ -733,6 +733,7 @@ class _Vision:
         hint="",
         summary_only=False,
         people=None,
+        vehicles=None,
         focus_objects=None,
     ):
         from keystone.vlm import VisionResult
@@ -741,6 +742,7 @@ class _Vision:
             {
                 "hint": hint,
                 "people": list(people or []),
+                "vehicles": list(vehicles or []),
                 "summary": summary_only,
                 "focus_objects": list(focus_objects or []),
             }
@@ -993,12 +995,15 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     job = _job("gate", "ev1", 1_000_000)
     job.payload["vehicleMeta"] = [{"ts": 1_000_500, "roi": {"trackerId": 9, "objectType": "vehicle",
                                                             "matchedName": "Alice's Car"}}]
+    vision.reply = "Alice's Car pulls into the driveway."
     embedder.current = "gate"
     await worker._run_recognize_keyframes(job)
-    assert vision.calls[-1]["people"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
+    assert vision.calls[-1]["people"] == []
+    assert vision.calls[-1]["vehicles"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"
-    assert worker.recent_events[0]["description"] == "Alice's Car walks to the door."
+    assert worker.recent_events[0]["description"] == "Alice's Car pulls into the driveway."
     assert all(s.identities == () for s in worker._recent_sightings)
+    vision.reply = "A person walks to the door."
     embedder.current = "kitchen"
     await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
     assert vision.calls[-1]["people"] == []
