@@ -43,6 +43,7 @@ from .lpr import (
     PlateEventResult,
     StationaryPlateFilter,
     build_lpr_inference_payload,
+    same_plate_text,
     vehicle_attrs_from_vlm,
 )
 from .native_face import build_face_inference_payload, deduplicate_event_faces
@@ -2218,8 +2219,9 @@ class WorkerService:
             while True:
                 pending = {
                     ev
-                    for plate in result.plates
-                    if plate.text and (ev := self._lpr_inflight.get((cam_key, plate.text))) is not None
+                    for (camera, text), ev in self._lpr_inflight.items()
+                    if camera == cam_key
+                    and any(same_plate_text(plate.text, text) for plate in result.plates)
                 }
                 if not pending:
                     break

@@ -316,7 +316,7 @@ lpr:
   max_plate_chars: 10
   min_plate_px: 24                  # Ignore plates whose short side is smaller (source pixels)
   max_frames: 6                     # Vehicle frames scanned per AI Key event
-  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per camera on AI Key (0 disables)
+  stationary_cooldown_seconds: 3600 # Suppress same-position repeats per AI Key camera, near-identical reads included (0 disables)
   plate_formats: [us]               # Fix look-alikes (0/O, 1/I, 8/B ...) for these plate formats: us, de.
                                     # A plate the OCR assigns to a country only uses that country's format.
                                     # With no clear country, every listed format applies, but a fix then
