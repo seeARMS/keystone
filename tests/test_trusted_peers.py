@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -256,6 +257,26 @@ def test_fetch_peer_certificate_explains_network_failure(
         else f"Could not fetch TLS certificate from {endpoint}: {reason}"
     )
     assert exc_info.value.__cause__ is failure
+
+
+def test_fetch_peer_certificate_sets_tls12_floor(monkeypatch):
+    """Debian's python3 leaves the TLS floor to the OpenSSL policy, so set it explicitly (#305)."""
+    contexts = []
+    default_new = ssl.SSLContext.__new__
+
+    def floorless_new(cls, *args, **kwargs):
+        ctx = default_new(cls, *args, **kwargs)
+        ctx.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED  # how Debian's build starts
+        contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(ssl.SSLContext, "__new__", floorless_new)
+    monkeypatch.setattr(socket, "create_connection", Mock(side_effect=ConnectionRefusedError()))
+
+    with pytest.raises(tls.PeerCertificateError):
+        tls.fetch_peer_certificate_der("192.0.2.10", 7442)
+
+    assert [ctx.minimum_version for ctx in contexts] == [ssl.TLSVersion.TLSv1_2]
 
 
 @pytest.mark.parametrize("error_type", [TimeoutError, ConnectionRefusedError])
