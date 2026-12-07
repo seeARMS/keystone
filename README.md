@@ -7,7 +7,7 @@
 [![Latest Keystone release](https://img.shields.io/github/v/release/seeARMS/keystone)](https://github.com/seeARMS/keystone/releases/latest)
 [![CI status on main](https://github.com/seeARMS/keystone/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/seeARMS/keystone/actions/workflows/ci.yml?query=branch%3Amain)
 [![Apache 2.0 license](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE)
-[![Sponsor Keystone](https://img.shields.io/badge/Sponsor-Keystone-ea4aaa?logo=githubsponsors&logoColor=white)](https://github.com/sponsors/seeARMS)
+[![Support Keystone](https://img.shields.io/badge/Support-Keystone-ea4aaa?logo=githubsponsors&logoColor=white)](https://keystone.armstr.ng/support/)
 
 UniFi Protect's best AI features — plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free software that takes their place: run it on a computer you already own, and open models do the same jobs on your own network.
 
@@ -854,6 +854,10 @@ python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/sr
 ```
 
 </details>
+
+## Support Keystone
+
+Keystone is free, with every feature included. If it's useful to you, you can [leave a tip on Ko-fi](https://ko-fi.com/colinarms) (card, Apple Pay, Google Pay or PayPal, no account needed) or [sponsor it on GitHub](https://github.com/sponsors/seeARMS). Reporting bugs, sending fixes and telling other Protect owners help too; the [support page](https://keystone.armstr.ng/support/) lists them all.
 
 ## License & Acknowledgments
 
