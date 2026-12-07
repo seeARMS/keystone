@@ -823,8 +823,7 @@ class AiPortService:
                     ),
                     "framesAnalyzed": cam.frames_analyzed,
                     "analyzerStalled": (
-                        not cam.stopping_pipelines
-                        and now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
+                        now - (cam.latest_frame_at or cam.stream_requested_at) >= ANALYZER_STALL_SECONDS
                     ),
                     "eventsEmitted": cam.events_emitted,
                     "enabledTypes": sorted(cam.enabled_types),
