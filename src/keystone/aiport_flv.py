@@ -371,12 +371,15 @@ class LocalFlvSubscription:
         self.initialized = False
         self.closed = False
         self.source_ended = False
+        self.overflowed = False  # The decoder fell behind and its queue filled up.
+        self.fed = False  # Input reached the decoder.
         self.camera_clock: CameraClock | None = None
 
     def push(self, data: bytes) -> None:
         if self.closed:
             return
         if self._queued_bytes + len(data) > _LOCAL_QUEUE_BYTES or self._queue.full():
+            self.overflowed = True
             self.close(source_ended=True)
             return
         self._queue.put_nowait(data)
@@ -395,6 +398,7 @@ class LocalFlvSubscription:
         try:
             while (data := await self.read()) is not None:
                 stdin.write(data)
+                self.fed = True
                 await stdin.drain()
         except (ConnectionError, OSError):
             pass  # The decoder closed its input.

@@ -3678,7 +3678,7 @@ class AiPortService:
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
-                    details = redact_credentials(failure)
+                    details = redact_credentials(failure) or type(exc).__name__
                 LOG.warning(
                     "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
                 )
@@ -3710,9 +3710,15 @@ class AiPortService:
 
             if self._cameras.get(cam.device_id) is not cam:
                 break
-            if local is not None and local.source_ended:
-                # An upstream restart or queue overflow ends this decoder's input.
-                # Neither implies a fault with hardware decode or the local clock sampler.
+            # The relay fed this hardware decoder, which produced no frame: it fell behind until
+            # its queue overflowed, or it timed out holding video. Either way the network is fine.
+            decoder_stalled = bool(
+                hwaccel and frames_this_run == 0 and local is not None
+                and (local.overflowed or (network_timeout and local.fed))
+            )
+            if local is not None and local.source_ended and not decoder_stalled:
+                # An upstream restart, or a decoder that fell behind after producing frames, ends
+                # this decoder's input. Neither implies a fault with hardware decode or the clock.
                 zero_frame_failures = 0
                 continue
             # A stream URL (including a camera name or credentials) is not diagnostic text.
@@ -3735,7 +3741,7 @@ class AiPortService:
                 continue
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
-            if hwaccel and not network_error and (local_error or stalled_hardware):
+            if hwaccel and (decoder_stalled or (not network_error and (local_error or stalled_hardware))):
                 # FFmpeg cannot negotiate a download format from the VideoToolbox surface.
                 # Try the other bit depth once before giving up on hardware decode.
                 if (
@@ -3753,10 +3759,11 @@ class AiPortService:
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
                     LOG.warning(
-                        "AI Port analyzer disabling %s for %s after ffmpeg failure (rc=%s)",
+                        "AI Port analyzer disabling %s for %s after %s; using software decode",
                         "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
                         cam.device_id,
-                        rc,
+                        "it produced no frames from the camera stream" if decoder_stalled
+                        else f"ffmpeg failure (rc={rc})",
                     )
                     continue
             else:
