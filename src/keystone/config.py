@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import socket
-from dataclasses import dataclass, field, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -20,6 +20,8 @@ from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
 from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
+
+LOG = logging.getLogger(__name__)
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -1074,8 +1076,9 @@ def _validate_search_ollama_url(value: str) -> None:
     raise ValueError("search.translation.ollama.base_url must be an HTTP(S) URL without credentials, query, or fragment")
 
 
-def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
+def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, CameraContextConfig]:
     parsed: dict[str, CameraContextConfig] = {}
+    field_names = {item.name for item in fields(CameraContextConfig)}
     for cam_id, entry in raw.items():
         key = str(cam_id).strip()
         if not key or entry is None:
@@ -1085,6 +1088,7 @@ def _parse_cameras(raw: dict[str, Any]) -> dict[str, CameraContextConfig]:
         elif isinstance(entry, str):
             parsed[key] = CameraContextConfig(hint=entry.strip())
         elif isinstance(entry, dict):
+            unknown_keys.extend(f"cameras.{key}.{setting}" for setting in entry if setting not in field_names)
             parsed[key] = CameraContextConfig(
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
@@ -1102,22 +1106,27 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
     return parsed
 
 
-def _merge_dict(obj: Any, data: dict[str, Any]) -> None:
+def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix: str = "") -> None:
+    field_names = {item.name for item in fields(obj)}
     for key, value in data.items():
-        if hasattr(obj, key) and value is not None:
-            current = getattr(obj, key)
-            if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
-                setattr(obj, key, _parse_cameras(value))
-            elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
-                setattr(obj, key, _parse_vehicles(value))
-            elif isinstance(current, Path):
-                setattr(obj, key, Path(value))
-            elif hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-                _merge_dict(current, value)
-            elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
-                raise ValueError(f"search configuration section {key!r} must be a mapping")
-            else:
-                setattr(obj, key, value)
+        if key not in field_names:
+            unknown_keys.append(f"{prefix}{key}")
+            continue
+        if value is None:
+            continue
+        current = getattr(obj, key)
+        if isinstance(obj, Config) and key == "cameras" and isinstance(value, dict):
+            setattr(obj, key, _parse_cameras(value, unknown_keys))
+        elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
+            setattr(obj, key, _parse_vehicles(value))
+        elif isinstance(current, Path):
+            setattr(obj, key, Path(value))
+        elif is_dataclass(current) and isinstance(value, dict):
+            _merge_dict(current, value, unknown_keys, f"{prefix}{key}.")
+        elif isinstance(current, SearchConfig | SearchTranslationConfig | SearchOllamaConfig):
+            raise ValueError(f"search configuration section {key!r} must be a mapping")
+        else:
+            setattr(obj, key, value)
 
 
 # Unraid template dropdowns. Unraid sends a dropdown's whole option list when its
@@ -1143,8 +1152,9 @@ def load_config(
     *,
     use_env: bool = True,
     env_messages: list[tuple[int, str]] | None = None,
+    yaml_warnings: list[str] | None = None,
 ) -> Config:
-    """Load YAML and environment values, optionally collecting sanitized startup messages."""
+    """Load config and log unknown YAML keys, or collect warnings for startup logging."""
     cfg = Config()
     raw: dict[str, Any] = {}
     path_str = str(config_path) if config_path else (os.environ.get(env_var("CONFIG"), "") if use_env else "")
@@ -1158,7 +1168,14 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
-        _merge_dict(cfg, raw)
+        unknown_keys: list[str] = []
+        _merge_dict(cfg, raw, unknown_keys)
+        for key in unknown_keys:
+            message = f"Ignoring unknown YAML key {key!r}"
+            if yaml_warnings is None:
+                LOG.warning("%s", message)
+            else:
+                yaml_warnings.append(message)
 
     if not use_env:
         return cfg.resolve_defaults()

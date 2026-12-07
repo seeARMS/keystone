@@ -2,6 +2,7 @@
 # Copy to config.yaml and edit controller.host + vision.base_url.
 # KEYSTONE_* environment variables from container templates, Compose files, and
 # the Home Assistant app override this file. keystone run logs each override at startup.
+# Keystone ignores unknown YAML settings and logs a warning with the full dotted key.
 
 state_dir: /state
 log_level: INFO
