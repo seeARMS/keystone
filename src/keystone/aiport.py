@@ -3711,10 +3711,11 @@ class AiPortService:
             if self._cameras.get(cam.device_id) is not cam:
                 break
             # The relay fed this hardware decoder, which produced no frame: it fell behind until
-            # its queue overflowed, or it timed out holding video. Either way the network is fine.
+            # its queue overflowed, or it timed out while live video kept arriving. Either way the
+            # network is fine. A cached GOP alone does not count: the camera's video may have stalled.
             decoder_stalled = bool(
                 hwaccel and frames_this_run == 0 and local is not None
-                and (local.overflowed or (network_timeout and local.fed))
+                and (local.overflowed or (network_timeout and local.live))
             )
             if local is not None and local.source_ended and not decoder_stalled:
                 # An upstream restart, or a decoder that fell behind after producing frames, ends

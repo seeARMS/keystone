@@ -2097,9 +2097,9 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
     ("decoder", "falls_back"),
     [
         ("overflow", True),  # Hung decoder: never reads its input, so the relay queue fills.
-        ("fed_timeout", True),  # Reads the relayed video but never outputs a frame.
+        ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
         ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
-        ("unfed_timeout", False),  # No video reached the decoder, so it says nothing about it.
+        ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
     ],
 )
 async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
@@ -2109,15 +2109,15 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
     svc, cam = _analyzer_camera(tmp_path)
     monkeypatch.setattr(aiport.sys, "platform", "linux")
     monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda _ffmpeg, _device: True)
-    cam.relay = svc._create_camera_relay(cam)
-    subscriptions = []
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    live_tag = aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 33, extended=False)
 
-    def subscribe_local():
-        subscriptions.append(aiport_flv.LocalFlvSubscription(cam.relay, 9))
-        return subscriptions[-1]
+    def cache_gop():
+        relay._avc_sequence = b"\x17\x00" + bytes(8)
+        relay._gop = [(0, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), 0))]
 
-    monkeypatch.setattr(cam.relay, "subscribe_local", subscribe_local)
-    yield_once = asyncio.sleep
+    cache_gop()
     hw = []
 
     async def fake_exec(*args, **_kwargs):
@@ -2126,18 +2126,18 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
             svc._cameras.clear()
             raise OSError("test finished")
         assert args[args.index("-i") + 1] == "pipe:0"
-        sub = subscriptions[-1]
+        (sub,) = relay._local_subscribers
+        assert sub.initialized  # Bootstrapped with the relay's cached GOP.
 
         async def read(_n):
             if decoder == "overflow":
                 while not sub.closed:
-                    sub.push(b"\x09" * 1024)
-            elif decoder == "fed_timeout":
-                sub.push(b"\x09" * 1024)
-                while not sub.fed:
-                    await yield_once(0)
+                    relay._publish_local(9, live_tag)
+            elif decoder == "live_timeout":
+                relay._publish_local(9, live_tag)
             elif decoder == "relay_restart":
-                sub.close(source_ended=True)
+                relay._reset_local_media()
+                cache_gop()  # The restarted upstream caches a new GOP.
                 return b""
             raise TimeoutError
 

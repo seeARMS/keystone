@@ -372,7 +372,7 @@ class LocalFlvSubscription:
         self.closed = False
         self.source_ended = False
         self.overflowed = False  # The decoder fell behind and its queue filled up.
-        self.fed = False  # Input reached the decoder.
+        self.live = False  # The relay sent tags after the cached bootstrap.
         self.camera_clock: CameraClock | None = None
 
     def push(self, data: bytes) -> None:
@@ -398,7 +398,6 @@ class LocalFlvSubscription:
         try:
             while (data := await self.read()) is not None:
                 stdin.write(data)
-                self.fed = True
                 await stdin.drain()
         except (ConnectionError, OSError):
             pass  # The decoder closed its input.
@@ -584,6 +583,7 @@ class FlvStreamRelay:
             if subscription.tag_type != tag_type:
                 continue
             if subscription.initialized:
+                subscription.live = True
                 subscription.push(standard_wire)
             else:
                 # The updated GOP or AAC configuration already includes this tag.
