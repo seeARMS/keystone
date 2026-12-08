@@ -348,6 +348,12 @@ class LprConfig:
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
     # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
     plate_formats: list[str] = field(default_factory=lambda: ["us"])
+    reader: str = "local"  # AI Key only
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = ""
+    openai_api_key: str = field(default="", repr=False)
+    openai_max_crops: int = 3
+    openai_timeout_seconds: float = 20.0
 
 
 @dataclass
@@ -636,6 +642,21 @@ class Config:
             raise ValueError("lpr.stationary_cooldown_seconds must be >= 0")
         lpr.stationary_cooldown_seconds = int(cooldown)
         lpr.plate_formats = normalize_plate_formats(lpr.plate_formats)
+        lpr.reader = str(lpr.reader).strip().lower()
+        if lpr.reader not in {"local", "openai"}:
+            raise ValueError("lpr.reader must be 'local' or 'openai'")
+        if lpr.enabled and lpr.reader == "openai":
+            lpr.openai_model = str(lpr.openai_model or "").strip()
+            lpr.openai_base_url = str(lpr.openai_base_url or "").strip()
+            lpr.openai_api_key = str(lpr.openai_api_key or "").strip()
+            lpr.openai_max_crops = int(lpr.openai_max_crops)
+            lpr.openai_timeout_seconds = float(lpr.openai_timeout_seconds)
+            if not lpr.openai_model or not lpr.openai_base_url:
+                raise ValueError("lpr.openai_model and lpr.openai_base_url are required for the OpenAI plate reader")
+            if lpr.openai_max_crops < 1:
+                raise ValueError("lpr.openai_max_crops must be >= 1")
+            if not math.isfinite(lpr.openai_timeout_seconds) or lpr.openai_timeout_seconds <= 0:
+                raise ValueError("lpr.openai_timeout_seconds must be finite and > 0")
 
     def validate_resource_tuning(self) -> None:
         """Normalize and validate the low-RAM / CPU tuning knobs (raises ValueError)."""
@@ -1408,6 +1429,12 @@ def load_config(
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
         ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
+        ("LPR_READER", cfg.lpr, "reader", str),
+        ("LPR_OPENAI_BASE_URL", cfg.lpr, "openai_base_url", str),
+        ("LPR_OPENAI_MODEL", cfg.lpr, "openai_model", str),
+        ("LPR_OPENAI_API_KEY", cfg.lpr, "openai_api_key", str),
+        ("LPR_OPENAI_MAX_CROPS", cfg.lpr, "openai_max_crops", int),
+        ("LPR_OPENAI_TIMEOUT", cfg.lpr, "openai_timeout_seconds", float),
         ("WEBHOOK_URL", cfg.notifier, "webhook_url", str),
         ("MQTT_HOST", cfg.notifier, "mqtt_host", str),
         ("MQTT_PORT", cfg.notifier, "mqtt_port", int),

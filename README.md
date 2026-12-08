@@ -464,6 +464,24 @@ On the AI Key, exact and near-identical reads at the same position on the same c
 
 Plate reads are checked against the plate formats in `lpr.plate_formats` or `KEYSTONE_LPR_PLATE_FORMATS` (`us` by default; `de` is also available, for example `[us, de]`). When a read doesn't fit, one look-alike character such as `0`/`O`, `1`/`I` or `8`/`B` is swapped if other reads or the OCR's alternatives support it. A format applies only to plates the OCR assigns to its country. The German format is complete, so a read that no German plate can have is also fixed without that support when the OCR is confident the plate is German. Reads that are legal plates stay as read: `BA0345` to `BA0789` are valid short-term or red plates (`03` to `07`), so an O misread as 0 there is not corrected.
 
+#### Optional: read plates with an OpenAI model
+
+Local OCR is the default and still runs with the OpenAI reader. AI Port cameras keep using local OCR.
+
+```yaml
+lpr:
+  enabled: true
+  reader: openai
+  openai_model: "your-vision-model"
+  openai_api_key: ""  # Or set KEYSTONE_LPR_OPENAI_API_KEY
+```
+
+The model and key are separate from `vision.*`. Set `lpr.openai_base_url` to use another OpenAI-compatible server.
+
+A plate needs a local read that meets `lpr.min_ocr_confidence`. Keystone sends only the locally detected plate crops, up to 320 px on the longest side, with at most `openai_max_crops` crops per plate per eligible AI Key event. Crops under 140 × 36 px are sent upscaled three times and sharpened, as local OCR reads them, because models misread small plates more often. With native Protect reporting enabled, only events that can carry plate results qualify. In captions-only mode the reader can still supply vehicle identities. Full frames and parked plates suppressed by the cooldown stay local.
+
+Each crop is a separate request and may incur charges on a hosted API. Keystone skips unreadable or conflicting reads. If every request for a plate fails, Keystone keeps the local read. Models can still misread a blurred or partly hidden plate the same way in every crop, so check new Known Vehicles entries before you rely on them.
+
 ### Face recognition & Enhance Face
 
 Both are **off by default**. Turn on whichever you want in `config.yaml`:

@@ -323,6 +323,12 @@ lpr:
                                     # A plate the OCR assigns to a country only uses that country's format.
                                     # With no clear country, every listed format applies, but a fix then
                                     # needs support from other reads or beam alternatives.
+  reader: local                     # local | openai (AI Key only; local OCR still runs)
+  openai_base_url: https://api.openai.com/v1
+  openai_model: ""                  # Vision model, required when the OpenAI reader is enabled
+  openai_api_key: ""                # Or set KEYSTONE_LPR_OPENAI_API_KEY
+  openai_max_crops: 3               # Crops per plate per eligible AI Key event
+  openai_timeout_seconds: 20.0      # Timeout per request
 
 notifier:
   webhook_url: ""                   # Optional HTTP webhook receiving rich JSON captions + tags

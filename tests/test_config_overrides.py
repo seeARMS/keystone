@@ -210,3 +210,66 @@ def test_reporting_names_nested_sections_set_from_the_environment(tmp_path, monk
         "(config.yaml: dictionary)" in texts
     )
     assert any(text.startswith("search.translation.ollama.model=") for text in texts)
+
+
+def test_lpr_reader_env_overrides_are_independent_and_redact_key(tmp_path, monkeypatch):
+    path = tmp_path / "lpr.yaml"
+    path.write_text(
+        "lpr:\n  enabled: true\n  reader: local\n  openai_api_key: fixture-old-key\n"
+        "vision:\n  api_key: caption-key\n"
+    )
+    for suffix, value in {
+        "READER": " OpenAI ",
+        "OPENAI_BASE_URL": "http://192.0.2.10/v1",
+        "OPENAI_MODEL": "plate-vision",
+        "OPENAI_API_KEY": "fixture-new-key",
+        "OPENAI_MAX_CROPS": "4",
+        "OPENAI_TIMEOUT": "2.5",
+    }.items():
+        monkeypatch.setenv(f"KEYSTONE_LPR_{suffix}", value)
+    messages = []
+    config = load_config(path, env_messages=messages)
+    lpr = config.lpr
+
+    assert lpr.reader == "openai"
+    assert lpr.openai_base_url == "http://192.0.2.10/v1"
+    assert lpr.openai_model == "plate-vision"
+    assert lpr.openai_api_key == "fixture-new-key"
+    assert lpr.openai_max_crops == 4
+    assert lpr.openai_timeout_seconds == 2.5
+    assert config.vision.api_key == "caption-key"
+    assert all("fixture-" not in text for _, text in messages)
+    assert (
+        logging.INFO,
+        "lpr.openai_api_key=*** from KEYSTONE_LPR_OPENAI_API_KEY (config.yaml: ***)",
+    ) in messages
+
+
+def test_lpr_reader_defaults_local_and_disabled_openai_needs_no_model(tmp_path):
+    config = load_config(use_env=False)
+    assert config.lpr.reader == "local"
+    assert config.lpr.openai_base_url == "https://api.openai.com/v1"
+    assert config.lpr.openai_max_crops == 3
+    assert config.lpr.openai_timeout_seconds == 20
+
+    path = tmp_path / "lpr.yaml"
+    path.write_text("lpr:\n  reader: OpenAI\n")
+    assert load_config(path, use_env=False).lpr.reader == "openai"
+
+
+@pytest.mark.parametrize(
+    ("settings", "invalid_field"),
+    [
+        ("  reader: wrong\n", "reader"),
+        ("  openai_model: ' '\n", "openai_model"),
+        ("  openai_base_url: ' '\n", "openai_base_url"),
+        ("  openai_max_crops: 0\n", "openai_max_crops"),
+        ("  openai_timeout_seconds: 0\n", "openai_timeout_seconds"),
+        ("  openai_timeout_seconds: .nan\n", "openai_timeout_seconds"),
+    ],
+)
+def test_lpr_reader_rejects_invalid_settings(tmp_path, settings, invalid_field):
+    path = tmp_path / "lpr.yaml"
+    path.write_text(f"lpr:\n  enabled: true\n  reader: openai\n  openai_model: plate-vision\n{settings}")
+    with pytest.raises(ValueError, match=rf"lpr\.{invalid_field}"):
+        load_config(path, use_env=False)

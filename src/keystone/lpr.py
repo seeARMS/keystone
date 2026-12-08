@@ -287,6 +287,7 @@ class PlateDetection:
     char_probs: np.ndarray | None = field(default=None, repr=False, compare=False)
     region: str = ""  # OCR region head label (OCR_REGIONS), "" when unavailable
     region_confidence: float = 0.0
+    vote_crops: tuple[bytes, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -477,10 +478,18 @@ def _disambiguate(
     return text, False
 
 
+_SMALL_PLATE_SIZE = (140, 36)
+
+
+def is_small_plate_crop(crop: Image.Image) -> bool:
+    """Plate crops too small to read reliably as-is; readers also get them upscaled."""
+    return crop.width < _SMALL_PLATE_SIZE[0] or crop.height < _SMALL_PLATE_SIZE[1]
+
+
 def _crop_quality(crop: Image.Image) -> float:
     # Saturating factors keep very large crops or compression noise from dominating.
     sharpness = min(1.0, math.sqrt(laplacian_variance(crop) / 400))
-    area = min(1.0, math.sqrt(crop.width * crop.height / (140 * 36)))
+    area = min(1.0, math.sqrt(crop.width * crop.height / math.prod(_SMALL_PLATE_SIZE)))
     return (0.25 + 0.75 * sharpness) * (0.25 + 0.75 * area)
 
 
@@ -984,10 +993,10 @@ def _aggregate_event_plates(
             groups.append([(winner, reads)])
 
     for group in groups:
-        winner = group[0][0]
+        winner, best_by_frame = group[0]
         if len(group) > 1:
             # Use frame indices because timestamps may be missing or repeated.
-            best_by_frame: dict[int, PlateDetection] = {}
+            best_by_frame = {}
             for _, reads in group:
                 for frame, read in reads.items():
                     best = best_by_frame.get(frame)
@@ -1000,7 +1009,11 @@ def _aggregate_event_plates(
             # Keep every merged read's position, so a spelling the vote outweighed still shows movement.
             boxes = tuple(read.box_norm for _, reads in group for read in reads.values())
             winner = replace(merged, observed_boxes=boxes)
-        yield winner
+        vote_crops = tuple(
+            read.crop_jpeg for read in sorted(best_by_frame.values(), key=_vote_weight, reverse=True)
+            if read.crop_jpeg
+        )
+        yield replace(winner, vote_crops=vote_crops)
 
 
 class LicensePlateRecognizer:
@@ -1261,7 +1274,7 @@ class LicensePlateRecognizer:
         for norm, _score, _tid in found:
             padded = _pad_box(norm, _PLATE_PAD_X, _PLATE_PAD_Y)
             crops.append(frame.crop(_px_box(padded, fw, fh)))
-        small = [i for i, crop in enumerate(crops) if crop.width < 140 or crop.height < 36]
+        small = [i for i, crop in enumerate(crops) if is_small_plate_crop(crop)]
         enhanced = [enhance_plate_crop(crops[i]) for i in small]
         batch_reads = self._ocr(crops + enhanced)
         reads = batch_reads[:len(crops)]
