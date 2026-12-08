@@ -2,7 +2,7 @@
 
 **A free, virtual AI Key and AI Port for UniFi Protect.**
 
-**[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start) · [Turn on features](#after-adopting-in-protect) · [Hardware](#hardware--sizing) · [FAQ](https://keystone.armstr.ng/#faq) · By [Colin Armstrong](https://armstr.ng)
+**[Website](https://keystone.armstr.ng)** · [Dashboard demo](https://keystone.armstr.ng/demo/) · [Install](#quick-start) · [Which camera gets what](#ai-key-or-ai-port-what-works-on-which-camera) · [Turn on features](#after-adopting-in-protect) · [Hardware](#hardware--sizing) · [FAQ](https://keystone.armstr.ng/#faq) · By [Colin Armstrong](https://armstr.ng)
 
 [![Latest Keystone release](https://img.shields.io/github/v/release/seeARMS/keystone)](https://github.com/seeARMS/keystone/releases/latest)
 [![CI status on main](https://github.com/seeARMS/keystone/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/seeARMS/keystone/actions/workflows/ci.yml?query=branch%3Amain)
@@ -48,6 +48,28 @@ These defaults describe the sample `config.yaml`. The guided installers prompt f
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard.png">
   <img alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed" src="docs/images/dashboard-light.png">
 </picture>
+
+## AI Key or AI Port: what works on which camera
+
+Keystone can appear in Protect as two devices, and they do different jobs.
+
+- **The AI Key understands events.** When a camera detects a person, vehicle or animal, Protect sends the clip to the AI Key. The AI Key adds the event to Find Anything search, writes its description and transcribes speech. On G4, G5 and Doorbell Lite cameras it also recognizes faces and license plates, which Protect calls **Legacy Camera Enhancement**. The AI Key never watches live video, so apart from faces and plates it can't add detection types, such as Package, to a camera.
+- **The AI Port detects.** It watches the live video of each camera paired with it and makes the smart detections itself: people, vehicles, animals, packages, faces, license plates, smart audio, line crossing and loitering. Cameras without smart detections of their own need it. The AI Key then handles their events too.
+
+| Camera | Smart detections come from | Find Anything, descriptions, transcripts | Faces and license plates | Packages |
+| --- | --- | --- | --- | --- |
+| **G6 and AI series** | The camera | AI Key | The camera (not on 360° models) | The camera, if Protect offers Package for it |
+| **G4, G5 and Doorbell Lite** | The camera | AI Key | AI Key | The camera, if Protect offers Package for it |
+| **UniFi cameras without smart detections** (such as G3) | AI Port | AI Key, once paired | AI Port | AI Port |
+| **Third-party ONVIF cameras** (Reolink, Amcrest, or Nest through Scrypted) | AI Port | AI Key, once paired | AI Port | AI Port |
+
+Transcripts also need a camera with a microphone.
+
+**Common questions**
+
+- **"Keystone's face or plate recognition doesn't work on my G6."** That's expected. G6 cameras recognize faces and plates themselves, so Protect doesn't ask the AI Key to. Turn recognition on in the camera's own settings in Protect. Keystone still reads faces and plates in G6 events, so names from your [face gallery](#face-recognition--enhance-face) and [`vehicles:` list](#license-plate-recognition) still appear in descriptions.
+- **"Packages stays at 0."** Package detections come from the camera itself or from the AI Port. A G4, G5 or G6 camera reports packages only if Package is one of its own smart detections in Protect, and the AI Key can't add it. With event descriptions on, Keystone tags boxes and deliveries, so a Find Anything search for *package* still works on every camera.
+- **"Do I need the AI Port?"** Only for third-party cameras and UniFi cameras without smart detections. If every camera is a G4 or newer, you can leave it off.
 
 ## Quick start
 
