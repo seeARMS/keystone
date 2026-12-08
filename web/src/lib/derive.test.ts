@@ -638,6 +638,17 @@ describe("services", () => {
     expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
   })
 
+  it("keeps a search channel error over a database warning", () => {
+    const search = service("search", {
+      ...status,
+      search: { ...status.search, connected: false, lastError: "Search channel failed." },
+      searchDb: { monitored: true, state: "query_failed", message: "Check the search database." },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Error", error: "Search channel failed." })
+    expect(search.errorLabel).toBeUndefined()
+    expect(search.rows).toContainEqual({ label: "Search database", value: "Database check failed" })
+  })
+
   it.each([
     ["connected", "Protect connected 2m ago"],
     ["waiting", "Waiting for Protect"],

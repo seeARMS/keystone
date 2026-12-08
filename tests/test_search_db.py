@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,7 @@ def cfg(tmp_path: Path) -> Config:
 def monitor(cfg, monkeypatch):
     clock = Clock()
     control = FakeControl()
-    run = AsyncMock(return_value=(0, "20|0|200||server1", ""))
+    run = AsyncMock(return_value=(0, "0|200||server1", ""))
     monkeypatch.setattr("keystone.search_db.run_psql", run)
     return SearchDbMonitor(cfg, clock=clock), clock, control, run
 
@@ -67,10 +68,10 @@ async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     assert "restart Keystone" in db.status()["message"]
     assert caplog.text.count("hasn't connected") == 1
 
-    # The pool can be idle by the time the next poll runs.
     clock.now = 220
-    run.return_value = (0, "21|0|200||server1", "")
+    run.return_value = (0, "1|200||server1", "")
     await db.poll(control)
+    run.return_value = (0, "0|200||server1", "")
     await db.poll(control)
     clock.now = 240
     assert db.status()["state"] == "connected"
@@ -91,45 +92,43 @@ async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     assert "postgresql://admin@192.0.2.1/postgres" in cmd
     assert "password" not in " ".join(cmd)
     assert env["PGPASSWORD"] == "fake/password"
+    # Sessions from other roles, such as keystone doctor's, are not Protect's.
+    assert "usename = 'unifi-protect'" in sql
     assert "pg_stat_database" in sql
-    assert "xact_commit" in sql
 
 
-async def test_counter_reset_and_server_restart_rebaseline(monitor):
+async def test_server_restart_rebaselines_writes(monitor):
     db, clock, control, run = monitor
-    await db.poll(control)
     control.connected_since = 5
     clock.now = 30
-    run.return_value = (0, "0|0|1||server1", "")
+    run.return_value = (0, "1|100||server1", "")
     await db.poll(control)
-    assert db.status()["state"] == "waiting"
-    assert db.status()["lastWriteSecondsAgo"] is None
-    clock.now = 210
-    await db.poll(control)
-    assert db.status()["state"] == "waiting"
+    assert db.status()["state"] == "connected"
 
     # A new server's counters establish a baseline even if they have caught up.
-    clock.now = 240
-    run.return_value = (0, "10|0|100||server2", "")
+    clock.now = 60
+    run.return_value = (0, "0|500||server2", "")
     await db.poll(control)
-    assert db.status()["state"] == "connected"
     assert db.status()["lastWriteSecondsAgo"] is None
-    assert db.status()["lastSessionSecondsAgo"] == 0
-
-
-async def test_active_backend_detected_without_new_sessions(monitor):
-    db, clock, control, run = monitor
+    run.return_value = (0, "0|501||server2", "")
     await db.poll(control)
+    assert db.status()["lastWriteSecondsAgo"] == 0
+
+
+async def test_backend_counts_only_after_control_connects(monitor):
+    db, clock, control, run = monitor
+    run.return_value = (0, "1|200||server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] is None
     control.connected_since = 5
-    clock.now = 30
-    run.return_value = (0, "20|1|200||server1", "")
+    clock.now = 10
     await db.poll(control)
     assert db.status()["state"] == "connected"
     assert db.status()["lastSessionSecondsAgo"] == 0
 
 
-@pytest.mark.parametrize(("sessions", "state"), [(21, "connected"), (0, "waiting")])
-async def test_failed_startup_poll_leaves_no_preconnection_baseline(monitor, sessions, state):
+async def test_unreachable_after_failed_startup_poll(monitor):
     db, clock, control, run = monitor
     run.return_value = (2, "", "connection refused")
     await db.poll(control)
@@ -137,14 +136,29 @@ async def test_failed_startup_poll_leaves_no_preconnection_baseline(monitor, ses
 
     control.connected_since = 5
     clock.now = 30
-    run.return_value = (0, f"{sessions}|0|200||server1", "")
+    run.return_value = (0, "0|200||server1", "")
     await db.poll(control)
-    assert db.status()["state"] == state
+    assert db.status()["state"] == "waiting"
+    clock.now = 185
+    await db.poll(control)
+    assert db.status()["state"] == "unreachable"
 
-    clock.now = 210
-    await db.poll(control)
-    assert db.status()["state"] == state
-    assert db.status()["lastSessionSecondsAgo"] == (180 if sessions else None)
+
+async def test_polls_quickly_until_protect_connects(monitor, monkeypatch):
+    db, clock, control, run = monitor
+    delays = []
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 2:
+            raise asyncio.CancelledError
+        control.connected_since = 0
+        run.return_value = (0, "1|200||server1", "")
+
+    monkeypatch.setattr("keystone.search_db.asyncio.sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await db._run(control)
+    assert delays == [5, 30]
 
 
 async def test_not_saving_requires_correlated_write_and_three_aged_deliveries(monitor, caplog):
@@ -152,11 +166,11 @@ async def test_not_saving_requires_correlated_write_and_three_aged_deliveries(mo
     caplog.set_level(logging.INFO, logger="keystone.search_db")
     await db.poll(control)
     control.connected_since = 1
-    run.return_value = (0, "21|0|201||server1", "")
+    run.return_value = (0, "1|201||server1", "")
     clock.now = 30
     await db.poll(control)  # Initial writes with no delivery (e.g. migrations).
     db.record_indexed_delivery(40)
-    run.return_value = (0, "21|0|202||server1", "")
+    run.return_value = (0, "0|202||server1", "")
     clock.now = 170
     await db.poll(control)  # Write outside the 120-second window.
     for delivery in (180, 190, 200):
@@ -166,7 +180,7 @@ async def test_not_saving_requires_correlated_write_and_three_aged_deliveries(mo
     assert db.status()["state"] == "connected"
 
     db.record_indexed_delivery(520)
-    run.return_value = (0, "21|0|203||server1", "")
+    run.return_value = (0, "0|203||server1", "")
     clock.now = 540
     await db.poll(control)
     assert db.status()["lastWriteSecondsAgo"] == 0
@@ -177,7 +191,7 @@ async def test_not_saving_requires_correlated_write_and_three_aged_deliveries(mo
     assert db.status()["state"] == "connected"
 
     # A new write clears the backlog. The threshold is strictly more than five minutes.
-    run.return_value = (0, "21|0|204||server1", "")
+    run.return_value = (0, "0|204||server1", "")
     await db.poll(control)
     for delivery in (900, 910, 920, 1190):
         db.record_indexed_delivery(delivery)
@@ -191,7 +205,7 @@ async def test_not_saving_requires_correlated_write_and_three_aged_deliveries(mo
     assert caplog.text.count("stopped saving") == 1
 
     clock.now = 1230
-    run.return_value = (0, "22|0|207||server1", "")
+    run.return_value = (0, "0|207||server1", "")
     await db.poll(control)
     await db.poll(control)
     assert db.status()["state"] == "connected"
@@ -203,7 +217,7 @@ async def test_builtin_search_host_never_arms_without_writes(monitor):
     db, clock, control, run = monitor
     await db.poll(control)
     control.connected_since = 1
-    run.return_value = (0, "21|0|200||server1", "")
+    run.return_value = (0, "1|200||server1", "")
     clock.now = 30
     await db.poll(control)
     for delivery in (40, 50, 60):
@@ -286,9 +300,19 @@ def test_admin_password_is_only_passed_in_environment(dsn, sanitized):
     assert env["PGPASSWORD"] == "fake/password"
 
 
+@pytest.mark.parametrize(("dsn", "password"), [
+    (r"dbname=postgres password=fake\'", "fake'"),
+    (r"dbname=postgres password='fake\''", "fake'"),
+])
+def test_conninfo_password_keeps_escaped_quotes(dsn, password):
+    cmd, env = build_psql_command(dsn, "/usr/bin/psql")
+    assert cmd[1] == "dbname=postgres"
+    assert env["PGPASSWORD"] == password
+
+
 async def test_status_and_metrics_include_search_database(cfg, monkeypatch):
     runtime = KeystoneRuntime(cfg)
-    run = AsyncMock(return_value=(0, "22|1|207||server1", ""))
+    run = AsyncMock(return_value=(0, "1|207||server1", ""))
     monkeypatch.setattr("keystone.search_db.run_psql", run)
     await runtime.search_db.poll(FakeControl(connected_since=0))
     try:

@@ -16,16 +16,21 @@ from .postgres import build_psql_command, run_psql
 LOG = logging.getLogger(__name__)
 
 _POLL_SECONDS = 30
+# Protect's connection pool closes a connection after 10 idle seconds. Polling this often
+# until one is seen catches every connection, including one opened only to migrate.
+_CONFIRM_POLL_SECONDS = 5
 _CONNECT_GRACE_SECONDS = 180
 _WRITE_CONFIRM_SECONDS = 120
 _STALLED_SECONDS = 300
 _STALLED_DELIVERIES = 3
 
-# Reading the row as JSON lets the same query run on servers before PostgreSQL 14.
+# Only Protect logs in as unifi-protect. Database-wide session counts would also include
+# Keystone's own tools, such as keystone doctor.
 _STATS_SQL = """\
-SELECT COALESCE((to_jsonb(db)->>'sessions')::bigint, xact_commit),
-       numbackends, tup_inserted + tup_updated, COALESCE(stats_reset::text, ''), pg_postmaster_start_time()
-FROM pg_stat_database AS db
+SELECT (SELECT count(*) FROM pg_stat_activity
+        WHERE datname = 'unifi-protect' AND usename = 'unifi-protect'),
+       tup_inserted + tup_updated, COALESCE(stats_reset::text, ''), pg_postmaster_start_time()
+FROM pg_stat_database
 WHERE datname = 'unifi-protect';
 """
 _FAILURE_STATES = frozenset({"unreachable", "not_saving", "query_failed"})
@@ -37,7 +42,6 @@ _NOT_SAVING = (
 
 @dataclass(frozen=True)
 class _Stats:
-    sessions: int
     backends: int
     writes: int
     epoch: tuple[str, str]
@@ -52,7 +56,6 @@ class SearchDbMonitor:
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
         self._stats: _Stats | None = None
-        self._baseline_at: float | None = None
         self._control_since: float | None = None
         self._session_seen = False
         self._last_session: float | None = None
@@ -87,10 +90,7 @@ class SearchDbMonitor:
     async def start(self, control: ControlService) -> None:
         if not self.monitored or self._task is not None:
             return
-        # Take a baseline before Protect can open and close its first session.
-        next_poll = asyncio.get_running_loop().time() + _POLL_SECONDS
-        await self.poll(control)
-        self._task = asyncio.create_task(self._run(control, next_poll), name="keystone-search-db")
+        self._task = asyncio.create_task(self._run(control), name="keystone-search-db")
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -98,12 +98,10 @@ class SearchDbMonitor:
             await join_cancelled_task(self._task)
             self._task = None
 
-    async def _run(self, control: ControlService, next_poll: float) -> None:
-        loop = asyncio.get_running_loop()
+    async def _run(self, control: ControlService) -> None:
         while True:
-            await asyncio.sleep(next_poll - loop.time())
-            next_poll = loop.time() + _POLL_SECONDS
             await self.poll(control)
+            await asyncio.sleep(_POLL_SECONDS if self._session_seen else _CONFIRM_POLL_SECONDS)
 
     def _set_state(self, state: str, message: str) -> None:
         if state in _FAILURE_STATES:
@@ -138,8 +136,8 @@ class SearchDbMonitor:
             return
         now = self._clock()
         try:
-            sessions, backends, writes, reset, started = output.split("|")
-            stats = _Stats(int(sessions), int(backends), int(writes), (reset, started))
+            backends, writes, reset, started = output.split("|")
+            stats = _Stats(int(backends), int(writes), (reset, started))
         except ValueError:
             self._query_failed("unexpected PostgreSQL statistics")
             return
@@ -150,25 +148,12 @@ class SearchDbMonitor:
             self._control_since = control_since
             self._session_seen = False
 
-        new_session = new_write = False
-        if previous is None or (
-            stats.epoch != previous.epoch
-            or stats.sessions < previous.sessions
-            or stats.writes < previous.writes
-        ):
-            self._baseline_at = now
+        new_write = False
+        if previous is None or stats.epoch != previous.epoch or stats.writes < previous.writes:
             self._last_delivery = None
         else:
-            new_session = stats.sessions > previous.sessions
             new_write = stats.writes > previous.writes
-
-        # With no comparable baseline from before the connection, the first session may
-        # already have opened and closed before we could sample it.
-        has_preconnection_baseline = (
-            control_since is not None and self._baseline_at is not None and self._baseline_at < control_since
-        )
-        prior_session = not has_preconnection_baseline and not self._session_seen and stats.sessions > 0
-        if control_since is not None and (stats.backends > 0 or new_session or prior_session):
+        if control_since is not None and stats.backends:
             self._session_seen = True
             self._last_session = now
         if new_write:
@@ -181,7 +166,7 @@ class SearchDbMonitor:
         if control_since is None:
             self._set_state("waiting", "Waiting for the Protect control connection.")
         elif not self._session_seen:
-            if not has_preconnection_baseline or now - control_since < _CONNECT_GRACE_SECONDS:
+            if now - control_since < _CONNECT_GRACE_SECONDS:
                 self._set_state("waiting", "Waiting for Protect to connect to the search database.")
             else:
                 self._set_state("unreachable", self._unreachable_message(control.postgres_password_sync_pending))

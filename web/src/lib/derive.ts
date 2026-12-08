@@ -929,12 +929,14 @@ export function deriveServices(
     : srch.lastError
       ? { tone: "error", state: "Error" }
       : { tone: "warn", state: "Waiting" }
-  const dbError = dbIssue && embOn ? errorText(searchDb?.message) : undefined
+  // A search channel error outranks a database warning.
+  const dbShown = dbIssue?.tone === "error" || channelState.tone !== "error" ? dbIssue : undefined
+  const dbError = dbShown && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
-    ...(embOn ? dbIssue ?? channelState : { tone: "off", state: "Disabled" }),
+    ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],

@@ -52,7 +52,9 @@ def _connection_args(dsn: str) -> tuple[str, str | None]:
             raise ValueError("Invalid PostgreSQL connection string")
         key, value = match.groups()
         if key == "password":
-            password = re.sub(r"\\(.)", r"\1", value.removeprefix("'").removesuffix("'"))
+            if value.startswith("'"):
+                value = value[1:-1]
+            password = re.sub(r"\\(.)", r"\1", value)
         else:
             parts.append(f"{key}={value}")
         dsn = dsn[match.end():]
