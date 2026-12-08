@@ -622,11 +622,12 @@ async def test_vision_retries_post_after_disconnect(vision_server):
     assert len(payloads) == 2
 
 
-async def test_vision_raises_after_second_disconnect():
-    async with _vision_server(*_SERVERS["openai"]) as (client, replies, payloads):
-        replies.extend([None, None])
-        with pytest.raises(ServerDisconnectedError):
-            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+async def test_vision_raises_after_second_disconnect(openai_server):
+    client, replies, payloads = openai_server
+    replies.extend([None, None])
+
+    with pytest.raises(ServerDisconnectedError):
+        await client.describe([_jpeg((32, 32), (0, 0, 0))])
 
     assert len(payloads) == 2
 
