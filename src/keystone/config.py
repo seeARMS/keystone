@@ -435,6 +435,9 @@ class AiPortConfig:
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
     # use the analyzer frames.
     snapshot_max_width: int = 1920
+    # Full-resolution crops YOLOX scans per analyzed frame for small animals the whole-frame pass
+    # can't resolve, around small motion (0 = off, max 4). Each costs one more inference.
+    animal_crops: int = 0
     motion_threshold: float = 1.8
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
@@ -748,6 +751,10 @@ class Config:
                 f"aiport.snapshot_max_width must be 0 or >= {MIN_ANALYZE_WIDTH} (got {snapshot_width})"
             )
         self.aiport.snapshot_max_width = snapshot_width - (snapshot_width % 2)
+        crops = int(self.aiport.animal_crops)
+        if not 0 <= crops <= 4:
+            raise ValueError(f"aiport.animal_crops must be between 0 and 4 (got {crops})")
+        self.aiport.animal_crops = crops
         reentry = float(self.aiport.reentry_seconds)
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
@@ -1296,6 +1303,7 @@ def load_config(
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
+        ("AIPORT_ANIMAL_CROPS", cfg.aiport, "animal_crops", int),
         ("AIPORT_AUDIO_VAD_ENABLED", cfg.aiport, "audio_vad_enabled", _as_bool),
         ("AIPORT_AUDIO_VAD_MODEL_DIR", cfg.aiport, "audio_vad_model_dir", str),
         ("AIPORT_AUDIO_VAD_AUTO_DOWNLOAD", cfg.aiport, "audio_vad_auto_download", _as_bool),
