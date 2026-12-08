@@ -124,6 +124,8 @@ vision:
   # model: gemini-3.1-flash-lite
   # api_key: "${GEMINI_API_KEY}"
   #
+  # custom_prompt: ""               # Optional full replacement for the event-caption system prompt.
+                                    # See README "Custom event-caption prompt" before setting this.
   # multimodal_content_order: text-first  # text-first (default) | image-first
   # structured_output: json_object       # json_object (default) | json_schema | none
   # custom_prompt replaces DEFAULT_SYSTEM_PROMPT in src/keystone/vlm.py for event
