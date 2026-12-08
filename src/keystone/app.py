@@ -31,6 +31,7 @@ from .ort_runtime import (
 )
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
+from .search_db import SearchDbMonitor
 from .stt import Transcriber, create_transcriber
 from .tls import (
     PeerCertificateError,
@@ -110,6 +111,7 @@ class KeystoneRuntime:
         self.control: ControlService | None = None
         self.worker: WorkerService | None = None
         self.search: SearchService | None = None
+        self.search_db = SearchDbMonitor(self.config)
         self._stopping = False
         self.aiport: AiPortService | None = None
         self.discovery: DiscoveryService | None = None
@@ -190,6 +192,7 @@ class KeystoneRuntime:
                     else {"ready": False, "supported": False}
                 ),
             },
+            "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
@@ -464,6 +467,9 @@ class KeystoneRuntime:
                 stt=self.stt,
                 lpr=self.lpr,
                 history=self.history,
+                on_indexed_delivery=(
+                    self.search_db.record_indexed_delivery if self.search_db.monitored else None
+                ),
             )
             self.search = SearchService(
                 self.config,
@@ -638,7 +644,9 @@ class KeystoneRuntime:
             await self.discovery.start()
 
         if self.control is not None:
-            await self.control.start()
+            await self.search_db.start(self.control)
+            if not self._stopping:
+                await self.control.start()
         if not self._stopping and self.search is not None and self.config.embeddings.enabled:
             await self.search.start()
 
@@ -671,6 +679,7 @@ class KeystoneRuntime:
         if self._mgmt_runner is not None:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
+        await self.search_db.stop()
         if self.control is not None:
             await self.control.stop()
         if self.search is not None:

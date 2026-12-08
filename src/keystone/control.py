@@ -6,19 +6,16 @@ Portions adapted from Olli0103/unifi-protect-local-ai (Apache-2.0); modified for
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
 import os
-import shlex
 import ssl
 import sys
 import time
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import web
@@ -37,8 +34,8 @@ from .config import (
     generate_unicast_mac,
     normalize_mac,
 )
-from .homebrew import resolve_tool
 from .macos_metrics import memory_percent
+from .postgres import build_psql_command, run_psql
 from .tls import PinnedTCPConnector
 from .ucp4 import (
     MAX_RECORD_BYTES,
@@ -216,6 +213,7 @@ class ControlService:
         self._reannounce = False
 
         self.connected = False
+        self._connected_at = 0.0
         self.last_error: str | None = None
         self.connections = 0
         self.command_counts: dict[str, int] = {}
@@ -717,6 +715,7 @@ class ControlService:
                 else:
                     self._ws = ws
                     self.connected = True
+                    self._connected_at = time.monotonic()
                     self.last_error = None
                     self.connections += 1
             if superseded:
@@ -1172,6 +1171,14 @@ class ControlService:
             ]
         }
 
+    @property
+    def connected_since(self) -> float | None:
+        return self._connected_at if self.connected else None
+
+    @property
+    def postgres_password_sync_pending(self) -> bool:
+        return self._pending_pg_password is not None
+
     async def _schedule_pg_sync_retry(self, new_password: str, epoch: int) -> None:
         async with self._lock:
             if epoch != self._state_epoch:
@@ -1203,78 +1210,16 @@ class ControlService:
                 self._pending_pg_password = None
             return
 
-    @staticmethod
-    def _build_psql_command(admin_url: str, psql_path: str = "") -> tuple[list[str], dict[str, str] | None]:
-        """Build psql argv without exposing any password on the command line (uses PGPASSWORD)."""
-        cleaned = admin_url.strip()
-        psql = psql_path or (resolve_tool("psql") if sys.platform == "darwin" else None) or "psql"
-        flags = ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-q"]
-        if not cleaned:
-            if sys.platform == "darwin":
-                return [psql, "-h", "/tmp", "-d", "postgres", *flags], None
-            return ["su", "-s", "/bin/sh", "postgres", "-c", shlex.join([psql, *flags])], None
-
-        parsed = urlsplit(cleaned)
-        if parsed.scheme in {"postgres", "postgresql"} and parsed.password is not None:
-            env = dict(os.environ)
-            env["PGPASSWORD"] = unquote(parsed.password)
-            host = parsed.hostname or ""
-            if ":" in host and not host.startswith("["):
-                host = f"[{host}]"
-            netloc = host
-            if parsed.port is not None:
-                netloc = f"{netloc}:{parsed.port}"
-            if parsed.username is not None:
-                netloc = f"{parsed.username}@{netloc}"
-            sanitized_url = urlunsplit(
-                (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
-            )
-            return [psql, sanitized_url, *flags], env
-
-        return [psql, cleaned, *flags], None
-
-    @staticmethod
-    async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-        """Terminate and reap a psql client left running by cancellation or timeout."""
-        if proc.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=2)
-        except TimeoutError:
-            pass
-        finally:
-            # Cancellation during the TERM grace must still KILL and reap the client.
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                await proc.wait()
-
     async def _run_psql_password_sql(
         self, cmd: list[str], env: dict[str, str] | None, sql: str
     ) -> tuple[int, str]:
         """Run one password-sync statement through psql and return its exit code and stderr."""
-        proc: asyncio.subprocess.Process | None = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            _, stderr = await asyncio.wait_for(proc.communicate(sql.encode("utf-8")), timeout=10)
-        except asyncio.CancelledError:
-            if proc is not None:
-                await self._terminate_process(proc)
-            raise
+            returncode, _, stderr = await run_psql(cmd, env, sql)
         except Exception as exc:
-            if proc is not None:
-                await self._terminate_process(proc)
             LOG.error("PostgreSQL password sync failed (%s)", type(exc).__name__)
             raise CommandError(1, f"PostgreSQL password sync failed ({type(exc).__name__})") from exc
-        return proc.returncode or 0, stderr.decode("utf-8", errors="replace").strip()
+        return returncode, stderr
 
     async def _sync_postgres_password(self, new_password: str) -> None:
         """Sync rotated Protect device password to PostgreSQL unifi-protect role.
@@ -1292,14 +1237,18 @@ class ControlService:
             f"{direct_sql}"
             "RESET ROLE;\n"
         )
-        cmd, env = self._build_psql_command(
-            self.config.device.postgres_admin_url, self.config.device.psql_path
-        )
+        try:
+            cmd, env = build_psql_command(
+                self.config.device.postgres_admin_url, self.config.device.psql_path
+            )
+        except ValueError as exc:
+            raise CommandError(1, "Invalid PostgreSQL admin connection string") from exc
 
         def redact(text: str) -> str:
-            if not new_password:
-                return text
-            return text.replace(escaped, "<redacted>").replace(new_password, "<redacted>")
+            for secret in (escaped, new_password, (env or os.environ).get("PGPASSWORD")):
+                if secret:
+                    text = text.replace(secret, "<redacted>")
+            return text
 
         returncode, err = await self._run_psql_password_sql(cmd, env, set_role_sql)
         if returncode != 0 and "42501" in err:

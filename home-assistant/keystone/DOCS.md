@@ -152,6 +152,8 @@ If you prefer a config setting over `keystone announce`, add `discovery_controll
 
 > **When Protect also routes Home Assistant's VLAN (UDM / UCG):** A gateway running Protect may connect to Home Assistant from its gateway IP on Home Assistant's VLAN rather than from `controller_ip`. If Keystone logs `Rejected /api/adopt from unauthorized peer <IP>` (or Find Anything returns no results), keep `controller_ip` set to Protect's address, add that gateway IP to **Trusted peer IPs** (`trusted_peers`) on Keystone's **Configuration** tab, and restart Keystone. Both adoption and the bundled PostgreSQL search database allow the configured trusted peers.
 
+UniFi intrusion prevention (IPS) can drop Protect's connections to Keystone on TCP 5432 even with an allow rule. If the **Find Anything** card reports a database connection problem and UniFi shows signature 2010939 (“ET SCAN Suspicious inbound to PostgreSQL port 5432”), suppress it for Keystone's IP or exclude Keystone's network from IPS, then restart the app so Protect reconnects.
+
 ## Update, back up and verify persistence
 
 Use Home Assistant's app update controls for Keystone. Each app version runs the Keystone release with the same number, so Home Assistant offers an update for every Keystone release. Home Assistant preserves the app's `/data` directory, which includes its configuration, adoption credentials and TLS certificates, bundled search database and downloaded models. Include Keystone in a Home Assistant backup before updating or uninstalling. Home Assistant briefly stops the app while backing it up so the database can be copied consistently.

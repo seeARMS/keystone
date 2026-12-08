@@ -1,4 +1,4 @@
-import { fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
+import { fmtAge, fmtBytes, fmtInt, fmtLatency, num } from "@/lib/format"
 import type {
   AccelerationStatus,
   AiPortStatus,
@@ -882,7 +882,35 @@ export function deriveServices(
   const rFailed = Math.trunc(num(wrk.retroactiveFailed))
   const rImages = Math.trunc(num(wrk.retroactiveImagesIndexed))
   const rTotal = rDone + rQueued
+  const searchDb = status.searchDb
+  const dbState = searchDb?.state
+  let dbLabel = "Not checked"
+  let dbIssue: Pick<ServiceView, "tone" | "state"> | undefined
+  switch (dbState) {
+    case "waiting":
+      dbLabel = "Waiting for Protect"
+      break
+    case "connected": {
+      const age = searchDb?.lastSessionSecondsAgo
+      dbLabel = typeof age === "number" ? `Protect connected ${fmtAge(age)}` : "Protect connected"
+      break
+    }
+    case "unreachable":
+      dbLabel = "Protect can't reach database"
+      dbIssue = { tone: "error", state: dbLabel }
+      break
+    case "not_saving":
+      dbLabel = "Not saving results"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+    case "query_failed":
+      dbLabel = "Database check failed"
+      dbIssue = { tone: "warn", state: dbLabel }
+      break
+  }
+
   const sRows: Row[] = [
+    { label: "Search database", value: dbLabel },
     { label: "Port", value: "7443", title: "Find Anything search channel (WSS)" },
     { label: "Queries", value: `${fmtInt(srch.queriesServed)} text · ${fmtInt(srch.imageQueriesServed)} image` },
   ]
@@ -896,25 +924,26 @@ export function deriveServices(
   } else if (emb.retroactiveProcessing) {
     sRows.push({ label: "Retroactive backfill", value: "Idle" })
   }
+  const channelState: Pick<ServiceView, "tone" | "state"> = srch.connected
+    ? { tone: "ok", state: "Online" }
+    : srch.lastError
+      ? { tone: "error", state: "Error" }
+      : { tone: "warn", state: "Waiting" }
+  const dbError = dbIssue && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
-    ...(!embOn
-      ? { tone: "off" as const, state: "Disabled" }
-      : srch.connected
-        ? { tone: "ok" as const, state: "Online" }
-        : srch.lastError
-          ? { tone: "error" as const, state: "Error" }
-          : { tone: "warn" as const, state: "Waiting" }),
+    ...(embOn ? dbIssue ?? channelState : { tone: "off", state: "Disabled" }),
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
     rows: embOn ? sRows : [],
     progress: embOn ? progress : undefined,
     disabledHint: embOn ? undefined : "embeddings.enabled: true",
-    error: errorText(srch.lastError),
-    raw: { ...emb, search: srch },
+    error: dbError ?? errorText(srch.lastError),
+    errorLabel: dbError ? "Search database" : undefined,
+    raw: { ...emb, search: srch, searchDb },
   }
 
   // Face recognition

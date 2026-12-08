@@ -622,6 +622,36 @@ describe("services", () => {
     expect(legacyChip?.title).not.toContain("Basic Understanding")
   })
 
+  it.each([
+    ["unreachable", "error", "Protect can't reach database"],
+    ["not_saving", "warn", "Not saving results"],
+    ["query_failed", "warn", "Database check failed"],
+  ] as const)("shows search database state %s even when the search channel is online", (state, tone, label) => {
+    const input: KeystoneStatus = {
+      ...status,
+      searchDb: { monitored: true, state, message: "Check the search database." },
+    }
+    const services = deriveServices(input, [], [])
+    const search = services.find((s) => s.id === "search")
+    expect(search).toMatchObject({ tone, state: label, error: "Check the search database." })
+    expect(search?.rows).toContainEqual({ label: "Search database", value: label })
+    expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
+  })
+
+  it.each([
+    ["connected", "Protect connected 2m ago"],
+    ["waiting", "Waiting for Protect"],
+    ["not_monitored", "Not checked"],
+    [undefined, "Not checked"],
+  ] as const)("shows search database state %s without changing the online tone", (state, label) => {
+    const search = service("search", {
+      ...status,
+      searchDb: state ? { state, lastSessionSecondsAgo: 120 } : undefined,
+    })
+    expect(search).toMatchObject({ tone: "ok", state: "Online" })
+    expect(search.rows).toContainEqual({ label: "Search database", value: label })
+  })
+
   it("rolls subsystem tones up into one headline", () => {
     const feed = mergeFeed(events, activity, status.cameras)
     expect(overallHealth(deriveServices(status, events, feed))).toMatchObject({

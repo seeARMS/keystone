@@ -25,12 +25,12 @@ import yaml
 from . import hw_probe
 from .acceleration import acceleration_diagnostics
 from .config import Config, load_config
-from .control import ControlService
 from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
 from .ort_runtime import available_providers
 from .pg_forward import ForwardConfig
+from .postgres import build_psql_command
 
 
 def _tcp_open(host: str, port: int) -> bool:
@@ -174,7 +174,7 @@ def _postgres_error_detail(stderr: list[str], env: Mapping[str, str] | None) -> 
 def _postgres_permissions(
     dsn: str, psql: str, *, errors: dict[str, str] | None = None
 ) -> tuple[bool, bool]:
-    argv, env = ControlService._build_psql_command(dsn, psql)
+    argv, env = build_psql_command(dsn, psql)
     # Probe the SET ROLE password-rotation path first, then the direct ALTER ROLE
     # fallback that installs created before the SET-only migration still use.
     rotation_stderr: list[str] = []

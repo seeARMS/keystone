@@ -234,9 +234,12 @@ async def test_recognize_indexes_the_full_event_and_logs_callback(worker, seeks,
         (b"extra", {"x-start-timestamp": str(extra_start - 1250)}),
     ])
 
+    deliveries: list[float] = []
+    worker.on_indexed_delivery = deliveries.append
     with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
         await execute(worker, "recognizeKeyFrames", body)
 
+    assert len(deliveries) == 1
     assert [export_window(c.args[0]) for c in worker._fetch_media.await_args_list] == [
         (EXPORT_START, EXPORT_START + 15_000),
         (extra_start, EXPORT_START + 16_519),
@@ -1540,6 +1543,8 @@ async def test_caption_burst_shares_one_vision_slot(worker, worker_clock, retain
 async def test_expired_caption_survives_callback_rejection(worker, ram_type, tmp_path):
     with closing(HistoryStore(tmp_path / "history.sqlite")) as history:
         worker.history = history
+        deliveries: list[float] = []
+        worker.on_indexed_delivery = deliveries.append
         worker._post_ram_callback.side_effect = RuntimeError("RAM callback HTTP 410")
         await worker.submit(caption_request("late", ram_type))
         worker._queue._queue[0].deadline = time.monotonic() - 1
@@ -1547,6 +1552,7 @@ async def test_expired_caption_survives_callback_rejection(worker, ram_type, tmp
             await asyncio.wait_for(worker._queue.join(), 2)
 
         worker._post_ram_callback.assert_awaited_once()
+        assert not deliveries
         assert (worker.completed, worker.failed) == (1, 0)
         [row] = query_history(history, HistoryQuery.parse({"q": "motion in the yard"}))["items"]
         assert row["eventId"] == "late" and row["protectCallbackDelivered"] is False

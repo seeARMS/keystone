@@ -1487,6 +1487,7 @@ class WorkerService:
         lpr: LicensePlateRecognizer | None = None,
         detector: YoloxDetector | None = None,
         history: HistoryStore | None = None,
+        on_indexed_delivery: Callable[[float], None] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -1506,6 +1507,7 @@ class WorkerService:
         self.wait_for_live_detection: Callable[[], Awaitable[None]] | None = None
         self.camera_name_lookup: Callable[[str], str] | None = None
         self.history = history
+        self.on_indexed_delivery = on_indexed_delivery
         self.wildlife = WildlifeClassifier(embedder, vocab)
 
         # Live jobs (recognizeKeyFrames, describeImage, on_demand, reverify) and retroactive
@@ -4670,6 +4672,8 @@ class WorkerService:
         else:
             callback = self._post_ram_callback(job.res_url, ram_payload, images=snapshot_images)
         delivered = await self._deliver_event_caption(job, callback)
+        if delivered and indexed_objects and self.on_indexed_delivery is not None:
+            self.on_indexed_delivery(time.monotonic())
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_callback(job, ram_payload, delivered)
         if not delivered:
@@ -5138,6 +5142,8 @@ class WorkerService:
             "timeElapsedMs": elapsed_ms,
         }
         await self._post_ram_callback(job.res_url, payload)
+        if thumb_tags and self.on_indexed_delivery is not None:
+            self.on_indexed_delivery(time.monotonic())
         self.retro_images_indexed += len(thumb_tags)
         self.retro_images_skipped += skipped
         LOG.info(

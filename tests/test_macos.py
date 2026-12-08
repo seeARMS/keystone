@@ -18,8 +18,8 @@ import yaml
 
 from keystone import discovery, doctor, homebrew, launchd, macos_cli, macos_metrics, macos_postgres
 from keystone.config import Config, load_config
-from keystone.control import ControlService
 from keystone.macos_power import prevent_idle_sleep
+from keystone.postgres import build_psql_command
 
 
 def test_homebrew_tool_paths(monkeypatch):
@@ -32,7 +32,7 @@ def test_homebrew_tool_paths(monkeypatch):
     monkeypatch.setattr(homebrew.shutil, "which", lambda name: str(name) if str(name) in tools else None)
     assert Config().resolve_defaults().ffmpeg_path == "/opt/homebrew/bin/ffmpeg"
     assert homebrew.resolve_tool("psql") == "/usr/local/opt/postgresql@18/bin/psql"
-    argv, _ = ControlService._build_psql_command("")
+    argv, _ = build_psql_command("")
     assert argv[0] == "/usr/local/opt/postgresql@18/bin/psql"
     assert argv[argv.index("-h") + 1] == "/tmp"
     monkeypatch.setenv("KEYSTONE_DEVICE_PSQL_PATH", "/example/psql")

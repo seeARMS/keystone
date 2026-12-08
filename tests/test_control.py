@@ -22,6 +22,7 @@ from keystone.auth import hash_password_sync
 from keystone.config import Config
 from keystone.control import CommandError, ControlService, DeviceStateStore
 from keystone.discovery import DISCOVERY_MCAST_GROUP, DiscoveryService, DiscoveryTarget
+from keystone.postgres import terminate_psql
 from keystone.tls import (
     build_client_ssl_context,
     build_server_ssl_context,
@@ -1392,7 +1393,7 @@ async def test_cancelled_pg_sync_terminates_process(
     script = tmp_path / "slow_psql.py"
     script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
     monkeypatch.setattr(
-        ctrl, "_build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
+        "keystone.control.build_psql_command", lambda *a, **kw: ([sys.executable, str(script)], None)
     )
     procs: list[asyncio.subprocess.Process] = []
     real_exec = asyncio.create_subprocess_exec
@@ -1687,7 +1688,7 @@ async def test_terminate_process_kills_after_caller_cancellation():
             return 0
 
     proc = _FakeProc()
-    task = asyncio.create_task(ControlService._terminate_process(proc))  # type: ignore[arg-type]
+    task = asyncio.create_task(terminate_psql(proc))  # type: ignore[arg-type]
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1737,6 +1738,7 @@ async def test_app_stop_orders_control_before_search():
 
     fake = SimpleNamespace(
         discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
         aiport=None,
         control=_Closable("control"),
         search=_Closable("search"),
@@ -1771,6 +1773,7 @@ async def test_app_stop_retains_aiport_on_incomplete_retirement():
 
     fake = SimpleNamespace(
         discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
         aiport=_AiPort(),
         control=None,
         search=None,
@@ -1888,6 +1891,7 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
 
     runtime = SimpleNamespace(
         discovery=None,
+        search_db=SimpleNamespace(stop=AsyncMock()),
         aiport=None,
         control=None,
         search=search,

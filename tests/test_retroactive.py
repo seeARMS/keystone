@@ -653,8 +653,11 @@ async def test_index_images_prefers_req_url_and_skips_bad_thumbnails(tmp_path: P
         {"objectType": "person", "trackerId": 18},  # no image reference at all
         "not-a-dict",
     ]
+    deliveries: list[float] = []
+    worker.on_indexed_delivery = deliveries.append
     await worker._run_index_images(_job(images))
 
+    assert len(deliveries) == 1
     assert all("evil.example" not in u for u in fetched)
     assert fetched[0].endswith("/internal/aiprocessors/image/crop-a")
     assert not any("ignored-when-reqUrl-present" in u for u in fetched)
@@ -752,6 +755,8 @@ async def test_retroactive_batches_progress_under_sustained_live_detection(tmp_p
 
 async def test_index_images_empty_or_all_pruned_still_posts_success(tmp_path: Path):
     worker, fetched, posted = _index_env(tmp_path, {})
+    deliveries: list[float] = []
+    worker.on_indexed_delivery = deliveries.append
     await worker._run_index_images(_job([], event="empty"))
     await worker._run_index_images(
         _job([{"imageId": "gone", "trackerId": 1, "objectType": "person"}], event="pruned")
@@ -760,6 +765,7 @@ async def test_index_images_empty_or_all_pruned_still_posts_success(tmp_path: Pa
     job.payload.pop("images")
     await worker._run_index_images(job)
 
+    assert not deliveries
     assert [p["eventId"] for _u, p in posted] == ["empty", "pruned", "no-images-key"]
     for _u, payload in posted:
         assert payload["status"] == "success"
