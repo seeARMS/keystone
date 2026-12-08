@@ -1515,9 +1515,9 @@ class AiPortService:
                 sock.close()
             if isinstance(exc, PermissionError) and sys.platform == "darwin" and port == 443:
                 if self.config.device.enabled:
-                    hint = "Run 'sudo keystone macos install-daemons', or use the README's pf redirect."
+                    hint = "Run 'sudo keystone macos install-daemons', or use the pf redirect at https://keystone.armstr.ng/docs/install/macos/#pf."
                 else:
-                    hint = "Use a dedicated launchd plist with socket activation, or use the README's pf redirect."
+                    hint = "Use a dedicated launchd plist with socket activation, or use the pf redirect at https://keystone.armstr.ng/docs/install/macos/#pf."
                 raise PermissionError(f"AI Port TCP 443 requires launchd socket activation. {hint}") from exc
             if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
                 if port == 443:

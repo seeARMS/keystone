@@ -76,7 +76,7 @@ _CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 _CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 
 # embeddings.quantization -> ONNX filename suffix in the Xenova/clip-vit-large-patch14 repo.
-# Benchmarked on onnxruntime CPUExecutionProvider (see README "Resource tuning"):
+# Benchmarked on onnxruntime CPUExecutionProvider (see https://keystone.armstr.ng/docs/hardware/sizing/#low-memory-tuning):
 #   fp32  - reference weights (vision 1160 MB + text 472 MB on disk)
 #   fp16  - numerically ~identical, but the CPU EP upcasts it: MORE RAM and slower than fp32;
 #           only worth it on a GPU execution provider

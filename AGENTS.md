@@ -12,9 +12,15 @@ Operational and development rules for working in this repository.
 - **Keep `ram_tags.txt` mappings valid:** every tag emitted into Protect `ramTags` or `keyTags` must exist verbatim in `src/keystone/data/ram_tags.txt` (enforced by `tests/test_search.py`).
 - **Keep this repo open-source-safe:** never commit private LAN/VLAN IPs, hostnames, MAC addresses, credentials, keys, tokens, or personal environment details into tracked files. Use RFC 5737 documentation IPs (`192.0.2.x`) in examples.
 
+## Documentation
+
+- **User docs live in `docs/content/docs/`** and publish to https://keystone.armstr.ng/docs/ (Fumadocs, built as a static export and served by the `keystone-docs` Cloudflare Worker in `docs/worker/`). When a change affects installs, configuration, CLI flags, defaults or anything users see, update the matching page in the same pull request. The README is a short landing page that links to the docs; don't grow it back into a manual.
+- **Check docs changes:** whenever files under `docs/` change, run `npm ci && npm run check` inside `docs/` (typecheck, build and a link check that fails on broken pages or anchors). Use `npm run dev` to preview at http://localhost:3000/docs/.
+- **Deploys go through `main`:** the Docs workflow deploys the site when a pull request that touches `docs/` merges. The Worker's cron job then updates the Ask AI search index, so never upload to it by hand.
+
 ## Releasing
 
-- **Prepare releases with `scripts/release.py X.Y.Z`** on a branch from `origin/main`. `APP_VERSION` in `src/keystone/brand.py` is the only copy of the version that `pyproject.toml` and the workflows read; the script also writes the copies that must be committed (the README installer tags, the Home Assistant app's `config.yaml` and `CHANGELOG.md`, and the dashboard test fixture), and tests fail when they drift. Don't edit version strings by hand.
+- **Prepare releases with `scripts/release.py X.Y.Z`** on a branch from `origin/main`. `APP_VERSION` in `src/keystone/brand.py` is the only copy of the version that `pyproject.toml` and the workflows read; the script also writes the copies that must be committed (the installer tags on the docs site's Proxmox and Linux page, the Home Assistant app's `config.yaml` and `CHANGELOG.md`, and the dashboard test fixture), and tests fail when they drift. Don't edit version strings by hand.
 - **Write the release notes in the new `CHANGELOG.md` section** (or pass `--notes FILE`). CI fails until the section is filled in.
 - **Merging the `Release X.Y.Z` pull request publishes the release.** After CI passes on `main`, the Release workflow tags the commit, publishes the GitHub release from `CHANGELOG.md`, and starts the Docker and Homebrew builds for the tag. Don't push release tags or create releases by hand.
 

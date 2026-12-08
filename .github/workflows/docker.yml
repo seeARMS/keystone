@@ -10,12 +10,15 @@ name: Docker
 # Each platform builds on a native runner, because emulating arm64 with QEMU made the
 # pip install layer about ten times slower. On pushes, each build uploads its image by
 # digest and the merge job tags one multi-platform manifest per image.
+# Changes only to the docs site (docs/) don't build images; tag pushes always do.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore: ["docs/**"]
   pull_request:
+    paths-ignore: ["docs/**"]
   workflow_dispatch:
 
 permissions:

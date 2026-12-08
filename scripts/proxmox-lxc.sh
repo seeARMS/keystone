@@ -219,4 +219,4 @@ setup_env=""
 installer=""
 
 pct exec "$ctid" -- env KEYSTONE_SETUP_ENV=/root/.keystone-setup.env bash /root/keystone-install.sh
-echo "To update Keystone later, open the container (pct enter $ctid) and follow the Debian or Ubuntu upgrade instructions in the README."
+echo "To update Keystone later, open the container (pct enter $ctid) and follow https://keystone.armstr.ng/docs/install/proxmox-linux/#debian-ubuntu"

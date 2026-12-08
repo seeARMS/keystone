@@ -27,7 +27,7 @@ BALANCED_MEMORY_ENV = {
     "KEYSTONE_EMBEDDINGS_QUANTIZATION": "int8",
     "KEYSTONE_EMBEDDINGS_THREADS": "2",
 }
-# The README's "Tuning for 2-4 GB hosts" profiles.
+# The "Tuning for 2–4 GB hosts" profiles: https://keystone.armstr.ng/docs/hardware/sizing/#low-memory-tuning
 MEMORY_PROFILE_ENV = {
     "full": BALANCED_MEMORY_ENV | {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
     "balanced": BALANCED_MEMORY_ENV,

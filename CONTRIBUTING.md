@@ -28,7 +28,7 @@ ruff check src tests
 pytest -q
 ```
 
-To run Keystone against your own Protect controller, follow the **Manual install** instructions in the [quick start](README.md#quick-start) to create a local configuration, pin the controller certificate, and start the service.
+To run Keystone against your own Protect controller, follow the [manual Python install](https://keystone.armstr.ng/docs/install/manual-python/) to create a local configuration, pin the controller certificate, and start the service.
 
 ## Dashboard changes
 

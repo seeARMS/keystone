@@ -1,0 +1,4 @@
+{
+  "title": "Hardware",
+  "pages": ["sizing", "intel", "nvidia", "amd", "apple-silicon", "macos-inference-benchmark", "coreai-clip"]
+}

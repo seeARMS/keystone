@@ -17,7 +17,7 @@ Give the container its own IP address on your LAN (Network Type br0 with a fixed
 &#xD;
 Find Anything, Speech-to-Text, License Plates, and Enhance Face are on by default in this template; Face Recognition (InsightFace non-commercial weights) and the virtual AI Port are opt-in below. Event descriptions use a vision server (Ollama, OpenAI-compatible, OpenAI, or Anthropic) or, with the -intel image, the built-in openvino caption model; set Vision provider to disabled (or leave the vision URL blank with the default Ollama provider) to skip descriptions while Find Anything search still works.&#xD;
 &#xD;
-Find Anything uses the bundled PostgreSQL database by default. To use an existing server, open Advanced View and set External PostgreSQL host and password. See the README for database and network setup. Other settings are in config.yaml under the appdata path. Non-empty template fields override it.&#xD;
+Find Anything uses the bundled PostgreSQL database by default. To use an existing server, open Advanced View and set External PostgreSQL host and password. See https://keystone.armstr.ng/docs/install/unraid/ for database and network setup. Other settings are in config.yaml under the appdata path. Non-empty template fields override it.&#xD;
 &#xD;
 For Intel GPU acceleration, switch Repository to ghcr.io/seearms/keystone-aio:latest-intel (or :edge-intel before the next versioned release is tagged) and add a Device with /dev/dri as the host and container path. Keystone automatically adds the render and card device groups when it starts. For AI Port hardware video decode, set FFmpeg hardware acceleration to auto or set acceleration.ffmpeg_hwaccel to auto in config.yaml.&#xD;
 &#xD;
