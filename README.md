@@ -108,7 +108,7 @@ On Linux amd64 hosts with an Intel GPU, use the [Intel Compose override](#option
 ```bash
 (
   set -e
-  release=v0.1.11
+  release=v0.1.12
   case "$release" in
     v0.1.[012]) echo "Use the Debian instructions inside an existing container for $release." >&2; exit 1 ;;
   esac
@@ -127,7 +127,7 @@ Keep `KEYSTONE_INSTALL_URL` in this command for tags such as `v0.1.8`, whose wra
 ```bash
 (
   set -e
-  release=v0.1.11
+  release=v0.1.12
   installer=$(mktemp)
   trap 'rm -f "$installer"' EXIT
   curl -fsSL "https://raw.githubusercontent.com/seeARMS/keystone/${release}/scripts/install.sh" -o "$installer"
