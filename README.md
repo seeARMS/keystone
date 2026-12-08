@@ -281,7 +281,7 @@ The **Home Assistant OS app** starts with Speech-to-Text, License Plate Recognit
 | **License plates** | Off | `lpr.enabled: true` | G4/G5 cameras: **Legacy Camera Enhancement → License Plate Recognition**<br>Paired ONVIF cameras: **License Plate** smart detection |
 | **Enhance Face** | Off | `enhance.enabled: true` | **Enhance** button on face crops in Protect |
 | **Third-party cameras (AI Port)** | Off | `aiport.enabled: true` | Adopt **AI Port** in **UniFi Devices**, pair ONVIF cameras, enable smart detections |
-| **Backfill older events** | Off | `embeddings.retroactive_processing: true` | Starts automatically once enabled |
+| **Backfill older events** | Off | `embeddings.retroactive_processing: true` | Protect backfills unindexed events automatically once enabled |
 
 After editing `config.yaml`, restart Keystone (`docker compose restart`, `systemctl restart keystone`, `sudo launchctl kickstart -k system/com.seearms.keystone` for a macOS system LaunchDaemon, `brew services restart keystone` for a Homebrew user service, or restart the Unraid container). For system LaunchDaemons, rerun `install-daemons` with your original flags if AI Port settings changed. Protect picks up newly enabled features automatically — no re-adoption needed.
 
@@ -409,11 +409,15 @@ aiport:
   enabled: true
 ```
 
-The virtual AI Port requires H.264 (AVC) for live view and recordings. Keystone relays native H.264 without re-encoding. For H.265 (HEVC) cameras, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). If transcoding is unavailable or fails, detections can still work through direct RTSP analysis while Protect receives no video from the relay.
+Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine. If the H.265 relay fails or transcoding is unavailable, Protect's live view only refreshes static snapshots. Detections can still work through direct RTSP analysis.
 
-Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it (up to 10 HD cameras), and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
+Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it, and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
+
+Protect limits pairing by stream resolution. For one virtual AI Port (`UP AI PORT X`), plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K.
 
 Protect pairs a camera with an AI Port only if its main stream is at most 3840 pixels wide and 2160 pixels tall. It checks each side separately, so it refuses a 4096×1840 panoramic camera even though that camera has fewer pixels than 4K. Protect sets this limit for every AI Port, including Ubiquiti's own, and Keystone can't change it. Lower the camera's main-stream resolution to pair it.
+
+If you run multiple standalone AI Port containers, each has its own optional `:8088` dashboard showing only the cameras paired to that instance. Set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
 
 **Camera motion events.** Frame-based detection is the default. To use a paired ONVIF camera's own start and end signals, set `aiport.camera_motion_events: auto` and restart Keystone. Automatic discovery verifies the paired MAC and a single video input before subscribing. Keystone switches to the alarm on its first **active** notification. Cameras that only report idle keep normal frame-based detection.
 
@@ -445,7 +449,7 @@ aiport:
 <details>
 <summary>Scaling beyond one AI Port (multiple LAN IPs / avoiding host port 443)</summary>
 
-UniFi Protect caps how many cameras can pair with one AI Port based on resolution (up to 10× 1080p, or fewer for 2K/4K streams) and requires TCP `443` per AI Port. To add more virtual AI Ports — or keep the AI Port off a NAS web UI's port `443` — run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
+Protect requires TCP `443` per AI Port. To add more virtual AI Ports — or keep the AI Port off a NAS web UI's port `443` — run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs:
 
 - **No extra PostgreSQL, AI Key, or CLIP RAM:** Setting `KEYSTONE_DEVICE_ENABLED=false` disables the virtual AI Key, search database sync, CLIP embeddings, and VLM worker on the extra container so it only runs the virtual AI Port (`~0.5 GB RAM` plus optional `KEYSTONE_FACES_ENABLED` / `KEYSTONE_LPR_ENABLED`). Your primary Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console.
 - **Docker `macvlan` (recommended):** Use [docker-compose.aiport.yml](docker-compose.aiport.yml) to give each extra AI Port its own LAN IP on a physical NIC (`KEYSTONE_AIPORT_PARENT_IFACE`, `KEYSTONE_AIPORT_SUBNET`, `KEYSTONE_AIPORT_GATEWAY`, `KEYSTONE_AIPORT_IP`). Each container gets its own `:443` and automatic UDP `10001` LAN discovery. *(Linux `macvlan` containers cannot talk directly to the Docker host IP without a macvlan shim, which is fine for AI-Port-only containers because they only connect to Protect and your cameras.)*
@@ -460,8 +464,6 @@ old_project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.pro
 COMPOSE_REMOVE_ORPHANS=false docker compose -p "$old_project" -f docker-compose.aiport.yml down
 docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
 ```
-
-Each AI Port dashboard lists only cameras paired to that instance. To view a standalone port's cameras, set `KEYSTONE_AIPORT_WEB_ENABLED=true` and open `http://<AI-Port-IP>:8088/#cameras` from your trusted LAN.
 
 **Small-object motion crops & wildlife spotting (opt-in).** YOLOX scales the whole frame down to its input size (640 pixels for `yolox_m`), so a squirrel, bird, or distant object can shrink to a few pixels, and its motion can stay below the frame-motion threshold. Set `aiport.motion_crops: 1` (or `KEYSTONE_AIPORT_MOTION_CROPS=1`; 0 = off, max 4) to scan snapshot-resolution crops (`aiport.snapshot_max_width`, or analyzer frames when snapshot frames are disabled) around compact foreground motion that no whole-frame detection explains, honoring Protect smart and exclude zones. YOLOX crops run when the crop image is at least 1.5 times the detector input size and keep `aiport.motion_crop_types` (`KEYSTONE_AIPORT_MOTION_CROP_TYPES`, default `[animal]`; allowed: `animal`, `person`, `vehicle`) — defaulting to animals avoids full-resolution lookalikes of people, such as patio table plants and chairs, unless you opt in on long-range cameras. When `"animal"` is active and the shared AI Key CLIP embedder is available, `aiport.motion_crop_clip_animals` (`KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS`, default `true`) also classifies unexplained compact foreground-motion blobs against wildlife prompts (such as squirrels, raccoons, foxes, and rabbits that COCO-80 lacks) and a quiet reference frame, requiring two frames to confirm. Active crop tracks are followed while they pause and stop cropping once marked stationary; optional crops are skipped automatically if analysis lags. The AI Port status field `motionCrops` reports scan, hit, and CLIP spotter counters.
 
@@ -605,7 +607,7 @@ Plain `docker exec` runs as root and can leave root-owned state files. On restar
 
 Off by default so existing installs don't kick off a multi-hour backfill unexpectedly. On Protect 7.3.74+, set `embeddings.retroactive_processing: true` (or `KEYSTONE_EMBEDDINGS_RETROACTIVE=true`) and restart Keystone. In the Home Assistant OS app, turn on [**Backfill older events**](home-assistant/keystone/DOCS.md#backfill-older-events) instead.
 
-- Protect sends historical events in batches and marks each done as Keystone indexes it.
+- Protect sends unindexed events in batches and marks each done as Keystone indexes it. Events that Protect already considers indexed keep their existing vectors, even if the embedding model has changed. On consoles with a Built-in AI Controller, such as the UNVR G2 or G2 Pro, Protect may already consider historical events indexed, so backfill can stay `Idle`.
 - Backfill uses a separate queue. Live jobs are dispatched first. On macOS, historical thumbnails are encoded in smaller batches so live jobs and camera analyzers have more frequent opportunities to run.
 - **Low-power hosts:** Set `embeddings.retroactive_batch_delay_ms: 200` (or `500`) on a Raspberry Pi or N100 mini PC to leave CPU headroom during long backfills.
 - Track progress on the dashboard's **Find Anything** card or in `/api/status`. During startup, `search.semanticIndex.ready` can be false with zero tags while the index loads. AI Port per-camera `framesAnalyzed` and `eventsEmitted` counters reset on restart.
@@ -627,7 +629,7 @@ embeddings:
 
 Process environment equivalents are `KEYSTONE_EMBEDDINGS_BACKEND=clip`, `KEYSTONE_EMBEDDINGS_MODEL=laion-vit-l-14`, and `KEYSTONE_EMBEDDINGS_QUANTIZATION=fp32`. In Home Assistant, select `laion-vit-l-14` for **Find Anything model**. The LAION profile requires `fp32` and uses ONNX on all hosts. Check the active profile in `embeddings.modelProfile` at `/api/status`.
 
-OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles changes the vector space for both new events and queries. Previously indexed Keystone events need to be re-indexed with the selected profile to match its queries.
+OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles applies the selected model to newly indexed events and queries. Retroactive processing only handles events Protect considers unindexed, so already-indexed events keep their original vectors.
 
 ## Hardware & sizing
 
