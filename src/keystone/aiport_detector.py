@@ -2359,7 +2359,9 @@ class SmartDetectTracker:
         except Exception as exc:  # a bad face must never drop the person event
             LOG.warning("Skipping AI Port face track %s: %s", tr.face_tracker_id, exc)
             return False
-        fname = f"smartdetectsnap_face_{tr.face_tracker_id}.jpg"
+        # Same name in live and leave payloads. Cameras share the snapshot cache and number
+        # tracks from the same start, so the camera and first-seen time keep names apart.
+        fname = f"smartdetectsnap_face_{self.device_id}_{tr.face_tracker_id}_{tr.face_first_ms}.jpg"
         self.snapshots.put(fname, crop)
         snaps.append(
             {

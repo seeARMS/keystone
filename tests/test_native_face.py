@@ -539,7 +539,7 @@ def _assert_live_face(payload, snapshots, expected: DetectedFace) -> str:
 
     (snapshot,) = payload["smartDetectSnapshots"]
     filename = snapshot["smartDetectSnapshot"]
-    assert filename == f"smartdetectsnap_face_{face_tid}.jpg"
+    assert filename == f"smartdetectsnap_face_{payload['deviceID']}_{face_tid}_{face['firstShownTimeMs']}.jpg"
     assert snapshot["trackerID"] == face_tid and snapshot["smartDetectSnapshotType"] == "face"
     assert snapshot["clockBestWall"] == payload["clockWall"]
     assert snapshot["clockBestMonotonic"] == payload["clockStream"]
@@ -723,6 +723,23 @@ def test_aiport_face_support_preserves_person_only_event():
         assert actual["edgeType"] == edge
         if edge != "leave":
             assert actual["trackerIDAttrMap"] is None and actual["smartDetectSnapshots"] is None
+
+
+def test_aiport_face_snapshots_from_cameras_sharing_a_cache_do_not_collide():
+    shared = SnapshotRingBuffer()
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    published = {}
+    for device_id, colour in (("CAM1", (90, 120, 150)), ("CAM2", (30, 170, 55))):
+        frame = _jpeg(colour=colour)
+        face = _face((300, 100, 350, 150), _unit(50), ts=1000, image=frame)
+        tracker = SmartDetectTracker(device_id=device_id, snapshots=shared, allowed_types={"person", "face"})
+        (enter,) = tracker.update([person], frame, wall_ms=1000, stream_ms=0, faces=[face])
+        (snapshot,) = enter["smartDetectSnapshots"]
+        published[device_id] = (snapshot["trackerID"], snapshot["smartDetectSnapshot"], face.crop_jpeg())
+
+    (tid1, name1, crop1), (tid2, name2, crop2) = published.values()
+    assert tid1 == tid2 and name1 != name2  # both cameras number tracks from the same start
+    assert shared.get(name1) == crop1 and shared.get(name2) == crop2 and crop1 != crop2
 
 
 async def test_aiport_face_scan_requires_face_type_enabled(tmp_path):
