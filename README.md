@@ -15,7 +15,7 @@ Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI K
 
 **Works with both UniFi and third-party cameras.** UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4/G5 cameras also get face and license plate recognition. Third-party ONVIF cameras (Reolink, Amcrest, or Nest through Scrypted) and older UniFi cameras without smart detections pair with the optional virtual AI Port to get all of that plus Protect's smart detections.
 
-> Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**.
+> Built by [Colin Armstrong](https://armstr.ng) (seeARMS on GitHub). Unofficial community project; not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**.
 
 ![UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port](docs/images/protect-devices.png)
 
@@ -967,6 +967,15 @@ python scripts/render_demo_dashboard.py -o /tmp/keystone-demo.html --json web/sr
 ```
 
 </details>
+
+## In the press
+
+- [Keystone Replaces Ubiquiti's $799 AI Key and $199 AI Port With Free Local Software for UniFi Protect](https://lockergnome.com/keystone-virtual-ai-key-port-unifi-protect/) — Lockergnome
+- [UniFi Protect: Keystone, the Open Source Project Replacing Ubiquiti's $799 AI Key](https://www.it-connect.tech/unifi-protect-keystone-the-open-source-project-replacing-ubiquitis-799-ai-key/) — IT-Connect (also [in French](https://www.it-connect.fr/keystone-unifi-protect-ai-key-open-source/))
+- [Keystone: Open-Source-App ersetzt Ubiquitis teuren AI Key für UniFi Protect](https://www.simon42.com/keystone-unifi-protect-ai-key/) — simon42 (German)
+- [Keystone : l'AI Key à 799 $ de UniFi Protect, mais gratuitement](https://www.antoineguilbert.fr/keystone-ai-key-unifi-protect-gratuit-open-source/) — Antoine Guilbert (French)
+
+Writing about Keystone? The [press page](https://keystone.armstr.ng/press/) has a description to quote, key facts, the logo and screenshots. Please credit Colin Armstrong; seeARMS is his GitHub username.
 
 ## Support Keystone
 
