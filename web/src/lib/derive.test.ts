@@ -727,8 +727,8 @@ describe("services", () => {
       tone: "warn",
       state: "H.264 required",
       notice: expect.stringContaining(
-        "Live view and recording are unavailable on Back gate, Garage because the stream is not H.264. "
-        + "Set the camera stream encoding to H.264.",
+        "High live view and recording are unavailable on Back gate, Garage because the main stream is not H.264. "
+        + "Set the camera's main stream encoding to H.264.",
       ),
     })
   })
@@ -737,7 +737,7 @@ describe("services", () => {
     const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
       { name: "Garage", avcIncompatible: true, analyzerStalled: true },
     ] } }
-    const notice = expect.stringContaining("Live view and recording are unavailable on Garage because the stream is not H.264.")
+    const notice = expect.stringContaining("High live view and recording are unavailable on Garage because the main stream is not H.264.")
     expect(service("aiport", input, [])).toMatchObject({ tone: "warn", state: "No analyzed frames", notice })
     const disconnected = { ...input, aiport: { ...input.aiport, connected: false, lastError: "Connection failed" } }
     expect(service("aiport", disconnected, [])).toMatchObject({ tone: "error", state: "Error", notice })

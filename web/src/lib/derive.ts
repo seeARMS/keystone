@@ -706,7 +706,7 @@ export function deriveServices(
     .map((cam) => `${resolveCameraName(str(cam.deviceId), cam.name, status.cameras)} (${Math.round(num(cam.analyzerLagMs) / 1000)} s)`)
   const apNotices = [
     stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
-    incompatibleNames.length && `Live view and recording are unavailable on ${incompatibleNames.join(", ")} because the stream is not H.264. Set the camera stream encoding to H.264.`,
+    incompatibleNames.length && `High live view and recording are unavailable on ${incompatibleNames.join(", ")} because the main stream is not H.264. Set the camera's main stream encoding to H.264.`,
     laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. Turn on hardware acceleration or use a smaller detector.`,
   ].filter(Boolean)
   const pkg = packageDetector(ap)
@@ -1300,7 +1300,7 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         fps: num(cam.fps),
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
         relayWarning: cam.avcIncompatible
-          ? errorText(cam.relayError) ?? "Set the camera stream encoding to H.264 for live view and recording."
+          ? errorText(cam.relayError) ?? "Set the camera's main stream encoding to H.264 for High live view and recording."
           : null,
         channels,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
