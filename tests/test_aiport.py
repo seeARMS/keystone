@@ -3210,6 +3210,7 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
                 await asyncio.sleep(0.05)
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
+        assert passthrough[passthrough.index("-fflags") + 1] == "+genpts+nobuffer"
         assert AiPortService._local_flv_relay(cam) is None
         if expected_decode is None:
             assert retries == []
@@ -3219,6 +3220,7 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
         args, = retries
         input_index = args.index("-i")
         assert args.count("-i") == 1
+        assert args[args.index("-fflags") + 1] == "+genpts"
         assert args[args.index("-c:v") + 1] == "h264_vaapi"
         assert args[args.index("-tag:v") + 1] == "7"
         assert args[args.index("-force_key_frames") + 1] == "source"

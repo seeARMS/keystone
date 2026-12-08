@@ -40,12 +40,14 @@ from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
+    PlateDetection,
     PlateEventResult,
     StationaryPlateFilter,
     build_lpr_inference_payload,
     same_plate_text,
     vehicle_attrs_from_vlm,
 )
+from .lpr_reader import OpenAIPlateReader
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
@@ -99,6 +101,8 @@ _INDEX_EXPORT_MARGIN_MS = 500
 _INDEX_EXPORT_FETCH_TIMEOUT_S = 5.0
 _INDEX_EXPORT_TOTAL_TIMEOUT_S = 10.0
 _INDEX_EXPORT_HEADROOM_S = 20.0
+# Optional OpenAI plate reads keep the same headroom for the Protect callback.
+_PLATE_READER_HEADROOM_S = 20.0
 _INDEX_FRAME_MAX_LATE_S = 0.1
 _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "vehicle": frozenset({"vehicle_color", "vehicle_make", "vehicle_type", "carrier"}),
@@ -1501,6 +1505,7 @@ class WorkerService:
         self.enhancer = enhancer
         self.stt = stt
         self.lpr = lpr
+        self.lpr_reader = OpenAIPlateReader(config.lpr) if lpr is not None and config.lpr.reader == "openai" else None
         self._stationary_plates = StationaryPlateFilter(config.lpr.stationary_cooldown_seconds)
         self._lpr_inflight: dict[tuple[str, str], asyncio.Event] = {}
         self.detector = detector
@@ -2208,6 +2213,13 @@ class WorkerService:
                     del self._lpr_inflight[key]
             event.set()
 
+    def _can_record_plates(self, body: dict[str, Any]) -> bool:
+        return (
+            not self.config.lpr.native_protect
+            or body.get("ramType") == "videoWithRecognition"
+            or bool(body.get("vehicleMeta"))
+        )
+
     async def _filter_and_claim_plates(
         self,
         camera_id: str,
@@ -2238,12 +2250,7 @@ class WorkerService:
                     camera_id,
                     [f"{p.text}:{p.confidence:.2f}" for p in result.suppressed_plates],
                 )
-            can_record = (
-                not self.config.lpr.native_protect
-                or body.get("ramType") == "videoWithRecognition"
-                or bool(body.get("vehicleMeta"))
-            )
-            if can_record and result.plates:
+            if self._can_record_plates(body) and result.plates:
                 event = asyncio.Event()
                 keys: list[tuple[str, str]] = []
                 for plate in result.plates:
@@ -2253,7 +2260,6 @@ class WorkerService:
                         keys.append(key)
                 if keys:
                     claim.append((keys, event))
-        self.lpr_plates += len(result.plates)
 
     def _plate_identities(self, result: PlateEventResult | None) -> list[Identity]:
         if result is None:
@@ -2991,6 +2997,7 @@ class WorkerService:
             "lprEvents": self.lpr_events,
             "lprPlates": self.lpr_plates,
             "lprUploads": self.lpr_uploads,
+            "lprReader": self.lpr_reader.status() if self.lpr_reader is not None else {"reader": "local"},
             "avgLatencyMs": round(self.caption_total_ms / self.caption_count)
             if self.caption_count
             else 0,
@@ -3010,6 +3017,8 @@ class WorkerService:
             ),
             timeout=aiohttp.ClientTimeout(total=90, sock_connect=15),
         )
+        if self.lpr_reader is not None:
+            self.lpr_reader.start()
         worker_count = max(2, self.config.vision.max_concurrency + 1)
         for idx in range(worker_count):
             self._tasks.append(
@@ -3025,6 +3034,8 @@ class WorkerService:
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
+        if self.lpr_reader is not None:
+            await self.lpr_reader.close()
 
     async def submit(self, envelope: dict[str, Any]) -> dict[str, Any]:
         """Admit a Protect control command into the bounded priority queue."""
@@ -4144,8 +4155,31 @@ class WorkerService:
             fallback_ts=chosen,
         )
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
+        dropped_plates: list[PlateDetection] = []
+        local_plate_aliases: list[PlateDetection] = []
         if plate_result is not None:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
+            if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
+                local_reads = plate_result.plates
+                budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
+                try:
+                    async with asyncio.timeout(budget):
+                        reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                except TimeoutError:
+                    LOG.warning(
+                        "OpenAI plate reader ran out of time for event=%s; keeping local reads", event_id
+                    )
+                    reads = local_reads
+                plate_result.plates = []
+                for local, read in zip(local_reads, reads, strict=True):
+                    if read is None:
+                        dropped_plates.append(local)
+                    else:
+                        plate_result.plates.append(read)
+                        if local.text != read.text:
+                            local_plate_aliases.append(local)
+            self.lpr_plates += len(plate_result.plates)
+        has_unreported_plates = bool(dropped_plates or (plate_result and plate_result.suppressed_plates))
         if plate_result is not None and plate_result.plates:
             LOG.info(
                 "LPR event=%s cam=%s plates=%s (%d frames, %dms)",
@@ -4285,8 +4319,7 @@ class WorkerService:
                                 prop_person_origin = None
                         if propagated_person is not None:
                             identities = [*identities, propagated_person]
-                has_suppressed_plates = bool(plate_result and plate_result.suppressed_plates)
-                if not any(i.kind == "vehicle" for i in identities) and not has_suppressed_plates:
+                if not any(i.kind == "vehicle" for i in identities) and not has_unreported_plates:
                     found_v = self._find_vehicle_identity_propagation_with_origin(
                         camera_id=camera_id,
                         start_ms=start_ms,
@@ -4632,7 +4665,7 @@ class WorkerService:
             plate_result is not None
             and plate_result.plates
             and self.config.lpr.native_protect
-            and (body.get("ramType") == "videoWithRecognition" or body.get("vehicleMeta"))
+            and self._can_record_plates(body)
         ):
             vehicle_tids = {p.vehicle_tracker_id for p in plate_result.plates}
             vlm_vehicle_attrs = vehicle_attrs_from_vlm(vlm_result.attributes)
@@ -4641,7 +4674,7 @@ class WorkerService:
                 {next(iter(vehicle_tids)): vlm_vehicle_attrs}
                 if len(vehicle_tids) == 1
                 and None not in vehicle_tids
-                and not plate_result.suppressed_plates
+                and not has_unreported_plates
                 and vlm_vehicle_attrs
                 else None
             )
@@ -4681,11 +4714,13 @@ class WorkerService:
         elif "lpr" in extra_parts:
             self.lpr_uploads += 1
         if plate_result is not None:
-            plates_to_record = list(plate_result.suppressed_plates)
+            plates_to_record = [*plate_result.suppressed_plates, *dropped_plates]
             if plate_result.plates and (
                 not self.config.lpr.native_protect or (delivered and "lpr" in extra_parts)
             ):
                 plates_to_record.extend(plate_result.plates)
+                # A cloud correction can be too different to match the next event's local OCR.
+                plates_to_record.extend(local_plate_aliases)
             if plates_to_record:
                 self._stationary_plates.record_plates(camera_id, plates_to_record)
         self._release_lpr_claim(lpr_claim)

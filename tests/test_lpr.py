@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import dataclasses
 import hashlib
 import io
 import json
 import logging
 import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +39,9 @@ from keystone.lpr import (
     normalize_plate_text,
     vehicle_attrs_from_vlm,
 )
+from keystone.lpr_reader import OpenAIPlateReader
 from keystone.worker import (
+    _PLATE_READER_HEADROOM_S,
     WorkerService,
     _QueuedJob,
     collect_vehicle_regions,
@@ -641,19 +646,21 @@ def test_analyze_frames_merges_similar_reads_at_same_position(monkeypatch, secon
 
 def test_analyze_frames_merged_trackers_use_only_best_read_from_each_frame(monkeypatch):
     rec = _ready_recognizer()
-    duplicate = _plate("ARMSRNG", 0.83, 31)
-    best = _plate("ARNSRNG", 0.86, 32)
-    next_read = _plate("ARMSRNG", 0.84, 31)
-    reads = iter([[duplicate, best], [next_read]])
+    duplicate = dataclasses.replace(_plate("ARMSRNG", 0.83, 31), crop_jpeg=_jpeg(color=(255, 0, 0)))
+    best = dataclasses.replace(_plate("ARNSRNG", 0.86, 32), crop_jpeg=_jpeg(color=(0, 255, 0)))
+    next_read = dataclasses.replace(_plate("ARMSRNG", 0.84, 31), crop_jpeg=_jpeg(color=(0, 0, 255)))
+    reads = iter([[next_read], [duplicate, best]])
     monkeypatch.setattr(rec, "detect_plates_in_frame_sync", lambda *args, **kwargs: next(reads))
     roi = (0.2, 0.2, 0.8, 0.9)
     frames = [(None, b"frame", [(31, roi), (32, roi)]), (None, b"frame", [(31, roi)])]
 
     plates = rec.analyze_frames_sync(frames).plates
 
-    expected = lpr_mod.aggregate_plate_reads([best, next_read], rec.plate_formats)
-    boxes = (duplicate.box_norm, next_read.box_norm, best.box_norm)
+    expected = lpr_mod.aggregate_plate_reads([next_read, best], rec.plate_formats)
+    boxes = (next_read.box_norm, duplicate.box_norm, best.box_norm)
     assert plates == [dataclasses.replace(expected, observed_boxes=boxes)]
+    assert plates[0].vote_crops == (best.crop_jpeg, next_read.crop_jpeg)
+    assert "vote_crops" not in plates[0].to_dict()
 
 
 def test_merged_spellings_keep_every_read_position_for_the_stationary_filter(monkeypatch):
@@ -791,13 +798,22 @@ def _vehicle_body(ram_type: str = "videoWithRecognition") -> dict[str, Any]:
 
 
 def _lpr_worker(
-    tmp_path: Path, plates: list[PlateDetection], *, native: bool = True, stationary_cooldown_seconds: int = 3600
+    tmp_path: Path,
+    plates: list[PlateDetection],
+    *,
+    native: bool = True,
+    stationary_cooldown_seconds: int = 3600,
+    openai_url: str | None = None,
 ):
     config = Config(state_dir=tmp_path / "state")
     config.embeddings.enabled = False
     config.lpr.enabled = True
     config.lpr.native_protect = native
     config.lpr.stationary_cooldown_seconds = stationary_cooldown_seconds
+    if openai_url is not None:
+        config.lpr.reader = "openai"
+        config.lpr.openai_base_url = openai_url
+        config.lpr.openai_model = "test-vision"
     config.vehicles = {"ABC1234": "Colin's Tesla"}
     config.resolve_defaults()
     fake = _FakeLpr(plates)
@@ -846,6 +862,321 @@ async def lpr_callback_server():
         yield f"http://{host}:{port}/internal/aiprocessors/recognize-anything", received
     finally:
         await runner.cleanup()
+
+
+@pytest.fixture
+async def openai_plate_server():
+    requests = []
+    answer = None
+
+    async def handler(request):
+        payload = await request.json()
+        requests.append((request.headers.get("Authorization"), payload))
+        if request.path == "/fixture/chat/completions":
+            return web.Response(status=404)
+        assert answer is not None
+        outcome = await answer(payload)
+        if isinstance(outcome, web.Response):
+            return outcome
+        return web.json_response({"choices": [{"message": {"content": outcome}}]})
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    app.router.add_post("/fixture/chat/completions", handler)
+    app.router.add_post("/fixture/v1/chat/completions", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", 0).start()
+    host, port = runner.addresses[0]
+
+    def serve(reply):
+        nonlocal answer
+        answer = reply
+        return f"http://{host}:{port}/v1", requests
+
+    try:
+        yield serve
+    finally:
+        await runner.cleanup()
+
+
+def _reader_image(payload):
+    images = [
+        part["image_url"]["url"]
+        for message in payload["messages"]
+        if isinstance(message["content"], list)
+        for part in message["content"] if part["type"] == "image_url"
+    ]
+    [image] = images
+    prefix, encoded = image.split(",", 1)
+    return prefix.removeprefix("data:").removesuffix(";base64"), base64.b64decode(encoded, validate=True)
+
+
+@pytest.mark.parametrize(
+    ("replies", "expected", "outcome", "errors"),
+    [
+        (['```json\n{"plate":"abc-1234"}\n```', '{"plate":"ABC1234"}'], "ABC1234", "corrected", 0),
+        (['{"plate":null}', '{"plate":1234}'], None, "unreadable", 0),
+        (['{"plate":"ABC1234"}', '{"plate":"XYZ9876"}'], None, "conflict", 0),
+        (['{"plate":"ABC1234"}', 500], "ABC1234", "corrected", 1),
+        ([500, 500], "ABC1Z34", "fallback", 2),
+        (['{"plate":"x"}', 500], None, "unreadable", 1),
+    ],
+)
+async def test_openai_plate_reader_outcomes(
+    openai_plate_server, caplog, replies, expected, outcome, errors,
+):
+    crops = tuple(_jpeg((160, 48), color=c) for c in ((230, 0, 0), (0, 230, 0), (0, 0, 230)))
+    plate = dataclasses.replace(_plate("ABC1Z34", 0.8, 12345), crop_jpeg=crops[0], vote_crops=crops)
+    both_arrived = asyncio.Event()
+    arrived = set()
+
+    async def answer(payload):
+        _, crop = _reader_image(payload)
+        arrived.add(crop)
+        if len(arrived) == 2:
+            both_arrived.set()
+        await asyncio.wait_for(both_arrived.wait(), 2)
+        reply = replies[crops.index(crop)]
+        if isinstance(reply, int):
+            return web.Response(status=reply, text="provider echo of fixture-api-key")
+        return reply
+
+    url, requests = openai_plate_server(answer)
+    reader = OpenAIPlateReader(LprConfig(
+        reader="openai", openai_base_url=url, openai_model="test-vision",
+        openai_api_key="fixture-api-key", openai_max_crops=2, openai_timeout_seconds=3,
+        min_plate_chars=6, max_plate_chars=8,
+    ))
+    try:
+        with caplog.at_level(logging.INFO, logger="keystone.lpr_reader"):
+            result = await reader.read(plate)
+    finally:
+        await reader.close()
+
+    assert (result.text if result else None) == expected
+    if outcome == "corrected":
+        assert "corrected ABC1Z34 -> ABC1234" in caplog.text
+        assert result.candidates[:2] == [("ABC1234", 0.8), ("ABC1Z34", 0.8)]
+        assert dataclasses.replace(result, text=plate.text, candidates=plate.candidates) == plate
+    if outcome == "fallback":
+        assert result is plate
+        assert any(r.levelno == logging.WARNING and "HTTP 500" in r.message for r in caplog.records)
+    assert sum(r.levelno == logging.INFO and outcome in r.message for r in caplog.records) == 1
+    assert "fixture-api-key" not in caplog.text
+    assert reader.status() == {
+        "reader": "openai", "openaiModel": "test-vision", "openaiRequests": 2,
+        "openaiErrors": errors, "openaiLastError": "HTTP 500" if errors else None,
+        "openaiOutcomes": {outcome: 1},
+    }
+    assert {_reader_image(payload) for _, payload in requests} == {("image/jpeg", c) for c in crops[:2]}
+    for authorization, payload in requests:
+        assert authorization == "Bearer fixture-api-key"
+        assert payload["model"] == "test-vision"
+        assert payload["max_tokens"] == 1024
+        assert payload["temperature"] == 0
+        assert payload["response_format"] == {"type": "json_object"}
+        assert any("plate" in m["content"] for m in payload["messages"] if isinstance(m["content"], str))
+
+
+@pytest.mark.parametrize("use_fallback", [False, True], ids=["direct", "fallback"])
+async def test_openai_plate_reader_reuses_successful_parameters(openai_plate_server, use_fallback):
+    async def answer(payload):
+        for param in ("max_tokens", "temperature", "response_format"):
+            if param in payload:
+                return web.json_response({"error": {"param": param}}, status=400)
+        return '{"plate":"ABC1234"}'
+
+    url, requests = openai_plate_server(answer)
+    if use_fallback:
+        url = url.removesuffix("/v1") + "/fixture"
+    plate = dataclasses.replace(_plate("ABC1234", 0.8, 12345), crop_jpeg=_jpeg((160, 48)))
+    second_crop = dataclasses.replace(plate, crop_jpeg=_jpeg((160, 48), color=(0, 230, 0)))
+    reader = OpenAIPlateReader(LprConfig(openai_base_url=url, openai_model="test-vision"))
+    try:
+        assert await reader.read(plate) is plate
+        first_request_count = len(requests)
+        assert first_request_count == (5 if use_fallback else 4)
+        assert await reader.read(second_crop) is second_crop
+    finally:
+        await reader.close()
+    assert len(requests) == first_request_count + 1
+    assert all(auth is None for auth, _ in requests)
+    first_payloads = [payload for _, payload in requests[:first_request_count]]
+    assert all(_reader_image(payload) == ("image/jpeg", plate.crop_jpeg) for payload in first_payloads)
+    assert first_payloads[-3]["max_completion_tokens"] == first_payloads[0]["max_tokens"]
+    assert "temperature" not in first_payloads[-2]
+    assert "response_format" not in first_payloads[-1]
+    second_payload = requests[-1][1]
+    assert _reader_image(second_payload) == ("image/jpeg", second_crop.crop_jpeg)
+    assert second_payload["max_completion_tokens"] == first_payloads[-1]["max_completion_tokens"]
+    assert not {"max_tokens", "temperature", "response_format"} & second_payload.keys()
+    assert reader.status()["openaiRequests"] == first_request_count + 1
+    assert reader.status()["openaiErrors"] == 0
+
+
+async def test_openai_plate_reader_upscales_small_crops(openai_plate_server):
+    async def answer(_payload):
+        return '{"plate":"ABC1234"}'
+
+    url, requests = openai_plate_server(answer)
+    small, large = _jpeg((64, 32)), _jpeg((160, 48))
+    plate = dataclasses.replace(_plate("ABC1234", 0.8, 12345), crop_jpeg=small, vote_crops=(small, large))
+    reader = OpenAIPlateReader(LprConfig(openai_base_url=url, openai_model="test-vision", openai_max_crops=2))
+    try:
+        assert await reader.read(plate) is plate
+    finally:
+        await reader.close()
+    sent = dict(_reader_image(payload) for _, payload in requests)
+    assert sent.keys() == {"image/jpeg", "image/png"}
+    assert sent["image/jpeg"] == large
+    with Image.open(io.BytesIO(sent["image/png"])) as image:
+        assert (image.format, image.size) == ("PNG", (192, 96))
+
+
+async def test_openai_plate_reader_treats_cut_off_answers_as_errors(openai_plate_server, caplog):
+    async def answer(_payload):
+        return web.json_response({
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 1024}},
+        })
+
+    url, requests = openai_plate_server(answer)
+    crops = tuple(_jpeg((160, 48), color=c) for c in ((230, 0, 0), (0, 230, 0)))
+    plate = dataclasses.replace(_plate("ABC1234", 0.8, 12345), crop_jpeg=crops[0], vote_crops=crops)
+    reader = OpenAIPlateReader(LprConfig(openai_base_url=url, openai_model="test-vision", openai_max_crops=2))
+    try:
+        assert await reader.read(plate) is plate
+    finally:
+        await reader.close()
+    assert len(requests) == 2
+    status = reader.status()
+    assert status["openaiErrors"] == 2 and status["openaiOutcomes"] == {"fallback": 1}
+    assert status["openaiLastError"] == "model used all 1024 output tokens before answering"
+    assert "keeping local read" in caplog.text
+
+
+async def test_openai_plate_reader_timeout_keeps_local_read(openai_plate_server, caplog):
+    release = asyncio.Event()
+
+    async def answer(_payload):
+        await release.wait()
+        return '{"plate":null}'
+
+    url, requests = openai_plate_server(answer)
+    plate = _plate("ABC1234", 0.8, 12345)
+    reader = OpenAIPlateReader(LprConfig(
+        openai_base_url=url, openai_model="test-vision", openai_timeout_seconds=0.2,
+    ))
+    try:
+        assert await reader.read(plate) is plate
+    finally:
+        release.set()
+        await reader.close()
+    assert len(requests) == 1
+    assert reader.status()["openaiLastError"] == "request timed out"
+    assert "keeping local read" in caplog.text
+
+
+async def test_openai_plate_reader_reports_provider_error_message(openai_plate_server, caplog):
+    async def answer(_payload):
+        message = "The model `missing-vision` does not exist. Key fixture-api-key was used."
+        return web.json_response({"error": {"message": message}}, status=404)
+
+    url, requests = openai_plate_server(answer)
+    plate = _plate("ABC1234", 0.8, 12345)
+    reader = OpenAIPlateReader(LprConfig(
+        openai_base_url=url, openai_model="missing-vision", openai_api_key="fixture-api-key",
+    ))
+    try:
+        assert await reader.read(plate) is plate
+    finally:
+        await reader.close()
+    expected = "HTTP 404: The model `missing-vision` does not exist. Key [redacted] was used."
+    assert len(requests) == 1
+    assert reader.status()["openaiLastError"] == expected
+    assert expected in caplog.text and "fixture-api-key" not in caplog.text
+
+
+@pytest.mark.parametrize("model_plate", ["XYZ9876", None], ids=["corrected", "dropped"])
+async def test_openai_plate_reader_records_stationary_reads(
+    tmp_path, lpr_callback_server, openai_plate_server, model_plate,
+):
+    async def answer(_payload):
+        return json.dumps({"plate": model_plate})
+
+    base, requests = openai_plate_server(answer)
+    url, callbacks = lpr_callback_server
+    local = _plate("ABC1Z34", 0.9, 12345)
+    worker, _, vision = _lpr_worker(tmp_path, [local], openai_url=base)
+    worker.config.vehicles["XYZ9876"] = "Known Car"
+    ineligible = _vehicle_body("video")
+    ineligible["roiMeta"] = ineligible.pop("vehicleMeta")
+    ineligible["roiMeta"][0]["roi"][0]["objectType"] = "vehicle"
+
+    assert worker.lpr_reader is not None
+    worker.lpr_reader.start()
+    reader_session = worker.lpr_reader._session
+    assert reader_session is not None and not reader_session.closed
+    try:
+        async with aiohttp.ClientSession() as session:
+            worker._session = session
+            await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", ineligible, url, 0.0, 1e12))
+            assert not requests
+            for seq in (1, 2):
+                eligible = {**_vehicle_body(), "event": f"eligible-{seq}"}
+                await worker._run_recognize_keyframes(_QueuedJob(2, seq, "recognizeKeyFrames", eligible, url, 0.0, 1e12))
+    finally:
+        await worker.stop()
+
+    assert reader_session.closed
+    assert len(requests) == 1
+    assert set(callbacks[0]["parts"]) == set(callbacks[2]["parts"]) == {"ram"}
+    assert worker._stationary_plates.is_stationary("gate", local)
+    assert vision.calls[-1]["vehicles"] == []
+    assert worker.recent_events[0]["identities"] == []
+    if model_plate is None:
+        assert set(callbacks[1]["parts"]) == {"ram"}
+        assert vision.calls[1]["vehicles"] == []
+        assert worker.recent_events[1]["identities"] == []
+    else:
+        lpr = json.loads(callbacks[1]["parts"]["lpr"]["data"])
+        validate_lpr_inference_schema(lpr)
+        assert lpr["lprAttrs"]["12345"]["matchedName"] == model_plate
+        assert worker._stationary_plates.is_stationary("gate", dataclasses.replace(local, text=model_plate))
+        assert vision.calls[1]["vehicles"] == [f"Known Car (vehicle identified by license plate {model_plate})"]
+        assert worker.recent_events[1]["identities"][0]["plate"] == model_plate
+
+
+async def test_openai_plate_reader_keeps_local_reads_when_job_time_runs_out(
+    tmp_path, lpr_callback_server, openai_plate_server, caplog,
+):
+    release = asyncio.Event()
+
+    async def answer(_payload):
+        await release.wait()
+        return '{"plate":"XYZ9876"}'
+
+    base, requests = openai_plate_server(answer)
+    url, callbacks = lpr_callback_server
+    worker, _, _ = _lpr_worker(tmp_path, [_plate("ABC1234", 0.9, 12345)], openai_url=base)
+    deadline = time.monotonic() + _PLATE_READER_HEADROOM_S + 0.3
+    try:
+        async with aiohttp.ClientSession() as session:
+            worker._session = session
+            started = time.monotonic()
+            await worker._run_recognize_keyframes(
+                _QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), url, 0.0, deadline)
+            )
+            elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        await worker.stop()
+
+    assert requests and elapsed < 5
+    assert "ran out of time" in caplog.text
+    lpr = json.loads(callbacks[0]["parts"]["lpr"]["data"])
+    assert lpr["lprAttrs"]["12345"]["matchedName"] == "ABC1234"
 
 
 async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(

@@ -3411,11 +3411,12 @@ class AiPortService:
         self.total_smart_events += 1
         activities = []
         edge = payload.get("edgeType")
-        if edge in {"enter", "leave"}:
+        snapshots = payload.get("smartDetectSnapshots") or []
+        if edge in {"enter", "leave"} or (edge == "moving" and snapshots):
             types = sorted({d["objectType"] for d in payload.get("descriptors") or []})
             LOG.info(
                 "AI Port EventSmartDetect %s cam=%s objects=%s snaps=%d",
-                edge, cam.device_id, types, len(payload.get("smartDetectSnapshots") or []),
+                edge, cam.device_id, types, len(snapshots),
             )
             # The package detector already records its own arrival activity with confidence.
             detected = [t for t in types if t != "package"]

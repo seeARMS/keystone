@@ -518,6 +518,42 @@ def _aiport(tmp_path: Path, *, recognizer: Any = None, native: bool = True) -> A
     )
 
 
+def _assert_live_face(payload, snapshots, expected: DetectedFace) -> str:
+    person, face = payload["descriptors"]
+    person_tid, face_tid = person["trackerID"], face["trackerID"]
+    attrs = payload["trackerIDAttrMap"]
+    assert attrs is not None
+    assert set(attrs) == {str(person_tid), str(face_tid)}
+    assert attrs[str(person_tid)] == {
+        "objectType": "person",
+        "confidence": person["confidenceLevel"],
+        "zone": person["zones"],
+        "trackerId": person_tid,
+        "associatedFaceTrackerID": face_tid,
+    }
+    face_attr = attrs[str(face_tid)]
+    assert face_attr["objectType"] == "face" and face_attr["trackerId"] == face_tid
+    assert face_attr["linkedPersonTrackerID"] == person_tid
+    _assert_face_embed(face_attr["faceEmbed"])
+    np.testing.assert_allclose(face_attr["faceEmbed"], expected.embedding, atol=1e-5)
+
+    (snapshot,) = payload["smartDetectSnapshots"]
+    filename = snapshot["smartDetectSnapshot"]
+    assert filename == f"smartdetectsnap_face_{payload['deviceID']}_{face_tid}_{face['firstShownTimeMs']}.jpg"
+    assert snapshot["trackerID"] == face_tid and snapshot["smartDetectSnapshotType"] == "face"
+    assert snapshot["clockBestWall"] == payload["clockWall"]
+    assert snapshot["clockBestMonotonic"] == payload["clockStream"]
+    assert snapshot["boundingBox"] == list(expected.box_1000())
+    assert snapshot["smartDetectHeatmap"] == ""
+    crop = snapshots.get(filename)
+    assert crop is not None
+    with Image.open(io.BytesIO(crop)) as im:
+        assert im.format == "JPEG" and im.width == im.height
+        assert im.size == (snapshot["smartDetectSnapshotWidth"], snapshot["smartDetectSnapshotHeight"])
+    assert crop == expected.crop_jpeg()
+    return filename
+
+
 def test_aiport_features_advertise_face_only_when_enabled(tmp_path):
     assert "face" in _aiport(tmp_path / "a", recognizer=_FakeFaceRecognizer())._features_payload()["smartDetect"]
     assert "face" not in _aiport(tmp_path / "b", recognizer=None)._features_payload()["smartDetect"]
@@ -560,11 +596,52 @@ def test_aiport_publishes_moved_face_with_unchanged_person_box():
     assert tracker.update([person], frame, wall_ms=1333, stream_ms=333) == []
 
 
+async def test_aiport_publishes_first_face_during_moving(tmp_path, monkeypatch, caplog):
+    svc = _aiport(tmp_path)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://x", enabled_types={"person", "face"})
+    tracker = SmartDetectTracker(device_id=cam.device_id, snapshots=svc.snapshots, allowed_types=cam.enabled_types)
+    frame = _jpeg()
+    person = Detection("person", 0.95, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    moved = Detection("person", 0.88, (460, 180, 150, 700), (0.46, 0.18, 0.61, 0.88))
+    face = _face((305, 100, 355, 150), _unit(50), ts=1600, image=frame)
+    sent = []
+
+    async def send(message_type, payload):
+        sent.append((message_type, payload))
+        return True
+
+    monkeypatch.setattr(svc, "_send_msg", send)
+    caplog.set_level("INFO", logger="keystone.aiport")
+    (enter,) = tracker.update([person], frame, wall_ms=1000, stream_ms=0)
+    assert enter["edgeType"] == "enter"
+    assert enter["trackerIDAttrMap"] is None and enter["smartDetectSnapshots"] is None
+    await svc._emit_smart_event(cam, enter)
+    activity = list(svc.recent_activity)
+    assert len(activity) == 1
+
+    (moving,) = tracker.update([moved], frame, wall_ms=1600, stream_ms=600, faces=[face])
+    assert moving["edgeType"] == "moving"
+    _assert_live_face(moving, tracker.snapshots, face)
+    assert moving["smartDetectSnapshotFullFoV"] == ""
+    assert "smartDetectSnapshotFullFoVWidth" not in moving and "smartDetectSnapshotFullFoVHeight" not in moving
+    await svc._emit_smart_event(cam, moving)
+
+    (later,) = tracker.update([moved], frame, wall_ms=2200, stream_ms=1200)
+    assert later["edgeType"] == "moving"
+    assert later["trackerIDAttrMap"] is None and later["smartDetectSnapshots"] is None
+    await svc._emit_smart_event(cam, later)
+    assert sent == [("EventSmartDetect", payload) for payload in (enter, moving, later)]
+    assert caplog.text.count("AI Port EventSmartDetect moving") == 1
+    assert "AI Port EventSmartDetect moving cam=CAM1 objects=['face', 'person'] snaps=1" in caplog.text
+    assert list(svc.recent_activity) == activity
+
+
 async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     frame = _jpeg()
     person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
     # Face box inside the person's head area (pixels in a 640x480 frame)
-    good = _face((300, 100, 350, 150), _unit(50), ts=None, image=frame, score=0.9, sharpness=150)
+    upgraded_frame = _jpeg(colour=(30, 170, 55))
+    good = _face((300, 100, 350, 150), _unit(50), ts=None, image=upgraded_frame, score=0.9, sharpness=150)
     weak = _face((300, 100, 350, 150), _unit(51, _unit(50), 0.3), ts=None, image=frame, score=0.7, sharpness=30)
     rec = _FakeFaceRecognizer([weak])
     svc = _aiport(tmp_path, recognizer=rec)
@@ -592,11 +669,16 @@ async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     assert face_tid != person_tid
     assert face_desc["attributes"]["faceMask"]["val"] == "face"
     assert face_desc["coord"] == list(good.box_1000())
+    live_filename = _assert_live_face(ev[0], svc.snapshots, weak)
+    live_crop = svc.snapshots.get(live_filename)
 
     # A sharper frame of the same face upgrades the track (same face tracker ID)
     rec.faces = [good]
-    faces2 = await svc._maybe_scan_faces(cam, [person], frame, 102.0)
-    tracker.update([person], frame, wall_ms=1_600, stream_ms=610, faces=faces2)
+    faces2 = await svc._maybe_scan_faces(cam, [person], upgraded_frame, 102.0)
+    (moving,) = tracker.update([person], upgraded_frame, wall_ms=1_600, stream_ms=610, faces=faces2)
+    assert moving["edgeType"] == "moving"
+    assert moving["smartDetectSnapshots"] is None and moving["trackerIDAttrMap"] is None
+    assert svc.snapshots.get(live_filename) == live_crop
     assert tracker._tracks[person_tid].face is good
     assert tracker._tracks[person_tid].face_tracker_id == face_tid
     # Sharp frontal face captured -> stop re-scanning this person
@@ -611,8 +693,10 @@ async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     assert face_snap["smartDetectSnapshotType"] == "face"
     assert face_snap["clockBestWall"] == 1_600
     assert face_snap["boundingBox"] == list(good.box_1000())
+    assert face_snap["smartDetectSnapshot"] == live_filename
     crop = svc.snapshots.get(face_snap["smartDetectSnapshot"])
     assert crop is not None
+    assert crop == good.crop_jpeg() and crop != live_crop
     with Image.open(io.BytesIO(crop)) as im:
         assert im.size[0] == im.size[1]
     attrs = payload["trackerIDAttrMap"]
@@ -624,6 +708,38 @@ async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):
     assert face_attr["faceMask"] == {"confidence": 90, "val": "face"}
     assert attrs[str(person_tid)]["associatedFaceTrackerID"] == face_tid
     assert {d["objectType"] for d in payload["descriptors"]} == {"person", "face"}
+
+
+def test_aiport_face_support_preserves_person_only_event():
+    frame = _jpeg()
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    normal = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), allowed_types={"person"})
+    face_enabled = SmartDetectTracker(
+        device_id="CAM", snapshots=SnapshotRingBuffer(), allowed_types={"person", "face"},
+    )
+    for detections, wall_ms, edge in [([person], 1000, "enter"), ([person], 1600, "moving"), ([], 6000, "leave")]:
+        (actual,) = face_enabled.update(detections, frame, wall_ms=wall_ms, stream_ms=wall_ms - 1000, faces=[])
+        assert [actual] == normal.update(detections, frame, wall_ms=wall_ms, stream_ms=wall_ms - 1000)
+        assert actual["edgeType"] == edge
+        if edge != "leave":
+            assert actual["trackerIDAttrMap"] is None and actual["smartDetectSnapshots"] is None
+
+
+def test_aiport_face_snapshots_from_cameras_sharing_a_cache_do_not_collide():
+    shared = SnapshotRingBuffer()
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    published = {}
+    for device_id, colour in (("CAM1", (90, 120, 150)), ("CAM2", (30, 170, 55))):
+        frame = _jpeg(colour=colour)
+        face = _face((300, 100, 350, 150), _unit(50), ts=1000, image=frame)
+        tracker = SmartDetectTracker(device_id=device_id, snapshots=shared, allowed_types={"person", "face"})
+        (enter,) = tracker.update([person], frame, wall_ms=1000, stream_ms=0, faces=[face])
+        (snapshot,) = enter["smartDetectSnapshots"]
+        published[device_id] = (snapshot["trackerID"], snapshot["smartDetectSnapshot"], face.crop_jpeg())
+
+    (tid1, name1, crop1), (tid2, name2, crop2) = published.values()
+    assert tid1 == tid2 and name1 != name2  # both cameras number tracks from the same start
+    assert shared.get(name1) == crop1 and shared.get(name2) == crop2 and crop1 != crop2
 
 
 async def test_aiport_face_scan_requires_face_type_enabled(tmp_path):

@@ -1085,6 +1085,7 @@ class SmartDetectTracker:
     _held_until_ms: int | None = None  # event waiting for a departed object to return
     _last_moving_ms: int = 0
     _published_boxes: dict[int, tuple[int, int, int, int]] = field(default_factory=dict, init=False)
+    _published_face_ids: set[int] = field(default_factory=set, init=False)
     _last_frame_clocks: tuple[int, int, object | None] | None = None
     _last_frame_timeline_ms: int | None = None
     # Per line -> per objectType -> [cumulative A2B, cumulative B2A]
@@ -2103,6 +2104,14 @@ class SmartDetectTracker:
             per_zone[1] = 0
         return {str(zid): {"level": lvl, "status": edge_type} for zid, lvl in sorted(per_zone.items())}
 
+    def _track_attributes(self, tr: _Track, confidence: int) -> dict[str, Any]:
+        return {
+            "objectType": tr.object_type,
+            "confidence": confidence,
+            "zone": self._desc_zones(tr),
+            "trackerId": int(tr.tracker_id),
+        }
+
     def _build_payload(
         self,
         edge_type: str,
@@ -2114,6 +2123,18 @@ class SmartDetectTracker:
         descriptors = self._descriptors(tracks, wall_ms)
         self._published_boxes = {desc["trackerID"]: tuple(desc["coord"]) for desc in descriptors}
         self._last_moving_ms = wall_ms
+        snaps: list[dict[str, Any]] = []
+        attr_map: dict[str, dict[str, Any]] = {}
+        # Protect runs face alarm matching on live payloads. Publish once per face track.
+        for tr in tracks:
+            face_id = tr.face_tracker_id
+            if not face_id or face_id in self._published_face_ids:
+                continue
+            person_entry = self._track_attributes(tr, max(1, min(99, round(tr.confidence * 100))))
+            if self._add_face_entries(tr, person_entry, snaps, attr_map):
+                attr_map[str(tr.tracker_id)] = person_entry
+                self._published_face_ids.add(face_id)
+
         return {
             "deviceID": self.device_id,
             "clockWall": wall_ms,
@@ -2126,9 +2147,9 @@ class SmartDetectTracker:
             "loiterZonesStatus": self._loiter_zones_status(final=False),
             "intelligenceZonesStatus": None,
             "tamperStatus": None,
-            "smartDetectSnapshots": None,
+            "smartDetectSnapshots": snaps or None,
             "smartDetectSnapshotFullFoV": "",
-            "trackerIDAttrMap": None,
+            "trackerIDAttrMap": attr_map or None,
         }
 
     def _continues(self, earlier: _Track, later: _Track) -> bool:
@@ -2233,6 +2254,7 @@ class SmartDetectTracker:
         self._held_until_ms = None
         self._event_tracks.clear()
         self._published_boxes.clear()
+        self._published_face_ids.clear()
         return payload
 
     def _build_leave_payload(self, *, wall_ms: int, stream_ms: int) -> dict[str, Any]:
@@ -2282,12 +2304,7 @@ class SmartDetectTracker:
                 # Protect's parseSnapshotSmartDetectTypes: vehicle snapshot + name -> licensePlate
                 snap["smartDetectSnapshotName"] = plate
             snaps.append(snap)
-            entry: dict[str, Any] = {
-                "objectType": tr.object_type,
-                "confidence": conf_int,
-                "zone": self._desc_zones(tr),
-                "trackerId": int(tr.tracker_id),
-            }
+            entry = self._track_attributes(tr, conf_int)
             if tr.color is not None:
                 name, confidence = tr.color
                 entry["color"] = {"confidence": confidence, "val": name}
@@ -2297,7 +2314,7 @@ class SmartDetectTracker:
                 # VehicleRecognizer: matchedName on a vehicle joins smartDetectObjectGroup vehicle_LPR-<PLATE>
                 entry.update(plate_recognition_attrs(tr.object_type, plate, tr.plate_candidates))
             attr_map[str(tr.tracker_id)] = entry
-            self._add_face_leave_entries(tr, entry, snaps, attr_map)
+            self._add_face_entries(tr, entry, snaps, attr_map)
 
         return {
             "deviceID": self.device_id,
@@ -2318,17 +2335,17 @@ class SmartDetectTracker:
             "trackerIDAttrMap": attr_map or None,
         }
 
-    def _add_face_leave_entries(
+    def _add_face_entries(
         self,
         tr: _Track,
         person_entry: dict[str, Any],
         snaps: list[dict[str, Any]],
         attr_map: dict[str, dict[str, Any]],
-    ) -> None:
-        """Square face crop snapshot + ``trackerIDAttrMap`` face entry for a linked person track."""
+    ) -> bool:
+        """Add a linked face's square crop and tracker attributes to a smart event payload."""
         face = tr.face
         if face is None or not tr.face_tracker_id or face.embedding is None:
-            return
+            return False
         try:
             crop = face.crop_jpeg()
             with Image.open(BytesIO(crop)) as im:
@@ -2339,10 +2356,12 @@ class SmartDetectTracker:
                 linked_person_tracker_id=tr.tracker_id,
                 zones=self._desc_zones(tr),
             )
-        except Exception as exc:  # a bad face must never drop the person leave event
+        except Exception as exc:  # a bad face must never drop the person event
             LOG.warning("Skipping AI Port face track %s: %s", tr.face_tracker_id, exc)
-            return
-        fname = f"smartdetectsnap_face_{tr.face_tracker_id}_{tr.face_best_wall_ms}.jpg"
+            return False
+        # Same name in live and leave payloads. Cameras share the snapshot cache and number
+        # tracks from the same start, so the camera and first-seen time keep names apart.
+        fname = f"smartdetectsnap_face_{self.device_id}_{tr.face_tracker_id}_{tr.face_first_ms}.jpg"
         self.snapshots.put(fname, crop)
         snaps.append(
             {
@@ -2359,3 +2378,4 @@ class SmartDetectTracker:
         )
         attr_map[str(tr.face_tracker_id)] = entry
         person_entry["associatedFaceTrackerID"] = int(tr.face_tracker_id)
+        return True

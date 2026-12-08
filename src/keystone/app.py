@@ -314,6 +314,7 @@ class KeystoneRuntime:
         worker = self.worker.status() if self.worker else {}
         return {
             **self.lpr.status(),
+            **worker.get("lprReader", {"reader": "local"}),
             "aiKeyEvents": worker.get("lprEvents", 0),
             "aiKeyPlates": worker.get("lprPlates", 0),
             "aiKeyUploads": worker.get("lprUploads", 0),
