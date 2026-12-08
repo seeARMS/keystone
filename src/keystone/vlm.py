@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -574,6 +575,23 @@ class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
 
+async def _post_with_retry(
+    session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
+) -> aiohttp.ClientResponse:
+    """Send a vision POST, retrying once if the connection drops before response headers."""
+    try:
+        return await session.post(url, json=payload, headers=headers)
+    except aiohttp.ClientConnectorError:
+        raise
+    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
+        # aiohttp error messages can include the full URL or partial response headers.
+        error = type(exc).__name__
+        if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
+            error += f": {os.strerror(exc.errno)}"
+        LOG.warning("Transient vision POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
+    return await session.post(url, json=payload, headers=headers)
+
+
 class VisionClient:
     """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a built-in OpenVINO model."""
 
@@ -918,7 +936,7 @@ class VisionClient:
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with session.post(url, json=payload, headers=headers) as resp:
+        async with await _post_with_retry(session, url, payload, headers) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -940,7 +958,7 @@ class VisionClient:
         first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with session.post(url, json=payload, headers=headers) as resp:
+            async with await _post_with_retry(session, url, payload, headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     data = await resp.json()

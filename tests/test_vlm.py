@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from aiohttp import web
+from aiohttp import ServerDisconnectedError, web
 from aiohttp.test_utils import TestServer
 from PIL import Image
 
@@ -540,20 +540,25 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
 
 
 _DEFAULT_ANSWER = "<think>Check the frames.</think>Dog crosses the driveway."
-Reply = int | dict[str, Any] | tuple[int, dict[str, Any]]
+Reply = int | dict[str, Any] | tuple[int, dict[str, Any]] | None
 
 
 @contextlib.asynccontextmanager
 async def _vision_server(
     provider: str, route: str, base_path: str, default_reply: dict[str, Any]
 ) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
-    # Queued replies: an HTTP error status, a body to return with 200, or (status, body).
+    # Queued replies: an HTTP status, a JSON body, (status, body), or None to disconnect.
     replies: list[Reply] = []
     payloads: list[dict[str, Any]] = []
 
     async def handler(request: web.Request) -> web.Response:
         payloads.append(await request.json())
         reply = replies.pop(0) if replies else 200
+        if reply is None:
+            transport = request.transport
+            assert transport is not None
+            transport.close()
+            return web.Response()
         if reply == 200:
             reply = default_reply
         if isinstance(reply, dict):
@@ -604,6 +609,26 @@ async def openai_server() -> AsyncIterator[tuple[VisionClient, list[Reply], list
 async def vision_server(request) -> AsyncIterator[tuple[VisionClient, list[Reply], list[dict[str, Any]]]]:
     async with _vision_server(*_SERVERS[request.param]) as server:
         yield server
+
+
+@pytest.mark.parametrize("vision_server", ["openai", "ollama"], indirect=True)
+async def test_vision_retries_post_after_disconnect(vision_server):
+    client, replies, payloads = vision_server
+    replies.append(None)
+
+    result = await client.describe([_jpeg((32, 32), (0, 0, 0))])
+
+    assert result.description == "Dog crosses the driveway."
+    assert len(payloads) == 2
+
+
+async def test_vision_raises_after_second_disconnect():
+    async with _vision_server(*_SERVERS["openai"]) as (client, replies, payloads):
+        replies.extend([None, None])
+        with pytest.raises(ServerDisconnectedError):
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+
+    assert len(payloads) == 2
 
 
 @pytest.mark.parametrize(
