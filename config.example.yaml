@@ -44,7 +44,9 @@ aiport:
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
-  animal_crops: 0                   # Full-resolution crops scanned per frame for small animals around small motion, e.g. 1 (0 = off, max 4)
+  motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
+  motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
+  motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
   confidence_threshold: 0.55        # Minimum YOLOX score (0.55 reduces IR-night foliage/shadow false positives)
   stationary_timeout_seconds: 12.0  # People and animals that have moved can pause for twice this long
   # Optional: keep an event open after everything leaves view, for a return in the same colors at the
