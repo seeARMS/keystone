@@ -731,6 +731,11 @@ def test_crop_pass_maps_boxes_to_the_frame_and_drops_objects_cut_by_its_edges():
     assert d.object_type == "animal"
     assert d.box_norm == pytest.approx((928 / 1920, 376 / 1080, 968 / 1920, 416 / 1080))
     assert d.box_1000 == (483, 348, 21, 37)
+    # Overlapping crops find the same cat once; a separate crop finds a separate one.
+    overlapping = (inside[0] + 5 / 1920, inside[1], inside[2] + 5 / 1920, inside[3])
+    elsewhere = (0.0, inside[1], width, inside[3])
+    found = cat._detect_crops_sync(image, [inside, overlapping, elsewhere])
+    assert sorted(round(d.box_norm[0] * 1920) for d in found) in ([160, 928], [160, 933])
 
     left_edge = _detector_for_frame("yolox_m", 640, 640, (0.0, 0.25, 0.0625, 0.3125), cls_id=15)
     assert left_edge._detect_crops_sync(image, [inside]) == []  # the whole-frame pass sees all of it

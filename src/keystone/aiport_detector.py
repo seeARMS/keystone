@@ -323,10 +323,17 @@ class YoloxDetector:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
         w, h = rgb.size
-        out: list[Detection] = []
+        found: list[Detection] = []
         for x1, y1, x2, y2 in crops:
             bounds = (round(x1 * w), round(y1 * h), round(x2 * w), round(y2 * h))
-            out.extend(self._detections(rgb.crop(bounds), bounds, (w, h)))
+            found.extend(self._detections(rgb.crop(bounds), bounds, (w, h)))
+        # Crops can overlap, so an object inside two of them is found twice.
+        out: list[Detection] = []
+        for obj_type in dict.fromkeys(d.object_type for d in found):
+            group = [d for d in found if d.object_type == obj_type]
+            boxes = np.array([d.box_norm for d in group], dtype=np.float32)
+            scores = np.array([d.confidence for d in group], dtype=np.float32)
+            out.extend(group[i] for i in _nms(boxes, scores, self.nms_threshold))
         return out
 
     def _detections(
