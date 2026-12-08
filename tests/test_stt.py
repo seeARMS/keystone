@@ -917,6 +917,58 @@ async def test_openai_windowed_requests_original_wav_and_orders_cues(windowed_st
             await t.close()
 
 
+@pytest.mark.parametrize(("model", "field"), [
+    ("gpt-transcribe", "languages[]"),
+    ("gpt-4o-mini-transcribe", "language"),
+    ("whisper-1", "language"),
+])
+async def test_openai_language_hint_field_matches_model(windowed_stt_clip, model, field):
+    audio, _ = windowed_stt_clip
+    forms = []
+
+    async def handler(request: web.Request) -> web.Response:
+        form = await request.post()
+        forms.append({key: form.getall(key) for key in form if key != "file"})
+        return web.json_response({"text": "Hello there."})
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model=model, language="FR", window_seconds=5,
+        ))
+        try:
+            await t.transcribe(audio)
+        finally:
+            await t.close()
+    [other] = {"language", "languages[]"} - {field}
+    assert forms
+    for form in forms:
+        assert form[field] == ["fr"] and other not in form
+
+
+async def test_openai_windowed_silent_clip_keeps_last_error(windowed_stt_clip):
+    audio, _ = windowed_stt_clip
+
+    async def handler(request: web.Request) -> web.Response:
+        await request.read()
+        return web.json_response({"error": {"message": "Incorrect API key provided."}}, status=401)
+
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", handler)
+    async with TestServer(app) as server:
+        t = OpenAICompatibleTranscriber(SttConfig(
+            base_url=str(server.make_url("/v1")), model="gpt-transcribe", window_seconds=5,
+        ))
+        try:
+            with pytest.raises(RuntimeError, match="HTTP 401"):
+                await t.transcribe(audio)
+            assert await t.transcribe(np.zeros(stt_mod.SAMPLE_RATE, dtype=np.float32)) == []
+            assert "HTTP 401" in t.status()["lastError"]
+        finally:
+            await t.close()
+
+
 @pytest.mark.parametrize(("model", "body", "status", "hint"), [
     ("gpt-transcribe", "Invalid request.", 400, True),
     ("fixture-transcribe", "Unsupported response_format.", 400, True),

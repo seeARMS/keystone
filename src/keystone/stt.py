@@ -1136,7 +1136,6 @@ class OpenAICompatibleTranscriber:
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             raise
-        self.last_error = None
         self.transcriptions += 1
         self.last_elapsed_ms = int((time.monotonic() - started) * 1000)
         self.total_elapsed_ms += self.last_elapsed_ms
@@ -1182,7 +1181,9 @@ class OpenAICompatibleTranscriber:
             form.add_field("timestamp_granularities[]", "segment")
         language = (self.config.language or "").strip().lower()
         if language and language != "auto":
-            form.add_field("language", language)
+            # OpenAI's gpt-transcribe takes a list of language hints; other models reject that field.
+            field = "languages[]" if model.lower().startswith("gpt-transcribe") else "language"
+            form.add_field(field, language)
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
         async with self._session.post(self.endpoint, data=form, headers=headers) as resp:
             text = await resp.text()
@@ -1196,7 +1197,10 @@ class OpenAICompatibleTranscriber:
                 ):
                     error += "; GPT transcription models return no timestamps: set stt.window_seconds (e.g. 5)"
                 raise RuntimeError(error)
-        return json.loads(text)
+        data = json.loads(text)
+        # Cleared per request: a clip with no voiced windows sends none, so it keeps the last error.
+        self.last_error = None
+        return data
 
 
 def _optional_float(value: Any) -> float | None:
