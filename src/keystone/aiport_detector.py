@@ -287,16 +287,67 @@ class YoloxDetector:
         await self.prepare()
         return await asyncio.to_thread(self._detect_sync, image_bytes)
 
+    async def detect_crops(
+        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+    ) -> list[Detection]:
+        """Detect inside normalized [x1, y1, x2, y2] crops, with boxes on the whole image.
+
+        Objects cut by a crop edge inside the image are dropped: the whole-image pass sees them.
+        """
+        await self.prepare()
+        return await asyncio.to_thread(self._detect_crops_sync, image_bytes, crops)
+
+    def crop_size(self, image_bytes: bytes) -> tuple[float, float] | None:
+        """Normalized size of a square crop at the model input, if it shows 1.5x the detail.
+
+        A whole-image pass shrinks a 1920-pixel frame threefold, losing small animals.
+        """
+        try:
+            with Image.open(BytesIO(image_bytes)) as img:
+                width, height = img.size
+        except (OSError, ValueError):
+            return None
+        if max(width, height) < 1.5 * self.input_size:
+            return None
+        side = min(self.input_size, width, height)
+        return side / width, side / height
+
     def _detect_sync(self, image_bytes: bytes) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
-            orig_w, orig_h = rgb.size
-            if orig_w <= 0 or orig_h <= 0:
-                return []
-            ratio = min(self.input_size / orig_w, self.input_size / orig_h)
-            new_w = max(1, int(round(orig_w * ratio)))
-            new_h = max(1, int(round(orig_h * ratio)))
-            resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        return self._detections(rgb, (0, 0, *rgb.size), rgb.size)
+
+    def _detect_crops_sync(
+        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+    ) -> list[Detection]:
+        with Image.open(BytesIO(image_bytes)) as img:
+            rgb = img.convert("RGB")
+        w, h = rgb.size
+        found: list[Detection] = []
+        for x1, y1, x2, y2 in crops:
+            bounds = (round(x1 * w), round(y1 * h), round(x2 * w), round(y2 * h))
+            found.extend(self._detections(rgb.crop(bounds), bounds, (w, h)))
+        # Crops can overlap, so an object inside two of them is found twice.
+        out: list[Detection] = []
+        for obj_type in dict.fromkeys(d.object_type for d in found):
+            group = [d for d in found if d.object_type == obj_type]
+            boxes = np.array([d.box_norm for d in group], dtype=np.float32)
+            scores = np.array([d.confidence for d in group], dtype=np.float32)
+            out.extend(group[i] for i in _nms(boxes, scores, self.nms_threshold))
+        return out
+
+    def _detections(
+        self, image: Image.Image, bounds: tuple[int, int, int, int], size: tuple[int, int],
+    ) -> list[Detection]:
+        """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
+        crop_w, crop_h = image.size
+        orig_w, orig_h = size
+        if crop_w <= 0 or crop_h <= 0:
+            return []
+        ratio = min(self.input_size / crop_w, self.input_size / crop_h)
+        new_w = max(1, int(round(crop_w * ratio)))
+        new_h = max(1, int(round(crop_h * ratio)))
+        resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         # Official YOLOX preprocessing: BGR, 0..255 float32, padded with 114
         canvas = np.full((self.input_size, self.input_size, 3), 114.0, dtype=np.float32)
@@ -325,10 +376,10 @@ class YoloxDetector:
         scores_f = scores[mask]
 
         cx, cy, bw, bh = pred_f[:, 0], pred_f[:, 1], pred_f[:, 2], pred_f[:, 3]
-        x1 = np.clip((cx - bw * 0.5) / ratio, 0.0, orig_w)
-        y1 = np.clip((cy - bh * 0.5) / ratio, 0.0, orig_h)
-        x2 = np.clip((cx + bw * 0.5) / ratio, 0.0, orig_w)
-        y2 = np.clip((cy + bh * 0.5) / ratio, 0.0, orig_h)
+        x1 = np.clip((cx - bw * 0.5) / ratio, 0.0, crop_w)
+        y1 = np.clip((cy - bh * 0.5) / ratio, 0.0, crop_h)
+        x2 = np.clip((cx + bw * 0.5) / ratio, 0.0, crop_w)
+        y2 = np.clip((cy + bh * 0.5) / ratio, 0.0, crop_h)
         boxes_xyxy = np.stack((x1, y1, x2, y2), axis=1)
 
         out: list[Detection] = []
@@ -344,6 +395,8 @@ class YoloxDetector:
         # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size
         # instead of silently discarding small/distant objects.
         min_side_px = _MIN_BOX_PX_AT_REF_WIDTH * min(1.0, orig_w / _REF_ANALYZE_WIDTH)
+        left, top, right, bottom = bounds
+        margin = 0.01 * max(crop_w, crop_h)
 
         for obj_type, indices in grouped.items():
             idx_arr = np.array(indices, dtype=np.int64)
@@ -353,7 +406,12 @@ class YoloxDetector:
                 bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
                 if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
                     continue
-                nx1, ny1, nx2, ny2 = bx1 / orig_w, by1 / orig_h, bx2 / orig_w, by2 / orig_h
+                if ((left > 0 and bx1 <= margin) or (top > 0 and by1 <= margin)
+                        or (right < orig_w and bx2 >= crop_w - margin)
+                        or (bottom < orig_h and by2 >= crop_h - margin)):
+                    continue  # cut by a crop edge inside the frame
+                nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
+                nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
                 box_1000 = (
                     int(round(nx1 * 1000.0)),
                     int(round(ny1 * 1000.0)),
@@ -602,6 +660,56 @@ class MotionGate:
         if float(np.median(core_diff)) >= min_core_median:
             return True
         return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
+
+    def motion_crops(
+        self,
+        width: float,
+        height: float,
+        limit: int,
+        exclude: Sequence[tuple[float, float, float, float]] = (),
+        focus: Sequence[tuple[float, float, float, float]] = (),
+        *,
+        pixel_delta: float = 18.0,
+        min_cells: int = 12,
+    ) -> list[tuple[float, float, float, float]]:
+        """Normalized crops of ``width`` x ``height`` centered on local motion outside ``exclude``.
+
+        Each crop covers the most remaining moving cells, so it finds small movers that the
+        boxes in ``exclude`` do not explain. ``focus`` boxes, such as objects an earlier crop
+        found, are covered first, because a small animal that pauses stops moving.
+        """
+        delta = self._last_local_delta
+        if self.scene_transition or delta is None or limit <= 0:
+            return []
+        active = (np.abs(delta - self._local_shift) >= pixel_delta).astype(np.int32)
+        for box in focus:
+            x1, y1, x2, y2 = _roi_bounds(active.shape, box)
+            active[y1:y2, x1:x2] = active.size
+        for box in exclude:
+            x1, y1, x2, y2 = _roi_bounds(active.shape, box)
+            active[y1:y2, x1:x2] = 0
+        rows, cols = active.shape
+        win_h = min(rows, max(1, round(height * rows)))
+        win_w = min(cols, max(1, round(width * cols)))
+        crops: list[tuple[float, float, float, float]] = []
+        for _ in range(limit):
+            # Moving cells under every window position, from a summed-area table.
+            table = np.pad(active.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+            counts = table[win_h:, win_w:] - table[:-win_h, win_w:] - table[win_h:, :-win_w] + table[:-win_h, :-win_w]
+            top, left = np.unravel_index(int(np.argmax(counts)), counts.shape)
+            if counts[top, left] < min_cells:
+                break
+            # Center on those cells, so the object sits away from the crop's edges.
+            window = active[top:top + win_h, left:left + win_w]
+            ys, xs = np.nonzero(window)
+            weights = window[ys, xs]
+            x1 = min(max((left + np.average(xs, weights=weights) + 0.5) / cols - width / 2, 0.0), 1.0 - width)
+            y1 = min(max((top + np.average(ys, weights=weights) + 0.5) / rows - height / 2, 0.0), 1.0 - height)
+            crop = (x1, y1, x1 + width, y1 + height)
+            crops.append(crop)
+            cx1, cy1, cx2, cy2 = _roi_bounds(active.shape, crop)
+            active[cy1:cy2, cx1:cx2] = 0
+        return crops
 
 
 class SnapshotRingBuffer:

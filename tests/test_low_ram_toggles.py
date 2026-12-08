@@ -56,6 +56,7 @@ def test_resource_tuning_defaults_are_backward_compatible(tmp_path: Path):
     assert cfg.embeddings.text_model_idle_unload_seconds == 0
     assert cfg.aiport.analyze_max_width == 960  # identical to the old hardcoded scale=960
     assert cfg.aiport.snapshot_max_width == 1920  # Full HD snapshots, as advertised to Protect
+    assert cfg.aiport.animal_crops == 0  # the small-animal crop pass costs inference, so it's opt-in
 
 
 def test_resource_tuning_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -72,6 +73,7 @@ embeddings:
 aiport:
   analyze_max_width: 641
   snapshot_max_width: 1281
+  animal_crops: 2
 """,
         encoding="utf-8",
     )
@@ -81,6 +83,7 @@ aiport:
         "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS",
         "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH",
         "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH",
+        "KEYSTONE_AIPORT_ANIMAL_CROPS",
     ):
         monkeypatch.delenv(name, raising=False)
     cfg = load_config(cfg_file)
@@ -89,18 +92,21 @@ aiport:
     assert cfg.embeddings.text_model_idle_unload_seconds == 600
     assert cfg.aiport.analyze_max_width == 640  # rounded down to an even width
     assert cfg.aiport.snapshot_max_width == 1280
+    assert cfg.aiport.animal_crops == 2
 
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_QUANTIZATION", "float16")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL", "yes")
     monkeypatch.setenv("KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS", "120")
     monkeypatch.setenv("KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH", "416")
     monkeypatch.setenv("KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH", "0")
+    monkeypatch.setenv("KEYSTONE_AIPORT_ANIMAL_CROPS", "1")
     cfg = load_config(cfg_file)
     assert cfg.embeddings.quantization == "fp16"
     assert cfg.embeddings.lazy_text_model is True
     assert cfg.embeddings.text_model_idle_unload_seconds == 120
     assert cfg.aiport.analyze_max_width == 416
     assert cfg.aiport.snapshot_max_width == 0  # 0 turns the snapshot output off
+    assert cfg.aiport.animal_crops == 1
 
 
 @pytest.mark.parametrize(
@@ -113,6 +119,8 @@ aiport:
         ("aiport", "analyze_max_width", 0, "analyze_max_width"),
         ("aiport", "snapshot_max_width", 319, "snapshot_max_width"),
         ("aiport", "snapshot_max_width", -2, "snapshot_max_width"),
+        ("aiport", "animal_crops", -1, "animal_crops"),
+        ("aiport", "animal_crops", 5, "animal_crops"),
     ],
 )
 def test_resource_tuning_rejects_invalid_values(tmp_path: Path, section, attr, value, match):
@@ -710,6 +718,45 @@ def test_min_box_floor_scales_with_analyzer_width():
         height = round(width * 9 / 16 / 2) * 2
         tiny = (0.5, 0.5, 0.505, 0.51)
         assert _detector_for_frame("yolox_m", width, height, tiny)._detect_sync(_frame(width, height)) == []
+
+
+def test_crop_pass_maps_boxes_to_the_frame_and_drops_objects_cut_by_its_edges():
+    image = _frame(1920, 1080)
+    # The fake model sees one 640-pixel crop at its native size: these boxes are crop fractions.
+    cat = _detector_for_frame("yolox_m", 640, 640, (0.25, 0.25, 0.3125, 0.3125), cls_id=15)
+    width, height = cat.crop_size(image)
+    assert (width, height) == (640 / 1920, 640 / 1080)
+    inside = (0.4, 0.2, 0.4 + width, 0.2 + height)  # pixels 768..1408 x 216..856
+    [d] = cat._detect_crops_sync(image, [inside])
+    assert d.object_type == "animal"
+    assert d.box_norm == pytest.approx((928 / 1920, 376 / 1080, 968 / 1920, 416 / 1080))
+    assert d.box_1000 == (483, 348, 21, 37)
+    # Overlapping crops find the same cat once; a separate crop finds a separate one.
+    overlapping = (inside[0] + 5 / 1920, inside[1], inside[2] + 5 / 1920, inside[3])
+    elsewhere = (0.0, inside[1], width, inside[3])
+    found = cat._detect_crops_sync(image, [inside, overlapping, elsewhere])
+    assert sorted(round(d.box_norm[0] * 1920) for d in found) in ([160, 928], [160, 933])
+
+    left_edge = _detector_for_frame("yolox_m", 640, 640, (0.0, 0.25, 0.0625, 0.3125), cls_id=15)
+    assert left_edge._detect_crops_sync(image, [inside]) == []  # the whole-frame pass sees all of it
+    [d] = left_edge._detect_crops_sync(image, [(0.0, 0.2, width, 0.2 + height)])
+    assert d.box_norm[0] == 0.0  # the frame's own edge cuts nothing
+    bottom_edge = _detector_for_frame("yolox_m", 640, 640, (0.25, 0.9375, 0.3125, 1.0), cls_id=15)
+    assert bottom_edge._detect_crops_sync(image, [inside]) == []
+    [d] = bottom_edge._detect_crops_sync(image, [(0.4, 1 - height, 0.4 + width, 1.0)])
+    assert d.box_norm[3] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("variant", "size", "expected"), [
+    ("yolox_m", (1920, 1080), (640 / 1920, 640 / 1080)),
+    ("yolox_m", (960, 540), (540 / 960, 1.0)),  # 1.5x the detail of the whole-frame pass
+    ("yolox_m", (800, 450), None),  # too little gain for the extra inference
+    ("yolox_tiny", (960, 540), (416 / 960, 416 / 540)),
+])
+def test_crop_size_needs_more_detail_than_the_whole_frame_pass(variant, size, expected):
+    det = YoloxDetector(model_dir=Path("/nonexistent"), variant=variant, auto_download=False)
+    assert det.crop_size(_frame(*size)) == expected
+    assert det.crop_size(b"not a jpeg") is None
 
 
 # ---------------------------------------------------------------------------

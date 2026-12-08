@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
@@ -255,6 +255,7 @@ class PairedCameraState:
     motion_uses_relay_clock: bool = False
     motion_resync: asyncio.Event = field(default_factory=asyncio.Event)
     detector_frames: int = 0
+    crop_focus: list[tuple[float, float, float, float]] = field(default_factory=list)  # last motion-crop finds
     # The listener queues occurrences in host monotonic time. Only the frame loop publishes them.
     motion_edges: deque[tuple[bool | None, int]] = field(default_factory=lambda: deque(maxlen=64))
     motion_frame_clocks: tuple[int, int, object | None] | None = None
@@ -592,6 +593,14 @@ def iter_jpeg_frames(buf: bytearray) -> Iterator[bytes]:
         frame = bytes(buf[soi : eoi + 2])
         del buf[: eoi + 2]
         yield frame
+
+
+class MotionCrops(NamedTuple):
+    """One analyzed frame's motion map and its highest-resolution copy, for small objects."""
+
+    gate: MotionGate
+    image: bytes
+    size: tuple[float, float]  # normalized crop width and height
 
 
 class AnalyzerSnapshotFrames:
@@ -3837,14 +3846,57 @@ class AiPortService:
 
     async def _detect_objects(
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
+        crops: MotionCrops | None = None,
     ) -> list[Detection]:
         cam.detector_frames += 1
         detections = await self.detector.detect(frame)
+        if crops is not None:
+            detections += await self._detect_in_motion_crops(cam, crops, detections)
         if "animal" in cam.enabled_types and cam.tracker is not None:
             return await self.animal_verifier.filter(
                 frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
             )
         return detections
+
+    async def _detect_in_motion_crops(
+        self, cam: PairedCameraState, crops: MotionCrops, found: list[Detection],
+    ) -> list[Detection]:
+        """Scan full-resolution crops of motion the whole-frame detections don't explain.
+
+        Only animals are kept. Full resolution also sharpens lookalikes, such as a folded
+        patio umbrella that reads as a person.
+        """
+        gate = crops.gate
+        boxes = gate.motion_crops(*crops.size, self.config.aiport.animal_crops, [d.box_norm for d in found], cam.crop_focus)
+        extra = await self.detector.detect_crops(crops.image, boxes) if boxes else []
+        extra = [
+            d for d in extra
+            if d.object_type == "animal" and not any(
+                o.object_type == d.object_type
+                and o.box_norm[0] <= (d.box_norm[0] + d.box_norm[2]) / 2 <= o.box_norm[2]
+                and o.box_norm[1] <= (d.box_norm[1] + d.box_norm[3]) / 2 <= o.box_norm[3]
+                for o in found
+            )
+        ]
+        # Follow finds that move or stand out from the background, such as a pausing animal,
+        # but not a static lookalike that would keep the detector busy on every frame.
+        cam.crop_focus = [
+            d.box_norm for d in extra if gate.box_has_motion(d.box_norm) or gate.box_has_foreground(d.box_norm)
+        ]
+        return extra
+
+    @staticmethod
+    def _box_motion(
+        cam: PairedCameraState, gate: MotionGate,
+    ) -> Callable[[tuple[float, float, float, float]], bool]:
+        """The tracker's local motion test, passing objects that motion crops are following.
+
+        Those stand out from the background, so a small animal that pauses still confirms.
+        """
+        followed = set(cam.crop_focus)
+        if not followed:
+            return gate.box_has_motion
+        return lambda box: box in followed or gate.box_has_motion(box)
 
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
@@ -4150,10 +4202,20 @@ class AiPortService:
                                 schedule.checked(now_mono)
                                 continue
 
+                        crops = None
+                        if self.config.aiport.animal_crops and "animal" in cam.enabled_types:
+                            image = (await snapshot_frames.frame(frames_this_run) if snapshot_frames else None) or frame
+                            if size := self.detector.crop_size(image):
+                                crops = MotionCrops(motion_gate, image, size)
+                        # Small motion, such as a small animal, stays under the frame-motion threshold.
+                        small_motion = crops is not None and bool(
+                            motion_gate.motion_crops(*crops.size, 1, focus=cam.crop_focus)
+                        )
                         # Treat an unusable imaging transition as a missed sample for live tracks.
                         should_infer = not motion_gate.scene_transition and (
                             tracking
                             or has_motion
+                            or small_motion
                             or motion_clock_changed
                             or package_followup_due
                             or camera_idle  # The schedule admitted this frame for a safety check.
@@ -4169,7 +4231,7 @@ class AiPortService:
                             snapshot_frame = frame
                             if should_infer:
                                 last_forced_infer = now_mono
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, crops)
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
@@ -4207,7 +4269,7 @@ class AiPortService:
                                 clock_epoch=clock_epoch,
                                 frame_timeline_ms=round(cam.analyzer_timeline_ms),
                                 camera_source=cam.has_selected_motion_subscription,
-                                box_motion_fn=motion_gate.box_has_motion,
+                                box_motion_fn=self._box_motion(cam, motion_gate),
                                 box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
                             )
