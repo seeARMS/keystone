@@ -1881,8 +1881,10 @@ async def test_sync_postgres_password_raises_and_redacts_when_both_paths_fail(
     assert "<redacted>" in caplog.text
 
 
-async def test_review_runtime_stop_retries_search_after_cancelled_management_cleanup():
+@pytest.mark.parametrize("with_aiport", [False, True])
+async def test_runtime_stop_closes_flv_before_management_cleanup_and_can_retry(with_aiport):
     search = SimpleNamespace(stop=AsyncMock())
+    aiport = SimpleNamespace(close_flv_sinks=AsyncMock(), stop=AsyncMock(return_value=True)) if with_aiport else None
     cleanup_entered = asyncio.Event()
 
     async def hold_cleanup():
@@ -1892,7 +1894,7 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     runtime = SimpleNamespace(
         discovery=None,
         search_db=SimpleNamespace(stop=AsyncMock()),
-        aiport=None,
+        aiport=aiport,
         control=None,
         search=search,
         worker=None,
@@ -1907,6 +1909,9 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     )
     stopped = asyncio.create_task(KeystoneRuntime.stop(runtime))  # type: ignore[arg-type]
     await asyncio.wait_for(cleanup_entered.wait(), 1)
+    if aiport is not None:
+        aiport.close_flv_sinks.assert_awaited_once()
+        aiport.stop.assert_not_awaited()
     stopped.cancel()
     with pytest.raises(asyncio.CancelledError):
         await stopped
@@ -1919,3 +1924,7 @@ async def test_review_runtime_stop_retries_search_after_cancelled_management_cle
     assert retained
     search.stop.assert_awaited_once()
     assert runtime.search is None
+    if aiport is not None:
+        assert aiport.close_flv_sinks.await_count == 2
+        aiport.stop.assert_awaited_once()
+        assert runtime.aiport is None

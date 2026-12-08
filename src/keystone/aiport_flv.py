@@ -17,6 +17,7 @@ from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import CameraClock
+from .control import join_cancelled_task
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ _TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 _STDERR_DRAIN_TIMEOUT = 0.2
+_SINK_CLOSE_TIMEOUT_SECONDS = 2.0
 _CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
 _LOCAL_GAP_MS = 1000  # A longer jump between video tags is a gap in the camera's video
@@ -93,6 +95,52 @@ async def terminate_process(
             proc.kill()
         with contextlib.suppress(TimeoutError, asyncio.CancelledError, ProcessLookupError):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+
+def _abort_writer(writer: asyncio.StreamWriter) -> None:
+    if writer.transport is not None:
+        writer.transport.abort()
+
+
+async def _close_writers(
+    writers: list[asyncio.StreamWriter], *, timeout: float = _SINK_CLOSE_TIMEOUT_SECONDS
+) -> None:
+    if not writers:
+        return
+    abort_writers = writers
+    try:
+        for writer in writers:
+            if not writer.is_closing():
+                with contextlib.suppress(Exception):
+                    writer.close()
+        async with asyncio.timeout(timeout):
+            results = await asyncio.gather(
+                *(writer.wait_closed() for writer in writers), return_exceptions=True
+            )
+        abort_writers = [
+            writer for writer, result in zip(writers, results, strict=True)
+            if isinstance(result, BaseException)
+        ]
+    except Exception:
+        # A stalled peer or failing transport still needs to release its socket.
+        pass
+    finally:
+        for writer in abort_writers:
+            _abort_writer(writer)
+    if abort_writers:
+        # asyncio transports finish aborting in their connection_lost callback.
+        await asyncio.sleep(0)
+
+
+async def _finish_sink_close(
+    connect_tasks: list[asyncio.Task[None]],
+    writers: list[asyncio.StreamWriter],
+    *,
+    timeout: float = _SINK_CLOSE_TIMEOUT_SECONDS,
+) -> None:
+    await _close_writers(writers, timeout=timeout)
+    if connect_tasks:
+        await asyncio.gather(*connect_tasks, return_exceptions=True)
 
 
 def _amf0_key(name: str) -> bytes:
@@ -566,6 +614,8 @@ class FlvStreamRelay:
         self._proc: asyncio.subprocess.Process | None = None
         self._stopped = False
         self._stopping = False
+        self._sinks_closed = False
+        self._sink_close_lock = asyncio.Lock()
         self._stream_established = False
         self._last_stderr = ""
         self._consecutive_failures = 0
@@ -722,6 +772,8 @@ class FlvStreamRelay:
 
     def set_channel(self, channel: str, destination: str, stream_name: str) -> bool:
         """Add or update a Protect ingest channel sink without disturbing other channels."""
+        if self._sinks_closed:
+            return False
         existing = self._sinks.get(channel)
         if (
             existing is not None
@@ -739,7 +791,7 @@ class FlvStreamRelay:
         )
         self._sinks[channel] = sink
         self._refresh_primary_attrs()
-        if not self._stopped and self._task is not None and not self._task.done():
+        if self._task is not None and not self._task.done():
             self._maybe_start_sink_connect(sink)
         return True
 
@@ -757,8 +809,15 @@ class FlvStreamRelay:
 
     def _teardown_sink_nowait(self, sink: _FlvChannelSink) -> None:
         sink.closed = True
-        if sink.connect_task is not None and not sink.connect_task.done():
-            sink.connect_task.cancel()
+        self._detach_sink(sink)
+
+    @staticmethod
+    def _detach_sink(
+        sink: _FlvChannelSink,
+    ) -> tuple[asyncio.Task[None] | None, asyncio.StreamWriter | None]:
+        connect_task = sink.connect_task
+        if connect_task is not None and not connect_task.done():
+            connect_task.cancel()
         sink.connect_task = None
         writer = sink.writer
         sink.writer = None
@@ -766,11 +825,31 @@ class FlvStreamRelay:
         sink.initialized = False
         sink.initialized_mono = 0.0
         sink.last_write_mono = 0.0
+        sink.last_sync_mono = 0.0
         sink.session_bytes_sent = 0
         sink.stalled_since_mono = 0.0
         if writer is not None and not writer.is_closing():
             with contextlib.suppress(Exception):
                 writer.close()
+        return connect_task, writer
+
+    def _detach_sinks(
+        self, *, close_permanently: bool
+    ) -> tuple[list[asyncio.Task[None]], list[asyncio.StreamWriter]]:
+        connect_tasks = []
+        writers = []
+        for sink in self._sinks.values():
+            if close_permanently:
+                sink.closed = True
+            else:
+                sink.next_connect_mono = 0.0
+                sink.backoff = _SINK_INITIAL_BACKOFF_SECONDS
+            connect_task, writer = self._detach_sink(sink)
+            if connect_task is not None:
+                connect_tasks.append(connect_task)
+            if writer is not None:
+                writers.append(writer)
+        return connect_tasks, writers
 
     def _drop_sink_connection(self, sink: _FlvChannelSink, *, reason: str) -> None:
         wait = sink.backoff
@@ -799,7 +878,7 @@ class FlvStreamRelay:
         )
 
     def _maybe_start_sink_connect(self, sink: _FlvChannelSink) -> None:
-        if sink.closed or self._stopped:
+        if sink.closed or self._sinks_closed:
             return
         if sink.writer is not None:
             return
@@ -815,16 +894,16 @@ class FlvStreamRelay:
     async def _connect_sink(self, sink: _FlvChannelSink) -> None:
         writer: asyncio.StreamWriter | None = None
         try:
+            if sink.closed or self._sinks_closed:
+                return
             host, port, encrypted = parse_flv_destination(sink.destination)
             ssl_ctx = self.client_ssl_context if encrypted else None
             if encrypted and (ssl_ctx is None or not self.expected_fingerprint):
                 raise ssl.SSLError(
                     "Encrypted FLV relay requires client_ssl_context and expected_fingerprint"
                 )
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=ssl_ctx),
-                timeout=10.0,
-            )
+            async with asyncio.timeout(10.0):
+                reader, writer = await asyncio.open_connection(host, port, ssl=ssl_ctx)
             if encrypted:
                 ssl_obj = writer.get_extra_info("ssl_object")
                 der = ssl_obj.getpeercert(binary_form=True) if ssl_obj is not None else None
@@ -837,23 +916,21 @@ class FlvStreamRelay:
                         f"Encrypted FLV peer certificate pin mismatch: expected "
                         f"{self.expected_fingerprint[:16]}..., got {actual[:16]}..."
                     )
-            if sink.closed or self._stopped or self._sinks.get(sink.channel) is not sink:
-                writer.close()
-                with contextlib.suppress(Exception):
-                    await writer.wait_closed()
+            if sink.closed or self._sinks_closed or self._sinks.get(sink.channel) is not sink:
+                await _close_writers([writer])
                 return
             sink.reader = reader
             sink.writer = writer
             sink.initialized = False
             sink.stalled_since_mono = 0.0
         except asyncio.CancelledError:
-            if writer is not None and not writer.is_closing():
-                writer.close()
+            if writer is not None:
+                _abort_writer(writer)
             raise
         except Exception as exc:
-            if writer is not None and not writer.is_closing():
-                writer.close()
-            if not sink.closed and not self._stopped and self._sinks.get(sink.channel) is sink:
+            if writer is not None:
+                await _close_writers([writer])
+            if not (sink.closed or self._sinks_closed) and self._sinks.get(sink.channel) is sink:
                 self._drop_sink_connection(sink, reason=f"{type(exc).__name__}: {exc}")
         finally:
             if sink.connect_task is asyncio.current_task():
@@ -861,27 +938,15 @@ class FlvStreamRelay:
 
     async def _reset_all_sinks(self) -> None:
         """Close all sink sockets cleanly (called before restarting ffmpeg with fresh timestamps)."""
-        for sink in list(self._sinks.values()):
-            if sink.connect_task is not None and not sink.connect_task.done():
-                sink.connect_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await sink.connect_task
-            sink.connect_task = None
-            writer = sink.writer
-            sink.writer = None
-            sink.reader = None
-            sink.initialized = False
-            sink.initialized_mono = 0.0
-            sink.last_write_mono = 0.0
-            sink.session_bytes_sent = 0
-            sink.next_connect_mono = 0.0
-            sink.backoff = _SINK_INITIAL_BACKOFF_SECONDS
-            sink.stalled_since_mono = 0.0
-            if writer is not None:
-                if not writer.is_closing():
-                    writer.close()
-                with contextlib.suppress(Exception):
-                    await writer.wait_closed()
+        async with self._sink_close_lock:
+            await _finish_sink_close(*self._detach_sinks(close_permanently=False))
+
+    async def close_sinks(self, *, timeout: float = _SINK_CLOSE_TIMEOUT_SECONDS) -> None:
+        """Permanently close Protect ingest sockets while local media stays available."""
+        self._sinks_closed = True
+        self.running = False
+        async with self._sink_close_lock:
+            await _finish_sink_close(*self._detach_sinks(close_permanently=True), timeout=timeout)
 
     def current_clocks(self) -> tuple[int, int]:
         """Return synchronized (wall_ms, stream_ms) for EventSmartDetect payloads."""
@@ -894,6 +959,7 @@ class FlvStreamRelay:
     def start(self) -> None:
         if (
             self._stopping
+            or self._sinks_closed
             or self.avc_incompatible
             or self.unavailable
             or (self._task is not None and not self._task.done())
@@ -911,10 +977,10 @@ class FlvStreamRelay:
     async def stop(self) -> None:
         self._stopped = True
         self._stopping = True
+        self._sinks_closed = True
+        self.running = False
         try:
             self._reset_local_media()
-            for sink in list(self._sinks.values()):
-                self._teardown_sink_nowait(sink)
             task = self._task
             if task is not None:
                 task.cancel()
@@ -922,15 +988,19 @@ class FlvStreamRelay:
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     proc.terminate()
-            if task is not None:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-                if self._task is task:
-                    self._task = None
-            await terminate_process(proc)
-            self._proc = None
+
+            async def stop_upstream() -> None:
+                if task is not None:
+                    await join_cancelled_task(task)
+                    if self._task is task:
+                        self._task = None
+                await terminate_process(proc)
+                self._proc = None
+
+            async with asyncio.TaskGroup() as cleanup:
+                cleanup.create_task(stop_upstream())
+                await self.close_sinks()
             await self._reset_all_sinks()
-            self.running = False
         finally:
             self._stopping = False
 

@@ -3834,6 +3834,115 @@ async def test_flv_relay_start_ignored_while_stop_in_progress():
     assert relay._stopping is False
 
 
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_flv_relay_stop_closes_sinks_during_upstream_teardown(stalled: bool):
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_CLOSE", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", include_audio=False,
+    )
+    waiting_for_close = asyncio.Event()
+    flushed = asyncio.Event()
+    upstream_started = asyncio.Event()
+    upstream_closing = asyncio.Event()
+    release_upstream = asyncio.Event()
+
+    async def wait_closed():
+        waiting_for_close.set()
+        await flushed.wait()
+
+    async def run_upstream():
+        upstream_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            upstream_closing.set()
+            await release_upstream.wait()
+
+    writer = Mock(spec=asyncio.StreamWriter)
+    writer.is_closing.return_value = False
+    writer.transport = Mock()
+    writer.wait_closed.side_effect = wait_closed
+    relay._sinks["video1"].writer = writer
+    relay._task = asyncio.create_task(run_upstream())
+    await upstream_started.wait()
+    stop = asyncio.create_task(relay.stop())
+    try:
+        await asyncio.wait_for(waiting_for_close.wait(), 1)
+        await asyncio.wait_for(upstream_closing.wait(), 1)
+        assert not stop.done()
+        writer.close.assert_called()
+        if not stalled:
+            flushed.set()
+    finally:
+        release_upstream.set()
+        await asyncio.wait_for(stop, 3)
+    assert writer.transport.abort.call_count == int(stalled)
+    assert relay._sinks["video1"].writer is None
+
+
+async def test_flv_close_sinks_cancellation_aborts_and_prevents_reconnect(monkeypatch):
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_CLOSE", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", include_audio=False,
+    )
+    waiting_for_close = asyncio.Event()
+
+    async def wait_closed():
+        waiting_for_close.set()
+        await asyncio.Future()
+
+    writer = Mock(spec=asyncio.StreamWriter)
+    writer.is_closing.return_value = False
+    writer.transport = Mock()
+    writer.wait_closed.side_effect = wait_closed
+    sink = relay._sinks["video1"]
+    sink.writer = writer
+    stop = asyncio.create_task(relay.close_sinks())
+    await asyncio.wait_for(waiting_for_close.wait(), 1)
+    stop.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop
+    writer.transport.abort.assert_called_once()
+    await relay.close_sinks()
+
+    dial = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", dial)
+    assert not relay.set_channel("video1", "tcp://192.0.2.21:7550", "replacement")
+    relay._maybe_start_sink_connect(sink)
+    await relay._connect_sink(sink)
+    assert sink.connect_task is None
+    dial.assert_not_awaited()
+
+
+async def test_flv_close_sinks_waits_for_in_flight_sink_reset():
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_CLOSE", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", include_audio=False,
+    )
+    closing = asyncio.Event()
+    release_close = asyncio.Event()
+
+    async def wait_closed():
+        closing.set()
+        await release_close.wait()
+
+    writer = Mock(spec=asyncio.StreamWriter)
+    writer.is_closing.return_value = False
+    writer.transport = Mock()
+    writer.wait_closed.side_effect = wait_closed
+    relay._sinks["video1"].writer = writer
+
+    reset_task = asyncio.create_task(relay._reset_all_sinks())
+    await asyncio.wait_for(closing.wait(), 1)
+    close_task = asyncio.create_task(relay.close_sinks())
+    await asyncio.sleep(0)
+    assert not close_task.done()
+    release_close.set()
+    await asyncio.wait_for(asyncio.gather(reset_task, close_task), 1)
+    assert relay._sinks["video1"].closed is True
+    assert relay._sinks_closed is True
+
+
 async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     tmp_path: Path, monkeypatch
 ):
@@ -4692,6 +4801,50 @@ async def test_camera_stop_propagates_caller_cancellation(tmp_path: Path):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cam.analyzer_task is None
+
+
+@pytest.mark.parametrize("stop_service", [False, True])
+async def test_stop_closes_flv_before_audio_flush(tmp_path: Path, monkeypatch, stop_service):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://192.0.2.5/live")
+    main = cam.relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock())
+    sub = cam.substream_relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock(), bytes_sent=0)
+    ws = svc._ws = SimpleNamespace(closed=False, close=AsyncMock())
+    audio_started = asyncio.Event()
+    release_audio = asyncio.Event()
+
+    async def flush_audio(_cam):
+        audio_started.set()
+        await release_audio.wait()
+
+    monkeypatch.setattr(svc, "_stop_audio_vad", flush_audio)
+    if stop_service:
+        svc._cameras[cam.device_id] = cam
+        other_relay = SimpleNamespace(close_sinks=AsyncMock(), stop=AsyncMock())
+        retiring = PairedCameraState(device_id="CAM2", stream_url=cam.stream_url, relay=other_relay)
+        svc._retiring_cameras[id(retiring)] = retiring
+        stop = asyncio.create_task(svc.stop())
+    else:
+        stop = asyncio.create_task(svc._stop_camera_pipelines(cam))
+    try:
+        await asyncio.wait_for(audio_started.wait(), timeout=1)
+        main.close_sinks.assert_awaited()
+        sub.close_sinks.assert_awaited()
+        if stop_service:
+            other_relay.close_sinks.assert_awaited()
+        assert cam.relay is main
+        assert svc._ws is ws and not ws.closed
+        ws.close.assert_not_awaited()
+        assert not stop.done()
+    finally:
+        release_audio.set()
+        await asyncio.wait_for(stop, timeout=1)
+    if stop_service:
+        ws.close.assert_awaited_once()
+        assert svc._ws is None
 
 
 async def test_port_reset_barrier_held_through_reply(

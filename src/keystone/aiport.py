@@ -1285,12 +1285,19 @@ class AiPortService:
                 name="keystone-aiport-camera-names",
             )
 
-    async def stop(self) -> bool:
-        first_ok = True
-        # Invalidate in-flight RPC mutations before awaiting optional helpers or cameras.
+    async def close_flv_sinks(self) -> None:
+        """Close Protect publishers early while keeping avclient writable for audio leaves."""
         self._stopping = True
         async with self._lock:
             self._state_epoch += 1
+        # Snapshot without waiting on camera work that may already hold _cameras_lock.
+        cameras = {id(cam): cam for cam in self._cameras.values()}
+        cameras.update(self._retiring_cameras)
+        await asyncio.gather(*(self._close_camera_flv_sinks(cam) for cam in cameras.values()))
+
+    async def stop(self) -> bool:
+        first_ok = True
+        await self.close_flv_sinks()
         if self._camera_names_task is not None:
             self._camera_names_task.cancel()
             await join_cancelled_task(self._camera_names_task)
@@ -1952,6 +1959,8 @@ class AiPortService:
             or getattr(cam.relay, "avc_incompatible", False)
         ):
             await self._stop_camera_pipelines(cam)
+            if self._stopping:
+                return {"status": "error", "description": "AI Port is stopping"}
             cam.stream_url = stream_url
             self._clear_substream_state(cam)
             cam.hwaccel_disabled = False
@@ -2060,9 +2069,11 @@ class AiPortService:
             cam.substream_bytes_sent += relay.bytes_sent
             await relay.stop()
 
-    async def _ensure_substream_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
+    async def _ensure_substream_relay(self, cam: PairedCameraState) -> FlvStreamRelay | None:
         if cam.substream_relay is not None and cam.substream_relay.rtsp_url != cam.substream_url:
             await self._stop_substream_relay(cam)
+        if self._stopping:
+            return None
         if cam.substream_relay is None:
             cam.substream_relay = self._create_substream_relay(cam, cam.substream_url)
         return cam.substream_relay
@@ -2084,7 +2095,8 @@ class AiPortService:
     ) -> None:
         async with self._cameras_lock:
             if (
-                self._cameras.get(cam.device_id) is not cam
+                self._stopping
+                or self._cameras.get(cam.device_id) is not cam
                 or cam.stopping_pipelines
                 or cam.substream_relay is not failed_relay
             ):
@@ -2094,6 +2106,8 @@ class AiPortService:
                 cam.device_id,
             )
             await self._stop_substream_relay(cam)
+            if self._stopping:
+                return
             self._clear_substream_state(cam)
             sub_channels = {
                 ch: target for ch, target in cam.channels.items() if ch in _SUBSTREAM_CHANNELS
@@ -2102,6 +2116,8 @@ class AiPortService:
                 if cam.relay is None or cam.relay.rtsp_url != cam.stream_url:
                     if cam.relay is not None:
                         await cam.relay.stop()
+                    if self._stopping:
+                        return
                     cam.relay = self._create_camera_relay(cam)
                 for ch_key, (dest, stream_name) in sub_channels.items():
                     cam.relay.set_channel(ch_key, dest, stream_name)
@@ -2126,12 +2142,15 @@ class AiPortService:
         # never black out live view.
         async with self._cameras_lock:
             if (
-                self._cameras.get(cam.device_id) is not cam
+                self._stopping
+                or self._cameras.get(cam.device_id) is not cam
                 or cam.stopping_pipelines
                 or cam.stream_url != stream_url
             ):
                 return
             await self._stop_substream_relay(cam)
+            if self._stopping:
+                return
             probe_relay = self._create_substream_relay(cam, sub.url)
             cam.substream_relay = probe_relay
             probe_timeout = (
@@ -2147,7 +2166,8 @@ class AiPortService:
                 )
                 async with self._cameras_lock:
                     if (
-                        self._cameras.get(cam.device_id) is not cam
+                        self._stopping
+                        or self._cameras.get(cam.device_id) is not cam
                         or cam.stopping_pipelines
                         or cam.stream_url != stream_url
                         or cam.substream_relay is not probe_relay
@@ -2314,13 +2334,16 @@ class AiPortService:
                     if cam.relay is not None:
                         cam.relay.remove_channel(ch_key)
                     sub_relay = await self._ensure_substream_relay(cam)
-                    sub_relay.set_channel(ch_key, dest, stream_name)
-                    sub_relay.start()
+                    if sub_relay is not None:
+                        sub_relay.set_channel(ch_key, dest, stream_name)
+                        sub_relay.start()
                 else:
                     cam.channels[ch_key] = (dest, stream_name)
                     if cam.relay is None or cam.relay.rtsp_url != cam.stream_url:
                         if cam.relay is not None:
                             await cam.relay.stop()
+                        if self._stopping:
+                            break
                         cam.relay = self._create_camera_relay(cam)
                         cam.relay.start()
                     else:
@@ -3121,8 +3144,15 @@ class AiPortService:
                 silent_strikes += 1
             await asyncio.sleep(delay)
 
+    async def _close_camera_flv_sinks(self, cam: PairedCameraState) -> None:
+        await asyncio.gather(*(
+            close_sinks() for relay in (cam.substream_relay, cam.relay)
+            if callable(close_sinks := getattr(relay, "close_sinks", None))
+        ))
+
     async def _stop_camera_pipelines(self, cam: PairedCameraState) -> None:
         cam.stopping_pipelines = True
+        await self._close_camera_flv_sinks(cam)
         await self._stop_audio_vad(cam)
         task = cam.analyzer_task
         cam.analyzer_task = None
