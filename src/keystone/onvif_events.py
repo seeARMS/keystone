@@ -80,6 +80,10 @@ class _UnsupportedAction(_ProtocolError):
     pass
 
 
+class _MalformedReply(_ProtocolError):
+    pass
+
+
 class _SoapBuilder(ExpatBuilderNS):
     """SOAP forbids DTDs. Reject them before Expat processes any declarations."""
 
@@ -182,7 +186,9 @@ def _notifications(
         bindings = _bindings(topic)
         if not names[0][1] and bindings.get("xmlns") not in (None, "", TOPICS, SCHEMA, WSNT, EVENTS):
             continue
-        if any(colon and bindings.get("xmlns:" + prefix) not in (TOPICS, SCHEMA) for prefix, colon, _ in names):
+        # Some bridges use the conventional ONVIF topic prefix without declaring it.
+        if any(colon and bindings.get("xmlns:" + prefix, TOPICS if prefix == "tns1" else None) not in (TOPICS, SCHEMA)
+               for prefix, colon, _ in names):
             continue
         msg = _child(_child(notification, "Message", WSNT), "Message", SCHEMA)
         if msg is None:
@@ -379,6 +385,9 @@ class _Client:
         except (LookupError, ValueError, ExpatError) as exc:
             if denied:
                 raise _ProtocolError(f"{name} HTTP {resp.status}") from None
+            if isinstance(exc, ExpatError):
+                # Only a well-formedness error is a malformed reply. A DTD, depth or encoding stays refused.
+                raise _MalformedReply("Invalid SOAP XML") from exc
             raise _ProtocolError("Invalid SOAP XML") from exc
         if envelope.namespaceURI != SOAP or envelope.localName != "Envelope":
             raise _ProtocolError("Invalid SOAP envelope")
@@ -432,10 +441,16 @@ async def listen_motion(
                 url = await events_url(session) if callable(events_url) else fixed
                 assert url is not None
                 service = _Endpoint(url)
-                topics = _advertised(await client.call(service, "GetEventProperties"))
-                topic = next((name for name in _MOTION if name in topics), None)
-                if not topic:
-                    raise _ProtocolError("No supported motion topic")
+                try:
+                    topics = _advertised(await client.call(service, "GetEventProperties"))
+                except _MalformedReply:
+                    # Scrypted's ONVIF Rebroadcast sends a malformed TopicSet when it also lists
+                    # object detection. Take the motion topic from its first notification instead.
+                    topic = None
+                else:
+                    topic = next((name for name in _MOTION if name in topics), None)
+                    if not topic:
+                        raise _ProtocolError("No supported motion topic")
                 property_key = None
                 created = await client.call(service, "CreatePullPointSubscription",
                                             f"<tev:InitialTerminationTime>PT{_LEASE_S}S</tev:InitialTerminationTime>")
@@ -467,7 +482,9 @@ async def listen_motion(
                     reply = await client.call(subscription, "PullMessages", fields, timeout=wait + 5)
                     renewal = client.renew_at(reply, renewal)
                     delay = 1
-                    batch = list(_notifications(reply, topic, source_token))
+                    if topic is None:
+                        topic = next((name for name in _MOTION if any(_notifications(reply, name, source_token))), None)
+                    batch = list(_notifications(reply, topic, source_token)) if topic else []
                     # Each ONVIF property (topic, Source, Key) has its own state. Validate the
                     # whole pull before applying any edge to the one paired camera.
                     for key, _, _ in batch:

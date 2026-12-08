@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import socket
 import uuid
+from collections.abc import Container
 from contextlib import suppress
 from dataclasses import dataclass
 from xml.parsers.expat import ExpatError
@@ -32,6 +33,9 @@ from .onvif_events import (
 )
 
 WSD = "http://schemas.xmlsoap.org/ws/2005/04/discovery"
+NETWORK = "http://www.onvif.org/ver10/network/wsdl"
+# ONVIF devices advertise both types. Some bridges answer only the transmitter type.
+_TYPES = ("tds:Device", "dn:NetworkVideoTransmitter")
 _DISCOVERY_TIME = 1.5
 _PORT = 3702
 _MAX_ENDPOINTS = 32
@@ -44,14 +48,15 @@ class DeviceAddress:
     macs: frozenset[str]
 
 
-def _probe_matches(data: bytes, message_id: str, hosts: set[str]) -> set[DeviceAddress]:
+def _probe_matches(data: bytes, message_ids: Container[str], hosts: set[str], *, from_device: bool = True) -> set[DeviceAddress]:
+    """Only a reply sent by the device itself can vouch for its MAC scope."""
     try:
         root = _SoapBuilder().parseString(data).documentElement
     except (ExpatError, LookupError, ValueError):
         return set()
     header = _child(root, "Header", SOAP)
     if (root.namespaceURI != SOAP or root.localName != "Envelope"
-            or _text(_child(header, "RelatesTo", WSA04)) != message_id
+            or _text(_child(header, "RelatesTo", WSA04)) not in message_ids
             or _text(_child(header, "Action", WSA04)) != WSD + "/ProbeMatches"):
         return set()
     matches = _child(_child(root, "Body", SOAP), "ProbeMatches", WSD)
@@ -62,7 +67,8 @@ def _probe_matches(data: bytes, message_id: str, hosts: set[str]) -> set[DeviceA
         if not epr:
             continue
         macs = set()
-        for scope in _text(_child(match, "Scopes", WSD)).split():
+        scopes = _text(_child(match, "Scopes", WSD)).split() if from_device else []
+        for scope in scopes:
             prefix, _, value = scope.lower().rpartition("/")
             if prefix == "onvif://www.onvif.org/macaddress":
                 with suppress(ValueError):
@@ -79,11 +85,12 @@ async def _probe_device(host: str, family: int, peer: tuple) -> set[DeviceAddres
     ip = ipaddress.ip_address(peer[0])
     if ip.is_unspecified or ip.is_multicast or str(ip) == "255.255.255.255":
         return set()
-    message_id = f"urn:uuid:{uuid.uuid4()}"
-    probe = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{WSA04}" xmlns:d="{WSD}" xmlns:tds="{DEVICE}">'
-             f'<s:Header><a:Action>{WSD}/Probe</a:Action><a:MessageID>{message_id}</a:MessageID>'
-             '<a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To></s:Header>'
-             '<s:Body><d:Probe><d:Types>tds:Device</d:Types></d:Probe></s:Body></s:Envelope>').encode()
+    message_ids = {f"urn:uuid:{uuid.uuid4()}": types for types in _TYPES}
+    probes = [(f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{WSA04}" xmlns:d="{WSD}" xmlns:tds="{DEVICE}" xmlns:dn="{NETWORK}">'
+               f'<s:Header><a:Action>{WSD}/Probe</a:Action><a:MessageID>{message_id}</a:MessageID>'
+               '<a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To></s:Header>'
+               f'<s:Body><d:Probe><d:Types>{types}</d:Types></d:Probe></s:Body></s:Envelope>').encode()
+              for message_id, types in message_ids.items()]
     loop = asyncio.get_running_loop()
     found = set()
     # Select the paired stream's route on multihomed hosts. Discovery carries no credentials.
@@ -99,17 +106,20 @@ async def _probe_device(host: str, family: int, peer: tuple) -> set[DeviceAddres
         else:
             scope = peer[3] or local[3]
             group = ("ff02::c", _PORT, 0, scope)
-        await loop.sock_sendto(sock, probe, peer)
-        with suppress(OSError):
-            await loop.sock_sendto(sock, probe, group)
+        for probe in probes:
+            await loop.sock_sendto(sock, probe, peer)
+            with suppress(OSError):
+                await loop.sock_sendto(sock, probe, group)
         with suppress(TimeoutError):
             async with asyncio.timeout(_DISCOVERY_TIME):
                 for _ in range(128):
                     data, sender = await loop.sock_recvfrom(sock, 65535)
-                    if sender[0] == peer[0]:
-                        found.update(_probe_matches(data, message_id, {host, peer[0]}))
-                        if len(found) >= _MAX_ENDPOINTS:
-                            break
+                    # A proxy can answer the multicast probe from its own address for the
+                    # paired host. Its addresses still need the device's own MAC proof.
+                    found.update(_probe_matches(data, message_ids, {host, peer[0]},
+                                                from_device=sender[0] == peer[0]))
+                    if len(found) >= _MAX_ENDPOINTS:
+                        break
     return found
 
 

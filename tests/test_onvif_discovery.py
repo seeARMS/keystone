@@ -36,8 +36,9 @@ def response(body):
         f'<s:Body>{body}</s:Body></s:Envelope>').encode())
 
 
+@pytest.mark.parametrize("probe_type", disco._TYPES)
 @pytest.mark.parametrize("legacy", [True, False])
-async def test_shared_ip_probe_matches_and_device_identity(monkeypatch, legacy):
+async def test_shared_ip_probe_matches_and_device_identity(monkeypatch, legacy, probe_type):
     async with AsyncExitStack() as stack:
         devices, reads = [], []
 
@@ -80,6 +81,8 @@ async def test_shared_ip_probe_matches_and_device_identity(monkeypatch, legacy):
 
             def datagram_received(self, data, peer):
                 probe = ET.fromstring(data)
+                if probe.findtext(f".//{{{disco.WSD}}}Types") != probe_type:
+                    return  # Scrypted's ONVIF Rebroadcast answers only the transmitter type.
                 mid = probe.findtext(f".//{{{ev.WSA04}}}MessageID")
                 entries = [(f"urn:uuid:00000000-0000-4000-8000-{i:012x}", str(d.make_url("/device")), "") for i, d in enumerate(devices)]
                 self.transport.sendto(matches("unrelated", entries), peer)
@@ -100,10 +103,14 @@ async def test_shared_ip_probe_matches_and_device_identity(monkeypatch, legacy):
 def test_probe_rejects_foreign_referrals_and_handles_multiple_addresses_for_one_epr():
     safe = "https://192.0.2.10:8443/device"
     raw = matches("one", [("urn:uuid:camera", f"{safe} http://192.0.2.11/other", MAC)])
-    assert disco._probe_matches(raw, "one", {"192.0.2.10"}) == {
+    assert disco._probe_matches(raw, {"one", "two"}, {"192.0.2.10"}) == {
         disco.DeviceAddress("urn:uuid:camera", URL(safe), frozenset({"00005E005301"}))
     }
-    assert not disco._probe_matches(raw, "two", {"192.0.2.10"})
+    assert not disco._probe_matches(raw, {"two"}, {"192.0.2.10"})
+    # A proxy answering for the paired host keeps the address but cannot vouch for its MAC.
+    assert disco._probe_matches(raw, {"one"}, {"192.0.2.10"}, from_device=False) == {
+        disco.DeviceAddress("urn:uuid:camera", URL(safe), frozenset())
+    }
 
 
 @pytest.mark.parametrize("source_count", [1, 2])

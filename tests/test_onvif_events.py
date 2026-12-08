@@ -223,6 +223,54 @@ async def test_bridge_initial_unknown_empty_pull_and_cancel():
     assert states == [None, True, False, None]
 
 
+async def test_bridge_malformed_properties_and_undeclared_topic_prefix():
+    """Scrypted's ONVIF Rebroadcast mismatches a TopicSet tag and never declares tns1."""
+    calls = []
+    states = []
+    notified = asyncio.Event()
+    xmlns = " ".join(f'xmlns:{name}="{uri}"' for name, uri in _NS.items() if name != "tns1")
+    detector = "tns1:RuleEngine/ObjectDetector/ObjectDetection"
+    cell = "tns1:RuleEngine/CellMotionDetector/Motion"
+    pulls = [
+        _notice(detector, field="IsMotion"),
+        _notice("acme:VideoSource/MotionAlarm", "false") + _notice(cell) + _notice(),
+        _notice(cell, "true") + _notice(value="false"),
+    ]
+
+    def reply(body):
+        return web.Response(body=f"<s:Envelope {xmlns}><s:Body>{body}</s:Body></s:Envelope>".encode(),
+                            content_type="application/soap+xml")
+
+    async def respond(op, request, header, body):
+        calls.append(op)
+        if op == "GetEventProperties":
+            return reply("<tev:GetEventPropertiesResponse><tev:TopicSet><tt:RuleEngine><tt:ObjectDetector>"
+                         "<tt:ObjectDetection wstop:topic='true'/></tt:ObjectDetection></tt:RuleEngine>"
+                         "</tev:TopicSet></tev:GetEventPropertiesResponse>")
+        if op == "CreatePullPointSubscription":
+            return reply(_subscription("?sub=fixture", version="old"))
+        if op == "PullMessages":
+            count = calls.count(op)
+            return reply(f"<tev:PullMessagesResponse>{pulls[count - 1] if count <= len(pulls) else ''}</tev:PullMessagesResponse>")
+        return reply(f"<tev:{op}Response/>")
+
+    async def state(value, ts):
+        states.append(value)
+        if value is False:
+            notified.set()
+
+    async with _device(respond) as device:
+        task = asyncio.create_task(ev.listen_motion(str(device.make_url("/events")), state))
+        try:
+            await asyncio.wait_for(notified.wait(), 3)
+        finally:
+            await _stop(task)
+    assert calls[:6] == ["GetEventProperties", "CreatePullPointSubscription", "SetSynchronizationPoint",
+                         "PullMessages", "PullMessages", "PullMessages"]
+    # The preferred camera-wide alarm is selected once and the rule detector is ignored after it.
+    assert states == [None, True, False, None]
+
+
 @pytest.mark.parametrize("events_digest", [False, True], ids=["ws-security", "http-digest"])
 async def test_pullpoint_on_another_port_negotiates_its_own_credentials(events_digest):
     calls = []
