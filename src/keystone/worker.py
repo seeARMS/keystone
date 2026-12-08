@@ -101,6 +101,8 @@ _INDEX_EXPORT_MARGIN_MS = 500
 _INDEX_EXPORT_FETCH_TIMEOUT_S = 5.0
 _INDEX_EXPORT_TOTAL_TIMEOUT_S = 10.0
 _INDEX_EXPORT_HEADROOM_S = 20.0
+# Optional OpenAI plate reads keep the same headroom for the Protect callback.
+_PLATE_READER_HEADROOM_S = 20.0
 _INDEX_FRAME_MAX_LATE_S = 0.1
 _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
     "vehicle": frozenset({"vehicle_color", "vehicle_make", "vehicle_type", "carrier"}),
@@ -4159,7 +4161,15 @@ class WorkerService:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
             if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
                 local_reads = plate_result.plates
-                reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
+                try:
+                    async with asyncio.timeout(budget):
+                        reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                except TimeoutError:
+                    LOG.warning(
+                        "OpenAI plate reader ran out of time for event=%s; keeping local reads", event_id
+                    )
+                    reads = local_reads
                 plate_result.plates = []
                 for local, read in zip(local_reads, reads, strict=True):
                     if read is None:

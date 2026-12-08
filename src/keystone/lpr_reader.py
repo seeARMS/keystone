@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
+_MAX_TOKENS = 1024
 _PROMPT = (
     'Read the license plate in the image. Return only JSON: {"plate": "<letters and digits in order>"} '
     "with no spaces or dashes. Ignore state names, slogans, frames, and stickers. Do not guess: if any "
@@ -135,7 +136,7 @@ class OpenAIPlateReader:
         payload = {
             "model": self.config.openai_model,
             "temperature": 0,
-            "max_tokens": 1024,
+            "max_tokens": _MAX_TOKENS,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": _PROMPT},
@@ -164,10 +165,12 @@ class OpenAIPlateReader:
                     url, json=payload, headers=self._headers, allow_redirects=False
                 ) as reply:
                     if reply.status == 200:
-                        text = await self._parse_plate(reply)
+                        text, error = await self._parse_plate(reply)
                         self._last_url = url
                         self._fixes.update(fixes)
-                        return text, None
+                        if error is None:
+                            return text, None
+                        break
                     if reply.status == 404 and fallback_url is not None:
                         url, fallback_url = fallback_url, None
                         continue
@@ -202,17 +205,22 @@ class OpenAIPlateReader:
             message = message.replace(self.config.openai_api_key, "[redacted]")
         return f": {message.strip()[:200]}"
 
-    async def _parse_plate(self, reply: aiohttp.ClientResponse) -> str:
+    async def _parse_plate(self, reply: aiohttp.ClientResponse) -> tuple[str, str | None]:
+        """The normalized plate ("" when unreadable), or an error when the answer was cut off."""
         try:
-            text, _ = _openai_answer(await reply.json(content_type=None))
+            text, cut_off = _openai_answer(await reply.json(content_type=None))
+            if cut_off:
+                # A model that reasons until the limit says nothing about the plate.
+                return "", f"model used all {_MAX_TOKENS} output tokens before answering"
             result = json.loads(_strip_think_and_fences(text))
         except (ValueError, AttributeError, KeyError, TypeError, RuntimeError):
-            return ""
+            return "", None
         plate = result.get("plate") if isinstance(result, dict) else None
         if not isinstance(plate, str):
-            return ""
-        return normalize_plate_text(
+            return "", None
+        plate = normalize_plate_text(
             plate,
             min_chars=self.config.min_plate_chars,
             max_chars=self.config.max_plate_chars,
         )
+        return plate, None

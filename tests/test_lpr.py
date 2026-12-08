@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import math
+import time
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from keystone.lpr import (
 )
 from keystone.lpr_reader import OpenAIPlateReader
 from keystone.worker import (
+    _PLATE_READER_HEADROOM_S,
     WorkerService,
     _QueuedJob,
     collect_vehicle_regions,
@@ -1032,6 +1034,28 @@ async def test_openai_plate_reader_upscales_small_crops(openai_plate_server):
         assert (image.format, image.size) == ("PNG", (192, 96))
 
 
+async def test_openai_plate_reader_treats_cut_off_answers_as_errors(openai_plate_server, caplog):
+    async def answer(_payload):
+        return web.json_response({
+            "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 1024}},
+        })
+
+    url, requests = openai_plate_server(answer)
+    crops = tuple(_jpeg((160, 48), color=c) for c in ((230, 0, 0), (0, 230, 0)))
+    plate = dataclasses.replace(_plate("ABC1234", 0.8, 12345), crop_jpeg=crops[0], vote_crops=crops)
+    reader = OpenAIPlateReader(LprConfig(openai_base_url=url, openai_model="test-vision", openai_max_crops=2))
+    try:
+        assert await reader.read(plate) is plate
+    finally:
+        await reader.close()
+    assert len(requests) == 2
+    status = reader.status()
+    assert status["openaiErrors"] == 2 and status["openaiOutcomes"] == {"fallback": 1}
+    assert status["openaiLastError"] == "model used all 1024 output tokens before answering"
+    assert "keeping local read" in caplog.text
+
+
 async def test_openai_plate_reader_timeout_keeps_local_read(openai_plate_server, caplog):
     release = asyncio.Event()
 
@@ -1122,6 +1146,37 @@ async def test_openai_plate_reader_records_stationary_reads(
         assert worker._stationary_plates.is_stationary("gate", dataclasses.replace(local, text=model_plate))
         assert vision.calls[1]["vehicles"] == [f"Known Car (vehicle identified by license plate {model_plate})"]
         assert worker.recent_events[1]["identities"][0]["plate"] == model_plate
+
+
+async def test_openai_plate_reader_keeps_local_reads_when_job_time_runs_out(
+    tmp_path, lpr_callback_server, openai_plate_server, caplog,
+):
+    release = asyncio.Event()
+
+    async def answer(_payload):
+        await release.wait()
+        return '{"plate":"XYZ9876"}'
+
+    base, requests = openai_plate_server(answer)
+    url, callbacks = lpr_callback_server
+    worker, _, _ = _lpr_worker(tmp_path, [_plate("ABC1234", 0.9, 12345)], openai_url=base)
+    deadline = time.monotonic() + _PLATE_READER_HEADROOM_S + 0.3
+    try:
+        async with aiohttp.ClientSession() as session:
+            worker._session = session
+            started = time.monotonic()
+            await worker._run_recognize_keyframes(
+                _QueuedJob(2, 0, "recognizeKeyFrames", _vehicle_body(), url, 0.0, deadline)
+            )
+            elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        await worker.stop()
+
+    assert requests and elapsed < 5
+    assert "ran out of time" in caplog.text
+    lpr = json.loads(callbacks[0]["parts"]["lpr"]["data"])
+    assert lpr["lprAttrs"]["12345"]["matchedName"] == "ABC1234"
 
 
 async def test_recognize_keyframes_uploads_ram_lpr_and_plate_crops_in_one_post(
