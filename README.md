@@ -409,7 +409,7 @@ aiport:
   enabled: true
 ```
 
-Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine. If the H.265 relay fails or transcoding is unavailable, Protect's live view only refreshes static snapshots. Detections can still work through direct RTSP analysis.
+Set the camera's main stream and sub-stream to **H.264 (AVC)** if the camera supports it. Keystone copies native H.264 directly to Protect for live view and recordings, with no transcoding delay. For H.265 (HEVC) streams, Keystone can [re-encode the video to H.264 using VA-API](#ai-port-va-api-transcoding). Transcoding many 2K or 4K streams can saturate a single Intel Quick Sync engine. If the H.265 main relay fails or transcoding is unavailable, High live view and recordings stop (without an H.264 sub-stream, Protect's live view only refreshes static snapshots). Detections can still work through direct RTSP analysis.
 
 Restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair your ONVIF cameras (or older UniFi cameras without smart detections) to it, and enable the smart detections you want on each camera. Package detection and all 9 Protect Smart Audio alarms load automatically only when you enable them in Protect.
 
@@ -629,7 +629,7 @@ embeddings:
 
 Process environment equivalents are `KEYSTONE_EMBEDDINGS_BACKEND=clip`, `KEYSTONE_EMBEDDINGS_MODEL=laion-vit-l-14`, and `KEYSTONE_EMBEDDINGS_QUANTIZATION=fp32`. In Home Assistant, select `laion-vit-l-14` for **Find Anything model**. The LAION profile requires `fp32` and uses ONNX on all hosts. Check the active profile in `embeddings.modelProfile` at `/api/status`.
 
-OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles applies the selected model to newly indexed events and queries. Retroactive processing only handles events Protect considers unindexed, so already-indexed events keep their original vectors.
+OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keystone event vectors searchable without re-indexing. Switching profiles changes the embedding space for newly indexed events and queries, so previously indexed Keystone events won't match queries from the new model. Protect's retroactive processing only handles events it considers unindexed and won't re-index already-indexed history.
 
 ## Hardware & sizing
 
