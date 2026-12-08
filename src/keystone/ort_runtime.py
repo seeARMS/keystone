@@ -815,29 +815,33 @@ def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
         return None, f"{probe.error}. Avoiding OpenVINO in-process."
     if device.upper() in {"CPU", "AUTO:CPU"}:
         return "CPU", None
-    devices = probe.devices
-    if devices is None:
-        return device, None
-    available = {device_id.upper() for device_id, _ in devices}
-    available |= {device_id.split(".", 1)[0] for device_id in available}
     mode, sep, targets = device.upper().partition(":")
     if mode == "AUTO" and not sep:
-        targets = "GPU,NPU,CPU"
+        targets = "GPU,NPU"
     elif not sep:
         targets = mode
-    requested = [target.strip() for target in targets.split(",")]
-    matched = [target for target in requested if target.split("_", 1)[0] in available]
-    accelerators = [target for target in matched if target != "CPU"]
-    if accelerators:
+    # AUTO never gets CPU: with CPU listed, OpenVINO also compiles on its CPU plugin (to start
+    # before the GPU is ready, or after a failed GPU compile), which needs about 5 GB instead of
+    # 0.6 GB for int8 CLIP ViT-L/14 (#235). ONNX Runtime's CPU provider is the fallback, and
+    # openvino_device: CPU still requests the CPU plugin explicitly.
+    accelerators = [target.strip() for target in targets.split(",") if target.strip() != "CPU"]
+    devices = probe.devices
+    if devices is None:
+        return (f"AUTO:{','.join(accelerators)}" if mode == "AUTO" else device), None
+    available = {device_id.upper() for device_id, _ in devices}
+    available |= {device_id.split(".", 1)[0] for device_id in available}
+    matched = [target for target in accelerators if target.split("_", 1)[0] in available]
+    if matched:
         if mode != "AUTO":
             return device, None
-        # AUTO never gets CPU: with CPU listed, OpenVINO also compiles on its CPU plugin (to
-        # start before the GPU is ready, or after a failed GPU compile), which needs about 5 GB
-        # instead of 0.6 GB for int8 CLIP ViT-L/14 (#235). ONNX Runtime's CPU provider is the
-        # fallback, and openvino_device: CPU still requests the CPU plugin explicitly.
-        if len(accelerators) == 1:
-            return accelerators[0], None
-        return f"AUTO:{','.join(accelerators)}", None
+        if len(matched) == 1:
+            # A bare GPU means GPU.0, so keep AUTO when it matches several devices: AUTO
+            # prefers a discrete GPU over the integrated one.
+            family = matched[0].split("_", 1)[0]
+            count = sum(device_id.upper().split(".", 1)[0] == family for device_id, _ in devices)
+            if count < 2:
+                return matched[0], None
+        return f"AUTO:{','.join(matched)}", None
     visible = ", ".join(device_id for device_id, _ in devices) or "no devices"
     return None, f"OpenVINO found {visible} and no accelerator matching {device}."
 

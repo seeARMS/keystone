@@ -171,7 +171,7 @@ acceleration:
   enabled: true                     # Set false for CPU inference and software video decode
   provider: auto                    # auto | cpu | openvino | coreml | cuda | migraphx (CUDA and MIGraphX require an explicit selection)
   cpu_models: []                    # Optional model labels from /api/status inference, e.g. ["face:w600k_r50"]
-  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (AUTO never uses OpenVINO's CPU plugin)
+  openvino_device: "AUTO:GPU,CPU"   # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
   # openvino_cache_dir: /state/ov_cache  # Defaults to <state_dir>/ov_cache (persists compiled GPU/NPU blobs)
   openvino_precision: FP16          # FP16 | FP32 | ACCURACY (applied on GPU/NPU; omitted on CPU)
   openvino_gpu_large_allocations: true  # Sets GPU_ENABLE_LARGE_ALLOCATIONS=YES to avoid Intel xe CCS CAT errors from NEO USM pooling
