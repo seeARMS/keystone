@@ -149,7 +149,7 @@ vision:
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
-  frame_layout: separate            # separate (default) | strip (1 labeled tiled image) | hybrid (motion strip + full-res keyframe)
+  frame_layout: separate            # separate | strip (one tiled image) | hybrid (smaller tiles + keyframe)
   max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
   # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
