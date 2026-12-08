@@ -1139,6 +1139,7 @@ class FlvStreamRelay:
         return True
 
     async def _stream_once(self) -> None:
+        transcode = self._vaapi_transcode if self.transcoding else None
         args = [
             self.ffmpeg_path,
             "-nostdin",
@@ -1146,7 +1147,8 @@ class FlvStreamRelay:
             "-loglevel",
             "error",
             "-fflags",
-            "+genpts+nobuffer",
+            # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
+            "+genpts" if transcode is not None else "+genpts+nobuffer",
             "-rtsp_transport",
             "tcp",
             "-probesize",
@@ -1154,7 +1156,6 @@ class FlvStreamRelay:
             "-analyzeduration",
             "2000000",
         ]
-        transcode = self._vaapi_transcode if self.transcoding else None
         if transcode is not None:
             if transcode.hardware_decode:
                 args.extend([
