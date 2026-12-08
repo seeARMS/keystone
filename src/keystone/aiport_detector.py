@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 from PIL import Image
@@ -520,10 +520,15 @@ _MAX_BLACKOUT_FRAMES = 3
 MOTION_GRID_SHAPE = (90, 160)
 
 
+class MotionZoneMask(NamedTuple):
+    """Rasterized Protect smart-zone and exclude-zone masks on the MotionGate grid."""
+
+    allow: np.ndarray | None = None
+    exclude: np.ndarray | None = None
+
+
 class MotionGate:
     """Downsampled frame differencing and background model for motion/foreground gating."""
-
-    GRID_SHAPE = MOTION_GRID_SHAPE
 
     def __init__(
         self,
@@ -701,7 +706,7 @@ class MotionGate:
         limit: int,
         exclude: Sequence[tuple[float, float, float, float]] = (),
         *,
-        mask: np.ndarray | None = None,
+        mask: MotionZoneMask | None = None,
         pixel_delta: float = 18.0,
         fg_delta: float = 14.0,
         min_cells: int = 8,
@@ -712,6 +717,8 @@ class MotionGate:
         Intersecting frame-to-frame motion with background foreground drops disoccluded empty wakes
         left behind moving people/vehicles, while requiring contiguous cells rejects scattered wind
         or sensor noise and keeps separate movers from being straddled onto dropped crop edges.
+        Zone masks are evaluated on each extracted component (center for exclude zones, center or
+        bottom-center for smart zones) so boundary objects keep all their motion cells.
         """
         delta = self._last_local_delta
         bg_delta = self._last_bg_delta
@@ -720,12 +727,16 @@ class MotionGate:
         min_count = max(1, int(min_cells))
         active = np.abs(delta - self._local_shift) >= pixel_delta
         active &= np.abs(bg_delta - float(np.median(bg_delta))) >= fg_delta
-        if mask is not None and mask.shape == active.shape:
-            active &= mask
         for box in exclude:
             x1, y1, x2, y2 = _roi_bounds(active.shape, box)
             active[y1:y2, x1:x2] = False
         if int(active.sum()) < min_count:
+            return []
+        allow = mask.allow if mask is not None and mask.allow is not None and mask.allow.shape == active.shape else None
+        excl = mask.exclude if mask is not None and mask.exclude is not None and mask.exclude.shape == active.shape else None
+        if allow is not None and not (np.any(active & allow) or np.any(active[:-1] & allow[1:])):
+            return []
+        if excl is not None and not np.any(active & ~excl):
             return []
         rows, cols = active.shape
         visited = np.zeros_like(active, dtype=bool)
@@ -758,8 +769,15 @@ class MotionGate:
             if count < min_count:
                 continue
             area_frac = ((max_y + 1 - min_y) * (max_x + 1 - min_x)) / active.size
-            if area_frac <= max_area_fraction:
-                comps.append((count, min_x, min_y, max_x + 1, max_y + 1))
+            if area_frac > max_area_fraction:
+                continue
+            cx = (min_x + max_x) // 2
+            cy = (min_y + max_y) // 2
+            if excl is not None and excl[cy, cx]:
+                continue
+            if allow is not None and not (allow[cy, cx] or allow[max_y, cx] or allow[min(rows - 1, max_y + 1), cx]):
+                continue
+            comps.append((count, min_x, min_y, max_x + 1, max_y + 1))
         comps.sort(reverse=True)
         return [(x1 / cols, y1 / rows, x2 / cols, y2 / rows) for _, x1, y1, x2, y2 in comps[:limit]]
 
@@ -798,9 +816,9 @@ def build_motion_zone_mask(
     object_types: set[str] | frozenset[str],
     *,
     has_lines_or_loiter: bool = False,
-) -> np.ndarray | None:
-    """Boolean mask on the MotionGate grid honoring Protect smart and exclude zones for ``object_types``."""
-    mask: np.ndarray | None = None
+) -> MotionZoneMask | None:
+    """Smart-zone and exclude-zone masks on the MotionGate grid for ``object_types``."""
+    allow: np.ndarray | None = None
     if zones is not None and not has_lines_or_loiter:
         allowed = np.zeros(shape, dtype=bool)
         for z in zones:
@@ -810,16 +828,19 @@ def build_motion_zone_mask(
                 allowed[:] = True
                 break
             allowed |= _polygon_mask(shape, z.polygon)
-        mask = allowed
+        allow = allowed
+    excl: np.ndarray | None = None
     for ez in exclude_zones:
         if len(ez.polygon) < 3:
             continue
         if ez.object_types is not None and not (object_types <= ez.object_types):
             continue
-        if mask is None:
-            mask = np.ones(shape, dtype=bool)
-        mask &= ~_polygon_mask(shape, ez.polygon)
-    return mask
+        if excl is None:
+            excl = np.zeros(shape, dtype=bool)
+        excl |= _polygon_mask(shape, ez.polygon)
+    if allow is None and excl is None:
+        return None
+    return MotionZoneMask(allow=allow, exclude=excl)
 
 
 class SnapshotRingBuffer:
@@ -1894,15 +1915,7 @@ class SmartDetectTracker:
         assert tr.motion is not None
         if tr.missed_frames and tr.motion.has_left_frame(motion_ms, tr.box_norm):
             return None  # it walked or drove out of view; a later arrival is someone else
-        cost = tr.motion.match_cost(det.box_norm, motion_ms)
-        if cost is not None:
-            return cost
-        # A fast mover (such as a darting animal) can stop abruptly right where it was last seen,
-        # putting its stationary box outside the constant-velocity Kalman prediction.
-        overlap = _iou_norm(tr.box_norm, det.box_norm)
-        if not tr.missed_frames and overlap >= 0.5:
-            return MATCH_GATE * (1.0 - overlap)
-        return None
+        return tr.motion.match_cost(det.box_norm, motion_ms)
 
     def _kinematics(self, object_type: str, box: tuple[float, float, float, float], t_ms: int) -> Kinematics:
         return Kinematics(box, t_ms, prior_for(object_type), self.frame_aspect)
@@ -1914,7 +1927,30 @@ class SmartDetectTracker:
             for tid, tr in self._tracks.items():
                 if tr.object_type == det.object_type and (cost := self._motion_cost(tr, det, motion_ms)) is not None:
                     costs[index, tid] = cost
-        return min_cost_matching(costs)
+        matches = min_cost_matching(costs)
+        # Second pass: a fast crop-tracked mover (e.g. a darting animal) can stop abruptly right
+        # where it was last seen, falling outside its constant-velocity prediction. Only pair
+        # still-unmatched detections and active tracks so valid Kalman predictions always win.
+        matched_tids = set(matches.values())
+        fallback: dict[tuple[int, int], float] = {}
+        for index, (det, _) in enumerate(filtered):
+            if index in matches:
+                continue
+            for tid, tr in self._tracks.items():
+                if (
+                    tid in matched_tids
+                    or tr.object_type != det.object_type
+                    or tr.stationary
+                    or tr.missed_frames
+                    or not (tr.from_crop or det.from_crop)
+                ):
+                    continue
+                overlap = _iou_norm(tr.box_norm, det.box_norm)
+                if overlap >= 0.5:
+                    fallback[index, tid] = MATCH_GATE * (1.0 - overlap)
+        if fallback:
+            matches.update(min_cost_matching(fallback))
+        return matches
 
     def _track_appearance(self, tr: _Track) -> np.ndarray | None:
         if tr.appearance_wall_ms != tr.best_wall_ms:
@@ -2154,6 +2190,8 @@ class SmartDetectTracker:
                 if det.vehicle_type:
                     tr.vehicle_type = det.vehicle_type
 
+                was_from_crop = tr.from_crop
+                tr.from_crop = det.from_crop
                 if det.plate is not None:
                     self.set_plate(best_tid, det.plate.text, det.plate.confidence, det.plate.candidates)
 
@@ -2192,8 +2230,6 @@ class SmartDetectTracker:
                 self._observe_geometry(tr, wall_ms)
                 moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 anchor_locked = False
-                was_from_crop = tr.from_crop
-                tr.from_crop = det.from_crop
                 if not tr.confirmed:
                     has_fg = (
                         exempt

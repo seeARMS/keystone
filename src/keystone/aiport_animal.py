@@ -221,7 +221,7 @@ class ClipAnimalSpotter:
             )
             ref_scores = ref_vecs @ self._prompts.T if ref_vecs is not None else None
 
-            found: list[Detection] = []
+            candidates: list[tuple[float, int, Box]] = []
             for idx, box in enumerate(boxes):
                 self.checked += 1
                 curr_pos = float(curr_scores[idx, :split].max())
@@ -240,10 +240,21 @@ class ClipAnimalSpotter:
                     _SPOTTER_CONF_CEIL,
                     max(_SPOTTER_CONF_FLOOR, _SPOTTER_CONF_FLOOR + (margin - _SPOTTER_MIN_MARGIN) * 3.0),
                 )
+                candidates.append((conf, idx, box))
+            # Two nearby blobs on one animal can share overlapping padded CLIP crops; keep only
+            # the strongest detection per overlapping context crop so one animal gets one track.
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            kept_crops: list[Box] = []
+            found: list[Detection] = []
+            for conf, idx, box in candidates:
+                crop = padded[idx]
+                if any(_iou_norm(crop, prev) >= 0.15 for prev in kept_crops):
+                    continue
+                kept_crops.append(crop)
                 found.append(
                     Detection("animal", conf, box_norm_to_1000(box), box, from_crop=True, clip_verified=True)
                 )
-                self.matched += 1
+            self.matched += len(found)
             return found
         except Exception as exc:
             self._retry_after = time.monotonic() + 60

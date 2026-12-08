@@ -22,7 +22,7 @@ import uuid
 import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -55,6 +55,7 @@ from .aiport_detector import (
     MOTION_GRID_SHAPE,
     Detection,
     MotionGate,
+    MotionZoneMask,
     SmartDetectTracker,
     SmartLine,
     SmartLoiterZone,
@@ -610,7 +611,7 @@ class MotionCrops(NamedTuple):
     size: tuple[float, float] | None  # normalized YOLOX crop width and height, or None if too small
     img_size: tuple[int, int] | None = None
     types: frozenset[str] = frozenset({"animal"})
-    zone_mask: Any = None
+    zone_mask: MotionZoneMask | None = None
     quiet_ref: bytes | None = None
 
 
@@ -3872,13 +3873,19 @@ class AiPortService:
     ) -> list[Detection]:
         cam.detector_frames += 1
         detections = await self.detector.detect(frame)
-        if crops is not None:
-            detections += await self._detect_in_motion_crops(cam, crops, detections)
-        if "animal" in cam.enabled_types and cam.tracker is not None:
-            verify_frame = crops.image if crops is not None else frame
-            return await self.animal_verifier.filter(
+        verify = "animal" in cam.enabled_types and cam.tracker is not None
+        verify_frame = crops.image if crops is not None else frame
+        if verify and detections:
+            detections = await self.animal_verifier.filter(
                 verify_frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
             )
+        if crops is not None:
+            extra = await self._detect_in_motion_crops(cam, crops, detections)
+            if verify and extra:
+                extra = await self.animal_verifier.filter(
+                    verify_frame, extra, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
+                )
+            detections += extra
         return detections
 
     async def _detect_in_motion_crops(
@@ -3917,7 +3924,7 @@ class AiPortService:
             if crop_rects:
                 self.motion_crop_scans += len(crop_rects)
                 raw = await self.detector.detect_crops(crops.image, crop_rects)
-                nms_thresh = float(getattr(self.detector, "nms_threshold", 0.45))
+                nms_thresh = self.detector.nms_threshold
                 for d in raw:
                     if d.object_type not in crops.types:
                         continue
@@ -3927,7 +3934,7 @@ class AiPortService:
                         for o in found
                     ):
                         continue
-                    extra.append(d if d.from_crop else replace(d, from_crop=True))
+                    extra.append(d)
 
         if "animal" in crops.types and self.animal_spotter.enabled:
             known = found + extra
@@ -3973,7 +3980,7 @@ class AiPortService:
         timeline_origin_ms = None
         seen_video_epoch = None
         zone_mask_key: Any = None
-        zone_mask: Any = None
+        zone_mask: MotionZoneMask | None = None
         quiet_ref: bytes = b""
         quiet_ref_at: float = 0.0
 
@@ -4119,6 +4126,8 @@ class AiPortService:
                 buf = bytearray()
                 last_forced_infer = 0.0
                 read_wait_ms = 0.0
+                frame_read_wait_ms = 0.0
+                live_origin_mono = 0.0
                 idle_reference = None
                 run_timeline_start_ms = cam.analyzer_timeline_ms
 
@@ -4128,7 +4137,9 @@ class AiPortService:
                     if not chunk:
                         rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
                         break
-                    read_wait_ms += (time.monotonic() - read_started_at) * 1000
+                    chunk_wait_ms = (time.monotonic() - read_started_at) * 1000
+                    read_wait_ms += chunk_wait_ms
+                    frame_read_wait_ms += chunk_wait_ms
                     read_started_at = None
                     buf.extend(chunk)
                     for frame in iter_jpeg_frames(buf):
@@ -4166,6 +4177,11 @@ class AiPortService:
                         if timing is not None:
                             current_lag_ms = timing[1]
                             cam.record_analyzer_lag(timing[1], now_mono)
+                        elif replay is None:
+                            if frames_this_run == 1 or frame_read_wait_ms >= 50.0:
+                                live_origin_mono = now_mono - sampled_ms / 1000
+                            current_lag_ms = max(0, round((now_mono - live_origin_mono) * 1000 - sampled_ms))
+                        frame_read_wait_ms = 0.0
                         clock_epoch = None
                         media_clock = camera_clock
                         if camera_clock is not None:
@@ -4247,6 +4263,7 @@ class AiPortService:
                                 park = True
                                 break
                             continue
+                        last_idle_ref = idle_reference
                         if idle_reference is not None:
                             motion_gate.has_motion(idle_reference)
                             idle_reference = None
@@ -4306,16 +4323,18 @@ class AiPortService:
                         )
                         # Treat an unusable imaging transition as a missed sample for live tracks.
                         should_infer = not motion_gate.scene_transition and (base_infer or small_motion)
+                        quiet_ref_due = (
+                            "animal" in crop_types
+                            and self.animal_spotter.enabled
+                            and not motion_gate.scene_transition
+                            and (not quiet_ref or now_mono - quiet_ref_at >= MOTION_CROP_QUIET_REF_INTERVAL_S)
+                        )
+                        if quiet_ref_due and last_idle_ref is not None:
+                            quiet_ref = last_idle_ref
+                            quiet_ref_at = now_mono
+                            quiet_ref_due = False
                         if not (should_infer or tracking or cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch)):
-                            if (
-                                "animal" in crop_types
-                                and self.animal_spotter.enabled
-                                and not motion_gate.scene_transition
-                                and not has_motion
-                                and not tracking
-                                and not small_motion
-                                and (not quiet_ref or now_mono - quiet_ref_at >= MOTION_CROP_QUIET_REF_INTERVAL_S)
-                            ):
+                            if quiet_ref_due:
                                 quiet_hi = await snapshot_frames.frame(frames_this_run) if snapshot_frames else None
                                 quiet_ref = quiet_hi or frame
                                 quiet_ref_at = now_mono
@@ -4336,11 +4355,14 @@ class AiPortService:
                                         hi_res = await snapshot_frames.frame(frames_this_run)
                                         snapshot_fetched = True
                                     crop_image = hi_res or frame
+                                    if quiet_ref_due and camera_idle and not frame_motion and not tracking:
+                                        quiet_ref = crop_image
+                                        quiet_ref_at = now_mono
                                     img_size = jpeg_dimensions(crop_image)
                                     size = (
                                         self.detector.crop_size_for_dimensions(*img_size)
-                                        if img_size is not None and hasattr(self.detector, "crop_size_for_dimensions")
-                                        else self.detector.crop_size(crop_image)
+                                        if img_size is not None
+                                        else None
                                     )
                                     if size is not None or ("animal" in crop_types and self.animal_spotter.enabled):
                                         crops = MotionCrops(

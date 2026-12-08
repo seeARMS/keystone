@@ -112,6 +112,20 @@ def test_motion_zone_mask_honors_smart_and_exclude_zones():
     assert len(blobs_smart) == 1
     assert _center(blobs_smart[0]) == pytest.approx((0.7, 0.6), abs=0.02)
 
+    # A small mover straddling a smart-zone boundary whose bottom-center enters the zone keeps
+    # all its motion cells intact instead of being clipped below min_cells.
+    boundary_gate = _gate(_scene((0.7, 0.485, 30)))
+    boundary_zone = [SmartZone(zone_id=3, polygon=[(500, 500), (1000, 500), (1000, 1000), (500, 1000)], object_types={"animal"})]
+    boundary_mask = build_motion_zone_mask(MOTION_GRID_SHAPE, boundary_zone, [], {"animal"})
+    boundary_blobs = boundary_gate.motion_blobs(2, mask=boundary_mask)
+    assert len(boundary_blobs) == 1
+    assert _center(boundary_blobs[0]) == pytest.approx((0.7, 0.485), abs=0.02)
+
+    # An exclude zone covering the blob's center still rejects it even when its bottom-center enters an allow zone.
+    center_excl = [SmartZone(zone_id=4, polygon=[(500, 400), (1000, 400), (1000, 505), (500, 505)], object_types={"animal"})]
+    both_mask = build_motion_zone_mask(MOTION_GRID_SHAPE, boundary_zone, center_excl, {"animal"})
+    assert boundary_gate.motion_blobs(2, mask=both_mask) == []
+
     # With tripwires/loiter zones active, smart zones do not suppress outside-zone motion.
     mask_lines = build_motion_zone_mask(MOTION_GRID_SHAPE, smart, [], {"animal"}, has_lines_or_loiter=True)
     assert mask_lines is None
@@ -233,6 +247,54 @@ def test_tracker_rejects_static_foreground_crop_but_confirms_moving_then_pausing
     assert tracker.crop_focus_boxes({"animal"}, 2) == []
 
 
+def test_abrupt_stop_fallback_does_not_steal_whole_frame_person_id_and_waking_baseline_keeps_crop_focus():
+    jpeg = _scene()
+    # C1: Two whole-frame person tracks crossing paths — person 2 stepping into person 1's old box
+    # must keep its own tracker ID rather than stealing person 1's ID via overlap fallback.
+    tracker = SmartDetectTracker(device_id="COOP", snapshots=SimpleNamespace(put=lambda *a: None))
+    p1_boxes = [(0.10, 0.30, 0.16, 0.70), (0.20, 0.30, 0.26, 0.70), (0.30, 0.30, 0.36, 0.70)]
+    p2_boxes = [(0.00, 0.30, 0.06, 0.70), (0.10, 0.30, 0.16, 0.70), (0.20, 0.30, 0.26, 0.70)]
+    tids_by_frame = []
+    for step in range(3):
+        evs = tracker.update(
+            [
+                _det(p1_boxes[step], 0.90, kind="person", from_crop=False),
+                _det(p2_boxes[step], 0.90, kind="person", from_crop=False),
+            ],
+            jpeg,
+            wall_ms=1000 + step * 500,
+            stream_ms=1000 + step * 500,
+        )
+        tids_by_frame.append({tuple(d["coord"]): d["trackerID"] for e in evs for d in e["descriptors"]})
+    # On step 3, person 1 leaves view and person 2 steps straight into person 1's step-2 spot (0.30..0.36).
+    tracker.update(
+        [_det((0.30, 0.30, 0.36, 0.70), 0.90, kind="person", from_crop=False)],
+        jpeg,
+        wall_ms=2500,
+        stream_ms=2500,
+    )
+    p1_tid = tids_by_frame[0][(100, 300, 60, 400)]
+    p2_tid = tids_by_frame[0][(0, 300, 60, 400)]
+    assert tracker._tracks[p2_tid].missed_frames == 0
+    assert tracker._tracks[p2_tid].box_norm == (0.30, 0.30, 0.36, 0.70)
+    assert tracker._tracks[p1_tid].missed_frames == 1
+
+    # C3: A baseline (whole-frame) stationary track woken by a crop detection retains from_crop=True
+    # so crop_focus_boxes keeps following it if it pauses again.
+    wake_tracker = SmartDetectTracker(device_id="COOP", snapshots=SimpleNamespace(put=lambda *a: None))
+    wake_tracker.seed_baseline([_det(SQUIRREL, 0.90, from_crop=False)], wall_ms=1000)
+    # Shift half a box width: IoU = 0.333 (> 0.25 match gate, < 0.45 immediate wake).
+    shifted = (SQUIRREL[0] + 0.015, SQUIRREL[1], SQUIRREL[2] + 0.015, SQUIRREL[3])
+    evs_wake = wake_tracker.update(
+        [_det(shifted, 0.75, from_crop=True)],
+        jpeg,
+        wall_ms=1500,
+        stream_ms=1500,
+    )
+    assert [e["edgeType"] for e in evs_wake] == ["enter"]
+    assert wake_tracker.crop_focus_boxes({"animal"}, 2) == [shifted]
+
+
 async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_verifier(tmp_path):
     hen = _det((0.30, 0.50, 0.45, 0.80), 0.9, from_crop=False)
     # hen_shifted overlaps hen with IoU = 0.483 >= 0.45 even though its center (0.4525) sits outside hen's x2 (0.45).
@@ -254,7 +316,22 @@ async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_veri
 
     dets = await svc._detect_objects(cam, b"lowres-960", 1.0, [], crops)
     assert [d.box_norm for d in dets] == [hen.box_norm, SQUIRREL]
-    assert seen_verify_frames == [hi_res]
+    assert seen_verify_frames == [hi_res, hi_res]
+
+    # C5: A whole-frame false-positive animal rejected by the verifier must not suppress a valid crop.
+    fp_cover = _det((0.65, 0.34, 0.75, 0.46), 0.70, from_crop=False)
+    crop_squirrel = _det(SQUIRREL, 0.74, from_crop=True)
+    detector_fp = _CropDetector([crop_squirrel], whole_finds=[fp_cover])
+    svc_fp, cam_fp = _service(tmp_path, detector_fp, motion_crops=1, crop_types=["animal"])
+    svc_fp.config.aiport.animal_clip_verify = True
+
+    async def reject_whole_only(_frame, candidates, _recent, _now, *, filter_fn=None):
+        return [d for d in candidates if d.from_crop]
+
+    svc_fp.animal_verifier.filter = reject_whole_only  # type: ignore[method-assign]
+    found_after_fp = await svc_fp._detect_objects(cam_fp, b"lowres-960", 1.0, [], crops)
+    assert [d.box_norm for d in found_after_fp] == [SQUIRREL]
+    assert detector_fp.detect_crops.await_count == 1
 
     # Opting into motion_crop_types=["animal", "person"] keeps person detections too.
     crops_both = MotionCrops(gate, hi_res, SIZE, (1920, 1080), frozenset({"animal", "person"}))
@@ -313,6 +390,17 @@ async def test_clip_animal_spotter_detects_wildlife_rejects_unchanged_foliage_an
     # Unchanged scenery / swaying foliage matching its quiet reference is rejected.
     assert await spotter.spot(b"foliage", b"foliage_bg", [SQUIRREL], img_size=(1920, 1080)) == []
     assert spotter.matched == 1 and spotter.rejected == 1
+
+    # C6: Two nearby blobs on one animal share overlapping padded CLIP crops -> emit only one detection,
+    # while two distant animals still emit two detections.
+    nearby_a = (0.50, 0.50, 0.512, 0.520)
+    nearby_b = (0.52, 0.50, 0.532, 0.520)
+    distant = (0.10, 0.10, 0.115, 0.125)
+    deduped = await spotter.spot(b"squirrel", b"bg", [nearby_a, nearby_b], img_size=(1920, 1080))
+    assert len(deduped) == 1
+    assert deduped[0].box_norm == nearby_a
+    separate = await spotter.spot(b"squirrel", b"bg", [nearby_a, distant], img_size=(1920, 1080))
+    assert len(separate) == 2
 
     # Text-only or missing embedder gracefully disables spotting.
     assert ClipAnimalSpotter(cfg, None).enabled is False
@@ -394,3 +482,73 @@ async def test_small_motion_triggers_crops_without_touching_snapshot_pipe_on_idl
         assert detector.detect_crops.await_count == 0
         assert snap_calls == []
         assert emit.await_count == 0
+
+
+async def test_onvif_alarm_mode_captures_quiet_ref_and_direct_rtsp_lag_sheds_crops(tmp_path, monkeypatch):
+    # C4: In ONVIF alarm mode (idle frames followed by an active alarm), ClipAnimalSpotter still receives
+    # a quiet reference frame captured from the last idle frame instead of None.
+    detector = _CropDetector([])
+    embedder = _FakeClipEmbedder({})
+    svc, cam = _service(tmp_path, detector, motion_crops=1, clip_animals=True, embedder=embedder)
+    seen_refs: list[bytes | None] = []
+
+    async def spy_spot(image, ref_image, boxes, *, img_size):
+        seen_refs.append(ref_image)
+        return []
+
+    svc.animal_spotter.spot = spy_spot  # type: ignore[method-assign]
+    still = _scene()
+    moved = _scene((0.7, 0.4, 30))
+    # Frames 1-2: ONVIF idle (subscribed, camera_motion=False); frame 3: alarm active.
+    cam.camera_motion_selected = True
+    cam.motion_subscription = "subscribed"
+    cam.tracker.camera_motion = False
+    seq = [(still, False), (still, False), (moved, True)]
+    idx = 0
+
+    async def read_onvif(_size):
+        nonlocal idx
+        if idx >= len(seq):
+            svc._cameras.clear()
+            return b""
+        frame, alarm = seq[idx]
+        idx += 1
+        cam.tracker.camera_motion = alarm
+        return frame
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read_onvif), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr("keystone.aiport.build_analyzer_ffmpeg_args", lambda **kw: ["ffmpeg"])
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+    assert seen_refs == [still]
+
+    # C7: Direct RTSP analysis (no local FLV relay or replay) sheds optional crops when inference lag exceeds 4s.
+    lag_detector = _CropDetector([_det(SQUIRREL, 0.72)])
+    mono = [100.0]
+
+    async def slow_detect(_frame):
+        # Simulate slow inference (7s at 1 fps -> 5s lag by frame 3) with frames ready in stdout.
+        mono[0] += 7.0
+        return []
+
+    lag_detector.detect = AsyncMock(side_effect=slow_detect)
+    svc_lag, cam_lag = _service(tmp_path, lag_detector, motion_crops=1, clip_animals=False)
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: mono[0])
+    lag_frames = iter([still, still, moved])
+
+    async def read_lag(_size):
+        frame = next(lag_frames, b"")
+        if not frame:
+            svc_lag._cameras.clear()
+            return b""
+        return frame
+
+    proc_lag = SimpleNamespace(
+        stdout=SimpleNamespace(read=read_lag), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc_lag))
+    monkeypatch.setattr(svc_lag, "_emit_smart_event", AsyncMock())
+    await asyncio.wait_for(svc_lag._analyze_camera_loop(cam_lag), timeout=2)
+    assert lag_detector.detect_crops.await_count == 0
