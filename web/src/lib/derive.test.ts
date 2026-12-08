@@ -691,6 +691,25 @@ describe("services", () => {
     expect(health.detail).toBe("7 of 8 services healthy")
   })
 
+  it("names AI Port cameras whose analysis fell behind live video", () => {
+    const camerasWith = (lagMs: number) => ({ ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerLagMs: 9_000 },
+      { name: "Garage", analyzerLagMs: 16_400 },
+      { name: "Porch", analyzerLagMs: lagMs },
+    ] } })
+    expect(deriveServices(camerasWith(4_999), [], []).find((s) => s.id === "aiport")).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (16 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector.",
+    })
+    const healthy = { ...status, aiport: { ...status.aiport, pairedCameras: [{ name: "Porch", analyzerLagMs: 5_000 }] } }
+    expect(deriveServices(healthy, [], []).find((s) => s.id === "aiport")).toMatchObject({
+      tone: "warn", state: "Analysis behind", notice: expect.stringContaining("on Porch (5 s)"),
+    })
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
     expect(services).toHaveLength(8)

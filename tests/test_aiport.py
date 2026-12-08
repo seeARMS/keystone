@@ -2185,9 +2185,9 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
         async def read(_n):
             if decoder == "overflow":
                 while not sub.closed:
-                    relay._publish_local(9, live_tag)
+                    relay._publish_local(9, live_tag, 33)
             elif decoder == "live_timeout":
-                relay._publish_local(9, live_tag)
+                relay._publish_local(9, live_tag, 33)
             elif decoder == "relay_restart":
                 relay._reset_local_media()
                 cache_gop()  # The restarted upstream caches a new GOP.
@@ -2551,6 +2551,115 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         events = [call.args[1] for call in send.await_args_list]
         assert [event["edgeType"] for event in events[:3]] == ["enter", "leave", "enter"]
         assert events[0]["descriptors"][0]["trackerID"] == events[2]["descriptors"][0]["trackerID"]
+
+
+@pytest.mark.parametrize("last_tracked_wall_ms", [None, 100_000])
+async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
+    tmp_path, monkeypatch, last_tracked_wall_ms
+):
+    """Frames that queued during slow inference used to carry the time they were read."""
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    svc.config.aiport.snapshot_max_width = 0
+    cam.tracker.stationary_timeout_ms = 120_000
+    svc._clock_offset_ms = 250
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(aiport, "time", clock)
+    monkeypatch.setattr(aiport_flv, "time", clock)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    relay._avc_sequence = b"\x17\x00" + bytes(8)
+    # The cached GOP began two seconds before the analyzer joined at FLV time 50 s.
+    relay._gop = [
+        (ts_ms, aiport_flv.build_flv_tag(9, (b"\x17" if ts_ms == 48_000 else b"\x27") + b"\x01" + bytes(8), ts_ms))
+        for ts_ms in (48_000, 49_000, 50_000)
+    ]
+    relay.last_stream_clock_ms, relay.last_wall_clock_ms = 50_000, 100_250
+    if last_tracked_wall_ms is not None:
+        # A previous analyzer run already tracked this camera up to here.
+        cam.tracker._last_frame_clocks = (last_tracked_wall_ms, 0, None)
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    image = Image.new("RGB", (320, 180), "black")
+    image.paste("white", (32, 36, 96, 144))
+    person_frame = BytesIO()
+    image.save(person_frame, format="JPEG")
+    frames = iter([_make_jpeg((0, 0, 0)), person_frame.getvalue()])
+
+    async def next_frame(_size):
+        frame = next(frames, b"")
+        if not frame:
+            svc._cameras.clear()
+        return frame
+
+    async def detect(_frame):
+        nonlocal now
+        if now == 100.0:
+            # The relay keeps receiving video during the 20-second baseline inference.
+            now += 20
+            relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_000, 120_250
+            for ts_ms in range(50_500, 70_001, 500):
+                relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), ts_ms, extended=False), ts_ms)
+            return []
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    async def fake_exec(*args, **_kwargs):
+        assert args[args.index("-i") + 1] == "pipe:0"
+        stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None)
+        return SimpleNamespace(
+            stdin=stdin, stdout=SimpleNamespace(read=next_frame), stderr=None,
+            returncode=0, wait=AsyncMock(return_value=0),
+        )
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await svc._analyze_camera_loop(cam)
+
+    fn, event = send.await_args_list[0].args
+    assert (fn, event["edgeType"]) == ("EventSmartDetect", "enter")
+    # The second sampled frame left the camera at FLV time 49 s and was read 21 s later.
+    if last_tracked_wall_ms is None:
+        assert (event["clockWall"], event["clockStream"]) == (99_250, 49_000)
+    else:
+        assert (event["clockWall"], event["clockStream"]) == (100_000, 49_750)
+    # Only the 20 seconds after the analyzer joined count as analysis lag.
+    svc._cameras[cam.device_id] = cam
+    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 20_000
+    now += 300
+    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 0
+
+
+def test_local_subscription_counts_queueing_only_after_video_reaches_it(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    relay = aiport_flv.FlvStreamRelay(ffmpeg_path="ffmpeg", device_id="GATE", rtsp_url="rtsp://localhost/gate")
+    relay._avc_sequence = b"\x17\x00" + bytes(8)
+    relay._gop = [(ts_ms, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), ts_ms)) for ts_ms in (8_000, 9_000, 10_000)]
+    local = relay.subscribe_local()
+    # The cached GOP was already two seconds old when the decoder joined.
+    assert local.frame_delay_ms(0, now) == (2_000, 0)
+    now += 0.5
+    relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 10_500, extended=False), 10_500)
+    now += 3
+    assert local.frame_delay_ms(2_500, now) == (3_000, 3_000)
+    # After a 20-second gap, FFmpeg repeats frames for it only once video resumes.
+    relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 30_500, extended=False), 30_500)
+    assert local.frame_delay_ms(5_000, now) == (17_500, 0)
+
+
+async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
+    _svc, cam = _analyzer_camera(tmp_path)
+    cam.analyzer_lag_ms = 16_400
+    times = iter([100.0, 699.0, 700.0])
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        for _ in range(3):
+            AiPortService._warn_analyzer_overflow(cam)
+    warnings = [r.getMessage() for r in caplog.records]
+    assert len(warnings) == 2
+    assert warnings[0].startswith("AI Port analysis for GATE fell 16 s behind live video")
 
 
 async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch):

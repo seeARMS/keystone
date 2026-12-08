@@ -35,6 +35,7 @@ _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 _STDERR_DRAIN_TIMEOUT = 0.2
 _CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
+_LOCAL_GAP_MS = 1000  # A longer jump between video tags is a gap in the camera's video
 
 
 def redact_credentials(text: str) -> str:
@@ -374,6 +375,31 @@ class LocalFlvSubscription:
         self.overflowed = False  # The decoder fell behind and its queue filled up.
         self.live = False  # The relay sent tags after the cached bootstrap.
         self.camera_clock: CameraClock | None = None
+        # FLV time of the first video tag this decoder received, and of the newest tag with its
+        # monotonic arrival time.
+        self.first_ts_ms: int | None = None
+        self.live_ts_ms = 0
+        self.live_mono = 0.0
+        # Frames before this FLV time reached the decoder late: the cached GOP it started from,
+        # or the frames FFmpeg repeats to fill a gap, which it can emit only once video resumes.
+        self.available_ts_ms = 0
+
+    def frame_delay_ms(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
+        """Return how far a decoded frame trails the live stream, and how long it was queued.
+
+        ``media_ms`` is the frame's offset from the first video tag of this subscription.
+        """
+        if self.first_ts_ms is None:
+            return None
+        live_ms = self.live_ts_ms + round((now_mono - self.live_mono) * 1000)
+        frame_ms = self.first_ts_ms + round(media_ms)
+        return max(0, live_ms - frame_ms), max(0, live_ms - max(frame_ms, self.available_ts_ms))
+
+    def mark_live(self, ts_ms: int) -> None:
+        if ts_ms - self.live_ts_ms > _LOCAL_GAP_MS:
+            self.available_ts_ms = ts_ms
+        self.live_ts_ms = ts_ms
+        self.live_mono = time.monotonic()
 
     def push(self, data: bytes) -> None:
         if self.closed:
@@ -567,8 +593,12 @@ class FlvStreamRelay:
     def _bootstrap_local(self, subscription: LocalFlvSubscription) -> None:
         tag_type = subscription.tag_type
         if tag_type == _FLV_VIDEO and self._avc_sequence is not None and self._gop:
-            sequence = build_flv_tag(tag_type, self._avc_sequence, self._gop[0][0], extended=False)
-            tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in self._gop if wire[0] == tag_type]
+            video = [(ts_ms, wire) for ts_ms, wire in self._gop if wire[0] == tag_type]
+            sequence = build_flv_tag(tag_type, self._avc_sequence, video[0][0], extended=False)
+            tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in video]
+            subscription.first_ts_ms = video[0][0]
+            subscription.mark_live(video[-1][0])
+            subscription.available_ts_ms = video[-1][0]
         elif tag_type == _FLV_AUDIO and self._use_audio and self._aac_sequence is not None:
             sequence = build_flv_tag(tag_type, self._aac_sequence, 0, extended=False)
             tags = []
@@ -578,12 +608,13 @@ class FlvStreamRelay:
         subscription.initialized = True
         subscription.push(b"".join([_local_header(tag_type), sequence, *tags]))
 
-    def _publish_local(self, tag_type: int, standard_wire: bytes) -> None:
+    def _publish_local(self, tag_type: int, standard_wire: bytes, ts_ms: int) -> None:
         for subscription in tuple(self._local_subscribers):
             if subscription.tag_type != tag_type:
                 continue
             if subscription.initialized:
                 subscription.live = True
+                subscription.mark_live(ts_ms)
                 subscription.push(standard_wire)
             else:
                 # The updated GOP or AAC configuration already includes this tag.
@@ -1317,7 +1348,7 @@ class FlvStreamRelay:
                         local_gop_bytes = 0
                         self._gop = []
                     self._avc_sequence = data
-                    self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False))
+                    self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False), ts_ms)
                     seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
@@ -1334,7 +1365,7 @@ class FlvStreamRelay:
                     self._aac_sequence = data
                     std_seq = build_flv_tag(_FLV_AUDIO, cached_aac_seq, ts_ms, extended=False)
                     seq_wire = std_seq + build_extended_trailer(ts_ms)
-                    self._publish_local(tag_type, std_seq)
+                    self._publish_local(tag_type, std_seq, ts_ms)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
                             self._write_to_sink(sink, seq_wire)
@@ -1384,7 +1415,7 @@ class FlvStreamRelay:
                     self._media_changed.set()
                 self._gop = local_gop_tags
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
-                    self._publish_local(tag_type, std_wire)
+                    self._publish_local(tag_type, std_wire, ts_ms)
 
                 if protect_data is None:
                     continue

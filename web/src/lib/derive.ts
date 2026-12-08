@@ -184,6 +184,8 @@ const MODEL_LABELS: Record<string, string> = {
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
 const GPU_PROVIDERS = ["CUDA", "MIGraphX"]
+// A relay-fed AI Port frame that waited this long to be analyzed reached Protect noticeably late.
+const ANALYZER_LAG_WARN_MS = 5_000
 
 const COREML_UNITS: Record<string, string> = {
   CPUAndNeuralEngine: "ANE",
@@ -698,6 +700,12 @@ export function deriveServices(
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
   const stalledNames = paired.filter((cam) => cam?.analyzerStalled)
     .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
+  const laggingNames = paired.filter((cam) => !cam?.analyzerStalled && num(cam?.analyzerLagMs) >= ANALYZER_LAG_WARN_MS)
+    .map((cam) => `${resolveCameraName(str(cam.deviceId), cam.name, status.cameras)} (${Math.round(num(cam.analyzerLagMs) / 1000)} s)`)
+  const apNotices = [
+    stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
+    laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. Turn on hardware acceleration or use a smaller detector.`,
+  ].filter(Boolean)
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
   const apChips: Chip[] = []
@@ -731,7 +739,9 @@ export function deriveServices(
       : ap.connected
         ? stalledNames.length
           ? { tone: "warn" as const, state: "No analyzed frames" }
-          : { tone: "ok" as const, state: "Online" }
+          : laggingNames.length
+            ? { tone: "warn" as const, state: "Analysis behind" }
+            : { tone: "ok" as const, state: "Online" }
         : ap.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
@@ -741,9 +751,7 @@ export function deriveServices(
     rows: ap.enabled ? [{ label: "MAC", value: str(ap.mac) || "—" }] : [],
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
-    notice: ap.enabled && stalledNames.length
-      ? `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`
-      : undefined,
+    notice: ap.enabled && apNotices.length ? apNotices.join(" ") : undefined,
     noticeLabel: "Camera analysis",
     error: errorText(ap.lastError),
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),

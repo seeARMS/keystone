@@ -244,6 +244,8 @@ export interface PairedCamera {
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
   analyzerStalled?: boolean
+  /** Longest time a frame waited to be analyzed in the last five minutes. */
+  analyzerLagMs?: number
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number

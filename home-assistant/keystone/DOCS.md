@@ -69,6 +69,8 @@ Find Anything only finds events that Keystone has indexed. To also index events 
 
 The app can use the Home Assistant OS host's GPU without any configuration. On `amd64`, it builds from Keystone's Intel image. With an Intel GPU such as an N100, Keystone runs supported models with OpenVINO and decodes AI Port video with VA-API. With an AMD GPU, Keystone decodes AI Port video with VA-API and runs the models on the CPU. On `aarch64`, and on hosts without a GPU, everything runs on the CPU.
 
+If Home Assistant OS runs in a virtual machine, pass the host's GPU through to the VM so Keystone can use it. Without a GPU, AI Port analysis can fall behind live video. The dashboard's **Virtual AI Port** card then names the cameras whose detections reach Protect late. Set **Memory profile** to `lite` to use the lighter AI Port detector.
+
 To check what Keystone uses, open the dashboard and select the badge at the top right, for example **CPU** or **OpenVINO · GPU**. It lists the detected hardware, the provider for each model and the video decode backend. After an update that turns on the GPU, the first start can take longer while OpenVINO compiles the models. Keystone keeps the compiled models in the app's data for later starts.
 
 **Face Recognition model terms.** Keystone downloads pretrained InsightFace weights at runtime. The weights are licensed for non-commercial research only. If your use falls outside those terms, turn off **Face Recognition** before starting the app or obtain the appropriate rights. [InsightFace model license](https://github.com/deepinsight/insightface#license)
