@@ -3354,6 +3354,7 @@ async def test_analyzer_vaapi_processing_failure_falls_back(tmp_path, monkeypatc
 
 async def test_analyzer_zero_frame_ffmpeg_exit_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
     svc, cam = _analyzer_camera(tmp_path)
+    cam.stream_url = "rtsp://user:secret password@192.0.2.10/path-key?token=example-token"
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     now = 100.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
@@ -3367,7 +3368,7 @@ async def test_analyzer_zero_frame_ffmpeg_exit_warning_is_rate_limited(tmp_path,
         if len(warning_counts) == 3:
             now += aiport.ANALYZER_EXIT_WARN_INTERVAL_S
         stderr = asyncio.StreamReader()
-        stderr.feed_data(b"rtsp://user:password@192.0.2.10/path-key?token=example-token: Invalid decoder\n")
+        stderr.feed_data(f"{cam.stream_url}: Invalid decoder\n".encode())
         stderr.feed_eof()
         return SimpleNamespace(
             stdout=SimpleNamespace(read=AsyncMock(return_value=b"")),
@@ -3384,6 +3385,7 @@ async def test_analyzer_zero_frame_ffmpeg_exit_warning_is_rate_limited(tmp_path,
     assert caplog.messages == [
         f"AI Port analyzer FFmpeg exited before producing frames for {cam.device_id} (rc=7): Invalid decoder"
     ] * 2
+    assert "secret" not in caplog.text and "password" not in caplog.text
 
 
 async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):

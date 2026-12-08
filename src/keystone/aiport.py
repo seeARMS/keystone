@@ -4529,7 +4529,8 @@ class AiPortService:
             if park:
                 continue
             # A stream URL (including a camera name or credentials) is not diagnostic text.
-            diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
+            redacted = redact_stream_urls(failure, stream_url=cam.stream_url)
+            diagnostic = re.sub(r"\w+://\S+", "", redacted).strip()
             ffmpeg_failed = proc is None or rc not in (None, 0)
             # With local FLV input, generic I/O and pipe errors come from the decoder.
             network_error = decoder_input is None and _NETWORK_FAILURE.search(diagnostic)
@@ -4561,7 +4562,7 @@ class AiPortService:
                 videotoolbox_format = "p010le" if videotoolbox_format == "nv12" else "nv12"
                 retrying_videotoolbox_format = True
                 continue
-            excerpt = " ".join(redact_credentials(diagnostic).split())[:240]
+            excerpt = " ".join(diagnostic.split())[:240]
             if not hardware_error:
                 zero_frame_failures = 0
             else:
