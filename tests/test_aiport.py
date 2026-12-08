@@ -2596,9 +2596,10 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     async def detect(_frame):
         nonlocal now
         if now == 100.0:
-            # The relay keeps receiving video during the 20-second baseline inference.
+            # The relay keeps receiving video during the 20-second baseline inference. Its clock
+            # last moved with an audio tag that runs 400 ms ahead of the video.
             now += 20
-            relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_000, 120_250
+            relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_400, 120_250
             for ts_ms in range(50_500, 70_001, 500):
                 relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), ts_ms, extended=False), ts_ms)
             return []
@@ -2618,11 +2619,11 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
 
     fn, event = send.await_args_list[0].args
     assert (fn, event["edgeType"]) == ("EventSmartDetect", "enter")
-    # The second sampled frame left the camera at FLV time 49 s and was read 21 s later.
+    # The second 1 fps sample holds the frame from FLV time 49.5 s, read 20.5 s later.
     if last_tracked_wall_ms is None:
-        assert (event["clockWall"], event["clockStream"]) == (99_250, 49_000)
+        assert (event["clockWall"], event["clockStream"]) == (99_350, 49_500)
     else:
-        assert (event["clockWall"], event["clockStream"]) == (100_000, 49_750)
+        assert (event["clockWall"], event["clockStream"]) == (100_000, 50_150)
     # Only the 20 seconds after the analyzer joined count as analysis lag.
     svc._cameras[cam.device_id] = cam
     assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 20_000
@@ -2639,19 +2640,34 @@ def test_local_subscription_counts_queueing_only_after_video_reaches_it(monkeypa
     relay._gop = [(ts_ms, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), ts_ms)) for ts_ms in (8_000, 9_000, 10_000)]
     local = relay.subscribe_local()
     # The cached GOP was already two seconds old when the decoder joined.
-    assert local.frame_delay_ms(0, now) == (2_000, 0)
+    assert local.frame_timing(500, now) == (8_500, 0)
     now += 0.5
     relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 10_500, extended=False), 10_500)
     now += 3
-    assert local.frame_delay_ms(2_500, now) == (3_000, 3_000)
+    assert local.frame_timing(2_500, now) == (10_500, 3_000)
     # After a 20-second gap, FFmpeg repeats frames for it only once video resumes.
+    now += 17
     relay._publish_local(9, aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), 30_500, extended=False), 30_500)
-    assert local.frame_delay_ms(5_000, now) == (17_500, 0)
+    assert local.frame_timing(5_000, now) == (13_000, 0)
+    # A frame that arrived before the gap has waited all along.
+    assert local.frame_timing(2_500, now) == (10_500, 20_000)
+
+
+def test_analyzer_lag_is_the_longest_wait_in_the_last_five_minutes():
+    cam = PairedCameraState(device_id="GATE", stream_url="rtsp://localhost/gate")
+    cam.record_analyzer_lag(18_000, 0.0)
+    cam.record_analyzer_lag(12_000, 299.0)
+    cam.record_analyzer_lag(3_000, 299.5)
+    assert cam.recent_analyzer_lag_ms(299.5) == 18_000
+    assert cam.recent_analyzer_lag_ms(300.0) == 12_000
+    assert cam.recent_analyzer_lag_ms(599.0) == 3_000
+    assert cam.recent_analyzer_lag_ms(599.5) == 0
+    cam.record_analyzer_lag(20_000, 600.0)
+    assert list(cam.analyzer_lags) == [(600.0, 20_000)]
 
 
 async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
     _svc, cam = _analyzer_camera(tmp_path)
-    cam.analyzer_lag_ms = 16_400
     times = iter([100.0, 699.0, 700.0])
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: next(times)))
     with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
@@ -2659,7 +2675,7 @@ async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, 
             AiPortService._warn_analyzer_overflow(cam)
     warnings = [r.getMessage() for r in caplog.records]
     assert len(warnings) == 2
-    assert warnings[0].startswith("AI Port analysis for GATE fell 16 s behind live video")
+    assert warnings[0].startswith("AI Port analysis for GATE fell behind live video, so Keystone dropped")
 
 
 async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch):

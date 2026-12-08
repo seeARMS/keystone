@@ -380,24 +380,27 @@ class LocalFlvSubscription:
         self.first_ts_ms: int | None = None
         self.live_ts_ms = 0
         self.live_mono = 0.0
-        # Frames before this FLV time reached the decoder late: the cached GOP it started from,
-        # or the frames FFmpeg repeats to fill a gap, which it can emit only once video resumes.
-        self.available_ts_ms = 0
+        # Frames after late_from_ms reached the decoder no earlier than late_until_ms: the cached
+        # GOP it started from, or the frames FFmpeg repeats to fill a gap in the camera's video,
+        # which it can emit only once video resumes.
+        self.late_from_ms = 0
+        self.late_until_ms = 0
 
-    def frame_delay_ms(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
-        """Return how far a decoded frame trails the live stream, and how long it was queued.
+    def frame_timing(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
+        """Return a decoded frame's FLV time and how long it waited to be decoded.
 
         ``media_ms`` is the frame's offset from the first video tag of this subscription.
         """
         if self.first_ts_ms is None:
             return None
-        live_ms = self.live_ts_ms + round((now_mono - self.live_mono) * 1000)
         frame_ms = self.first_ts_ms + round(media_ms)
-        return max(0, live_ms - frame_ms), max(0, live_ms - max(frame_ms, self.available_ts_ms))
+        ready_ms = max(frame_ms, self.late_until_ms) if frame_ms > self.late_from_ms else frame_ms
+        live_ms = self.live_ts_ms + round((now_mono - self.live_mono) * 1000)
+        return frame_ms, max(0, live_ms - ready_ms)
 
     def mark_live(self, ts_ms: int) -> None:
         if ts_ms - self.live_ts_ms > _LOCAL_GAP_MS:
-            self.available_ts_ms = ts_ms
+            self.late_from_ms, self.late_until_ms = self.live_ts_ms, ts_ms
         self.live_ts_ms = ts_ms
         self.live_mono = time.monotonic()
 
@@ -598,7 +601,7 @@ class FlvStreamRelay:
             tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in video]
             subscription.first_ts_ms = video[0][0]
             subscription.mark_live(video[-1][0])
-            subscription.available_ts_ms = video[-1][0]
+            subscription.late_until_ms = video[-1][0]
         elif tag_type == _FLV_AUDIO and self._use_audio and self._aac_sequence is not None:
             sequence = build_flv_tag(tag_type, self._aac_sequence, 0, extended=False)
             tags = []

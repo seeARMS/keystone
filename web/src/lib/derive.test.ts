@@ -692,12 +692,12 @@ describe("services", () => {
   })
 
   it("names AI Port cameras whose analysis fell behind live video", () => {
-    const camerasWith = (lagMs: number) => ({ ...status, aiport: { ...status.aiport, pairedCameras: [
+    const lagging = { ...status, aiport: { ...status.aiport, pairedCameras: [
       { name: "Back gate", analyzerStalled: true, analyzerLagMs: 9_000 },
       { name: "Garage", analyzerLagMs: 16_400 },
-      { name: "Porch", analyzerLagMs: lagMs },
-    ] } })
-    expect(deriveServices(camerasWith(4_999), [], []).find((s) => s.id === "aiport")).toMatchObject({
+      { name: "Porch", analyzerLagMs: 4_999 },
+    ] } }
+    expect(service("aiport", lagging, [])).toMatchObject({
       tone: "warn",
       state: "No analyzed frames",
       notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
@@ -705,7 +705,7 @@ describe("services", () => {
         + "or use a smaller detector.",
     })
     const healthy = { ...status, aiport: { ...status.aiport, pairedCameras: [{ name: "Porch", analyzerLagMs: 5_000 }] } }
-    expect(deriveServices(healthy, [], []).find((s) => s.id === "aiport")).toMatchObject({
+    expect(service("aiport", healthy, [])).toMatchObject({
       tone: "warn", state: "Analysis behind", notice: expect.stringContaining("on Porch (5 s)"),
     })
   })
