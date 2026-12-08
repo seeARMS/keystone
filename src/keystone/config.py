@@ -326,6 +326,7 @@ class SttConfig:
     timeout_seconds: float = 90.0
     max_audio_seconds: float = 120.0
     cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
+    window_seconds: float = 0.0  # openai only: JSON text with approximate window timestamps
 
 
 @dataclass
@@ -599,6 +600,13 @@ class Config:
         stt.max_audio_seconds = float(stt.max_audio_seconds)
         if stt.timeout_seconds <= 0 or stt.max_audio_seconds <= 0:
             raise ValueError("stt.timeout_seconds and stt.max_audio_seconds must be > 0")
+        window_error = "stt.window_seconds must be 0 or between 1 and 30 seconds"
+        try:
+            stt.window_seconds = float(stt.window_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(window_error) from exc
+        if stt.window_seconds != 0 and not 1 <= stt.window_seconds <= 30:
+            raise ValueError(window_error)
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
@@ -1393,6 +1401,7 @@ def load_config(
         ("STT_API_KEY", cfg.stt, "api_key", str),
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
+        ("STT_WINDOW_SECONDS", cfg.stt, "window_seconds", float),
         ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
         ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
         ("LPR_DETECTOR", cfg.lpr, "detector", str),

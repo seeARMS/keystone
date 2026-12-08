@@ -11,6 +11,31 @@ from keystone import cli
 from keystone.config import load_config
 
 
+def test_stt_window_seconds_env_overrides_yaml(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    assert load_config(use_env=False).stt.window_seconds == 0.0
+    path.write_text("stt:\n  window_seconds: 1\n")
+    assert load_config(path, use_env=False).stt.window_seconds == 1.0
+
+    monkeypatch.setenv("KEYSTONE_STT_WINDOW_SECONDS", "5.5")
+    assert load_config(path).stt.window_seconds == 5.5
+    monkeypatch.setenv("KEYSTONE_STT_WINDOW_SECONDS", "30")
+    assert load_config(path).stt.window_seconds == 30.0
+    monkeypatch.setenv("KEYSTONE_STT_WINDOW_SECONDS", "0")
+    assert load_config(path).stt.window_seconds == 0.0
+    monkeypatch.setenv("KEYSTONE_STT_WINDOW_SECONDS", "31")
+    with pytest.raises(ValueError, match=r"stt\.window_seconds"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("value", ["-1", "0.5", "30.01", ".nan", ".inf", "short"])
+def test_stt_window_seconds_rejects_invalid_yaml(tmp_path, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"stt:\n  window_seconds: {value}\n")
+    with pytest.raises(ValueError, match=r"stt\.window_seconds"):
+        load_config(path, use_env=False)
+
+
 def test_load_warns_with_yaml_key_paths_and_preserves_valid_settings(tmp_path, caplog):
     path = tmp_path / "config.yaml"
     path.write_text(

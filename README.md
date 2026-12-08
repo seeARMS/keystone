@@ -437,11 +437,27 @@ Off by default. Turn it on in `config.yaml`:
 ```yaml
 stt:
   enabled: true
-  backend: onnx           # local Whisper (or "openai" for a remote Whisper server)
+  backend: onnx           # local Whisper (or "openai" for a compatible transcription server)
   model: whisper-base     # whisper-tiny | whisper-base | whisper-small
 ```
 
 Restart Keystone, then enable Speech-to-Text under **Protect → Settings → Intelligence** (on Protect 7.4+, toggle **Basic Understanding** **Off → On** and click **Apply Changes**, or switch to **Selected Only** and toggle the **Speech to Text** icon per camera; on Protect 7.3, enable **Speech-to-Text**) plus **Speech** audio detection on audio-capable cameras. Local CPU inference needs no extra packages. Cameras without a microphone return an empty transcript instead of stalling.
+
+For GPT transcription models that return text without timestamps, opt in to voiced windows:
+
+```yaml
+stt:
+  enabled: true
+  backend: openai
+  base_url: https://api.openai.com/v1
+  model: gpt-transcribe
+  api_key: ""             # Set your key here or via KEYSTONE_STT_API_KEY
+  window_seconds: 5
+```
+
+Cue times are approximate. Each cue spans the speech in its window with a short pad. For each Protect Speech-to-Text job, Keystone sends only these trimmed windows from the event's audio-only export, up to `stt.max_audio_seconds`. Hosted APIs bill for the audio sent.
+
+`stt.model`, `stt.api_key`, and `stt.base_url` are independent of the `vision.*` caption settings. Set `stt.window_seconds` (or `KEYSTONE_STT_WINDOW_SECONDS`) to `0` to request native segment timestamps from a compatible model. OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations)
 
 ### License plate recognition
 
