@@ -20,8 +20,9 @@ if TYPE_CHECKING:
 
 
 _VAAPI_DRIVER_HINT = (
-    "FFmpeg could not initialize VA-API on an accessible render node. "
-    "Check FFmpeg's VA-API support and install the matching userspace driver "
+    "FFmpeg's VA-API probe failed on an accessible render node. "
+    "Check FFmpeg's VA-API support for device initialization and video processing (scale_vaapi). "
+    "Install the matching userspace driver "
     "(intel-media-va-driver for recent Intel GPUs or mesa-va-drivers for AMD). "
     "Keystone's standard Docker images include only the AMD VA-API driver. "
     "For Intel GPUs in Docker, use the -intel image (docker-compose.intel.yml)."

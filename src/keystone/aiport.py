@@ -373,6 +373,7 @@ ANALYZER_STALL_SECONDS = 180
 # The dashboard reports the longest analysis delay of this window.
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
+ANALYZER_EXIT_WARN_INTERVAL_S = 300.0
 SOURCE_SNAPSHOT_TIMEOUT_S = 8.0
 # The session has no read timeout and heartbeats start only after the upgrade, so bound the handshake.
 WS_HANDSHAKE_TIMEOUT_S = 30.0
@@ -439,6 +440,7 @@ _NETWORK_FAILURE = re.compile(
 )
 _HARDWARE_FAILURE = re.compile(
     r"va-?api|hwaccel|hwdownload|hwframe download|renderd|\bihd|libva|device creation failed|"
+    r"vaprofile|processing pipeline config|"
     r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
@@ -3962,6 +3964,7 @@ class AiPortService:
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
+        next_exit_warning_at = float("-inf")
         baseline_seeded = False
         # A late verification must only update the cache of the stream that submitted it.
         animal_decisions: list[AnimalDecision] = []
@@ -4528,7 +4531,8 @@ class AiPortService:
             # A stream URL (including a camera name or credentials) is not diagnostic text.
             diagnostic = re.sub(r"\w+://\S+", "", failure).strip()
             ffmpeg_failed = proc is None or rc not in (None, 0)
-            network_error = _NETWORK_FAILURE.search(diagnostic)
+            # With local FLV input, generic I/O and pipe errors come from the decoder.
+            network_error = decoder_input is None and _NETWORK_FAILURE.search(diagnostic)
             local_error = ffmpeg_failed and diagnostic and not network_timeout
             hardware_failure = hwaccel and _HARDWARE_FAILURE.search(diagnostic)
             if (
@@ -4545,18 +4549,22 @@ class AiPortService:
                 continue
             # VideoToolbox may log errors without exiting, leaving stdout stalled.
             stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
-            if hwaccel and (decoder_stalled or (not network_error and (local_error or stalled_hardware))):
-                # FFmpeg cannot negotiate a download format from the VideoToolbox surface.
-                # Try the other bit depth once before giving up on hardware decode.
-                if (
-                    hwaccel == "videotoolbox"
-                    and not retrying_videotoolbox_format
-                    and f"invalid output format {videotoolbox_format} for hwframe download"
-                    in diagnostic.lower()
-                ):
-                    videotoolbox_format = "p010le" if videotoolbox_format == "nv12" else "nv12"
-                    retrying_videotoolbox_format = True
-                    continue
+            hardware_error = hwaccel and (
+                decoder_stalled or stalled_hardware or (local_error and (hardware_failure or not network_error))
+            )
+            # Try the other VideoToolbox surface bit depth once before falling back.
+            retry_with_other_format = (
+                hardware_error and hwaccel == "videotoolbox" and not retrying_videotoolbox_format
+                and f"invalid output format {videotoolbox_format} for hwframe download" in diagnostic.lower()
+            )
+            if retry_with_other_format:
+                videotoolbox_format = "p010le" if videotoolbox_format == "nv12" else "nv12"
+                retrying_videotoolbox_format = True
+                continue
+            excerpt = " ".join(redact_credentials(diagnostic).split())[:240]
+            if not hardware_error:
+                zero_frame_failures = 0
+            else:
                 if frames_this_run == 0:
                     zero_frame_failures += 1
                 if hardware_failure or zero_frame_failures >= 3:
@@ -4564,15 +4572,23 @@ class AiPortService:
                     camera_clock_retry_at = 0.0
                     camera_clock_backoff = 1.0
                     LOG.warning(
-                        "AI Port analyzer disabling %s for %s after %s; using software decode",
+                        "AI Port analyzer disabling %s for %s after %s; using software decode%s",
                         "VA-API" if hwaccel == "vaapi" else "VideoToolbox",
                         cam.device_id,
                         "it produced no frames from the camera stream" if decoder_stalled
                         else f"ffmpeg failure (rc={rc})",
+                        f" ({excerpt})" if excerpt else "",
                     )
                     continue
-            else:
-                zero_frame_failures = 0
+            # rc is set only when stdout reaches EOF and FFmpeg exits without a read exception.
+            if frames_this_run == 0 and rc not in (None, 0):
+                now = time.monotonic()
+                if now >= next_exit_warning_at:
+                    LOG.warning(
+                        "AI Port analyzer FFmpeg exited before producing frames for %s (rc=%s)%s",
+                        cam.device_id, rc, f": {excerpt}" if excerpt else "",
+                    )
+                    next_exit_warning_at = now + ANALYZER_EXIT_WARN_INTERVAL_S
             await asyncio.sleep(backoff)
             if frames_this_run == 0:
                 backoff = min(15.0, backoff * 2)

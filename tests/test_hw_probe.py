@@ -177,6 +177,12 @@ def test_vaapi_ffmpeg_initializes_and_caches_result(linux_devices, monkeypatch, 
         assert kwargs["timeout"] == 5 and kwargs["check"]
         assert argv[0] == "ffmpeg"
         assert argv[argv.index("-init_hw_device") + 1] == f"vaapi=va:{device}"
+        assert argv[argv.index("-filter_hw_device") + 1] == "va"
+        assert argv[argv.index("-i") + 1] == "nullsrc=s=64x64"
+        assert argv[argv.index("-vf") + 1] == (
+            "format=nv12,hwupload,scale_vaapi=w=32:h=32:format=nv12,hwdownload,format=nv12"
+        )
+        assert argv[-5:] == ["-frames:v", "1", "-f", "null", "-"]
         if failure == "driver":
             raise subprocess.CalledProcessError(1, argv)
         if failure == "timeout":

@@ -3253,11 +3253,13 @@ async def test_stderr_retains_only_last_4k():
                 "RTSP timeout",
                 "Server returned 503",
                 "I/O error",
+                "Input/output error",
+                "Broken pipe",
                 "End of file",
-                "rtsp://camera/vaapi: Connection reset by peer",
             ],
             True,
         ),
+        (["rtsp://camera/vaapi: Connection reset by peer"] * 3, True),
         (["Invalid decoder"] * 2 + ["Server returned 401"] + ["Invalid decoder"] * 2, True),
         (["Invalid decoder"] * 3, False),
         (["Invalid decoder"] * 2 + ["READ_TIMEOUT"] + ["Invalid decoder"] * 2, True),
@@ -3315,6 +3317,75 @@ async def test_analyzer_hardware_reconnect_policy(tmp_path, monkeypatch, backend
     assert cam.hwaccel_disabled is (not expected)
 
 
+@pytest.mark.parametrize("prefix", [b"[Parsed_scale_vaapi_1 @ 0x123] ", b""])
+async def test_analyzer_vaapi_processing_failure_falls_back(tmp_path, monkeypatch, caplog, prefix):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport.sys, "platform", "linux")
+    monkeypatch.setattr(hw_probe, "probe_vaapi_ffmpeg", lambda *_: True)
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(
+        prefix + b"Failed to create processing pipeline config: 12 (the requested VAProfile is not supported).\n"
+        b"Failed to inject frame into filter network: Input/output error\n"
+        b"rtsp://user:password@192.0.2.10/path-key?token=example-token\n"
+    )
+    stderr.feed_eof()
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=AsyncMock(return_value=b"")),
+        stderr=stderr, returncode=1, wait=AsyncMock(return_value=1),
+    )
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert launch.await_count == 2
+    assert "vaapi" in launch.await_args_list[0].args
+    assert "-hwaccel" not in launch.await_args_list[1].args
+    assert cam.hwaccel_disabled
+    sleep.assert_not_awaited()
+    assert len(caplog.messages) == 1
+    assert "disabling VA-API" in caplog.text
+    assert "the requested VAProfile is not supported" in caplog.text
+    assert "rtsp://" not in caplog.text and "password" not in caplog.text
+
+
+async def test_analyzer_zero_frame_ffmpeg_exit_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now))
+    warning_counts = []
+
+    async def launch(*_args, **_kwargs):
+        nonlocal now
+        warning_counts.append(len(caplog.messages))
+        if len(warning_counts) == 4:
+            raise asyncio.CancelledError
+        if len(warning_counts) == 3:
+            now += aiport.ANALYZER_EXIT_WARN_INTERVAL_S
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(b"rtsp://user:password@192.0.2.10/path-key?token=example-token: Invalid decoder\n")
+        stderr.feed_eof()
+        return SimpleNamespace(
+            stdout=SimpleNamespace(read=AsyncMock(return_value=b"")),
+            stderr=stderr, returncode=7, wait=AsyncMock(return_value=7),
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert warning_counts == [0, 1, 1, 2]
+    assert all(record.levelno == logging.WARNING for record in caplog.records)
+    assert caplog.messages == [
+        f"AI Port analyzer FFmpeg exited before producing frames for {cam.device_id} (rc=7): Invalid decoder"
+    ] * 2
+
+
 async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "auto"
@@ -3367,6 +3438,8 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
         ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
         ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
         ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
+        ("Input/output error", True),
+        ("Broken pipe", True),
     ],
 )
 async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
@@ -3386,6 +3459,7 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
 
     cache_gop()
     hw = []
+    exit_error = decoder in {"Input/output error", "Broken pipe"}
 
     async def fake_exec(*args, **_kwargs):
         hw.append(args[args.index("-hwaccel") + 1] if "-hwaccel" in args else None)
@@ -3406,16 +3480,20 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
                 relay._reset_local_media()
                 cache_gop()  # The restarted upstream caches a new GOP.
                 return b""
+            elif exit_error:
+                return b""
             raise TimeoutError
 
         stderr = asyncio.StreamReader()
+        if exit_error:
+            stderr.feed_data(decoder.encode())
         stderr.feed_eof()
         stdin = SimpleNamespace(
             write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None
         )
         return SimpleNamespace(
             stdin=stdin, stdout=SimpleNamespace(read=read), stderr=stderr,
-            returncode=0 if decoder == "relay_restart" else -9, wait=AsyncMock(return_value=0),
+            returncode=int(exit_error), wait=AsyncMock(return_value=int(exit_error)),
         )
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -3426,7 +3504,10 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
     assert hw == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
     assert cam.hwaccel_disabled is falls_back
     disabled = f"disabling VA-API for {cam.device_id} after it produced no frames from the camera stream"
-    assert (disabled in caplog.text) is falls_back
+    assert (disabled in caplog.text) is (falls_back and not exit_error)
+    if exit_error:
+        assert "disabling VA-API" in caplog.text
+        assert decoder in caplog.text
     assert "interrupted ()" not in caplog.text
 
 
@@ -3572,7 +3653,7 @@ async def test_successful_replay_and_park_reset_vaapi_failures(vaapi_replay_came
 
 @pytest.mark.parametrize("alternate_works", [True, False])
 async def test_videotoolbox_retries_with_p010_before_using_software(
-    tmp_path, monkeypatch, alternate_works
+    tmp_path, monkeypatch, caplog, alternate_works
 ):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
@@ -3613,6 +3694,7 @@ async def test_videotoolbox_retries_with_p010_before_using_software(
         assert commands[2] == commands[1]
         assert cam.frames_analyzed == 1
     assert cam.hwaccel_disabled == (not alternate_works)
+    assert "FFmpeg exited before producing frames" not in caplog.text
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
