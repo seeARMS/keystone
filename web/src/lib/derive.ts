@@ -700,10 +700,13 @@ export function deriveServices(
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
   const stalledNames = paired.filter((cam) => cam?.analyzerStalled)
     .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
+  const incompatibleNames = paired.filter((cam) => cam?.avcIncompatible)
+    .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
   const laggingNames = paired.filter((cam) => !cam?.analyzerStalled && num(cam?.analyzerLagMs) >= ANALYZER_LAG_WARN_MS)
     .map((cam) => `${resolveCameraName(str(cam.deviceId), cam.name, status.cameras)} (${Math.round(num(cam.analyzerLagMs) / 1000)} s)`)
   const apNotices = [
     stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
+    incompatibleNames.length && `Live view and recording are unavailable on ${incompatibleNames.join(", ")} because the stream is not H.264. Set the camera stream encoding to H.264.`,
     laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. Turn on hardware acceleration or use a smaller detector.`,
   ].filter(Boolean)
   const pkg = packageDetector(ap)
@@ -731,17 +734,16 @@ export function deriveServices(
     { label: "Plates", value: fmtInt(totalPlates(ap)) },
   ]
   if (pkgTotal > 0 || pkg.enabled) apStats.push({ label: "Packages", value: fmtInt(pkgTotal) })
+  const cameraWarning = stalledNames.length ? "No analyzed frames"
+    : incompatibleNames.length ? "H.264 required"
+      : laggingNames.length ? "Analysis behind" : undefined
   const aiport: ServiceView = {
     id: "aiport",
     title: "Virtual AI Port",
     ...(!ap.enabled
       ? { tone: "off" as const, state: "Off" }
       : ap.connected
-        ? stalledNames.length
-          ? { tone: "warn" as const, state: "No analyzed frames" }
-          : laggingNames.length
-            ? { tone: "warn" as const, state: "Analysis behind" }
-            : { tone: "ok" as const, state: "Online" }
+        ? { tone: cameraWarning ? "warn" : "ok", state: cameraWarning ?? "Online" }
         : ap.lastError
           ? { tone: "error" as const, state: "Error" }
           : { tone: "warn" as const, state: "Ready to adopt" }),
@@ -752,7 +754,7 @@ export function deriveServices(
     stats: ap.enabled ? apStats : undefined,
     disabledHint: ap.enabled ? undefined : "aiport.enabled: true",
     notice: ap.enabled && apNotices.length ? apNotices.join(" ") : undefined,
-    noticeLabel: "Camera analysis",
+    noticeLabel: incompatibleNames.length ? "Cameras" : "Camera analysis",
     error: errorText(ap.lastError),
     raw: (({ pairedCameras: _omit, ...rest }) => rest)(ap),
   }
@@ -1231,6 +1233,7 @@ export interface CameraView {
   resolution: string
   fps: number
   state: "live" | "partial" | "idle"
+  relayWarning: string | null
   channels: { name: string; connected: boolean; bytes: number; stream: string }[]
   bytes: number
   hwaccelLabel: string | null
@@ -1296,6 +1299,9 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
         resolution: width && height ? `${width}×${height}` : "—",
         fps: num(cam.fps),
         state: live === channels.length ? "live" : live > 0 ? "partial" : "idle",
+        relayWarning: cam.avcIncompatible
+          ? errorText(cam.relayError) ?? "Set the camera stream encoding to H.264 for live view and recording."
+          : null,
         channels,
         bytes: num(cam.bytesSent, channels.reduce((a, c) => a + c.bytes, 0)),
         hwaccelLabel: decodeLabel(cam),

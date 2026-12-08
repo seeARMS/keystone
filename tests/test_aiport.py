@@ -4732,6 +4732,114 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
         await server.wait_closed()
 
 
+@pytest.mark.parametrize(
+    ("supported_modes", "cqp_succeeds"),
+    [pytest.param(b"CQP, ICQ", True, id="recovers"), pytest.param(b"CQP", False, id="stops")],
+)
+async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
+    tmp_path: Path, monkeypatch, supported_modes, cqp_succeeds,
+):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.camera_clock = "CAM_HEVC"
+    cfg.acceleration.ffmpeg_transcode_qp = 29
+    cfg.resolve_defaults()
+    monkeypatch.setattr(aiport, "probe_vaapi_device", lambda _path: True)
+    service = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    attempts = []
+    cqp_outputs: asyncio.Queue[asyncio.StreamReader] = asyncio.Queue()
+    encoder_error = b"[h264_vaapi @ 0x123] No usable encoding entrypoint found.\n"
+    open_error = b"[vost#0:0/h264_vaapi @ 0x456] Error while opening encoder.\n"
+    summary = b"[out#0/flv @ 0x789] Nothing was written into output file.\nConversion failed!\n"
+
+    async def launch(*args, **_kwargs):
+        flv_args = args[:args.index("pipe:1") + 1]
+        attempts.append(flv_args)
+        stdout = asyncio.StreamReader()
+        stderr = asyncio.StreamReader()
+        if flv_args[flv_args.index("-c:v") + 1] == "copy":
+            error = b"[flv @ 0x123] Tag [7][0][0][0] incompatible with output codec id '173'\n"
+        elif "-b:v" in args:
+            error = (
+                b"[h264_vaapi @ 0x123] Driver does not support any RC mode compatible with "
+                b"selected options (supported modes: %s).\n" % supported_modes + open_error
+                + b"[out#1/mp4 @ 0x789] Nothing was written into output file.\n"
+            )
+        elif not cqp_succeeds:
+            error = encoder_error + open_error
+        else:
+            error = b""
+            cqp_outputs.put_nowait(stdout)
+        if error:
+            stderr.feed_data(error + summary)
+            stdout.feed_eof()
+        stderr.feed_eof()
+        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    server, port = await _start_discard_ingest_server()
+    cam = PairedCameraState(
+        device_id="CAM_HEVC",
+        stream_url="rtsp://192.0.2.10/stream",
+        channels={"video1": (f"tcp://127.0.0.1:{port}", "CAM_HEVC_0")},
+    )
+    relay = service._create_camera_relay(cam)
+    try:
+        relay.start()
+        async with asyncio.timeout(3):
+            if cqp_succeeds:
+                stdout = await cqp_outputs.get()
+                while relay._sinks["video1"].writer is None:
+                    await asyncio.sleep(0.01)
+                stdout.feed_data(
+                    b"FLV\x01\x01\x00\x00\x00\x09\x00\x00\x00\x00"
+                    + build_flv_tag(9, bytes.fromhex("17000000000142001effe100046742001e01000168"), 0, extended=False)
+                    + build_flv_tag(9, b"\x17\x01\x00\x00\x00" + _avcc_nalus(b"\x65"), 33, extended=False)
+                )
+                while not relay.running:
+                    await asyncio.sleep(0.01)
+                assert relay.bytes_sent > 0 and relay.last_error is None
+                assert not relay.avc_incompatible and not relay.unavailable
+                stdout.feed_eof()
+                await cqp_outputs.get()
+            else:
+                assert relay._task is not None
+                await relay._task
+                assert relay.avc_incompatible and relay.unavailable
+                assert relay.last_error and encoder_error.decode().strip() in relay.last_error
+
+        passthrough, bitrate, cqp, *reconnects = attempts
+        assert reconnects == ([cqp] if cqp_succeeds else [])
+        assert passthrough[passthrough.index("-c:v") + 1] == "copy"
+        assert bitrate[bitrate.index("-b:v") + 1] == "8M"
+        assert cqp[cqp.index("-rc_mode") + 1] == "CQP"
+        assert cqp[cqp.index("-qp") + 1] == "29"
+        assert "-b:v" not in cqp and "-maxrate" not in cqp
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+
+def test_aiport_status_reports_avc_incompatible_relay(tmp_path: Path, monkeypatch):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.resolve_defaults()
+    monkeypatch.setattr(aiport, "probe_vaapi_device", lambda _path: False)
+    service = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    cam = PairedCameraState(device_id="CAM_HEVC", stream_url="rtsp://192.0.2.10/stream")
+    service._cameras[cam.device_id] = cam
+    (no_relay,) = service.status()["pairedCameras"]
+    assert no_relay["avcIncompatible"] is False and no_relay["relayError"] is None
+
+    relay = cam.relay = service._create_camera_relay(cam)
+    relay.last_error = "Test encoder error"
+    (retrying,) = service.status()["pairedCameras"]
+    assert retrying["avcIncompatible"] is False and retrying["relayError"] is None
+
+    relay.avc_incompatible = True
+    (incompatible,) = service.status()["pairedCameras"]
+    assert incompatible["avcIncompatible"] is True and incompatible["relayError"] == relay.last_error
+
+
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
     cfg = Config(state_dir=tmp_path / "state")

@@ -717,6 +717,32 @@ describe("services", () => {
     expect(overallHealth(services).tone).not.toBe("ok")
   })
 
+  it("warns when paired cameras need H.264 for live view and recording", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", avcIncompatible: true },
+      { name: "Garage", avcIncompatible: true },
+      { name: "Porch", analyzerLagMs: 9_000 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "H.264 required",
+      notice: expect.stringContaining(
+        "Live view and recording are unavailable on Back gate, Garage because the stream is not H.264. "
+        + "Set the camera stream encoding to H.264.",
+      ),
+    })
+  })
+
+  it("keeps the H.264 notice when an analyzer stall or connection error takes priority", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Garage", avcIncompatible: true, analyzerStalled: true },
+    ] } }
+    const notice = expect.stringContaining("Live view and recording are unavailable on Garage because the stream is not H.264.")
+    expect(service("aiport", input, [])).toMatchObject({ tone: "warn", state: "No analyzed frames", notice })
+    const disconnected = { ...input, aiport: { ...input.aiport, connected: false, lastError: "Connection failed" } }
+    expect(service("aiport", disconnected, [])).toMatchObject({ tone: "error", state: "Error", notice })
+  })
+
   it("treats AI-Port-only mode (control disabled) as operational when AI Port is online", () => {
     const standalone: KeystoneStatus = {
       control: { enabled: false, adopted: false, connected: false },
@@ -761,6 +787,25 @@ describe("cameras", () => {
       { id: "021122334401", name: "Front Porch", showId: true },
       { id: "021122334402", name: "021122334402", showId: false },
     ])
+  })
+
+  it("includes the H.264 relay warning with diagnostic details when available", () => {
+    const cameras = deriveCameras({
+      aiport: {
+        enabled: true,
+        pairedCameras: [
+          { deviceId: "a", avcIncompatible: true, relayError: "VA-API could not open the encoder" },
+          { deviceId: "b", avcIncompatible: true },
+          { deviceId: "c", relayRunning: true },
+        ],
+      },
+    })
+    expect(cameras).toMatchObject([
+      { state: "idle", relayWarning: "VA-API could not open the encoder" },
+      { state: "idle", relayWarning: expect.stringContaining("H.264") },
+      { state: "live", relayWarning: null },
+    ])
+    expect(cameraTotals(cameras).streaming).toBe(1)
   })
 
   it("labels VideoToolbox and VA-API with support for older status payloads", () => {

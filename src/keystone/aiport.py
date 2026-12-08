@@ -957,6 +957,10 @@ class AiPortService:
                         (cam.relay and cam.relay.running)
                         or (cam.substream_relay and cam.substream_relay.running)
                     ),
+                    "avcIncompatible": bool(cam.relay and cam.relay.avc_incompatible),
+                    "relayError": (
+                        cam.relay.last_error if cam.relay and cam.relay.avc_incompatible else None
+                    ),
                     "channels": {
                         **(cam.relay.channel_status() if cam.relay else {}),
                         **(cam.substream_relay.channel_status() if cam.substream_relay else {}),
@@ -2416,10 +2420,13 @@ class AiPortService:
             return None
         if not probe_vaapi_device(accel.ffmpeg_device):
             return None
+        rc_mode = accel.ffmpeg_transcode_rc_mode
+        qp = accel.ffmpeg_transcode_qp
         return VaapiTranscode(
             device=accel.ffmpeg_device,
             hardware_decode=hardware_decode,
-            cqp=accel.ffmpeg_transcode_qp if accel.ffmpeg_transcode_rc_mode == "cqp" else None,
+            cqp=qp if rc_mode == "cqp" else None,
+            fallback_cqp=qp if rc_mode == "bitrate" else None,
         )
 
     @staticmethod

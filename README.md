@@ -730,6 +730,8 @@ At AI Port startup, Keystone warns and uses software decode if an explicitly req
 
 ### AI Port VA-API transcoding
 
+Use native H.264 on the camera whenever it supports it. H.264 passes through without transcoding and avoids saturating a single iGPU's Quick Sync video engine when running several 2K or 4K cameras.
+
 `acceleration.ffmpeg_transcode` controls the H.264 encoder used when the AI Port relay cannot pass through a camera's video.
 
 | Mode | Relay behavior |
@@ -740,7 +742,7 @@ At AI Port startup, Keystone warns and uses software decode if an explicitly req
 
 The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
 
-`ffmpeg_transcode_rc_mode: bitrate` keeps the default 8 Mbps target and 12 Mbps maximum. For older Intel GPUs whose drivers only offer constant quantization parameter (CQP) rate control, use `cqp`. Set `ffmpeg_transcode_qp` to an integer from 1 to 51 (default 26). Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
+`ffmpeg_transcode_rc_mode: bitrate` starts with an 8 Mbps target and 12 Mbps maximum. If FFmpeg reports that the VA-API driver's supported modes are incompatible with those settings and lists constant quantization parameter (CQP) among them, the relay automatically retries with CQP using `ffmpeg_transcode_qp` (default 26). Set `ffmpeg_transcode_rc_mode: cqp` to use CQP from the first attempt. Valid QP values range from 1 to 51. Lower values generally preserve more detail and produce larger recordings. With CQP, bandwidth and storage use vary with scene complexity.
 
 For an older Intel GPU with unstable HEVC decoding, the following configuration uses software decoding, VA-API encoding, and OpenVINO GPU inference. Software HEVC decoding increases CPU use, especially with high-resolution streams or several cameras.
 

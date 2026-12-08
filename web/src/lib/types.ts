@@ -232,6 +232,8 @@ export interface PairedCamera {
   height?: number
   fps?: number
   relayRunning?: boolean
+  avcIncompatible?: boolean
+  relayError?: string | null
   bytesSent?: number
   channels?: Record<string, ChannelInfo>
   enabledTypes?: string[]

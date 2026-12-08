@@ -13,7 +13,7 @@ import struct
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import islice
 from typing import BinaryIO
@@ -78,6 +78,20 @@ _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
     r"|^\[aost#0:1(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+)
+_CQP_FALLBACK_ERROR_RE = re.compile(
+    r"Driver does not support any RC mode compatible with selected options"
+    r"\s*\(supported modes:[^)]*\bCQP\b[^)]*\)",
+    re.IGNORECASE,
+)
+_VIDEO_ENCODER_ERROR_RE = re.compile(
+    r"^\[h264_vaapi\b|^\[vost#0:0(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+)
+_FFMPEG_SUMMARY_RE = re.compile(
+    r"Nothing was written into output file|Conversion failed|Error closing (?:output )?file"
+    r"|Error (?:opening output files|writing trailer)|Task finished with error code"
+    r"|Terminating thread with return code",
+    re.IGNORECASE,
 )
 
 
@@ -748,6 +762,7 @@ class VaapiTranscode:
     device: str
     hardware_decode: bool
     cqp: int | None
+    fallback_cqp: int | None = None
 
 
 class FlvStreamRelay:
@@ -788,6 +803,7 @@ class FlvStreamRelay:
         self._vaapi_transcode = vaapi_transcode
         self.transcoding = False
         self._transcode_verified = False  # True once a re-encoded stream has reached Protect
+        self._cqp_fallback_needed = False
         self.device_id = device_id
         self.rtsp_url = rtsp_url
         self.destination = destination
@@ -1255,6 +1271,7 @@ class FlvStreamRelay:
             just_fell_back_to_video = False
             self._stream_established = False
             self._last_stderr = ""
+            self._cqp_fallback_needed = False
             self._clock_startup_failed = False
             delay = 1.0
             try:
@@ -1293,6 +1310,22 @@ class FlvStreamRelay:
             except Exception as exc:
                 if self._stopped:
                     break
+                transcode = self._vaapi_transcode
+                if (
+                    self.transcoding
+                    and not self._transcode_verified
+                    and self._cqp_fallback_needed
+                    and transcode is not None
+                    and transcode.cqp is None
+                    and transcode.fallback_cqp is not None
+                ):
+                    self._vaapi_transcode = replace(transcode, cqp=transcode.fallback_cqp)
+                    LOG.info(
+                        "FLV relay for %s: VA-API bitrate rate control is unsupported on %s, "
+                        "retrying with CQP (qp=%d)",
+                        self.device_id, transcode.device, transcode.fallback_cqp,
+                    )
+                    continue  # Retry immediately without outage backoff.
                 if self._stream_established:
                     # Streaming succeeded before this drop; start reconnect backoff fresh.
                     backoff = 1.0
@@ -1555,7 +1588,12 @@ class FlvStreamRelay:
                 [*args, *CameraClock.probe_output_args(write_fd)], probe_write=probe_write,
             )
         except Exception as exc:
-            if not self._stream_established and not self.avc_incompatible and self._clock_startup_failed:
+            if (
+                not self._stream_established
+                and not self.avc_incompatible
+                and not self._cqp_fallback_needed
+                and self._clock_startup_failed
+            ):
                 self._clock_retry_at = time.monotonic() + self._clock_backoff
                 self._clock_backoff = min(15.0, self._clock_backoff * 2)
                 LOG.warning("AI Port camera clock probe startup failed for %s", self.device_id)
@@ -1818,6 +1856,7 @@ class FlvStreamRelay:
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
         if proc.stderr is None:
             return
+        last_priority = -1
         while True:
             line = await proc.stderr.readline()
             if not line:
@@ -1826,13 +1865,26 @@ class FlvStreamRelay:
                 line.decode("utf-8", errors="replace").strip(),
                 stream_url=self.rtsp_url,
             )
-            if text:
-                if self._camera_clock is not None and _CLOCK_STARTUP_ERROR.search(text):
-                    self._clock_startup_failed = True
-                clipped = text[:240]
-                if _FLV_AVC_TAG_REJECTION in clipped or not (
-                    _FLV_AVC_TAG_REJECTION in self._last_stderr
-                    or _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr)
-                ):
-                    self._last_stderr = clipped
-                LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
+            if not text:
+                continue
+            if self._camera_clock is not None and _CLOCK_STARTUP_ERROR.search(text):
+                self._clock_startup_failed = True
+
+            priority = 1  # Ordinary stderr, updated until a specific error is found.
+            if _FLV_AVC_TAG_REJECTION in text:
+                priority = 5
+            elif _CQP_FALLBACK_ERROR_RE.search(text):
+                self._cqp_fallback_needed = True
+                priority = 4
+            elif _AUDIO_OUTPUT_INIT_ERROR_RE.match(text):
+                priority = 3
+            elif _VIDEO_ENCODER_ERROR_RE.match(text):
+                priority = 2
+            elif _FFMPEG_SUMMARY_RE.search(text):
+                priority = 0
+
+            clipped = text[:240]
+            if priority > last_priority or priority == last_priority == 1:
+                self._last_stderr = clipped
+                last_priority = priority
+            LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
