@@ -619,18 +619,24 @@ def test_create_onnx_session_silent_cpu_fallback_label(
         ("GPU", ["CPU", "GPU.0"], "GPU", False),
         ("GPU.1", ["CPU", "GPU.0"], None, True),
         ("NPU", ["CPU", "NPU"], "NPU", False),
-        ("AUTO:GPU,CPU", ["CPU", "GPU"], "AUTO:GPU,CPU", False),
-        ("AUTO:NPU,GPU,CPU", ["CPU", "NPU"], "AUTO:NPU,CPU", False),
+        # With an accelerator, AUTO drops CPU so OpenVINO can't compile on its CPU plugin (#235).
+        ("AUTO:GPU,CPU", ["CPU", "GPU"], "GPU", False),
+        ("AUTO:NPU,GPU,CPU", ["CPU", "NPU"], "NPU", False),
+        ("AUTO:NPU,GPU,CPU", ["CPU", "GPU", "NPU"], "AUTO:NPU,GPU", False),
+        ("AUTO", ["CPU", "GPU"], "GPU", False),
         ("AUTO:NPU,GPU", ["CPU", "GPU"], "GPU", False),
     ],
 )
-def test_openvino_device_resolution(monkeypatch, spec, devices, target, fell_back):
+def test_openvino_device_resolution(monkeypatch, caplog, spec, devices, target, fell_back):
     env = _install_fake_ort(monkeypatch)
     probe_result = ort_runtime.OpenVinoProbeResult(tuple((device, device) for device in devices))
     monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: probe_result)
-    session, provider = create_onnx_session(
-        "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
-    )
+    with caplog.at_level("INFO", logger="keystone.ort_runtime"):
+        session, provider = create_onnx_session(
+            "model.onnx", acceleration=AccelerationConfig(provider="openvino", openvino_device=spec),
+        )
+    compiling = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Compiling")]
+    assert compiling == ([] if target is None else [f"Compiling model.onnx with OpenVINO on {target}"])
     assert session.requested_provider == f"{OPENVINO_EP}({spec})"
     assert session.fell_back == fell_back
     assert bool(session.fallback_reason) == fell_back

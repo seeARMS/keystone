@@ -822,23 +822,22 @@ def _resolve_openvino_device(device: str) -> tuple[str | None, str | None]:
     available |= {device_id.split(".", 1)[0] for device_id in available}
     mode, sep, targets = device.upper().partition(":")
     if mode == "AUTO" and not sep:
-        if available.intersection({"GPU", "NPU"}):
-            return device, None
-        targets = "CPU"
+        targets = "GPU,NPU,CPU"
     elif not sep:
         targets = mode
     requested = [target.strip() for target in targets.split(",")]
     matched = [target for target in requested if target.split("_", 1)[0] in available]
-    if matched and any(target != "CPU" for target in matched):
-        if mode == "AUTO":
-            if len(matched) == 1:
-                return matched[0], None
-            if len(matched) != len(requested):
-                return f"AUTO:{','.join(matched)}", None
-        return device, None
-    # Without an accelerator, use ONNX Runtime's CPU provider. OpenVINO's CPU plugin needs
-    # several times the memory (about 5 GB instead of 0.6 GB for int8 CLIP ViT-L/14, #235);
-    # openvino_device: CPU still requests it explicitly.
+    accelerators = [target for target in matched if target != "CPU"]
+    if accelerators:
+        if mode != "AUTO":
+            return device, None
+        # AUTO never gets CPU: with CPU listed, OpenVINO also compiles on its CPU plugin (to
+        # start before the GPU is ready, or after a failed GPU compile), which needs about 5 GB
+        # instead of 0.6 GB for int8 CLIP ViT-L/14 (#235). ONNX Runtime's CPU provider is the
+        # fallback, and openvino_device: CPU still requests the CPU plugin explicitly.
+        if len(accelerators) == 1:
+            return accelerators[0], None
+        return f"AUTO:{','.join(accelerators)}", None
     visible = ", ".join(device_id for device_id, _ in devices) or "no devices"
     return None, f"OpenVINO found {visible} and no accelerator matching {device}."
 
@@ -1099,6 +1098,8 @@ def create_onnx_session(
             LOG.warning("%s for %s: %s Using CPU.", OPENVINO_EP, tag, fallback_reason)
 
     if resolved_device is not None:
+        # Before the compile, so a host that runs out of memory still logs the backend.
+        LOG.info("Compiling %s with OpenVINO on %s", tag, resolved_device)
         ov_opts = build_openvino_provider_options(
             device=resolved_device,
             cache_dir=cache_dir,
