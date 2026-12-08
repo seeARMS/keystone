@@ -313,6 +313,9 @@ def _update_gop_cache(
 _STREAM_NAME_PLACEHOLDER = "__KEYSTONE_STREAM__"
 MAX_GOP_CACHE_BYTES = 4 * 1024 * 1024  # Cap cached current GOP for instant mid-stream channel joins
 MAX_SINK_WRITE_BUFFER = 2 * 1024 * 1024  # Drop a stalled sink before it can backpressure other channels
+_SINK_INITIAL_BACKOFF_SECONDS = 0.5
+_SINK_MAX_BACKOFF_SECONDS = 15.0
+_SINK_STABLE_SECONDS = 5.0
 DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
@@ -347,13 +350,28 @@ class _FlvChannelSink:
     reader: asyncio.StreamReader | None = None
     writer: asyncio.StreamWriter | None = None
     initialized: bool = False
+    initialized_mono: float = 0.0
+    last_write_mono: float = 0.0
     last_sync_mono: float = 0.0
     bytes_sent: int = 0
+    session_bytes_sent: int = 0
     next_connect_mono: float = 0.0
-    backoff: float = 1.0
+    backoff: float = _SINK_INITIAL_BACKOFF_SECONDS
     stalled_since_mono: float = 0.0
     connect_task: asyncio.Task[None] | None = None
     closed: bool = False
+
+
+def _sink_close_reason(sink: _FlvChannelSink) -> str:
+    exc = sink.reader.exception() if sink.reader is not None else None
+    if exc is not None:
+        reason = f"FLV ingest socket reset by Protect: {type(exc).__name__}: {exc}"
+    else:
+        reason = "FLV ingest socket closed by Protect"
+    if sink.initialized and sink.initialized_mono > 0.0:
+        elapsed = max(0.0, sink.last_write_mono - sink.initialized_mono)
+        reason += f" after {elapsed:.1f}s, {sink.session_bytes_sent} bytes"
+    return reason
 
 
 def _local_header(tag_type: int) -> bytes:
@@ -746,25 +764,30 @@ class FlvStreamRelay:
         sink.writer = None
         sink.reader = None
         sink.initialized = False
+        sink.initialized_mono = 0.0
+        sink.last_write_mono = 0.0
+        sink.session_bytes_sent = 0
         sink.stalled_since_mono = 0.0
         if writer is not None and not writer.is_closing():
             with contextlib.suppress(Exception):
                 writer.close()
 
-    def _drop_sink_connection(
-        self, sink: _FlvChannelSink, *, reason: str, delay: float | None = None
-    ) -> None:
+    def _drop_sink_connection(self, sink: _FlvChannelSink, *, reason: str) -> None:
+        wait = sink.backoff
+        sink.next_connect_mono = time.monotonic() + wait
+        sink.backoff = min(_SINK_MAX_BACKOFF_SECONDS, wait * 2)
+
         writer = sink.writer
         sink.writer = None
         sink.reader = None
         sink.initialized = False
+        sink.initialized_mono = 0.0
+        sink.last_write_mono = 0.0
+        sink.session_bytes_sent = 0
         sink.stalled_since_mono = 0.0
         if writer is not None and not writer.is_closing():
             with contextlib.suppress(Exception):
                 writer.close()
-        wait = sink.backoff if delay is None else delay
-        sink.next_connect_mono = time.monotonic() + wait
-        sink.backoff = min(15.0, max(0.5, sink.backoff * 2))
         self.last_error = redact_credentials(reason)
         LOG.warning(
             "FLV sink %s[%s] (%s) disconnected (%s); retrying in %.1fs",
@@ -822,7 +845,6 @@ class FlvStreamRelay:
             sink.reader = reader
             sink.writer = writer
             sink.initialized = False
-            sink.backoff = 1.0
             sink.stalled_since_mono = 0.0
         except asyncio.CancelledError:
             if writer is not None and not writer.is_closing():
@@ -849,8 +871,11 @@ class FlvStreamRelay:
             sink.writer = None
             sink.reader = None
             sink.initialized = False
+            sink.initialized_mono = 0.0
+            sink.last_write_mono = 0.0
+            sink.session_bytes_sent = 0
             sink.next_connect_mono = 0.0
-            sink.backoff = 1.0
+            sink.backoff = _SINK_INITIAL_BACKOFF_SECONDS
             sink.stalled_since_mono = 0.0
             if writer is not None:
                 if not writer.is_closing():
@@ -1057,12 +1082,14 @@ class FlvStreamRelay:
         writer = sink.writer
         if writer is None or sink.closed:
             return False
-        if writer.is_closing() or (sink.reader is not None and sink.reader.at_eof()):
-            self._drop_sink_connection(sink, reason="FLV ingest socket closed by Protect", delay=0.5)
-            return False
+        reader = sink.reader
         transport = writer.transport
-        if transport is None:
-            self._drop_sink_connection(sink, reason="FLV ingest socket closed by Protect", delay=0.5)
+        if (
+            writer.is_closing()
+            or (reader is not None and (reader.at_eof() or reader.exception() is not None))
+            or transport is None
+        ):
+            self._drop_sink_connection(sink, reason=_sink_close_reason(sink))
             return False
         if transport.get_write_buffer_size() > MAX_SINK_WRITE_BUFFER:
             self._drop_sink_connection(sink, reason="FLV ingest socket stalled (write buffer full)")
@@ -1070,13 +1097,14 @@ class FlvStreamRelay:
         try:
             writer.write(data)
             sink.bytes_sent += len(data)
+            sink.session_bytes_sent += len(data)
             self.bytes_sent += len(data)
             buffered = transport.get_write_buffer_size()
             if buffered > MAX_SINK_WRITE_BUFFER:
                 self._drop_sink_connection(sink, reason="FLV ingest socket stalled (write buffer full)")
                 return False
+            now = time.monotonic()
             if buffered >= 65536:
-                now = time.monotonic()
                 if sink.stalled_since_mono == 0.0:
                     sink.stalled_since_mono = now
                 elif now - sink.stalled_since_mono >= 2.0:
@@ -1084,6 +1112,14 @@ class FlvStreamRelay:
                     return False
             else:
                 sink.stalled_since_mono = 0.0
+            if sink.initialized:
+                sink.last_write_mono = now
+                if (
+                    sink.backoff > _SINK_INITIAL_BACKOFF_SECONDS
+                    and sink.initialized_mono > 0.0
+                    and now - sink.initialized_mono >= _SINK_STABLE_SECONDS
+                ):
+                    sink.backoff = _SINK_INITIAL_BACKOFF_SECONDS
             return True
         except Exception as exc:
             self._drop_sink_connection(sink, reason=f"{type(exc).__name__}: {exc}")
@@ -1124,8 +1160,9 @@ class FlvStreamRelay:
         if not self._write_to_sink(sink, b"".join(chunks)):
             return False
         sink.initialized = True
+        sink.initialized_mono = now_mono
+        sink.last_write_mono = now_mono
         sink.last_sync_mono = now_mono
-        sink.backoff = 1.0
         host, port, encrypted = parse_flv_destination(sink.destination)
         LOG.info(
             "FLV relay active for %s [%s] -> %s:%d (streamName=%s, encrypted=%s)",

@@ -3591,6 +3591,74 @@ async def test_h265_avc_incompatible_relay_does_not_freeze_stream_clock(tmp_path
     assert stream_ms >= 59_000
 
 
+@pytest.mark.parametrize(
+    ("close_mode", "retries"),
+    [
+        ("fin", [0.5, 1.0, 2.0, 4.0, 8.0, 15.0, 15.0, 0.5]),
+        ("gap", [0.5, 1.0, 2.0]),
+        ("rst", [0.5, 1.0, 2.0]),
+        ("idle", [0.5, 1.0]),
+    ],
+)
+async def test_flv_sink_close_backoff_and_diagnostics(monkeypatch, caplog, close_mode, retries):
+    now = 100.0
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    connect = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_CLOSE", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", stream_name="CAM_CLOSE_0", include_audio=False,
+    )
+    sink = relay._sinks["video1"]
+    for attempt, delay in enumerate(retries):
+        reader = asyncio.StreamReader()
+        writer = Mock(spec=asyncio.StreamWriter)
+        writer.is_closing.return_value = False
+        writer.transport = Mock()
+        writer.transport.get_write_buffer_size.return_value = 0
+        connect.return_value = reader, writer
+        await relay._connect_sink(sink)
+        if close_mode != "idle":
+            assert relay._bootstrap_sink(
+                sink, ext_head=b"FLV\x01\x03\x00\x00\x00\x09\x00\x00\x00\x00",
+                cached_metadata=None,
+                cached_avc_seq=b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68",
+                cached_aac_seq=None, gop_tags=[], ts_ms=0, now_mono=now,
+            )
+            assert relay._write_to_sink(sink, b"live data")
+        expected_elapsed = 0.0
+        if close_mode == "fin" and attempt == len(retries) - 1:
+            # A healthy write past _SINK_STABLE_SECONDS proves the session survived and resets backoff.
+            now += aiport_flv._SINK_STABLE_SECONDS
+            assert relay._write_to_sink(sink, b"steady frame")
+            expected_elapsed = aiport_flv._SINK_STABLE_SECONDS
+            now += 0.125
+        elif close_mode == "gap" and attempt == len(retries) - 1:
+            # Protect closed immediately, but a 6s frame gap delays noticing EOF: must not reset backoff.
+            now += aiport_flv._SINK_STABLE_SECONDS + 1.0
+        else:
+            now += 0.125
+
+        if close_mode == "rst":
+            reader.set_exception(ConnectionResetError("Connection reset by peer"))
+            reason = "FLV ingest socket reset by Protect: ConnectionResetError: Connection reset by peer"
+        else:
+            reader.feed_eof()
+            reason = "FLV ingest socket closed by Protect"
+        if close_mode != "idle":
+            session_bytes = sum(len(call.args[0]) for call in writer.write.call_args_list)
+            reason += f" after {expected_elapsed:.1f}s, {session_bytes} bytes"
+
+        assert not relay._write_to_sink(sink, b"next tag")
+        assert sink.next_connect_mono == now + delay
+        assert caplog.messages[-1] == (
+            f"FLV sink CAM_CLOSE[video1] (CAM_CLOSE_0) disconnected ({reason}); retrying in {delay:.1f}s"
+        )
+        assert sink.writer is None and sink.reader is None and not sink.initialized
+        assert sink.initialized_mono == 0.0 and sink.last_write_mono == 0.0 and sink.session_bytes_sent == 0
+        now = sink.next_connect_mono
+
+
 async def test_stalled_protect_sink_does_not_delay_local_subscribers(monkeypatch):
     """A Protect sink with a backed-up write buffer never blocks local FLV fan-out."""
     avc_seq = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68"
