@@ -10,6 +10,12 @@ from PIL import ImageColor
 from .taxonomy import CARRIER_SEARCH_WORDS, OBJECT_FILTER_WORDS, singular_candidates
 from .text_utils import tokenize_words
 
+# These attributes hold one label each. Mining them word by word turns a value
+# like "not a Ford" or "kein Ford" into a confident ford tag.
+_ATOMIC_ATTRIBUTE_KEYS = frozenset(
+    {"vehicle_make", "vehicle_type", "vehicle_color", "carrier"}
+)
+
 # Minimal spelling/canonical normalizations — EVERY target tag MUST exist in Protect's ram_tags.txt.
 _CANONICAL_NORMALIZATIONS: dict[str, list[str]] = {
     "grey": ["gray"],
@@ -112,8 +118,12 @@ class RamTagVocabulary:
             or any(tag in self.tags for tag in _CANONICAL_NORMALIZATIONS.get(label, ()))
         )
 
-    def resolve_single(self, raw: str) -> list[str]:
-        """Map one candidate tag/phrase to 0..N canonical Protect ramTag names."""
+    def resolve_single(self, raw: str, *, whole_label: bool = False) -> list[str]:
+        """Map one candidate tag/phrase to 0..N canonical Protect ramTag names.
+
+        With whole_label, only the complete label (or its singular) counts.
+        The word mining below stays for free-form tags and descriptions.
+        """
         cleaned = " ".join(tokenize_words(raw))
         if not cleaned or cleaned in _STOPWORDS:
             return []
@@ -132,6 +142,16 @@ class RamTagVocabulary:
                 found.append(variant)
         if found:
             return found
+
+        if whole_label:
+            hyphenated = cleaned.replace(" ", "-")
+            if hyphenated in self.tags:
+                return [hyphenated]
+            tokens = cleaned.split()
+            # Two tag words can name one label, as in "navy blue".
+            if len(tokens) == 2 and all(token in self.tags for token in tokens):
+                return tokens
+            return []
 
         tokens = cleaned.split()
         if len(tokens) > 1:
@@ -179,14 +199,15 @@ class RamTagVocabulary:
                 add(resolved, 0.99)
 
         if isinstance(attributes, dict):
-            for val in attributes.values():
+            for key, val in attributes.items():
+                whole_label = key in _ATOMIC_ATTRIBUTE_KEYS
                 if isinstance(val, str) and val.strip():
-                    for resolved in self.resolve_single(val):
+                    for resolved in self.resolve_single(val, whole_label=whole_label):
                         add(resolved, 0.96)
                 elif isinstance(val, list):
                     for item in val:
                         if isinstance(item, str) and item.strip():
-                            for resolved in self.resolve_single(item):
+                            for resolved in self.resolve_single(item, whole_label=whole_label):
                                 add(resolved, 0.94)
 
         for raw_tag in candidate_tags or []:

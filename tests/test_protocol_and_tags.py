@@ -134,6 +134,25 @@ def test_ram_tags_red_tesla_mapping():
     assert RamTagVocabulary.infer_object_types("USPS package") == ["package"]
 
 
+def test_ram_tags_atomic_attributes_match_whole_labels_only():
+    vocab = RamTagVocabulary()
+
+    def tags_for(attributes):
+        mapped = vocab.map_event_tags(attributes=attributes, mine_description=False)
+        return {entry["tag"] for entry in mapped}
+
+    # Negated, hedged, and non-English values are not whole labels.
+    for value in ("not a Ford", "maybe a Ford", "kein Ford", "pas une Ford"):
+        assert "ford" not in tags_for({"vehicle_make": value})
+
+    assert "ford" in tags_for({"vehicle_make": "Ford"})
+    assert "truck" in tags_for({"vehicle_type": "pickup truck"})
+    assert {"navy", "blue"} <= tags_for({"vehicle_color": "navy blue"})
+
+    # Other attributes keep the word mining they had.
+    assert "hoodie" in tags_for({"clothing": "black hoodie, no hat"})
+
+
 def test_parse_vision_output_variants():
     res = parse_vision_output(
         '```json\n{"description": "Red Tesla Model Y entering driveway.", '
