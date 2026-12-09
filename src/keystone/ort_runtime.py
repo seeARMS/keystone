@@ -1143,6 +1143,7 @@ def create_onnx_session(
                     "(device=%s); retrying OpenVINO without load_config",
                     session_provider_label(sess), tag, resolved_device,
                 )
+                del sess
                 continue
             active = session_provider_label(sess, openvino_device=ov_opts["device_type"])
             if active == CPU_EP:
