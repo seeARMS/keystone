@@ -8,7 +8,7 @@ import logging
 import math
 import urllib.request
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -315,19 +315,35 @@ class YoloxDetector:
             self.threads,
         )
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[Detection]:
         await self.prepare()
-        return await asyncio.to_thread(self._detect_sync, image_bytes)
+        return await asyncio.to_thread(
+            self._detect_sync, image_bytes, confidence_threshold=confidence_threshold
+        )
 
     async def detect_crops(
-        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+        self,
+        image_bytes: bytes,
+        crops: Sequence[tuple[float, float, float, float]],
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Detect inside normalized [x1, y1, x2, y2] crops, with boxes on the whole image.
 
         Objects cut by a crop edge inside the image are dropped: the whole-image pass sees them.
         """
         await self.prepare()
-        return await asyncio.to_thread(self._detect_crops_sync, image_bytes, crops)
+        return await asyncio.to_thread(
+            self._detect_crops_sync,
+            image_bytes,
+            crops,
+            confidence_threshold=confidence_threshold,
+        )
 
     def crop_size_for_dimensions(self, width: int, height: int) -> tuple[float, float] | None:
         """Normalized size of a square crop at the model input, if it shows 1.5x the detail."""
@@ -344,13 +360,24 @@ class YoloxDetector:
         dims = jpeg_dimensions(image_bytes)
         return self.crop_size_for_dimensions(*dims) if dims is not None else None
 
-    def _detect_sync(self, image_bytes: bytes) -> list[Detection]:
+    def _detect_sync(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
-        return self._detections(rgb, (0, 0, *rgb.size), rgb.size)
+        return self._detections(
+            rgb, (0, 0, *rgb.size), rgb.size, confidence_threshold=confidence_threshold
+        )
 
     def _detect_crops_sync(
-        self, image_bytes: bytes, crops: Sequence[tuple[float, float, float, float]],
+        self,
+        image_bytes: bytes,
+        crops: Sequence[tuple[float, float, float, float]],
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
@@ -364,7 +391,15 @@ class YoloxDetector:
             if right <= left or bottom <= top:
                 continue
             bounds = (left, top, right, bottom)
-            found.extend(self._detections(rgb.crop(bounds), bounds, (w, h), from_crop=True))
+            found.extend(
+                self._detections(
+                    rgb.crop(bounds),
+                    bounds,
+                    (w, h),
+                    from_crop=True,
+                    confidence_threshold=confidence_threshold,
+                )
+            )
         # Crops can overlap, so an object inside two of them is found twice.
         out: list[Detection] = []
         for obj_type in dict.fromkeys(d.object_type for d in found):
@@ -381,6 +416,7 @@ class YoloxDetector:
         size: tuple[int, int],
         *,
         from_crop: bool = False,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
         crop_w, crop_h = image.size
@@ -410,7 +446,17 @@ class YoloxDetector:
         cls_ids = scores_mat.argmax(axis=1)
         scores = scores_mat[np.arange(scores_mat.shape[0]), cls_ids]
 
-        mask = scores >= self.confidence_threshold
+        threshold = self.confidence_threshold if confidence_threshold is None else confidence_threshold
+        if isinstance(threshold, Mapping):
+            if not threshold:
+                floor = self.confidence_threshold
+            elif all(t in threshold for t in ("person", "vehicle", "animal")):
+                floor = min(threshold.values())
+            else:
+                floor = min(self.confidence_threshold, *threshold.values())
+            mask = scores >= floor
+        else:
+            mask = scores >= threshold
         if not np.any(mask):
             return []
 
@@ -432,7 +478,12 @@ class YoloxDetector:
             mapped = _COCO_TO_PROTECT.get(cid)
             if mapped is None:
                 continue
-            grouped.setdefault(mapped[0], []).append(idx)
+            obj_type = mapped[0]
+            if isinstance(threshold, Mapping) and float(scores_f[idx]) < threshold.get(
+                obj_type, self.confidence_threshold
+            ):
+                continue
+            grouped.setdefault(obj_type, []).append(idx)
 
         # Drop boxes under 12px at the historical 960px analyzer width. Scale the floor with the
         # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size

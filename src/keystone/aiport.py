@@ -1093,15 +1093,31 @@ class AiPortService:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
 
-    def _camera_face_scan_rotations(self, device_id: str) -> tuple[int, ...]:
+    def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
+        """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
         if not self.config.cameras:
-            return ()
+            return []
         protect_id = self._protect_camera_ids_by_mac.get(normalize_camera_id(device_id), "")
+        entries: list[CameraContextConfig] = []
         for ident in (device_id, protect_id):
             entry = lookup_camera_config(self.config.cameras, ident) if ident else None
-            if entry and entry.face_scan_rotations:
+            if entry is not None and not any(existing is entry for existing in entries):
+                entries.append(entry)
+        return entries
+
+    def _camera_face_scan_rotations(self, device_id: str) -> tuple[int, ...]:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_scan_rotations:
                 return tuple(entry.face_scan_rotations)
         return ()
+
+    def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
+        for entry in self._camera_config_entries(device_id):
+            if entry.confidence_threshold is not None:
+                if isinstance(entry.confidence_threshold, dict):
+                    return dict(entry.confidence_threshold)
+                return entry.confidence_threshold
+        return None
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -4199,7 +4215,8 @@ class AiPortService:
         crops: MotionCrops | None = None,
     ) -> list[Detection]:
         cam.detector_frames += 1
-        detections = await self.detector.detect(frame)
+        threshold = self._camera_confidence_threshold(cam.device_id)
+        detections = await self.detector.detect(frame, confidence_threshold=threshold)
         verify = "animal" in cam.enabled_types and cam.tracker is not None
         verify_frame = crops.image if crops is not None else frame
         if verify and detections:
@@ -4207,7 +4224,9 @@ class AiPortService:
                 verify_frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
             )
         if crops is not None:
-            extra = await self._detect_in_motion_crops(cam, crops, detections)
+            extra = await self._detect_in_motion_crops(
+                cam, crops, detections, confidence_threshold=threshold
+            )
             if verify and extra:
                 extra = await self.animal_verifier.filter(
                     verify_frame, extra, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
@@ -4216,7 +4235,12 @@ class AiPortService:
         return detections
 
     async def _detect_in_motion_crops(
-        self, cam: PairedCameraState, crops: MotionCrops, found: list[Detection],
+        self,
+        cam: PairedCameraState,
+        crops: MotionCrops,
+        found: list[Detection],
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Scan snapshot-resolution crops around unexplained compact foreground motion."""
         limit = self.config.aiport.motion_crops
@@ -4253,7 +4277,9 @@ class AiPortService:
                     crop_rects.append(rect)
             if crop_rects:
                 self.motion_crop_scans += len(crop_rects)
-                raw = await self.detector.detect_crops(crops.image, crop_rects)
+                raw = await self.detector.detect_crops(
+                    crops.image, crop_rects, confidence_threshold=confidence_threshold
+                )
                 nms_thresh = self.detector.nms_threshold
                 for d in raw:
                     if d.object_type not in crops.types:

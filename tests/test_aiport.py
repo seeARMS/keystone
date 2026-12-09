@@ -124,7 +124,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, image_bytes: bytes) -> list[Detection]:
+    async def detect(
+        self, image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Detection]:
         return []
 
 
@@ -2127,7 +2129,7 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
     frames = [(config, build_flv_tag(9, body, ts), body[0] == 0x17, ts, start + ts) for config, ts, body in clip]
     hits = []
 
-    async def detect(jpeg):
+    async def detect(jpeg, **_kwargs):
         with Image.open(BytesIO(jpeg)) as sample:
             red = sample.getpixel((20, 20))[0] > 170
         hits.append(red)
@@ -2274,7 +2276,7 @@ async def test_replay_classifies_picture_before_delayed_clear(
     monkeypatch.setattr(video.motion_changed, "wait", wake_on_alarm)
     seen = []
 
-    async def detect(jpeg):
+    async def detect(jpeg, **_kwargs):
         with Image.open(BytesIO(jpeg)) as image:
             if image.getpixel((40, 40))[0] > 170:
                 seen.append(cam.motion_frame_clocks[1])
@@ -2532,7 +2534,7 @@ async def test_parked_analyzer_keeps_smart_detection_and_package_followups(tmp_p
     box = Detection("package", .95, (400, 600, 200, 200), (.4, .6, .6, .8))
     object_scans, package_scans, parked = [], [], []
 
-    async def objects(_frame):
+    async def objects(_frame, **_kwargs):
         object_scans.append(now)
         return [person] if now == 100 or 160 <= now <= 167 else []
 
@@ -2595,7 +2597,7 @@ async def test_idle_notifications_preserve_detection_and_motion_delivery(tmp_pat
     now = 100
     svc._started_at = now
 
-    async def detect(frame):
+    async def detect(frame, **_kwargs):
         times.append(now)
         return []
 
@@ -2752,7 +2754,7 @@ async def test_onvif_clear_waits_for_the_stamped_frame(tmp_path, monkeypatch, ca
             return _make_jpeg((0, 0, 0))
         return foreground
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         nonlocal now
         capture_states.append((idx, cam.tracker.camera_motion))
         now += .4  # Classification must not advance this frame's reported timestamp.
@@ -2916,7 +2918,7 @@ async def _published_person_events(svc, cam, monkeypatch, next_sighting):
     person = Detection("person", .99, (100, 200, 200, 600), (.1, .2, .3, .8))
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(svc, "_send_msg", send)
-    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda frame: [person] if frame == occupied else []))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda frame, **_kwargs: [person] if frame == occupied else []))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
 
     async def read(_size):
@@ -4480,7 +4482,7 @@ async def test_analyzer_closes_quiet_reentry_hold_without_inference(
         now = sample
         return frame
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         infer_times.append(now)
         return [person] if now == 101.0 else []
 
@@ -4534,7 +4536,7 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
             svc._cameras.clear()
         return frame
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         nonlocal now
         if now == 100.0:
             now += 20
@@ -4631,7 +4633,7 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
             svc._cameras.clear()
         return frame
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         nonlocal now
         if now == 100.0:
             # The relay keeps receiving video during the 20-second baseline inference. Its clock
@@ -4885,7 +4887,7 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
         started.set()
         return proc
 
-    async def detect(frame):
+    async def detect(frame, **_kwargs):
         visited.append(frame)
         if frame == small[0]:
             baseline.set()
@@ -5059,7 +5061,7 @@ async def test_live_analyzer_reconnects_on_local_overflow_without_draining_frame
         launches.put_nowait(next(iter(relay._local_subscribers)))
         return restarted if warning.called else proc
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         busy.set()
         await release.wait()
         return []
@@ -5138,7 +5140,7 @@ async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(
         launches.put_nowait(proc)
         return proc
 
-    async def detect(frame):
+    async def detect(frame, **_kwargs):
         detections.put_nowait(frame)
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))] if frame == person else []
 
@@ -5265,7 +5267,7 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch,
         writer = os.dup(fd)  # the analyzer closes its own copy once ffmpeg has started
         return proc
 
-    async def detect(_frame):
+    async def detect(_frame, **_kwargs):
         if object_type == "licensePlate":
             return []
         return [Detection(object_type, 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
@@ -8121,7 +8123,7 @@ async def test_one_sensor_interval_across_first_recording_clock(tmp_path, monkey
                            box_has_motion=lambda _: True, box_has_foreground=lambda _: True)
     monkeypatch.setattr(aiport, "MotionGate", lambda **_kwargs: gate)
     vehicle = Detection("vehicle", .97, (100, 100, 300, 400), (.1, .1, .4, .5))
-    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda _: [vehicle] if now > 100 else []))
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda _, **_kwargs: [vehicle] if now > 100 else []))
     events = []
 
     async def publish(_cam, event):

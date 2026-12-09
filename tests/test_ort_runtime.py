@@ -1677,7 +1677,9 @@ class _FakeDetector:
     async def prepare(self) -> None:
         return None
 
-    async def detect(self, _image_bytes: bytes) -> list[Any]:
+    async def detect(
+        self, _image_bytes: bytes, *, confidence_threshold: float | None = None
+    ) -> list[Any]:
         return []
 
 

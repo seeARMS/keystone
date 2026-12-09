@@ -235,11 +235,69 @@ def normalize_face_scan_rotations(
     return normalized
 
 
+CAMERA_CONFIDENCE_THRESHOLD_TYPES: tuple[str, ...] = ("person", "vehicle", "animal")
+
+
+def _parse_camera_float(
+    raw: Any, *, field_name: str, lo: float, hi: float
+) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})"
+        ) from exc
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ValueError(f"{field_name} must be between {lo:g} and {hi:g} (got {raw!r})")
+    return val
+
+
+def _parse_camera_confidence_threshold(
+    raw: Any, *, field_name: str
+) -> float | dict[str, float] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, Mapping):
+        if not raw:
+            raise ValueError(
+                f"{field_name} mapping must not be empty; valid keys: {CAMERA_CONFIDENCE_THRESHOLD_TYPES}"
+            )
+        parsed: dict[str, float] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str):
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            norm = key.strip().lower()
+            if norm not in CAMERA_CONFIDENCE_THRESHOLD_TYPES:
+                raise ValueError(
+                    f"{field_name} keys must be one of {CAMERA_CONFIDENCE_THRESHOLD_TYPES} (got {key!r})"
+                )
+            if norm in parsed:
+                raise ValueError(f"{field_name} has duplicate key {norm!r}")
+            if value is None:
+                raise ValueError(
+                    f"{field_name}.{norm} must be between 0.05 and 0.99 (got None)"
+                )
+            val = _parse_camera_float(
+                value, field_name=f"{field_name}.{norm}", lo=0.05, hi=0.99
+            )
+            assert val is not None
+            parsed[norm] = val
+        return parsed
+    return _parse_camera_float(raw, field_name=field_name, lo=0.05, hi=0.99)
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
     hint: str = ""
     face_scan_rotations: list[int] = field(default_factory=list)
+    confidence_threshold: float | dict[str, float] | None = None
 
 
 def lookup_camera_config(
@@ -674,6 +732,10 @@ class Config:
             entry.face_scan_rotations = normalize_face_scan_rotations(
                 entry.face_scan_rotations,
                 field_name=f"cameras.{key}.face_scan_rotations",
+            )
+            entry.confidence_threshold = _parse_camera_confidence_threshold(
+                entry.confidence_threshold,
+                field_name=f"cameras.{key}.confidence_threshold",
             )
 
     def validate_web(self) -> None:
@@ -1282,6 +1344,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
                 face_scan_rotations=entry.get("face_scan_rotations", []),
+                confidence_threshold=entry.get("confidence_threshold"),
             )
     return parsed
 
