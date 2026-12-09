@@ -4582,7 +4582,13 @@ class AiPortService:
                                         hi_res = await snapshot_frames.frame(frame_index)
                                         snapshot_fetched = True
                                     crop_image = hi_res or frame
-                                    if quiet_ref_due and not has_motion and not small_motion and not tracking:
+                                    if (
+                                        quiet_ref_due
+                                        and not has_motion
+                                        and not small_motion
+                                        and not tracking
+                                        and not motion_gate.motion_blobs(1, mask=zone_mask)
+                                    ):
                                         quiet_ref = crop_image
                                         quiet_ref_at = now_mono
                                     img_size = jpeg_dimensions(crop_image)

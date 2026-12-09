@@ -480,22 +480,38 @@ async def test_baseline_seeds_quiet_ref_for_windy_rtsp_camera(tmp_path, monkeypa
 
     svc.animal_spotter.spot = spy_spot  # type: ignore[method-assign]
     still = _scene()
+    # Same pixels as `still` with a distinct JPEG COM marker so byte equality distinguishes the refresh.
+    still_later = still[:2] + b"\xff\xfe\x00\x07later" + still[2:]
     moved = _scene((0.7, 0.4, 30))
-    frames = iter([still, moved])
+    # Frame 1 seeds quiet_ref=still; frame 2 jumps past quiet_ref_interval + forced_infer while a
+    # small animal blob arrives (must NOT overwrite quiet_ref with `moved`); frame 3 is a genuinely
+    # quiet forced-inference frame that refreshes quiet_ref to `still_later`; frame 4 sees the refresh.
+    frames_seq = [
+        (10.0, still),
+        (100.0, moved),
+        (200.0, still_later),
+        (201.0, moved),
+    ]
+    idx = 0
+    mono = [10.0]
 
     async def read(_size):
-        frame = next(frames, b"")
-        if not frame:
+        nonlocal idx
+        if idx >= len(frames_seq):
             svc._cameras.clear()
+            return b""
+        mono[0], frame = frames_seq[idx]
+        idx += 1
         return frame
 
     proc = SimpleNamespace(
         stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
     )
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: mono[0])
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     monkeypatch.setattr("keystone.aiport.build_analyzer_ffmpeg_args", lambda **kw: ["ffmpeg"])
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
-    assert seen_refs == [still]
+    assert seen_refs == [still, still_later]
 
 
 @pytest.mark.parametrize("motion_crops", [0, 1])
