@@ -1,7 +1,7 @@
 import defaultMdxComponents from 'fumadocs-ui/mdx';
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
 import { Step, Steps } from 'fumadocs-ui/components/steps';
-import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
+import { Tab, Tabs, type TabProps } from 'fumadocs-ui/components/tabs';
 import type { MDXComponents } from 'mdx/types';
 
 /** Components every page can use without importing them. */
@@ -12,7 +12,7 @@ export function getMDXComponents(components?: MDXComponents) {
     Accordions,
     Step,
     Steps,
-    Tab,
+    Tab: (props: TabProps) => <Tab {...props} keepMounted />,
     Tabs,
     ...components,
   } satisfies MDXComponents;

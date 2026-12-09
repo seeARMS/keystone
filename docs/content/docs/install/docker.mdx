@@ -1,5 +1,6 @@
 ---
 title: Docker Compose
+searchTitle: Install Keystone with Docker Compose on Linux
 description: Run Keystone with Docker Compose on Linux, with GPU overrides, updates, version pinning, NAT and trusted peers, and NAS and TrueNAS SCALE hosts.
 ---
 
@@ -32,11 +33,15 @@ The script writes your answers to `.env` and `config.yaml`. Compose then starts 
 
 The first start downloads Keystone's models. Follow along with `docker compose logs -f keystone`.
 
+<div id="adopt-it-in-protect" />
+
 ## Adopt it in Protect [#adopt]
 
 Open **UniFi Protect → UniFi Devices** and adopt the **AI Key** at your Docker host's IP address. Then turn on **Basic Understanding** under **Settings → Intelligence**. [After adoption](/docs/after-adoption/) walks through it, including the [Protect 7.4 setting](/docs/after-adoption/#protect-7-4-basic-understanding) that hides AI Summary and Speech-to-Text.
 
 If Keystone is on a different VLAN from Protect, nothing appears in **UniFi Devices** until discovery reaches Protect. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+<div id="use-your-gpu" />
 
 ## Use your GPU [#gpu]
 
@@ -85,6 +90,8 @@ Settings live in `config.yaml` next to `docker-compose.yml`. Turn features on th
 ## Status dashboard [#dashboard]
 
 Keystone serves a local status page at `http://127.0.0.1:8088` on the Docker host, with no login. On a headless host, tunnel to it with `ssh -L 8088:127.0.0.1:8088 user@192.0.2.50` and open `http://127.0.0.1:8088`, or set `web.bind_host: 0.0.0.0` in `config.yaml` on a trusted LAN. See [Dashboard](/docs/features/dashboard-and-integrations/#dashboard).
+
+<div id="update" />
 
 ## Updating [#updating]
 
@@ -146,6 +153,8 @@ hostssl unifi-protect unifi-protect 192.0.2.1/32 scram-sha-256
 
 `pgdata` belongs to the container's `postgres` user, so edit the file with `sudo`. Reload with `docker exec -u postgres keystone-postgres pg_ctl reload`, and run `docker compose up -d` after changing `.env` so Keystone picks up the new value.
 
+<div id="shared-hosts-nas-truenas-synology" />
+
 ## Shared Docker hosts (OMV, TrueNAS, Synology, Portainer) [#shared-docker-hosts]
 
 Host networking can collide with existing services on ports `443`, `5432`, `8080`, or `10001/udp`. Run the all-in-one image (`ghcr.io/seearms/keystone-aio`) on its own LAN IP with Docker `macvlan`, set `KEYSTONE_CONTROLLER_HOST` to Protect's IP, and mount persistent storage at `/data`. See [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
@@ -160,6 +169,8 @@ These notes apply to TrueNAS SCALE 24.10 and later, and HexOS.
   - run `ghcr.io/seearms/keystone-aio` on its own dedicated LAN IP via Docker `macvlan` on a spare NIC.
 - **TrueNAS Ollama catalog app:** The official TrueNAS Ollama app exposes port `30068` on the host instead of `11434`. Pass `http://192.0.2.50:30068` (using your NAS IP) at the Ollama URL prompt.
 - **Headless LAN dashboard:** Answer `y` at the setup prompt (or set `web.bind_host: 0.0.0.0` / `KEYSTONE_WEB_BIND_HOST=0.0.0.0`) on a trusted LAN to open `http://<NAS-IP>:8088` without an SSH tunnel.
+
+<div id="if-protect-says-connected-to-another-console" />
 
 ## If Protect says "Connected to another console" [#reset-adoption]
 

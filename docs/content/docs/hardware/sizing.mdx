@@ -1,5 +1,6 @@
 ---
 title: Hardware & sizing
+searchTitle: Keystone hardware requirements for UniFi Protect
 description: What computer Keystone needs, when a GPU helps, how much memory each feature adds, and how to tune Keystone for 2–4 GB hosts.
 ---
 
@@ -7,7 +8,11 @@ Any 64-bit Linux computer or Mac on the same network as UniFi Protect can run Ke
 
 You don't need a GPU for anything but event descriptions, and even those can come from a hosted API instead.
 
+<div id="the-short-answer" />
+
 ## What computer do I need? [#what-computer]
+
+<div id="how-much-ram-and-cpu" />
 
 ### RAM and CPU [#ram-and-cpu]
 
@@ -21,11 +26,15 @@ On a Home Assistant Green or another 4 GB ARM host, choose the `lite` memory pro
 
 Third-party camera detections only run while there's motion. Seven 1080p cameras use about 6% of an Intel Core Ultra 5.
 
+<div id="event-descriptions" />
+
 ### Do I need a GPU? [#do-i-need-a-gpu]
 
 **Not for search, third-party detections, faces, plates or transcripts.** Those all run well on CPU. Supported models can also use [Intel OpenVINO](/docs/hardware/intel/), [NVIDIA CUDA](/docs/hardware/nvidia/), [AMD MIGraphX](/docs/hardware/amd/) or [Apple Silicon CoreML](/docs/hardware/apple-silicon/).
 
 **A GPU helps with local event descriptions.** Descriptions come from a vision model. You can run it on the same computer, on another one with a GPU, or use a hosted API.
+
+<div id="mac-mini-sizing" />
 
 | Where the vision model runs | Time per description |
 | --- | --- |
@@ -41,6 +50,8 @@ Keystone's [built-in OpenVINO model](/docs/features/event-descriptions/#openvino
 ### Google Coral [#google-coral]
 
 Google Coral is not supported. Keystone uses ONNX models that don't fit in Coral's ~8 MB memory, and regular CPUs handle motion-gated detection easily (~6% CPU for seven 1080p cameras on an Intel Core Ultra 5).
+
+<div id="gpus-and-accelerators" />
 
 ## GPUs and accelerators [#accelerators]
 
@@ -60,6 +71,8 @@ A GPU makes Keystone's own models faster and decodes third-party camera video, b
   <Card title="AMD" href="/docs/hardware/amd/" description="VA-API decode and MIGraphX inference" />
   <Card title="Apple Silicon" href="/docs/hardware/apple-silicon/" description="CoreML inference, VideoToolbox decode and local captions" />
 </Cards>
+
+<div id="memory-each-feature-adds" />
 
 ## Memory and speed at a glance [#memory-and-speed]
 

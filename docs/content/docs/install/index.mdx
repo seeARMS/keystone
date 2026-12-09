@@ -1,9 +1,12 @@
 ---
 title: Choose a platform
+searchTitle: Install Keystone for UniFi Protect
 description: Compare Keystone's install methods (Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS, manual Python) and pick one.
 ---
 
 Keystone runs on a computer you already have, on the same network as UniFi Protect. Pick the install method that matches your setup, start Keystone, and adopt it in Protect like Ubiquiti's AI Key. Every method sets up both Keystone and the local search database (PostgreSQL with `pgvector`) that Protect 7.3+ uses for Find Anything. With the manual Python install, you set that database up yourself.
+
+<div id="what-you-need" />
 
 ## What you need [#requirements]
 
@@ -13,6 +16,8 @@ Keystone runs on a computer you already have, on the same network as UniFi Prote
 - **A vision model for descriptions (optional).** Ollama on the same computer or another with a GPU, the built-in OpenVINO model on an Intel machine, or a hosted API. Leave it blank to use Find Anything search without descriptions.
 
 Keystone has to sit on Protect's network at its host's own IP address, so Protect can discover and adopt it. That's why the Docker install uses host networking, and why Docker Desktop on a Mac or Windows PC (and OrbStack) is a poor fit: they rewrite inbound LAN source addresses and don't pass LAN UDP `10001` broadcasts through. Use the [macOS guide](/docs/install/macos/), or a Linux VM bridged to your LAN. If NAT is unavoidable, see [Docker Desktop and OrbStack](/docs/install/docker/#nat).
+
+<div id="choose-your-platform" />
 
 ## Pick a platform [#platforms]
 
@@ -49,12 +54,24 @@ GPU details for each vendor are under [Intel](/docs/hardware/intel/), [NVIDIA](/
   <Card title="Manual Python" href="/docs/install/manual-python/" description="Python 3.12+ from source, without Docker or the installers." />
 </Cards>
 
+<div id="keystone-and-protect-on-different-vlans" />
+
 ## Keystone and Protect on different VLANs [#different-vlans]
 
 Protect finds a new AI Key by UDP broadcast on port `10001`, so on its own it can't see Keystone on another VLAN. Discovery is only needed once: after adoption, Keystone connects to Protect over TCP. Either relay UDP `10001` between the two VLANs, or send Protect one discovery packet with `keystone announce --port <PROTECT_UDP_PORT>`. Then allow the [required ports](/docs/networking/ports-and-vlans/#ports) between the VLANs.
 
 When your UniFi console is also the router for Keystone's VLAN, as a UDM or UCG often is, Protect connects from its own address on that VLAN. Add that address to `controller.trusted_peers` so adoption and PostgreSQL accept it. [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans) has the full steps for every platform, and [Console as router](/docs/networking/ports-and-vlans/#console-as-router) covers the gateway case.
 
+<div id="adopt-keystone-in-protect" />
+
 ## Next step [#next-step]
 
 Once Keystone is running, adopt it in **UniFi Protect → UniFi Devices** and turn on the features you want. See [After adopting in Protect](/docs/after-adoption/).
+
+<div id="turn-on-the-features-you-want" />
+
+See [Feature defaults](/docs/after-adoption/#feature-defaults) for the switches to enable in Keystone and Protect.
+
+<div id="check-that-its-working" />
+
+[Test a search](/docs/after-adoption/#test-a-search) after adoption and check the [status dashboard](/docs/features/dashboard-and-integrations/#dashboard) for service health.

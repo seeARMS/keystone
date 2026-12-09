@@ -1,5 +1,6 @@
 ---
 title: Unraid
+searchTitle: Install Keystone on Unraid
 description: Install Keystone on Unraid from Community Apps on its own br0 IP, adopt it in Protect, and add Intel, NVIDIA or AMD GPU acceleration.
 ---
 
@@ -10,6 +11,8 @@ Keystone is in Unraid's Community Apps. Give it its own IP address on your LAN, 
 Keystone needs its own IP on `br0`. Protect finds new devices by broadcast on UDP `10001`, and always adopts an AI Key on port `8080` and an AI Port on port `443`, which Unraid's own web interface already uses. Protect expects all of Keystone's ports, including `443`, `8080` and `5432`, at one address.
 
 You need UniFi Protect 7.3 or later on your network with UniFi cameras (G4 and newer) or third-party ONVIF cameras. For event descriptions, you need a vision model served by Ollama, OpenAI, an OpenAI-compatible server or Anthropic, or the built-in `openvino` model with the `-intel` image. See [Hardware sizing](/docs/hardware/sizing/) for RAM.
+
+<div id="install-from-community-apps" />
 
 ## Install from Community Apps [#install]
 
@@ -66,6 +69,8 @@ The advanced fields (under **Show more settings**, or in **Advanced View**) add 
 
 [After adopting in Protect](/docs/after-adoption/#feature-defaults) lists the Protect setting each feature pairs with.
 
+<div id="without-community-apps" />
+
 ### Manual template install [#manual-install]
 
 If you don't use Community Apps, download the template from the Unraid terminal:
@@ -76,6 +81,8 @@ wget -O /boot/config/plugins/dockerMan/templates-user/my-Keystone.xml \
 ```
 
 Go to **Docker → Add Container**, choose **Keystone**, and use the same network and controller settings above.
+
+<div id="adopt-it-in-protect" />
 
 ## Adopt it in Protect [#adopt]
 
@@ -102,6 +109,8 @@ docker exec -u keystone Keystone keystone --help
 ```
 
 Plain `docker exec` runs as root and can leave root-owned state files. On restart, the container gives those state files back to `keystone`. See the [CLI reference](/docs/reference/cli/).
+
+<div id="use-your-gpu" />
 
 ## GPU acceleration [#gpu-acceleration]
 

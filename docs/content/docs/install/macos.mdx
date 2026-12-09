@@ -1,5 +1,6 @@
 ---
 title: macOS (Homebrew)
+searchTitle: Install Keystone on macOS with Homebrew
 description: Run Keystone natively on macOS 15+ with Homebrew, with LaunchDaemons, Local Network privacy, config paths, upgrades, PF forwarding and local vision.
 ---
 
@@ -29,7 +30,11 @@ During setup, enter your Protect console's IPv4 address and an optional Ollama U
 
 `keystone doctor` checks the binaries, TLS, database extensions, password-rotation permissions, listeners, controller reachability, and any configured Ollama endpoint.
 
+<div id="adopt-it-in-protect" />
+
 Open the dashboard at `http://127.0.0.1:8088` (see [Dashboard](/docs/features/dashboard-and-integrations/#dashboard)) and adopt **AI Key** at the Mac's IP address in **UniFi Protect → UniFi Devices**. Then turn on **Basic Understanding** under **Settings → Intelligence**; [After adoption](/docs/after-adoption/) walks through it. If Keystone is on another VLAN, see [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+
+<div id="use-apple-silicon-acceleration" />
 
 On Apple Silicon, see [Apple Silicon acceleration](/docs/hardware/apple-silicon/) to enable CoreML, VideoToolbox decode, and local captions.
 
@@ -99,6 +104,8 @@ rdr pass on en0 inet proto tcp from 192.0.2.10 to 192.0.2.50 port 443 -> 192.0.2
 
 Load it with `sudo pfctl -a keystone -f /path/to/keystone.pf` (this keeps the controller's source IP for peer checks) and run `keystone run -c "$(brew --prefix)/etc/keystone/config.yaml"`.
 
+<div id="run-it-day-to-day" />
+
 ## Config paths and upgrades [#config-paths-and-upgrades]
 
 | What | Where |
@@ -114,6 +121,8 @@ Upgrade with `brew upgrade keystone`, then rerun `install-daemons` with your ori
 Rerun `keystone macos setup` once after upgrading from an older release so the PostgreSQL runtime role's grant is tightened to its least-privilege form.
 
 If Protect later shows Keystone as **Connected to another console**, see [Resetting adoption](/docs/after-adoption/#resetting-adoption) for the macOS commands.
+
+<div id="write-descriptions-on-the-same-mac" />
 
 ## Local vision (Ollama or MLX-VLM) [#local-vision]
 

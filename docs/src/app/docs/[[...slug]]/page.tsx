@@ -53,13 +53,21 @@ export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): P
   if (!page) notFound();
 
   const url = `${SITE}${page.url}/`;
+  const { searchTitle, title, description } = page.data;
   return {
-    title: page.slugs.length === 0 ? { absolute: 'Keystone Docs' } : page.data.title,
-    description: page.data.description,
+    title: searchTitle ? { absolute: searchTitle } : title,
+    description,
     alternates: {
       canonical: url,
       types: { 'text/markdown': `${SITE}${markdownUrl(page.url)}` },
     },
-    openGraph: { url, title: page.data.title, description: page.data.description },
+    openGraph: {
+      type: 'website',
+      siteName: 'Keystone',
+      url,
+      title: searchTitle ?? title,
+      description,
+      images: [{ url: `${SITE}/og.png`, width: 1200, height: 630 }],
+    },
   };
 }

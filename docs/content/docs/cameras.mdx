@@ -1,9 +1,12 @@
 ---
 title: Supported cameras
+searchTitle: Which cameras work with Keystone and UniFi Protect?
 description: What UniFi G3 to G6 cameras and third-party ONVIF cameras such as Reolink, Amcrest and Nest get from Keystone, and what a camera needs.
 ---
 
 Keystone works with both UniFi and third-party cameras. UniFi cameras with smart detections (G4 and newer) get plain-English search and event descriptions, and G4/G5 cameras also get face and license plate recognition. Third-party ONVIF cameras (Reolink, Amcrest, or Nest through Scrypted) and older UniFi cameras without smart detections pair with the optional virtual AI Port to get all of that plus Protect's smart detections.
+
+<div id="at-a-glance" />
 
 ## AI Key or AI Port: what works on which camera [#ai-key-or-ai-port]
 
@@ -48,6 +51,8 @@ G6 cameras keep their own face groups. Keystone's face clusters start separate f
 
 Older UniFi cameras without smart detections can't detect anything themselves. Pair them with Keystone's virtual AI Port, like a third-party camera, to get Protect's smart detections and everything the AI Key adds. Keystone pulls paired UniFi cameras from Protect's RTSP restream on TCP `7447`, or from the RTSPS restream on TCP `7441` with `aiport.restream_tls: true`. See [Ports](/docs/networking/ports-and-vlans/#ports).
 
+<div id="third-party-and-older-unifi-cameras" />
+
 ## Third-party cameras and the virtual AI Port [#third-party-cameras]
 
 Cameras that can't detect anything themselves pair with Keystone's virtual AI Port: third-party ONVIF cameras you've added to Protect and older UniFi cameras without smart detections. The AI Port is off by default. Turn it on with `aiport.enabled: true` in `config.yaml` (or the **AI Port** switch on Home Assistant and Unraid), restart Keystone, adopt the discovered **AI Port** in **UniFi Protect → UniFi Devices**, pair cameras with it, and enable the smart detections you want on each camera. [Third-party cameras](/docs/features/third-party-cameras/) covers the setup in full.
@@ -61,6 +66,8 @@ Paired cameras get Protect's own smart detections, with alerts, timeline events 
 - event descriptions and speech transcripts, like your UniFi cameras
 
 Keystone runs the detections with YOLOX on the CPU, and only while there's motion. Seven 1080p cameras use about 6% of an Intel Core Ultra 5. Package detection and the Smart Audio alarms load automatically only when you enable them in Protect.
+
+<div id="what-a-camera-needs" />
 
 ## What a camera needs [#requirements]
 
@@ -83,6 +90,8 @@ Protect pairs a camera with an AI Port only if its main stream is at most 3840 p
 One Keystone AI Port pairs up to **10 HD (1080p)** cameras, against three on Ubiquiti's AI Port. Keystone uses Protect's higher-capacity `UP AI PORT X` profile (`0xa5f5`, 3.0 capacity points against 1.0 on a standard `UP-AI-Port`), and Protect limits pairing by stream resolution. For one Keystone AI Port, plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K.
 
 For more cameras, run extra AI-Port-only copies of Keystone, each on its own LAN IP. Each uses about 0.5 GB of RAM, and your main Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console. [Multiple AI Ports](/docs/features/third-party-cameras/#multiple-ai-ports) explains how.
+
+<div id="nest-and-other-cloud-cameras" />
 
 ## Nest and other cloud cameras [#nest]
 

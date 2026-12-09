@@ -5,7 +5,7 @@ import { DOCS_PATH, SITE, description, markdownUrl, repoUrl } from './shared';
 
 const docs = defineDocs({
   dir: 'content/docs',
-  docs: { schema: pageSchema },
+  docs: { schema: pageSchema.extend({ searchTitle: pageSchema.shape.title }) },
   meta: { schema: metaSchema },
 });
 

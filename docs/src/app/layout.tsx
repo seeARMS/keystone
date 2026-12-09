@@ -14,11 +14,6 @@ export const metadata: Metadata = {
     icon: { url: `${DOCS_PATH}/icon.svg`, type: 'image/svg+xml' },
     apple: `${DOCS_PATH}/apple-touch-icon.png`,
   },
-  openGraph: {
-    type: 'website',
-    siteName: 'Keystone',
-    images: [{ url: `${SITE}/og.png`, width: 1200, height: 630 }],
-  },
   twitter: { card: 'summary_large_image' },
 };
 

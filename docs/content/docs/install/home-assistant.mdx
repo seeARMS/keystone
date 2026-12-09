@@ -1,5 +1,6 @@
 ---
 title: Home Assistant OS
+searchTitle: Install Keystone on Home Assistant OS
 description: Install Keystone as a Home Assistant OS app, adopt it in UniFi Protect, and set its features, vision model, memory profile, GPU and ports.
 ---
 
@@ -8,6 +9,8 @@ Keystone is a Home Assistant app. Add its repository, enter your Protect console
 [![Open Keystone in Home Assistant](https://my.home-assistant.io/badges/supervisor_app.svg)](https://my.home-assistant.io/redirect/supervisor_app/?app=b38078ff_keystone&repository_url=https%3A%2F%2Fgithub.com%2FseeARMS%2Fkeystone)
 
 If you use **Home Assistant Container** rather than Home Assistant OS, there are no apps. Run Keystone alongside it with [Docker Compose](/docs/install/docker/).
+
+<div id="before-you-start" />
 
 ## Requirements [#requirements]
 
@@ -27,6 +30,8 @@ Home Assistant Green has 4 GB of RAM, a quad-core ARM (`aarch64`) CPU without a 
 - Watch free space on the data disk: the container image, downloaded models, PostgreSQL search database and Home Assistant backups all share it.
 
 Cross-VLAN adoption, `keystone` CLI commands and advanced `/data/config.yaml` edits work the same on Home Assistant Green as on any other Home Assistant OS host; see [Adopting across VLANs](#adopting-across-vlans) and [Advanced settings](#advanced-settings) below.
+
+<div id="install-the-app" />
 
 ## Install and adopt [#install]
 
@@ -54,6 +59,8 @@ Start Keystone from the **Info** tab and watch the **Log** tab for startup and m
 </Step>
 <Step>
 
+<div id="adopt-it-in-protect" />
+
 ### Adopt the AI Key
 
 In **UniFi Protect → UniFi Devices**, find the **AI Key** at your Home Assistant OS host's LAN address and select **Adopt**. Initial credentials are `ubnt` / `ubnt` if prompted. Protect rotates them during adoption. If Protect is on another VLAN, follow [Adopting across VLANs](#adopting-across-vlans) first.
@@ -72,9 +79,13 @@ Trigger a new smart detection, then search for it with **Find Anything**. The fi
 
 Then follow [After adopting in Protect](/docs/after-adoption/) for the rest of the Protect settings.
 
+<div id="status-page-and-gpu" />
+
 ### Status dashboard [#dashboard]
 
 To check Keystone's status, select **Open Web UI** on the app's **Info** tab, or turn on **Show in sidebar** there. The dashboard opens inside Home Assistant through Ingress, so it uses your Home Assistant login and also works remotely. It is not published on a LAN port, so `http://<host-ip>:8088` does not open it.
+
+<div id="options" />
 
 ## Configuration [#configuration]
 
@@ -280,6 +291,8 @@ A gateway running Protect may connect to Home Assistant from its gateway IP on H
 </Callout>
 
 UniFi intrusion prevention (IPS) can drop Protect's connections to Keystone on TCP 5432 even with an allow rule. If the **Find Anything** card reports a database connection problem and UniFi shows signature 2010939 ("ET SCAN Suspicious inbound to PostgreSQL port 5432"), suppress it for Keystone's IP or exclude Keystone's network from IPS, then restart the app so Protect reconnects. See [UniFi IPS](/docs/networking/ports-and-vlans/#ips).
+
+<div id="updates-and-backups" />
 
 ## Update, back up and verify persistence [#update-and-back-up]
 

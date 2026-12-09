@@ -1,5 +1,6 @@
 // Fails when a page in out/docs links to a docs page, anchor or file that doesn't exist.
 // Run after `npm run build`.
+import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -14,6 +15,13 @@ for (const name of await readdir(docs, { recursive: true })) {
   if (basename(name) !== 'index.html') continue;
   const html = await readFile(join(docs, name), 'utf8');
   const path = `/docs/${name.slice(0, -'index.html'.length)}`;
+  // Next also serializes inactive content in scripts. Crawlers need it in the document.
+  const document = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  assert.equal((document.match(/ role="tabpanel"/g) ?? []).length,
+    (document.match(/ role="tab"/g) ?? []).length, `${path}: missing tab panel in static HTML`);
+  if (path === '/docs/install/docker/') {
+    assert.ok(document.includes('docker-compose.cuda.yml'), 'Docker: missing NVIDIA tab instructions');
+  }
   const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => decode(m[1])));
   const links = [...html.matchAll(/\s(?:href|src)="([^"]+)"/g)].map((m) => decode(m[1]));
   pages.set(path, { ids, links });
