@@ -3,16 +3,15 @@
   "pages": [
     "index",
     "cameras",
+    "troubleshooting",
     "---Install---",
     "...install",
     "after-adoption",
     "---Features---",
     "...features",
-    "---Hardware---",
-    "...hardware",
-    "---Networking---",
-    "...networking",
-    "---Reference---",
-    "...reference"
+    "---Hardware, networking & reference---",
+    "hardware",
+    "networking",
+    "reference"
   ]
 }

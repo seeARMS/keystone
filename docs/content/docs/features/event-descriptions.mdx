@@ -1,6 +1,7 @@
 ---
 title: Event descriptions
 description: Write a sentence for every Protect event with Ollama, an OpenAI-compatible server, the built-in OpenVINO model or a hosted API, and tune prompts, filters and limits.
+icon: Sparkles
 ---
 
 Event descriptions turn vague *"Vehicle detected"* alerts into sentences like *"White sedan driving past on the driveway"* or *"UPS driver carrying a cardboard box to the front porch."* Keystone checks multiple moments in each clip so passing cars aren't called parked, shares recent context across cameras, and supports one-click summaries on any event.
@@ -10,6 +11,8 @@ Descriptions need a vision model. Run one with Ollama on a computer with a GPU, 
 ## How it works [#how-it-works]
 
 For each event, Keystone samples 3 chronological frames (±1.0 s around the event's key moment, widened to ±2.0 s on clips of 15 s or longer, at up to 960 px) and asks the vision model for a caption and tags. It maps the result onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
+
+<VisionPipelineDiagram />
 
 ## Turn on event descriptions [#turn-on]
 
@@ -288,7 +291,7 @@ For three landscape frames of the same size at the default limits, a strip has a
 
 ## Camera layout hints [#camera-hints]
 
-You can add optional per-camera layout hints under `cameras:` in `config.yaml` so descriptions know which way is entering vs. exiting, toward vs. away from the house, or which road is the public street. Key each entry by its Protect camera ID, which you can find in the Keystone dashboard or in Protect URLs. See the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml) and [`cameras`](/docs/reference/configuration/#cameras).
+You can add optional per-camera layout hints under `cameras:` in `config.yaml` so descriptions know which way is entering vs. exiting, toward vs. away from the house, or which road is the public street. Key each entry by its Protect camera ID, which you can find in the Keystone dashboard or in Protect URLs. See the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml) and [`cameras`](/docs/reference/configuration/core/#cameras).
 
 ```yaml title="config.yaml"
 cameras:
@@ -361,7 +364,7 @@ By default (`reasoning_first: false`) Keystone starts with the caption budget (`
 
 ## Other vision settings [#other-settings]
 
-These `vision` settings have defaults that suit most setups. [`vision`](/docs/reference/configuration/#vision) lists every key.
+These `vision` settings have defaults that suit most setups. [`vision`](/docs/reference/configuration/vision-and-search/#vision) lists every key.
 
 | Key | Default | What it does |
 | --- | --- | --- |

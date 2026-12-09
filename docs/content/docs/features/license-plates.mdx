@@ -1,6 +1,7 @@
 ---
 title: License plate recognition
 description: Read license plates locally on G4, G5 and AI Port cameras, file them under Protect's Known Vehicles, fix look-alike characters, and optionally use an OpenAI reader.
+icon: Car
 ---
 
 Keystone reads license plates locally on G4, G5 and paired third-party cameras and files them under Protect's **Known Vehicles**. Optionally, map plates in `config.yaml` so captions say *"Alice's sedan pulls into the driveway."* License plate recognition is off by default.
@@ -38,7 +39,7 @@ Plates appear under **Known Vehicles** in Protect. On the AI Key, plate text and
 
 ## Name vehicles in descriptions [#vehicles]
 
-Protect forwards raw plate strings without the console's vehicle names. To use a name in [event descriptions](/docs/features/event-descriptions/), map the normalized uppercase plate to a friendly description under the top-level [`vehicles:`](/docs/reference/configuration/#vehicles) key. Mapped plates then appear naturally in captions.
+Protect forwards raw plate strings without the console's vehicle names. To use a name in [event descriptions](/docs/features/event-descriptions/), map the normalized uppercase plate to a friendly description under the top-level [`vehicles:`](/docs/reference/configuration/core/#vehicles) key. Mapped plates then appear naturally in captions.
 
 ```yaml title="config.yaml"
 vehicles:
@@ -127,7 +128,7 @@ Models can still misread a blurred or partly hidden plate the same way in every 
 | `openai_max_crops` | `3` | Crops per plate per eligible AI Key event. |
 | `openai_timeout_seconds` | `20.0` | Timeout per request. |
 
-See [`lpr`](/docs/reference/configuration/#lpr) in the configuration reference.
+See [`lpr`](/docs/reference/configuration/models-and-hardware/#lpr) in the configuration reference.
 
 ## Models [#models]
 

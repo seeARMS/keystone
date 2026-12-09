@@ -2,9 +2,19 @@
 title: Choose a platform
 searchTitle: Install Keystone for UniFi Protect
 description: Compare Keystone's install methods (Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS, manual Python) and pick one.
+icon: Download
 ---
 
 Keystone runs on a computer you already have, on the same network as UniFi Protect. Pick the install method that matches your setup, start Keystone, and adopt it in Protect like Ubiquiti's AI Key. Every method sets up both Keystone and the local search database (PostgreSQL with `pgvector`) that Protect 7.3+ uses for Find Anything. With the manual Python install, you set that database up yourself.
+
+<Cards>
+  <Card icon="Home" title="Home Assistant OS" href="/docs/install/home-assistant/" description="Install the Keystone app from a link; Home Assistant keeps it updated." />
+  <Card icon="Container" title="Docker Compose" href="/docs/install/docker/" description="Linux host with Docker Compose, including Home Assistant Container and NAS hosts." />
+  <Card icon="Server" title="Proxmox LXC, Debian or Ubuntu" href="/docs/install/proxmox-linux/" description="One command creates a Debian container, or installs natively with systemd." />
+  <Card icon="HardDrive" title="Unraid" href="/docs/install/unraid/" description="Install from Community Apps on its own br0 IP." />
+  <Card icon="Laptop" title="macOS (Homebrew)" href="/docs/install/macos/" description="Native install on a Mac, with LaunchDaemons for headless use." />
+  <Card icon="Terminal" title="Manual Python" href="/docs/install/manual-python/" description="Python 3.12+ from source, without Docker or the installers." />
+</Cards>
 
 <div id="what-you-need" />
 
@@ -44,15 +54,6 @@ Keystone has to sit on Protect's network at its host's own IP address, so Protec
 | Manual Python | Keystone in a Python virtual environment; you install PostgreSQL 16+ with `pgvector` | Any ONNX Runtime build you install, selected with `acceleration.provider` | The `config.yaml` you pass with `-c` | Update your checkout and reinstall |
 
 GPU details for each vendor are under [Intel](/docs/hardware/intel/), [NVIDIA](/docs/hardware/nvidia/), [AMD](/docs/hardware/amd/) and [Apple Silicon](/docs/hardware/apple-silicon/). Search, third-party camera detections, faces, plates and transcripts all run well on the CPU.
-
-<Cards>
-  <Card title="Home Assistant OS" href="/docs/install/home-assistant/" description="Install the Keystone app from a link; Home Assistant keeps it updated." />
-  <Card title="Docker Compose" href="/docs/install/docker/" description="Linux host with Docker Compose, including Home Assistant Container and NAS hosts." />
-  <Card title="Proxmox LXC, Debian or Ubuntu" href="/docs/install/proxmox-linux/" description="One command creates a Debian container, or installs natively with systemd." />
-  <Card title="Unraid" href="/docs/install/unraid/" description="Install from Community Apps on its own br0 IP." />
-  <Card title="macOS (Homebrew)" href="/docs/install/macos/" description="Native install on a Mac, with LaunchDaemons for headless use." />
-  <Card title="Manual Python" href="/docs/install/manual-python/" description="Python 3.12+ from source, without Docker or the installers." />
-</Cards>
 
 <div id="keystone-and-protect-on-different-vlans" />
 

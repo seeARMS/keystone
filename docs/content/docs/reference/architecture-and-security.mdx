@@ -1,6 +1,7 @@
 ---
 title: Architecture and security
 description: How Keystone speaks UniFi Protect's AI Key and AI Port protocols, what each AI pipeline does on the wire, and the security defaults it ships with.
+icon: Shield
 ---
 
 This page describes how Keystone emulates Ubiquiti's AI Key and AI Port at the protocol level, what each pipeline sends to Protect, and the security defaults that protect your cameras and search data. For setup and day-to-day use, start with the feature pages; the ports involved are listed in [Ports, VLANs and firewalls](/docs/networking/ports-and-vlans/#ports).
@@ -45,7 +46,7 @@ For each event, Keystone samples frames for motion-aware VLM captions, then maps
 
 Keystone can add two kinds of context to the caption prompt:
 
-- **Per-camera spatial hints**, from [`cameras:`](/docs/reference/configuration/#cameras) in `config.yaml`.
+- **Per-camera spatial hints**, from [`cameras:`](/docs/reference/configuration/core/#cameras) in `config.yaml`.
 - **Cross-camera sightings**: multi-view, episode-chained, chronological sightings from other cameras. Distant, rear, indoor or IR angles then benefit from earlier, clearer cameras, across vehicles, people, animals and deliveries.
 
 | Cross-camera parameter | Value |

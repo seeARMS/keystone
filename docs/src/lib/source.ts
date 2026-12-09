@@ -1,6 +1,7 @@
 import { llms, loader } from 'fumadocs-core/source';
 import { defineDocs } from 'fumadocs-mdx/macro';
 import { metaSchema, pageSchema } from 'fumadocs-core/source/schema';
+import { resolveIcon } from './icons';
 import { DOCS_PATH, SITE, description, markdownUrl, repoUrl } from './shared';
 
 const docs = defineDocs({
@@ -12,6 +13,7 @@ const docs = defineDocs({
 export const source = loader({
   baseUrl: DOCS_PATH,
   source: docs.toFumadocsSource(),
+  icon: resolveIcon,
 });
 
 /**

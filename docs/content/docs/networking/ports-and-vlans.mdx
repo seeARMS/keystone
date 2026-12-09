@@ -1,6 +1,7 @@
 ---
 title: Ports, VLANs and firewalls
 description: The ports Keystone and UniFi Protect use, how to adopt Keystone from another VLAN, and the UniFi firewall and IPS settings that can block it.
+icon: Network
 ---
 
 When Keystone and your Protect console share one flat LAN, there is nothing to configure: Protect discovers Keystone by broadcast and connects on the ports below. When they sit on different VLANs, or a firewall sits between them, you need to do three things:
@@ -10,6 +11,8 @@ When Keystone and your Protect console share one flat LAN, there is nothing to c
 3. Check the UniFi-specific traps: a console that is also the router ([trusted peers](#console-as-router)), [intrusion prevention](#ips) and the [Gateway zone](#firewall-rules).
 
 ## Required network ports [#ports]
+
+<NetworkDiagram />
 
 | Direction | Port | Purpose |
 | --- | --- | --- |

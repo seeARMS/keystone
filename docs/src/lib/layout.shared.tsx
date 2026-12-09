@@ -1,5 +1,5 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
-import { DOCS_PATH, SITE, repoUrl } from './shared';
+import { DOCS_PATH, repoUrl } from './shared';
 
 /** Keystone's mark: an archway of three stones, the keystone in blue. Same artwork as keystone.armstr.ng. */
 function Mark() {
@@ -37,10 +37,5 @@ export function baseOptions(): BaseLayoutProps {
       url: `${DOCS_PATH}/`,
     },
     githubUrl: repoUrl,
-    links: [
-      { text: 'Website', url: `${SITE}/`, external: true },
-      { text: 'Demo', url: `${SITE}/demo/`, external: true },
-      { text: 'Support', url: `${SITE}/support/`, external: true },
-    ],
   };
 }

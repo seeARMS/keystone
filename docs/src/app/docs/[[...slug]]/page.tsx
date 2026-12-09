@@ -9,10 +9,12 @@ import {
   ViewOptionsPopover,
 } from 'fumadocs-ui/layouts/docs/page';
 import { notFound } from 'next/navigation';
+import { PageAuthorFooter } from '@/components/branding';
 import { getMDXComponents } from '@/components/mdx';
 import type { Metadata } from 'next';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
-import { SITE, gitConfig, markdownUrl, repoUrl } from '@/lib/shared';
+import { buildPageSchema } from '@/lib/schema';
+import { AUTHOR, SITE, gitConfig, markdownUrl, repoUrl } from '@/lib/shared';
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const params = await props.params;
@@ -22,9 +24,22 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const { body: MDX, toc } = await page.data.load();
   const md = markdownUrl(page.url);
   const file = `${gitConfig.contentDir}/${page.path}`;
+  const schema = buildPageSchema({
+    url: page.url,
+    slugs: page.slugs,
+    path: page.path,
+    title: page.data.title,
+    searchTitle: page.data.searchTitle,
+    description: page.data.description,
+    hasPage: (slugs) => Boolean(source.getPage(slugs)),
+  });
 
   return (
     <DocsPage toc={toc} full={page.data.full}>
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(schema).replace(/</g, '\\u003c') }}
+      />
       <DocsTitle>{page.data.title}</DocsTitle>
       <DocsDescription className="mb-0">{page.data.description}</DocsDescription>
       <div className="flex flex-row flex-wrap items-center gap-2 border-b pb-6">
@@ -38,7 +53,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
       <DocsBody>
         <MDX components={getMDXComponents({ a: createRelativeLink(source, page) })} />
       </DocsBody>
-      <EditOnGitHub href={`${repoUrl}/edit/${gitConfig.branch}/${file}`} />
+      <PageAuthorFooter editLink={<EditOnGitHub href={`${repoUrl}/edit/${gitConfig.branch}/${file}`} />} />
     </DocsPage>
   );
 }
@@ -57,6 +72,7 @@ export async function generateMetadata(props: PageProps<'/docs/[[...slug]]'>): P
   return {
     title: searchTitle ? { absolute: searchTitle } : title,
     description,
+    authors: [{ name: AUTHOR.name, url: AUTHOR.url }],
     alternates: {
       canonical: url,
       types: { 'text/markdown': `${SITE}${markdownUrl(page.url)}` },

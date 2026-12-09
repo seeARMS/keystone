@@ -2,6 +2,7 @@
 title: Find Anything
 searchTitle: Search UniFi Protect recordings with Find Anything
 description: Search UniFi Protect events in plain English or with a photo using Keystone's local CLIP model, backfill older events, and pair it with a Built-in AI Controller.
+icon: Search
 ---
 
 Find Anything is the search bar in UniFi Protect. With Keystone adopted as an AI Key, you can type *"red Tesla today"* or *"person with a backpack last hour"*, or upload a reference photo, right in Protect's native search. It is **on by default** and runs locally on the CPU with no extra setup. You don't need a vision model or GPU for search.
@@ -117,7 +118,7 @@ OpenAI ViT-L/14 (`openai-vit-l-14`) remains the default and keeps existing Keyst
 
 ## Settings [#settings]
 
-These are the Find Anything settings you're most likely to change. The full list, with every environment variable, is in the configuration reference under [`embeddings`](/docs/reference/configuration/#embeddings) and [`search`](/docs/reference/configuration/#search).
+These are the Find Anything settings you're most likely to change. The full list, with every environment variable, is in the configuration reference under [`embeddings`](/docs/reference/configuration/vision-and-search/#embeddings) and [`search`](/docs/reference/configuration/vision-and-search/#search).
 
 ```yaml title="config.yaml"
 embeddings:

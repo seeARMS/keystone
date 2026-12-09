@@ -15,6 +15,7 @@ for (const name of await readdir(docs, { recursive: true })) {
   if (basename(name) !== 'index.html') continue;
   const html = await readFile(join(docs, name), 'utf8');
   const path = `/docs/${name.slice(0, -'index.html'.length)}`;
+  assert.ok(html.includes('type="application/ld+json"'), `${path}: missing JSON-LD structured data`);
   // Next also serializes inactive content in scripts. Crawlers need it in the document.
   const document = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   assert.equal((document.match(/ role="tabpanel"/g) ?? []).length,
@@ -38,7 +39,7 @@ for (const [from, { links }] of pages) {
       continue;
     }
     if (url.origin !== SITE || !url.pathname.startsWith('/docs')) continue;
-    if (url.pathname.startsWith('/docs/_next/') || /\.(md|txt|xml|svg|png|ico|json)$/.test(url.pathname) || url.pathname === '/docs/api/search') {
+    if (url.pathname.startsWith('/docs/_next/') || /\.(md|txt|xml|svg|png|webp|jpg|ico|json)$/.test(url.pathname) || url.pathname === '/docs/api/search') {
       if (!existsSync(join(out, decodeURIComponent(url.pathname)))) broken.push(`${from}: missing file ${link}`);
       continue;
     }

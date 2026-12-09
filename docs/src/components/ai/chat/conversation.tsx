@@ -19,7 +19,15 @@ const ConversationContext = createContext<{ pin: () => void } | null>(null);
 /**
  * Follows the answer until the reader scrolls up, asking again follows the new one.
  */
-export function Conversation({ className, children }: { className?: string; children: ReactNode }) {
+export function Conversation({
+  className,
+  fadeBottom = true,
+  children,
+}: {
+  className?: string;
+  fadeBottom?: boolean;
+  children: ReactNode;
+}) {
   const t = useTranslations({ note: 'AI chat' });
   const scrollRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -74,8 +82,9 @@ export function Conversation({ className, children }: { className?: string; chil
         ref={scrollRef}
         className="fd-scroll-container size-full overflow-y-auto overscroll-contain"
         style={{
-          maskImage:
-            'linear-gradient(to bottom, transparent, white 1rem, white calc(100% - 1rem), transparent)',
+          maskImage: fadeBottom
+            ? 'linear-gradient(to bottom, transparent, white 1rem, white calc(100% - 1rem), transparent)'
+            : 'linear-gradient(to bottom, transparent, white 1rem, white 100%)',
         }}
       >
         <div ref={listRef} role="log" className="flex min-h-full flex-col gap-8 px-3 pt-2 pb-6">

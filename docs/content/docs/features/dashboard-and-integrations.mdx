@@ -1,13 +1,21 @@
 ---
 title: Dashboard, metrics and integrations
 description: Keystone's local status dashboard and activity history, its Prometheus metrics, and webhook and MQTT notifications for Home Assistant or ntfy.
+icon: Activity
 ---
 
 Keystone runs a local status dashboard that shows whether each feature is working, which cameras are paired and what Keystone has done recently. The same web server exposes Prometheus metrics. Keystone can also send each event description to a webhook or an MQTT broker, for example for Home Assistant or ntfy.
 
 Try the [live demo](https://keystone.armstr.ng/demo/) to see the dashboard with sample data.
 
-![Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed](../../../images/dashboard-light.png)
+<ThemeImage
+  light="/docs/images/dashboard-light.webp"
+  dark="/docs/images/dashboard-dark.webp"
+  alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed"
+  width={2000}
+  height={1344}
+  caption="Keystone's status dashboard at port 8088, with live service cards, hardware badge and activity feed."
+/>
 
 ## Status dashboard [#dashboard]
 
@@ -61,7 +69,7 @@ web:
 | `web.port` | `KEYSTONE_WEB_PORT` | `8088` | Dashboard port. |
 | `web.allowed_clients` | `KEYSTONE_WEB_ALLOWED_CLIENTS` (comma-separated) | `[]` | Client IPs or CIDRs allowed to open the dashboard. Empty allows any client. |
 
-See [`web`](/docs/reference/configuration/#web) in the configuration reference.
+See [`web`](/docs/reference/configuration/core/#web) in the configuration reference.
 
 ### Security [#security]
 
@@ -186,7 +194,7 @@ notifier:
 - **Home Assistant app:** these settings aren't on the **Configuration** tab. Put them in `/data/config.yaml`; Keystone reads them from there and preserves them across restarts and updates.
 - **MQTT support:** MQTT needs the optional `aiomqtt` package. The Docker images, the Linux installer and the Homebrew formula include it. For a manual Python install, run `pip install -e ".[mqtt]"`. Without it, Keystone logs `MQTT configured but aiomqtt is not installed` and skips MQTT.
 
-See [`notifier`](/docs/reference/configuration/#notifier) in the configuration reference.
+See [`notifier`](/docs/reference/configuration/core/#notifier) in the configuration reference.
 
 ### When Keystone sends a notification [#when]
 

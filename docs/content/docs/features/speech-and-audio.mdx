@@ -1,6 +1,7 @@
 ---
 title: Speech-to-Text and Smart Audio
 description: Transcribe speech into Protect's event timeline with local Whisper or a hosted API, and run all 9 Protect Smart Audio alarms on paired third-party cameras.
+icon: AudioLines
 ---
 
 Keystone adds two audio features to Protect, both off by default:
@@ -94,7 +95,7 @@ OpenAI's hosted `whisper-1` is scheduled to shut down on February 26, 2027. See 
 | `timeout_seconds` | `90` | Time limit for a transcription. |
 | `max_audio_seconds` | `120` | Most audio sent or transcribed per job. |
 
-[`stt`](/docs/reference/configuration/#stt) in the configuration reference lists the same keys.
+[`stt`](/docs/reference/configuration/models-and-hardware/#stt) in the configuration reference lists the same keys.
 
 ## Smart Audio [#smart-audio]
 
@@ -154,4 +155,4 @@ aiport:
   flv_audio_header_timeout: 15      # Initial audio header wait (2–120 s) before video-only fallback (retried on reconnect)
 ```
 
-The values above are the defaults. [`aiport`](/docs/reference/configuration/#aiport) in the configuration reference lists every AI Port setting.
+The values above are the defaults. [`aiport`](/docs/reference/configuration/aiport/#aiport) in the configuration reference lists every AI Port setting.

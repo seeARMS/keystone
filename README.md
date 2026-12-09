@@ -81,7 +81,7 @@ Then adopt Keystone in **UniFi Protect → UniFi Devices** and [turn on each fea
 
 The full documentation is at **[keystone.armstr.ng/docs](https://keystone.armstr.ng/docs/)**. Ask it questions with **Ask AI**, or give your AI tools [llms.txt](https://keystone.armstr.ng/docs/llms.txt): every page is also available as Markdown.
 
-- **Start:** [Overview](https://keystone.armstr.ng/docs/) · [Supported cameras](https://keystone.armstr.ng/docs/cameras/) · [Install](https://keystone.armstr.ng/docs/install/) · [After adopting in Protect](https://keystone.armstr.ng/docs/after-adoption/)
+- **Start:** [Overview](https://keystone.armstr.ng/docs/) · [Supported cameras](https://keystone.armstr.ng/docs/cameras/) · [Install](https://keystone.armstr.ng/docs/install/) · [After adopting in Protect](https://keystone.armstr.ng/docs/after-adoption/) · [Troubleshooting](https://keystone.armstr.ng/docs/troubleshooting/)
 - **Features:** [Find Anything](https://keystone.armstr.ng/docs/features/find-anything/) ([Dutch, French, German and Russian](https://keystone.armstr.ng/docs/features/languages/)) · [Event descriptions](https://keystone.armstr.ng/docs/features/event-descriptions/) · [Third-party cameras and the AI Port](https://keystone.armstr.ng/docs/features/third-party-cameras/) · [Face recognition](https://keystone.armstr.ng/docs/features/face-recognition/) · [License plates](https://keystone.armstr.ng/docs/features/license-plates/) · [Speech and audio](https://keystone.armstr.ng/docs/features/speech-and-audio/) · [Dashboard, metrics and integrations](https://keystone.armstr.ng/docs/features/dashboard-and-integrations/)
 - **Hardware:** [Sizing](https://keystone.armstr.ng/docs/hardware/sizing/) · [Intel](https://keystone.armstr.ng/docs/hardware/intel/) · [NVIDIA](https://keystone.armstr.ng/docs/hardware/nvidia/) · [AMD](https://keystone.armstr.ng/docs/hardware/amd/) · [Apple Silicon](https://keystone.armstr.ng/docs/hardware/apple-silicon/)
 - **Networking:** [Ports, VLANs and firewalls](https://keystone.armstr.ng/docs/networking/ports-and-vlans/) · [Kubernetes and dedicated IPs](https://keystone.armstr.ng/docs/networking/kubernetes-and-dedicated-ips/) · [External PostgreSQL](https://keystone.armstr.ng/docs/networking/external-postgresql/)
@@ -91,12 +91,7 @@ The docs live in [`docs/content/docs`](docs/content/docs) and every page has an 
 
 ## In the press
 
-- [Keystone Replaces Ubiquiti's $799 AI Key and $199 AI Port With Free Local Software for UniFi Protect](https://lockergnome.com/keystone-virtual-ai-key-port-unifi-protect/) — Lockergnome
-- [UniFi Protect: Keystone, the Open Source Project Replacing Ubiquiti's $799 AI Key](https://www.it-connect.tech/unifi-protect-keystone-the-open-source-project-replacing-ubiquitis-799-ai-key/) — IT-Connect (also [in French](https://www.it-connect.fr/keystone-unifi-protect-ai-key-open-source/))
-- [Keystone: Open-Source-App ersetzt Ubiquitis teuren AI Key für UniFi Protect](https://www.simon42.com/keystone-unifi-protect-ai-key/) — simon42 (German)
-- [Keystone : l'AI Key à 799 $ de UniFi Protect, mais gratuitement](https://www.antoineguilbert.fr/keystone-ai-key-unifi-protect-gratuit-open-source/) — Antoine Guilbert (French)
-
-Writing about Keystone? The [press page](https://keystone.armstr.ng/press/) has a description to quote, key facts, the logo and screenshots. Please credit Colin Armstrong; seeARMS is his GitHub username.
+See the [press page](https://keystone.armstr.ng/press/) for coverage, a description to quote, key facts, the logo and screenshots. Please credit Colin Armstrong; seeARMS is his GitHub username.
 
 ## Support Keystone
 

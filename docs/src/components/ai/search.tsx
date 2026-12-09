@@ -5,7 +5,7 @@ import { DefaultChatTransport, type InferUITool, type Tool, type UIMessage } fro
 import { type AIChatClientData, AIChatProvider, AIChatSearch } from './chat';
 import { DOCS_PATH } from '@/lib/shared';
 
-export { AIChatPanel, AIChatTrigger, useAIChat } from './chat';
+export { AIChatMobileTrigger, AIChatPanel, AIChatTrigger, useAIChat } from './chat';
 
 export type SearchTool = Tool<
   { query: string; limit: number },

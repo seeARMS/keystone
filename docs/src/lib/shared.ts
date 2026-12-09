@@ -1,9 +1,22 @@
 /** Where the docs are served. The Worker in worker/ answers every request under this path. */
 export const SITE = 'https://keystone.armstr.ng';
 export const DOCS_PATH = '/docs';
+export const SUPPORT_URL = `${SITE}/support/`;
 
 export const description =
   'Install, configure and run Keystone, the free virtual AI Key and AI Port for UniFi Protect.';
+
+export const AUTHOR = {
+  id: 'https://armstr.ng/#person',
+  name: 'Colin Armstrong',
+  alternateName: 'seeARMS',
+  url: 'https://armstr.ng/',
+  sameAs: [
+    'https://x.com/colinarms',
+    'https://github.com/seeARMS',
+    'https://linkedin.com/in/colinarms',
+  ],
+} as const;
 
 export const gitConfig = {
   user: 'seeARMS',

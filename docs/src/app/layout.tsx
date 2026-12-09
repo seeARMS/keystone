@@ -2,7 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import { GeistMono } from 'geist/font/mono';
 import { GeistSans } from 'geist/font/sans';
 import { Provider } from '@/components/provider';
-import { DOCS_PATH, SITE, description } from '@/lib/shared';
+import { AUTHOR, DOCS_PATH, SITE, description } from '@/lib/shared';
 import './global.css';
 
 export const metadata: Metadata = {
@@ -10,6 +10,8 @@ export const metadata: Metadata = {
   title: { default: 'Keystone Docs', template: '%s · Keystone Docs' },
   description,
   applicationName: 'Keystone',
+  authors: [{ name: AUTHOR.name, url: AUTHOR.url }],
+  creator: AUTHOR.name,
   icons: {
     icon: { url: `${DOCS_PATH}/icon.svg`, type: 'image/svg+xml' },
     apple: `${DOCS_PATH}/apple-touch-icon.png`,
@@ -18,6 +20,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
+  colorScheme: 'light dark',
   themeColor: [
     { media: '(prefers-color-scheme: light)', color: '#fafafa' },
     { media: '(prefers-color-scheme: dark)', color: '#0a0a0a' },

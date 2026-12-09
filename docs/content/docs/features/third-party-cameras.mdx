@@ -1,6 +1,7 @@
 ---
 title: Third-party cameras (virtual AI Port & Nest)
 description: Pair ONVIF, older UniFi and Nest cameras with Keystone's virtual AI Port for native Protect smart detections, motion events, audio alarms and more.
+icon: Camera
 ---
 
 Keystone's virtual AI Port gives cameras that can't detect anything themselves Protect's own smart detections. Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) or older UniFi cameras without smart detections, such as the G3 series, and they get native person, vehicle, animal, package and audio detections, plus custom zones, line crossing and loitering, all inside Protect. Ubiquiti's own AI Port takes three HD cameras. In Protect, Keystone's AI Port appears as `UP AI PORT X`.
@@ -295,4 +296,4 @@ Without a Protect API key, the dashboard shows paired cameras by MAC address. To
 
 Keystone refreshes the local Protect camera list every five minutes over HTTPS on TCP `443`. It pins the console's certificate on first use by default. To verify the certificate on the first connection too, set `KEYSTONE_CONTROLLER_API_FINGERPRINT` (or `controller.api_fingerprint`) to its independently verified SHA-256 fingerprint.
 
-If your deployment loads a `config.yaml`, an explicit name in its [`cameras:`](/docs/reference/configuration/#cameras) section takes precedence. Cameras without a known name display their MAC address.
+If your deployment loads a `config.yaml`, an explicit name in its [`cameras:`](/docs/reference/configuration/core/#cameras) section takes precedence. Cameras without a known name display their MAC address.

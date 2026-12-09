@@ -30,7 +30,16 @@
   --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+:root {
+  color-scheme: light dark;
+}
+
+.light {
+  color-scheme: light;
+}
+
 .dark {
+  color-scheme: dark;
   --color-fd-background: #0a0a0a;
   --color-fd-foreground: #ededed;
   --color-fd-muted: #1a1a1a;

@@ -2,15 +2,30 @@
 title: Overview
 searchTitle: Keystone Docs — Virtual AI Key and AI Port for UniFi Protect
 description: Keystone is a free virtual AI Key and AI Port for UniFi Protect. Open models on your own computer add search, descriptions, faces, plates and more.
+icon: BookOpen
 ---
 
-**A free, virtual AI Key and AI Port for UniFi Protect.**
-
-UniFi Protect's best AI features (plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras) normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free software that takes their place: run it on a computer you already own, and open models do the same jobs on your own network.
+UniFi Protect's best AI features — plain-English search, detailed event descriptions, face and license plate recognition, and smart detections on third-party cameras — normally require Ubiquiti's AI Key ($799) and AI Port ($199 for up to three HD cameras). **Keystone** is free, open-source software that takes their place on a computer you already own.
 
 Protect adopts Keystone in **UniFi Protect → UniFi Devices** as a virtual AI Key (and optionally a virtual AI Port), just like real Ubiquiti hardware. No database hacks, no patched Protect files, and no cloud subscriptions.
 
-[Website](https://keystone.armstr.ng) · [Dashboard demo](https://keystone.armstr.ng/demo/) · [FAQ](https://keystone.armstr.ng/#faq) · [Latest release](https://github.com/seeARMS/keystone/releases/latest) · [CI status](https://github.com/seeARMS/keystone/actions/workflows/ci.yml?query=branch%3Amain) · [Apache 2.0 license](https://github.com/seeARMS/keystone/blob/main/LICENSE) · [Support Keystone](https://keystone.armstr.ng/support/)
+<div id="get-started" />
+
+<Cards>
+  <Card icon="Download" title="Install Keystone" href="/docs/install/" description="Pick Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS or manual Python." />
+  <Card icon="Camera" title="Supported cameras" href="/docs/cameras/" description="What UniFi G3–G6 and third-party ONVIF or Nest cameras get from Keystone." />
+  <Card icon="CheckCircle2" title="After adopting in Protect" href="/docs/after-adoption/" description="Adopt the AI Key and turn on each feature in Keystone and Protect." />
+  <Card icon="LifeBuoy" title="Troubleshooting" href="/docs/troubleshooting/" description="Fix Find Anything, Protect 7.4 toggles, VLANs, port 443 and GPU issues." />
+</Cards>
+
+<DocImage
+  src="/docs/images/protect-devices.webp"
+  alt="UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port"
+  width={2560}
+  height={861}
+  priority
+  caption="UniFi Protect showing Keystone adopted as a virtual AI Key and virtual AI Port."
+/>
 
 ## Works with UniFi and third-party cameras [#cameras]
 
@@ -21,8 +36,6 @@ UniFi cameras with smart detections (G4 and newer) get plain-English search and 
 Keystone is not affiliated with or endorsed by Ubiquiti Inc. No vendor firmware, proprietary binaries, or vendor model weights are included. Tested on **UniFi Protect 7.3.74, 7.4.112, and 7.4.114**. Built by [Colin Armstrong](https://armstr.ng) (seeARMS on GitHub).
 
 </Callout>
-
-![UniFi Protect showing Keystone adopted as a virtual AI Key and AI Port](../../images/protect-devices.png)
 
 ## What you get [#what-you-get]
 
@@ -51,7 +64,14 @@ These defaults describe the sample `config.yaml`. The guided installers prompt f
 
 Keystone also runs a local status dashboard: overall health, service cards, paired cameras and the activity feed. Try it with sample data in the [dashboard demo](https://keystone.armstr.ng/demo/).
 
-![Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed](../../images/dashboard-light.png)
+<ThemeImage
+  light="/docs/images/dashboard-light.webp"
+  dark="/docs/images/dashboard-dark.webp"
+  alt="Keystone's local status dashboard: overall health, service cards, paired cameras and the activity feed"
+  width={2000}
+  height={1344}
+  caption="Keystone's local status dashboard (port 8088) adapts to light and dark mode."
+/>
 
 ## AI Key or AI Port? [#ai-key-or-ai-port]
 
@@ -80,11 +100,9 @@ Protect limits every AI Port, Ubiquiti's and Keystone's, to cameras whose main s
 
 The [AI Key vs AI Port guide](https://keystone.armstr.ng/ai-key-vs-ai-port/) has the long version.
 
-## Get started [#get-started]
+## Next steps [#next-steps]
 
 <Cards>
-  <Card title="Install Keystone" href="/docs/install/" description="Pick Home Assistant OS, Docker Compose, Proxmox, Debian/Ubuntu, Unraid, macOS or manual Python." />
-  <Card title="After adopting in Protect" href="/docs/after-adoption/" description="Adopt the AI Key, turn on each feature in Keystone and Protect, and troubleshoot." />
-  <Card title="Hardware sizing" href="/docs/hardware/sizing/" description="How much RAM, CPU and GPU each feature needs." />
-  <Card title="Supported cameras" href="/docs/cameras/" description="What UniFi and third-party ONVIF cameras get from Keystone." />
+  <Card icon="Cpu" title="Hardware sizing" href="/docs/hardware/sizing/" description="How much RAM, CPU and GPU each feature needs, plus 2–4 GB host tuning." />
+  <Card icon="Network" title="Ports & VLANs" href="/docs/networking/ports-and-vlans/" description="Required ports, cross-VLAN adoption, UDM trusted peers and IPS rules." />
 </Cards>

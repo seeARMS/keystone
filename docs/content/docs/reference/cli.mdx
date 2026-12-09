@@ -1,6 +1,7 @@
 ---
 title: CLI reference
 description: Every keystone command and flag, with defaults, examples, and how to run the CLI on Docker, Unraid, Home Assistant, Linux and macOS.
+icon: Terminal
 ---
 
 The `keystone` command starts the daemon and runs the setup and maintenance tools: config generation, TLS pinning, health checks, cross-VLAN discovery, adoption reset, face gallery checks and macOS service setup.
@@ -185,7 +186,7 @@ keystone run [-c CONFIG]
 
 - At startup, `run` logs a warning for each unknown YAML key and one line for each `KEYSTONE_*` variable that changes a setting, such as `controller.host=192.0.2.10 from KEYSTONE_CONTROLLER_HOST (config.yaml: 192.168.1.1)`. Secrets are logged as `***`.
 - `SIGINT` and `SIGTERM` stop it cleanly. A deliberate stop or restart clears the GPU-loss history, so the next start tries the GPU again.
-- If the GPU context is lost, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy restarts it (see [`acceleration.restart_on_gpu_loss`](/docs/reference/configuration/#acceleration)).
+- If the GPU context is lost, Keystone exits with code `75` so systemd `Restart=on-failure` or the Docker restart policy restarts it (see [`acceleration.restart_on_gpu_loss`](/docs/reference/configuration/models-and-hardware/#acceleration)).
 - On macOS, Keystone holds an idle-sleep assertion while running. `KEYSTONE_MACOS_PREVENT_SLEEP=false` opts out.
 
 Examples from the README:
@@ -299,7 +300,7 @@ keystone announce -c "$(brew --prefix)/etc/keystone/config.yaml" --port <PROTECT
 keystone announce -c config.yaml --port <PROTECT_UDP_PORT>
 ```
 
-Instead of `announce`, you can set [`device.discovery_controller_port`](/docs/reference/configuration/#device) and restart Keystone. It then sends periodic unicast discovery packets while unadopted. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
+Instead of `announce`, you can set [`device.discovery_controller_port`](/docs/reference/configuration/core/#device) and restart Keystone. It then sends periodic unicast discovery packets while unadopted. See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vlans).
 
 ## reset-adoption [#reset-adoption]
 
@@ -369,7 +370,7 @@ Pass `--target aikey` or `--target aiport` to reset only one virtual device, or 
 
 ## faces [#faces]
 
-Inspects the local known-faces gallery (`<state_dir>/faces/<Person Name>/` by default, set by `faces.gallery_dir`) and tests recognition on your own images and clips. All three commands load the face models configured under [`faces`](/docs/reference/configuration/#faces). See [Face gallery](/docs/features/face-recognition/#face-gallery).
+Inspects the local known-faces gallery (`<state_dir>/faces/<Person Name>/` by default, set by `faces.gallery_dir`) and tests recognition on your own images and clips. All three commands load the face models configured under [`faces`](/docs/reference/configuration/models-and-hardware/#faces). See [Face gallery](/docs/features/face-recognition/#face-gallery).
 
 ```text
 keystone faces list [-c CONFIG] [--json]

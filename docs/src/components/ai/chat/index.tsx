@@ -206,7 +206,7 @@ export function AIChatMessages({ className }: { className?: string }) {
 
   if (turns.length === 0) {
     return (
-      <Conversation className={className}>
+      <Conversation className={className} fadeBottom={false}>
         <div className="mt-auto flex flex-col">
           <p className="text-lg font-medium tracking-tight motion-safe:animate-fd-roll-in">
             {t('What do you want to know?')}
@@ -384,7 +384,7 @@ export function AIChatInput({ className }: { className?: string }) {
   );
 }
 
-/** a floating button that toggles the chat */
+/** a floating button that toggles the chat on desktop */
 export function AIChatTrigger({ className }: { className?: string }) {
   const { open, setOpen } = useAIChat();
   const t = useTranslations({ note: 'AI chat' });
@@ -395,7 +395,7 @@ export function AIChatTrigger({ className }: { className?: string }) {
       aria-expanded={open}
       className={cn(
         buttonVariants({ variant: 'secondary' }),
-        'fixed inset-e-[calc(--spacing(4)+var(--removed-body-scroll-bar-size,0px))] bottom-4 z-20 gap-2 rounded-2xl text-fd-muted-foreground shadow-lg transition-[translate,opacity] motion-reduce:transition-none',
+        'fixed inset-e-[calc(--spacing(4)+var(--removed-body-scroll-bar-size,0px))] bottom-4 z-20 hidden gap-2 rounded-2xl text-fd-muted-foreground shadow-lg transition-[translate,opacity] motion-reduce:transition-none md:inline-flex',
         open && 'translate-y-10 opacity-0',
         className,
       )}
@@ -405,6 +405,30 @@ export function AIChatTrigger({ className }: { className?: string }) {
       <MessageCircleIcon aria-hidden className="size-4.5" />
       {t('Ask AI')}
     </button>
+  );
+}
+
+/** compact Ask AI trigger placed in the mobile top header so it never overlaps article text */
+export function AIChatMobileTrigger({ className }: { className?: string }) {
+  const { open, setOpen } = useAIChat();
+  const t = useTranslations({ note: 'AI chat' });
+
+  return (
+    <div className="flex justify-end pe-1 md:hidden">
+      <button
+        type="button"
+        aria-expanded={open}
+        className={cn(
+          buttonVariants({ variant: 'outline', size: 'sm' }),
+          'h-8 gap-1.5 rounded-full px-2.5 text-xs font-medium text-fd-muted-foreground',
+          className,
+        )}
+        onClick={() => setOpen(!open)}
+      >
+        <MessageCircleIcon aria-hidden className="size-3.5" />
+        <span>{t('Ask AI')}</span>
+      </button>
+    </div>
   );
 }
 

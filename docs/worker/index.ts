@@ -18,9 +18,16 @@ export interface Env {
   CHAT_MODEL: string;
 }
 
+const NOINDEX_FILES = new Set([
+  '/docs/llms.txt',
+  '/docs/llms-full.txt',
+  '/docs/ai-search.json',
+  '/docs/api/search',
+]);
+
 // The same headers keystone-web's _headers sets. _headers rules don't apply to Worker responses.
 const SECURITY_HEADERS: Record<string, string> = {
-  'strict-transport-security': 'max-age=63072000; includeSubDomains',
+  'strict-transport-security': 'max-age=63072000; includeSubDomains; preload',
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
   'referrer-policy': 'strict-origin-when-cross-origin',
@@ -58,11 +65,13 @@ async function route(request: Request, env: Env): Promise<Response> {
     request = new Request(url, request);
   }
   const response = await env.ASSETS.fetch(request);
-  // The search index has no extension, so the asset server can't type it.
-  if (pathname === '/docs/api/search') {
-    const json = new Response(response.body, response);
-    json.headers.set('content-type', 'application/json; charset=utf-8');
-    return json;
+  // Utility files for agents and search: keep out of search engine results.
+  if (NOINDEX_FILES.has(pathname)) {
+    const out = new Response(response.body, response);
+    if (pathname === '/docs/api/search') out.headers.set('content-type', 'application/json; charset=utf-8');
+    else if (pathname.endsWith('.txt')) out.headers.set('content-type', 'text/plain; charset=utf-8');
+    out.headers.set('x-robots-tag', 'noindex');
+    return out;
   }
   if (!response.headers.get('content-type')?.startsWith('text/html')) return response;
   const html = new Response(response.body, response);
