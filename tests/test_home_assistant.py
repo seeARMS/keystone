@@ -51,10 +51,6 @@ INGRESS_ENV = {
     "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
     "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
 }
-AUTO_ACCEL_ENV = {
-    "KEYSTONE_ACCEL_ENABLED": "true",
-    "KEYSTONE_ACCEL_PROVIDER": "auto",
-}
 INGRESS_PORT = 62123
 
 
@@ -124,7 +120,6 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
         **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
-        **AUTO_ACCEL_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         **overrides,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
@@ -159,17 +154,38 @@ def test_manifest_defaults_memory_profile_to_balanced():
     assert manifest["schema"]["memory_profile"] == "list(full|balanced|lite)"
     assert manifest["options"]["embeddings_model"] == "openai-vit-l-14"
     assert manifest["schema"]["embeddings_model"] == "list(openai-vit-l-14|laion-vit-l-14)"
-    assert manifest["options"]["acceleration"] == "auto"
-    assert manifest["schema"]["acceleration"] == "list(auto|cpu|disabled)"
+    assert "acceleration" not in manifest["options"]
+    assert manifest["schema"]["acceleration"] == "list(auto|cpu|disabled)?"
     assert set(manifest["schema"]) <= set(translations["configuration"])
 
 
 @pytest.mark.parametrize(
     ("accel_options", "expected_env", "expected_enabled", "expected_provider", "expected_cpu"),
     [
-        pytest.param({}, AUTO_ACCEL_ENV, True, "auto", False, id="missing"),
-        pytest.param({"acceleration": " "}, AUTO_ACCEL_ENV, True, "auto", False, id="blank"),
-        pytest.param({"acceleration": "auto"}, AUTO_ACCEL_ENV, True, "auto", False, id="auto"),
+        pytest.param(
+            {},
+            {},
+            False,
+            "cpu",
+            True,
+            id="missing-preserves-yaml",
+        ),
+        pytest.param(
+            {"acceleration": " "},
+            {},
+            False,
+            "cpu",
+            True,
+            id="blank-preserves-yaml",
+        ),
+        pytest.param(
+            {"acceleration": "auto"},
+            {"KEYSTONE_ACCEL_ENABLED": "true", "KEYSTONE_ACCEL_PROVIDER": "auto"},
+            True,
+            "auto",
+            False,
+            id="auto",
+        ),
         pytest.param(
             {"acceleration": "cpu"},
             {"KEYSTONE_ACCEL_ENABLED": "true", "KEYSTONE_ACCEL_PROVIDER": "cpu"},
@@ -195,13 +211,14 @@ def test_acceleration_option_environment_and_effective_config(
     accel_keys = {k: v for k, v in env.items() if k.startswith("KEYSTONE_ACCEL_")}
     assert accel_keys == expected_env
 
-    # Verify UI overrides prior /data/config.yaml edits (e.g. a manual provider or enabled override).
-    initial_provider = "cpu" if expected_provider == "auto" else "openvino"
+    # Unset/blank preserves saved /data/config.yaml settings on upgrade; explicit choices override them.
+    saved_enabled = expected_enabled if not expected_env else not expected_enabled
+    saved_provider = "cpu" if not expected_env or expected_provider == "auto" else "openvino"
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
         "acceleration:\n"
-        f"  enabled: {'false' if expected_enabled else 'true'}\n"
-        f"  provider: {initial_provider}\n",
+        f"  enabled: {'true' if saved_enabled else 'false'}\n"
+        f"  provider: {saved_provider}\n",
         encoding="utf-8",
     )
     for key in ("KEYSTONE_ACCEL_ENABLED", "KEYSTONE_ACCEL_PROVIDER"):
@@ -319,7 +336,6 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
-        **AUTO_ACCEL_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,

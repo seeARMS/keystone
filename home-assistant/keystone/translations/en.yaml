@@ -23,9 +23,10 @@ configuration:
   acceleration:
     name: Hardware acceleration
     description: >-
-      Auto (default) uses an Intel GPU for models (OpenVINO) and an Intel or AMD GPU for AI Port
-      video (VA-API), falling back to CPU when unavailable. CPU runs all models on the CPU while
-      keeping VA-API video decode. Disabled turns off GPU acceleration for both models and video.
+      Optional. Leave unset to use /data/config.yaml (auto by default). Auto uses an Intel GPU for
+      models (OpenVINO) and an Intel or AMD GPU for AI Port video (VA-API), falling back to CPU
+      when unavailable. CPU runs all models on the CPU while keeping VA-API video decode. Disabled
+      turns off GPU acceleration for both models and video.
   vision_provider:
     name: Vision provider
     description: Choose a provider for optional event descriptions. openvino runs a built-in model on this machine (amd64; Intel GPU or CPU) with no separate server.

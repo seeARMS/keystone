@@ -121,9 +121,12 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     if profile_env is None:
         raise ValueError("Set memory_profile to full, balanced, or lite.")
 
-    accel_env = ACCELERATION_ENV.get(option("acceleration") or "auto")
-    if accel_env is None:
-        raise ValueError("Set acceleration to auto, cpu, or disabled.")
+    accel_env: dict[str, str] = {}
+    if acceleration := option("acceleration"):
+        mapped = ACCELERATION_ENV.get(acceleration)
+        if mapped is None:
+            raise ValueError("Set acceleration to auto, cpu, or disabled.")
+        accel_env = mapped
 
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
     # Off by default, as in standalone installs: the first backfill can take hours.
