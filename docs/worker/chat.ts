@@ -7,7 +7,7 @@ import {
   type ModelMessage,
 } from 'ai';
 import type { Env } from './index';
-import { fetchAsset, loadManifest, type ManifestPage } from './manifest';
+import { fetchAsset, keyStem, loadManifest, type ManifestPage } from './manifest';
 
 // Limits that keep one visitor from running up the Workers AI bill. CHAT_LIMITER in
 // wrangler.jsonc caps requests per IP address.
@@ -223,10 +223,12 @@ async function groupByPage(
   env: Env,
   chunks: AiSearchSearchResponse['chunks'],
 ): Promise<{ page: ManifestPage; texts: string[] }[]> {
-  const pages = await loadManifest(env);
+  // By stem rather than full key, so an edited page's old version still answers until the
+  // sync has indexed the new one.
+  const pages = new Map([...(await loadManifest(env))].map(([key, page]) => [keyStem(key), page]));
   const found = new Map<string, { page: ManifestPage; texts: string[] }>();
   for (const chunk of chunks) {
-    const page = pages.get(chunk.item.key);
+    const page = pages.get(keyStem(chunk.item.key));
     if (!page) continue;
     const entry = found.get(page.url) ?? { page, texts: [] };
     entry.texts.push(chunk.text);

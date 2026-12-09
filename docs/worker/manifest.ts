@@ -37,6 +37,11 @@ export function itemKey(page: ManifestPage): string {
   return `${page.path || 'index'}.${page.hash}.md`;
 }
 
+/** An item key without its content hash, the same for every version of a page. */
+export function keyStem(key: string): string {
+  return key.replace(/\.[0-9a-f]{12}\.md$/, '');
+}
+
 export function fetchAsset(env: Env, path: string): Promise<Response> {
   return env.ASSETS.fetch(new URL(path, ASSET_ORIGIN));
 }

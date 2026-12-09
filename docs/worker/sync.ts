@@ -1,5 +1,5 @@
 import type { Env } from './index';
-import { fetchAsset, loadManifest } from './manifest';
+import { fetchAsset, keyStem, loadManifest } from './manifest';
 
 // Each upload is two subrequests (read the Markdown, then upload it), so a run stays well
 // inside the Workers subrequest limit. A full first index finishes over a few cron runs.
@@ -8,7 +8,8 @@ const PAGE_SIZE = 50;
 
 /**
  * Makes the AI Search instance hold exactly the Markdown of the deployed pages: uploads pages
- * that are new or changed (their key has a new content hash) and deletes items no page has.
+ * that are new or changed (their key has a new content hash) and deletes items no page has
+ * (an edited page's old version only once its new one is searchable).
  * Runs on the cron trigger in wrangler.jsonc.
  */
 export async function syncIndex(env: Env): Promise<void> {
@@ -24,9 +25,19 @@ export async function syncIndex(env: Env): Promise<void> {
   // An item that failed to index is deleted first and uploaded again under the same key.
   const failed = items.filter((item) => item.status === 'error');
   const indexed = items.filter((item) => item.status !== 'error');
-  const stale = indexed.filter((item) => !pages.has(item.key));
   const indexedKeys = new Set(indexed.map((item) => item.key));
   const missing = [...pages].filter(([key]) => !indexedKeys.has(key));
+  // An edited page's old version stays until the new one is searchable, so Ask AI never
+  // loses the page while AI Search indexes it.
+  const stems = new Set([...pages.keys()].map(keyStem));
+  const ready = new Set(
+    indexed.filter((item) => item.status === 'completed' && pages.has(item.key)).map((item) => keyStem(item.key)),
+  );
+  const stale = indexed.filter((item) => {
+    if (pages.has(item.key)) return false;
+    const stem = keyStem(item.key);
+    return ready.has(stem) || !stems.has(stem);
+  });
 
   let budget = MAX_CHANGES_PER_RUN;
   let deleted = 0;
@@ -36,7 +47,6 @@ export async function syncIndex(env: Env): Promise<void> {
     await env.DOCS_SEARCH.items.delete(item.id);
     deleted++;
   }
-  // Upload before removing old versions, so a changed page is never missing from the index.
   for (const [key, page] of missing) {
     if (budget-- <= 0) break;
     const markdown = await fetchAsset(env, page.markdown);
