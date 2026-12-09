@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from keystone.config import load_config
+from keystone.ort_runtime import forces_cpu
 
 APP_DIR = Path(__file__).resolve().parents[1] / "home-assistant" / "keystone"
 launcher = runpy.run_path(str(APP_DIR / "run.py"))
@@ -49,6 +50,10 @@ LITE_TUNING = ("int8", 2, 300, 640, 0, "yolox_tiny")
 INGRESS_ENV = {
     "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
     "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
+}
+AUTO_ACCEL_ENV = {
+    "KEYSTONE_ACCEL_ENABLED": "true",
+    "KEYSTONE_ACCEL_PROVIDER": "auto",
 }
 INGRESS_PORT = 62123
 
@@ -119,6 +124,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
         **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
+        **AUTO_ACCEL_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         **overrides,
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
@@ -148,10 +154,70 @@ def test_unknown_memory_profile_reports_the_option():
 
 def test_manifest_defaults_memory_profile_to_balanced():
     manifest = yaml.safe_load((APP_DIR / "config.yaml").read_text(encoding="utf-8"))
+    translations = yaml.safe_load((APP_DIR / "translations" / "en.yaml").read_text(encoding="utf-8"))
     assert manifest["options"]["memory_profile"] == "balanced"
     assert manifest["schema"]["memory_profile"] == "list(full|balanced|lite)"
     assert manifest["options"]["embeddings_model"] == "openai-vit-l-14"
     assert manifest["schema"]["embeddings_model"] == "list(openai-vit-l-14|laion-vit-l-14)"
+    assert manifest["options"]["acceleration"] == "auto"
+    assert manifest["schema"]["acceleration"] == "list(auto|cpu|disabled)"
+    assert set(manifest["schema"]) <= set(translations["configuration"])
+
+
+@pytest.mark.parametrize(
+    ("accel_options", "expected_env", "expected_enabled", "expected_provider", "expected_cpu"),
+    [
+        pytest.param({}, AUTO_ACCEL_ENV, True, "auto", False, id="missing"),
+        pytest.param({"acceleration": " "}, AUTO_ACCEL_ENV, True, "auto", False, id="blank"),
+        pytest.param({"acceleration": "auto"}, AUTO_ACCEL_ENV, True, "auto", False, id="auto"),
+        pytest.param(
+            {"acceleration": "cpu"},
+            {"KEYSTONE_ACCEL_ENABLED": "true", "KEYSTONE_ACCEL_PROVIDER": "cpu"},
+            True,
+            "cpu",
+            True,
+            id="cpu",
+        ),
+        pytest.param(
+            {"acceleration": "disabled"},
+            {"KEYSTONE_ACCEL_ENABLED": "false"},
+            False,
+            "openvino",
+            True,
+            id="disabled",
+        ),
+    ],
+)
+def test_acceleration_option_environment_and_effective_config(
+    accel_options, expected_env, expected_enabled, expected_provider, expected_cpu, tmp_path, monkeypatch
+):
+    env = app_environment({"controller_ip": CONSOLE_IP, **accel_options})
+    accel_keys = {k: v for k, v in env.items() if k.startswith("KEYSTONE_ACCEL_")}
+    assert accel_keys == expected_env
+
+    # Verify UI overrides prior /data/config.yaml edits (e.g. a manual provider or enabled override).
+    initial_provider = "cpu" if expected_provider == "auto" else "openvino"
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "acceleration:\n"
+        f"  enabled: {'false' if expected_enabled else 'true'}\n"
+        f"  provider: {initial_provider}\n",
+        encoding="utf-8",
+    )
+    for key in ("KEYSTONE_ACCEL_ENABLED", "KEYSTONE_ACCEL_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    config = load_config(cfg_path)
+    assert config.acceleration.enabled is expected_enabled
+    assert config.acceleration.provider == expected_provider
+    assert forces_cpu(config.acceleration, "clip:vision") is expected_cpu
+
+
+@pytest.mark.parametrize("value", ["gpu", "openvino", "cuda", "off"])
+def test_unknown_acceleration_reports_the_option(value):
+    with pytest.raises(ValueError, match="acceleration"):
+        app_environment({"controller_ip": CONSOLE_IP, "acceleration": value})
 
 
 def test_app_requests_gpu_access():
@@ -253,6 +319,7 @@ def test_options_map_to_aio_environment(provider, url, model, key):
         **BACKFILL_OFF,
         **INGRESS_ENV,
         **BALANCED_MEMORY_ENV,
+        **AUTO_ACCEL_ENV,
         "KEYSTONE_EMBEDDINGS_MODEL": "openai-vit-l-14",
         "KEYSTONE_CONTROLLER_HOST": CONSOLE_IP,
         "KEYSTONE_VISION_PROVIDER": provider,

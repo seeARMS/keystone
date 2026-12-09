@@ -40,6 +40,19 @@ MEMORY_PROFILE_ENV = {
         "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
     },
 }
+ACCELERATION_ENV = {
+    "auto": {
+        "KEYSTONE_ACCEL_ENABLED": "true",
+        "KEYSTONE_ACCEL_PROVIDER": "auto",
+    },
+    "cpu": {
+        "KEYSTONE_ACCEL_ENABLED": "true",
+        "KEYSTONE_ACCEL_PROVIDER": "cpu",
+    },
+    "disabled": {
+        "KEYSTONE_ACCEL_ENABLED": "false",
+    },
+}
 FEATURE_ENV = {
     "speech_to_text": "KEYSTONE_STT_ENABLED",
     "license_plate_recognition": "KEYSTONE_LPR_ENABLED",
@@ -108,10 +121,14 @@ def app_environment(options: dict[str, str | bool | None]) -> dict[str, str]:
     if profile_env is None:
         raise ValueError("Set memory_profile to full, balanced, or lite.")
 
+    accel_env = ACCELERATION_ENV.get(option("acceleration") or "auto")
+    if accel_env is None:
+        raise ValueError("Set acceleration to auto, cpu, or disabled.")
+
     env = {variable: str(options.get(name, True)).lower() for name, variable in FEATURE_ENV.items()}
     # Off by default, as in standalone installs: the first backfill can take hours.
     env["KEYSTONE_EMBEDDINGS_RETROACTIVE"] = str(options.get("backfill_older_events", False)).lower()
-    env |= INGRESS_ENV | profile_env
+    env |= INGRESS_ENV | profile_env | accel_env
     embeddings_model = option("embeddings_model") or "openai-vit-l-14"
     env["KEYSTONE_EMBEDDINGS_MODEL"] = embeddings_model
     if embeddings_model == "laion-vit-l-14":
