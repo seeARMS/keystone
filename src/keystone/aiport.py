@@ -4577,20 +4577,12 @@ class AiPortService:
                                 hi_res: bytes | None = None
                                 snapshot_fetched = False
                                 crops: MotionCrops | None = None
+                                crop_image = frame
                                 if crop_types:
                                     if snapshot_frames is not None:
                                         hi_res = await snapshot_frames.frame(frame_index)
                                         snapshot_fetched = True
                                     crop_image = hi_res or frame
-                                    if (
-                                        quiet_ref_due
-                                        and not has_motion
-                                        and not small_motion
-                                        and not tracking
-                                        and not motion_gate.motion_blobs(1, mask=zone_mask)
-                                    ):
-                                        quiet_ref = crop_image
-                                        quiet_ref_at = now_mono
                                     img_size = jpeg_dimensions(crop_image)
                                     size = (
                                         self.detector.crop_size_for_dimensions(*img_size)
@@ -4608,6 +4600,17 @@ class AiPortService:
                                             quiet_ref or None,
                                         )
                                 dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, crops)
+                                if (
+                                    crop_types
+                                    and quiet_ref_due
+                                    and not dets
+                                    and not has_motion
+                                    and not small_motion
+                                    and not tracking
+                                    and not motion_gate.motion_blobs(1, mask=zone_mask)
+                                ):
+                                    quiet_ref = crop_image
+                                    quiet_ref_at = now_mono
                                 faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,

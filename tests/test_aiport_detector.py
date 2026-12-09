@@ -505,3 +505,26 @@ def test_leave_clock_best_wall_matches_published_track_timestamps():
     assert len(snaps) == 2
     for tid, best_wall in snaps.items():
         assert best_wall in published[tid], (tid, best_wall, published)
+
+
+def test_reanchoring_on_monochrome_confirm_preserves_reentry_appearance():
+    """Re-anchoring best_wall_ms on first publish must not lose a tentative frame's color signature."""
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), reentry_ms=8000)
+    base1 = _person(0.85)
+    base2 = _person(0.80)
+    p1 = Detection("person", 0.75, base1.box_1000, base1.box_norm)
+    p2 = Detection("person", 0.70, base2.box_1000, base2.box_norm)
+    color_frame = _scene((p1, "red"))
+    gray_frame = _scene((p2, (180, 180, 180)))
+
+    # Tentative hit 1 in color, confirming hit 2 in monochrome -> enter published at t=1500.
+    assert tracker.update([p1], color_frame, wall_ms=1000, stream_ms=1000) == []
+    (enter,) = tracker.update([p2], gray_frame, wall_ms=1500, stream_ms=1500)
+    assert enter["edgeType"] == "enter"
+    tid = enter["descriptors"][0]["trackerID"]
+
+    # Person leaves view and enters the reentry hold, then returns in color -> must keep same ID!
+    assert tracker.update([], _scene(), wall_ms=5500, stream_ms=5500) == []
+    evs_return = tracker.update([_person(0.85)], color_frame, wall_ms=6500, stream_ms=6500)
+    assert [e["edgeType"] for e in evs_return] == ["moving"]
+    assert evs_return[0]["descriptors"][0]["trackerID"] == tid

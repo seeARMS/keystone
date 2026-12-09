@@ -513,6 +513,47 @@ async def test_baseline_seeds_quiet_ref_for_windy_rtsp_camera(tmp_path, monkeypa
     await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
     assert seen_refs == [still, still_later]
 
+    # C1: Even when raw motion_blobs(1) is empty on a forced-inference frame (e.g. a detected
+    # object's mask splits/exposes a compact wildlife blob inside _detect_in_motion_crops),
+    # CLIP must still compare against the prior clean quiet_ref rather than the current frame.
+    person_box = (0.10, 0.10, 0.45, 0.90)
+    person_det = _det(person_box, confidence=0.90, kind="person", from_crop=False)
+    detector2 = _CropDetector([], whole_finds=[person_det])
+    svc2, cam2 = _service(tmp_path / "c1", detector2, motion_crops=1, clip_animals=True, embedder=embedder)
+    seen_c1_refs: list[bytes | None] = []
+
+    async def spy_spot_c1(image, ref_image, boxes, *, img_size):
+        seen_c1_refs.append(ref_image)
+        return []
+
+    svc2.animal_spotter.spot = spy_spot_c1  # type: ignore[method-assign]
+    # Simulate a forced-inference frame where raw motion_blobs(1) without exclude returns [],
+    # while excluding the detected person box exposes the squirrel blob.
+    def fake_blobs(self, limit, exclude=(), **kw):
+        return [SQUIRREL] if exclude else []
+
+    monkeypatch.setattr(MotionGate, "motion_blobs", fake_blobs)
+    c1_seq = [(10.0, still), (100.0, still_later)]
+    c1_idx = 0
+    c1_mono = [10.0]
+
+    async def read_c1(_size):
+        nonlocal c1_idx
+        if c1_idx >= len(c1_seq):
+            svc2._cameras.clear()
+            return b""
+        c1_mono[0], f = c1_seq[c1_idx]
+        c1_idx += 1
+        return f
+
+    proc2 = SimpleNamespace(
+        stdout=SimpleNamespace(read=read_c1), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: c1_mono[0])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc2))
+    await asyncio.wait_for(svc2._analyze_camera_loop(cam2), timeout=2)
+    assert seen_c1_refs == [still]
+
 
 @pytest.mark.parametrize("motion_crops", [0, 1])
 async def test_small_motion_triggers_crops_without_touching_snapshot_pipe_on_idle_frames(
