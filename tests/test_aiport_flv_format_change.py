@@ -44,7 +44,21 @@ def test_h264_sps_dimensions(sps, expected):
     assert aiport_flv.h264_sps_dimensions(sps) == expected
 
 
-@pytest.mark.parametrize("data", [b"", b"\x67", b"\x68\x00\x00\x00", b"\x67\x64\x00\x28"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"\x67",
+        b"\x68\x00\x00\x00",
+        b"\x67\x64\x00\x28",
+        # High profile with chroma_format_idc=4 (> 3) followed by a valid 16x16 body.
+        bytes.fromhex("67640028973a7a"),
+        # Baseline profile with poc_type=3 (> 2) followed by a valid 16x16 body.
+        bytes.fromhex("6742001ec89e80"),
+        # Baseline profile with poc_type=1 and num_ref_frames_in_pic_order_cnt_cycle=256 (> 255).
+        bytes.fromhex("6742001ed30080" + "ff" * 32 + "a7a0"),
+    ],
+)
 def test_h264_sps_dimensions_rejects_non_sps_or_truncated(data):
     assert aiport_flv.h264_sps_dimensions(data) is None
 
@@ -77,8 +91,8 @@ def _flv(*tags: tuple[bytes, int]) -> bytes:
     return head + b"".join(aiport_flv.build_flv_tag(9, body, ts, extended=False) for body, ts in tags)
 
 
-async def _run_relay(monkeypatch, sessions: list[bytes]):
-    """Run a relay against fake FFmpeg sessions; return how many sessions were started."""
+async def _run_relay(monkeypatch, sessions: list[bytes], *, settle: float = 0.2):
+    """Run a relay against live fake FFmpeg sessions; return the relay and session count."""
     started: list[int] = []
 
     async def fake_exec(*_args, **_kwargs):
@@ -86,8 +100,7 @@ async def _run_relay(monkeypatch, sessions: list[bytes]):
         started.append(index)
         stdout = asyncio.StreamReader()
         stdout.feed_data(sessions[min(index, len(sessions) - 1)])
-        if index < len(sessions) - 1:
-            stdout.feed_eof()  # The last session stays open (live) until the relay stops.
+        # Leave stdout open on every session so reconnects happen only from _VideoFormatChange.
         stderr = asyncio.StreamReader()
         stderr.feed_eof()
         return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
@@ -103,7 +116,7 @@ async def _run_relay(monkeypatch, sessions: list[bytes]):
         async with asyncio.timeout(3):
             while len(started) < len(sessions):
                 await asyncio.sleep(0.01)
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(settle)
         return relay, len(started)
     finally:
         await relay.stop()
@@ -112,9 +125,13 @@ async def _run_relay(monkeypatch, sessions: list[bytes]):
 
 
 async def test_relay_reconnects_once_when_inband_sps_changes_size(monkeypatch):
-    stale = _flv((_sequence_header(SPS_640x360_BASELINE), 0), (_keyframe(SPS_1920x1080_HIGH, PPS, IDR), 66))
+    ramped = _flv(
+        (_sequence_header(SPS_640x360_BASELINE), 0),
+        (_keyframe(SPS_640x360_BASELINE, PPS, IDR), 33),
+        (_keyframe(SPS_1920x1080_HIGH, PPS, IDR), 66),
+    )
     fresh = _flv((_sequence_header(SPS_1920x1080_HIGH), 0), (_keyframe(SPS_1920x1080_HIGH, PPS, IDR), 66))
-    relay, sessions = await _run_relay(monkeypatch, [stale, fresh])
+    relay, sessions = await _run_relay(monkeypatch, [ramped, fresh])
     assert sessions == 2
     assert relay._last_format_restart_mono is not None
     assert relay._consecutive_failures == 0
@@ -122,33 +139,8 @@ async def test_relay_reconnects_once_when_inband_sps_changes_size(monkeypatch):
 
 async def test_relay_does_not_loop_when_new_connection_is_still_stale(monkeypatch):
     stale = _flv((_sequence_header(SPS_640x360_BASELINE), 0), (_keyframe(SPS_1920x1080_HIGH, PPS, IDR), 66))
-    started: list[int] = []
-
-    async def fake_exec(*_args, **_kwargs):
-        started.append(len(started))
-        stdout = asyncio.StreamReader()
-        stdout.feed_data(stale)
-        if len(started) == 1:
-            stdout.feed_eof()
-        stderr = asyncio.StreamReader()
-        stderr.feed_eof()
-        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    server, port = await _ingest_server()
-    relay = aiport_flv.FlvStreamRelay(
-        ffmpeg_path="ffmpeg", device_id="CAM_STALE_SPS", rtsp_url="rtsp://192.0.2.10/stream",
-        destination=f"tcp://127.0.0.1:{port}", stream_name="CAM_STALE_SPS_0", include_audio=False,
-    )
-    relay.start()
-    try:
-        async with asyncio.timeout(3):
-            while len(started) < 2:
-                await asyncio.sleep(0.01)
-        # The second connection still carries the stale header; the cooldown keeps it streaming.
-        await asyncio.sleep(0.5)
-        assert len(started) == 2
-    finally:
-        await relay.stop()
-        server.close()
-        await server.wait_closed()
+    # The second connection still carries the stale header; the cooldown keeps it streaming.
+    relay, sessions = await _run_relay(monkeypatch, [stale, stale], settle=0.5)
+    assert sessions == 2
+    assert relay._last_format_restart_mono is not None
+    assert relay._consecutive_failures == 0

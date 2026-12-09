@@ -387,6 +387,8 @@ def h264_sps_dimensions(sps: bytes) -> tuple[int, int] | None:
         chroma_format_idc = 1
         if profile_idc in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
             chroma_format_idc = reader.ue()
+            if chroma_format_idc > 3:
+                return None
             if chroma_format_idc == 3:
                 reader.bits(1)  # separate_colour_plane_flag
             reader.ue()  # bit_depth_luma_minus8
@@ -408,8 +410,13 @@ def h264_sps_dimensions(sps: bytes) -> tuple[int, int] | None:
             reader.bits(1)
             reader.se()
             reader.se()
-            for _ in range(reader.ue()):
+            ref_count = reader.ue()
+            if ref_count > 255:
+                return None
+            for _ in range(ref_count):
                 reader.se()
+        elif poc_type > 2:
+            return None
         reader.ue()  # max_num_ref_frames
         reader.bits(1)  # gaps_in_frame_num_value_allowed_flag
         width_mbs = reader.ue() + 1
