@@ -2008,9 +2008,12 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
     loop = asyncio.get_running_loop()
     start = int(loop.time() * 1000) - 6000
     base_wall = int(aiport.time.time() * 1000) - (int(loop.time() * 1000) - start)
-    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=lambda: (
-        base_wall + int(loop.time() * 1000) - start, int(loop.time() * 1000) - start,
-    ))
+    def clock_fn():
+        return (
+            base_wall + int(loop.time() * 1000) - start, int(loop.time() * 1000) - start,
+        )
+
+    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=clock_fn, current_video_clocks=clock_fn)
     frames = [(config, build_flv_tag(9, body, ts), body[0] == 0x17, ts, start + ts) for config, ts, body in clip]
     hits = []
 
@@ -2332,7 +2335,10 @@ async def test_camera_clock_retries_local_startup_with_backoff(tmp_path, monkeyp
     svc.config.aiport.camera_clock = cam.device_id
     launch = asyncio.create_subprocess_exec
     now = 100.0
-    cam.relay = SimpleNamespace(current_clocks=lambda: (int(now * 1000), int(now * 1000) - 90_000))
+    def clock_fn():
+        return (int(now * 1000), int(now * 1000) - 90_000)
+
+    cam.relay = SimpleNamespace(current_clocks=clock_fn, current_video_clocks=clock_fn)
     attempts = []
     corrected_epoch = object()
     timestamp = AsyncMock(return_value=(102_500, corrected_epoch))
@@ -3956,9 +3962,10 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     now = 100.0
     monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
     if with_relay:
-        cam.relay = SimpleNamespace(
-            current_clocks=lambda: (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000)),
-        )
+        def clock_fn():
+            return (int(now * 1000) + svc._clock_offset_ms, int((now - 80) * 1000))
+
+        cam.relay = SimpleNamespace(current_clocks=clock_fn, current_video_clocks=clock_fn)
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(svc, "_send_msg", send)
     # Use local motion inside the detection box so the real tracker opens an event.
@@ -4456,11 +4463,16 @@ def test_direct_stream_lag_tracker_uses_a_rolling_minimum():
     assert lag.observe(4000, 15_000) == 0  # A lower offset replaces the older minima.
 
 
-async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("camera_clock_enabled", [False, True])
+async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(
+    tmp_path, monkeypatch, camera_clock_enabled,
+):
     svc, cam = _analyzer_camera(tmp_path)
     svc._started_at = 90.0
     svc.config.aiport.detect_fps = 1
     svc.config.aiport.snapshot_max_width = 0
+    if camera_clock_enabled:
+        svc.config.aiport.camera_clock = "ALL"
     cam.relay = svc._create_camera_relay(cam)
     cam.relay.avc_incompatible = True  # H.265 without relay re-encoding.
     empty, person = _person_entry_frames()
@@ -4485,8 +4497,10 @@ async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(tmp_
         assert "-fflags" not in args
         assert args[args.index("-hwaccel") + 1] == "videotoolbox"
         proc = _analyzer_stream_process()
+        if camera_clock_enabled:
+            proc.stderr = asyncio.StreamReader()
         proc.wait.side_effect = svc._cameras.clear
-        launches.put_nowait(proc.stdout)
+        launches.put_nowait(proc)
         return proc
 
     async def detect(frame):
@@ -4499,25 +4513,36 @@ async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(tmp_
     try:
         async with asyncio.timeout(5):
             first = await launches.get()
-            first.feed_data(empty)
+            if camera_clock_enabled:
+                first.stderr.feed_data(b"keystone_frame 0 1/1\n")
+            first.stdout.feed_data(empty)
             assert await detections.get() == empty
             now = 105.0
-            first.feed_data(person)
+            if camera_clock_enabled:
+                first.stderr.feed_data(b"keystone_frame 1 1/1\n")
+            first.stdout.feed_data(person)
             assert await detections.get() == person
             assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 4000
             fn, event = send.await_args_list[0].args
             assert (fn, event["clockWall"], event["clockStream"]) == ("EventSmartDetect", 101_000, 11_000)
 
             now = 112.0
-            first.feed_data(person)
+            if camera_clock_enabled:
+                first.stderr.feed_data(b"keystone_frame 2 1/1\n")
+                first.stderr.feed_eof()
+            first.stdout.feed_data(person)
             second = await launches.get()
             warn.assert_called_once_with(cam)
             assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == aiport.DIRECT_RTSP_MAX_LAG_MS
             assert cam.frames_analyzed == 2 and detections.empty()
             now = 113.0
-            second.feed_data(person)
+            if camera_clock_enabled:
+                second.stderr.feed_data(b"keystone_frame 0 1/1\n")
+            second.stdout.feed_data(person)
             assert await detections.get() == person
-            second.feed_eof()
+            second.stdout.feed_eof()
+            if camera_clock_enabled:
+                second.stderr.feed_eof()
             await task
     finally:
         task.cancel()
@@ -4636,6 +4661,61 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
         proc.terminate.assert_called_once()
     finally:
         await svc._stop_audio_vad(cam)
+
+
+async def test_audio_vad_retries_immediately_on_planned_relay_audio_upgrade(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.audio_vad_enabled = True
+    svc.config.aiport.audio_alarms_enabled = False
+    cam.enabled_audio_types.add("alrmSpeak")
+    cam.audio_tracker = svc._new_audio_tracker(cam)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    monkeypatch.setattr(relay, "start", lambda: None)
+    svc.audio_vad = SimpleNamespace(ready=True, prepare=AsyncMock(return_value=None))
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def record_sleep(delay):
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    launches = 0
+
+    async def fake_exec(*_args, **_kwargs):
+        nonlocal launches
+        launches += 1
+        stdout = asyncio.StreamReader()
+        stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False)
+        proc = SimpleNamespace(
+            stdin=stdin, stdout=stdout, stderr=None, returncode=0,
+            terminate=Mock(), kill=Mock(), wait=AsyncMock(return_value=0),
+        )
+        if launches == 1:
+            # Planned audio upgrade closes the video-only subscription before any PCM arrives.
+            relay._reset_local_media(audio_upgraded=True)
+            stdout.feed_eof()
+        else:
+            cam.enabled_audio_types.clear()
+            stdout.feed_eof()
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await asyncio.wait_for(svc._audio_vad_camera_loop(cam), timeout=3)
+    assert launches == 2
+    assert sleeps == []
+
+
+def test_audio_clocks_keep_relay_clock_under_av_skew(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    relay.last_wall_clock_ms, relay.last_stream_clock_ms = 110_750, 8_000
+    relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms = 110_500, 10_500
+    monkeypatch.setattr(aiport.time, "monotonic", lambda: 110.75)
+    monkeypatch.setattr(aiport_flv.time, "time", lambda: 110.75)
+
+    assert svc._audio_clocks(cam) == (110_750, 8_000, 110_750)
+    assert svc._motion_clocks(cam, 110.75) == (110_750, 10_750, 110_750)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -7403,9 +7483,12 @@ async def test_one_sensor_interval_across_first_recording_clock(tmp_path, monkey
             await notify(True, now * 1000)
         if index == 4:
             # Protect has just requested the relay. Its first packets are still arriving.
+            def clock_fn():
+                return (now * 1000, 0 if first else 2000 + (now - 106) * 1000)
+
             cam.relay = SimpleNamespace(
                 running=True, restarts=0,
-                current_clocks=lambda: (now * 1000, 0 if first else 2000 + (now - 106) * 1000),
+                current_clocks=clock_fn, current_video_clocks=clock_fn,
             )
         if index == 6:
             first = False
@@ -7434,7 +7517,10 @@ async def test_camera_alarm_across_jpeg_sampler_eof(tmp_path, monkeypatch, relay
     svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
     now = 100
     cam.motion_uses_relay_clock = True
-    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=lambda: (now * 1000, (now - 80) * 1000))
+    def clock_fn():
+        return (now * 1000, (now - 80) * 1000)
+
+    cam.relay = SimpleNamespace(running=True, restarts=0, current_clocks=clock_fn, current_video_clocks=clock_fn)
     monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
     send = AsyncMock(return_value=1)

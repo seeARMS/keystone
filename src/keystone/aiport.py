@@ -3260,14 +3260,14 @@ class AiPortService:
     async def _sync_audio_vad(self, cam: PairedCameraState) -> None:
         """Start or stop the camera's audio detection loop to match config, SDP audio and Protect."""
         if self._audio_vad_wanted(cam):
+            if cam.relay is not None:
+                cam.relay.refresh_audio()
             if cam.audio_vad_task is None or cam.audio_vad_task.done():
                 if cam.audio_tracker is None:
                     cam.audio_tracker = self._new_audio_tracker(cam)
                 cam.audio_vad_task = asyncio.create_task(
                     self._audio_vad_camera_loop(cam), name=f"keystone-audio-{cam.device_id}"
                 )
-            if cam.relay is not None and callable(refresh_audio := getattr(cam.relay, "refresh_audio", None)):
-                refresh_audio()
         else:
             await self._stop_audio_vad(cam)
 
@@ -3279,18 +3279,16 @@ class AiPortService:
             await join_cancelled_task(task)
         await self._flush_audio_leave(cam)
 
-    def _camera_clocks(self, cam: PairedCameraState, now_mono: float) -> tuple[int, int]:
+    def _camera_clocks(self, cam: PairedCameraState, now_mono: float, *, video: bool = True) -> tuple[int, int]:
         if cam.relay is not None and not getattr(cam.relay, "avc_incompatible", False):
-            if callable(video_clocks := getattr(cam.relay, "current_video_clocks", None)):
-                return video_clocks()
-            return cam.relay.current_clocks()
+            return cam.relay.current_video_clocks() if video else cam.relay.current_clocks()
         wall_ms = int(time.time() * 1000) + self._clock_offset_ms
         stream_ms = int((now_mono - self._started_at) * 1000)
         return wall_ms, stream_ms
 
     def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
         now_mono = time.monotonic()
-        wall_ms, stream_ms = self._camera_clocks(cam, now_mono)
+        wall_ms, stream_ms = self._camera_clocks(cam, now_mono, video=False)
         return wall_ms, stream_ms, int(now_mono * 1000)
 
     def _motion_clocks(self, cam: PairedCameraState, now_mono: float | None = None) -> tuple[int, int, int]:
@@ -3668,7 +3666,9 @@ class AiPortService:
 
             if not self._audio_vad_wanted(cam):
                 break
-            if local is not None and relay is not None and relay.avc_incompatible:
+            if local is not None and (
+                local.audio_upgraded or (relay is not None and relay.avc_incompatible)
+            ):
                 continue
             if got_audio:
                 delay = backoff
@@ -4303,7 +4303,7 @@ class AiPortService:
                 # Measuring decoder lag requires arrival times independent of inference.
                 direct_lag = (
                     _DirectStreamLagTracker()
-                    if frame_reader is not None and decoder_input is None and camera_clock is None else None
+                    if frame_reader is not None and decoder_input is None else None
                 )
                 buf = bytearray()
                 last_forced_infer = 0.0
@@ -4382,6 +4382,9 @@ class AiPortService:
                                 live_origin_mono = now_mono - sampled_ms / 1000
                             current_lag_ms = max(0, round((now_mono - live_origin_mono) * 1000 - sampled_ms))
                         frame_read_wait_ms = 0.0
+                        direct_behind_ms = (
+                            direct_lag.observe(sampled_ms, read_mono_ms) if direct_lag is not None else 0
+                        )
                         clock_epoch = None
                         media_clock = camera_clock
                         if camera_clock is not None:
@@ -4417,7 +4420,7 @@ class AiPortService:
                                         wall_ms = max(wall_ms, min(read_wall_ms, last_wall_ms))
                                     stream_ms = timing[0] + wall_ms - anchored_wall_ms
                             elif direct_lag is not None:
-                                behind_ms = direct_lag.observe(sampled_ms, read_mono_ms)
+                                behind_ms = direct_behind_ms
                                 current_lag_ms = max(current_lag_ms, behind_ms)
                                 cam.record_analyzer_lag(behind_ms, now_mono)
                                 if frames_this_run > 1 and behind_ms >= DIRECT_RTSP_MAX_LAG_MS:

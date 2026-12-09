@@ -677,6 +677,7 @@ class LocalFlvSubscription:
         self.initialized = False
         self.closed = False
         self.source_ended = False
+        self.audio_upgraded = False
         self.overflowed = False  # The decoder fell behind and its queue filled up.
         self.live = False  # The relay sent tags after the cached bootstrap.
         self.camera_clock: CameraClock | None = None
@@ -766,11 +767,12 @@ class LocalFlvSubscription:
             stdin.close()
             self._stdin = None
 
-    def close(self, *, source_ended: bool = False) -> None:
+    def close(self, *, source_ended: bool = False, audio_upgraded: bool = False) -> None:
         if self.closed:
             return
         self.closed = True
         self.source_ended = source_ended
+        self.audio_upgraded = audio_upgraded
         self._relay._local_subscribers.discard(self)
         while not self._queue.empty():
             self._queue.get_nowait()
@@ -989,9 +991,9 @@ class FlvStreamRelay:
                 # The updated GOP or AAC configuration already includes this tag.
                 self._bootstrap_local(subscription)
 
-    def _reset_local_media(self) -> None:
+    def _reset_local_media(self, *, audio_upgraded: bool = False) -> None:
         for subscription in tuple(self._local_subscribers):
-            subscription.close(source_ended=True)
+            subscription.close(source_ended=True, audio_upgraded=audio_upgraded)
         self._avc_sequence = self._aac_sequence = None
         self._keyframe = None
         self._keyframe_at = 0.0
@@ -1468,8 +1470,9 @@ class FlvStreamRelay:
             finally:
                 self.running = False
                 self._stream_has_audio = False
+                audio_upgraded = self._audio_upgrade_pending
                 self._audio_upgrade_pending = False
-                self._reset_local_media()
+                self._reset_local_media(audio_upgraded=audio_upgraded)
                 if not self._stopped:
                     self.restarts += 1
             if not self._stopped:
