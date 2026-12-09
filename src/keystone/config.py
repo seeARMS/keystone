@@ -57,6 +57,8 @@ def normalize_camera_id(camera_id: str) -> str:
 
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
+AIPORT_OBJECT_TYPES = ("person", "animal", "package", "vehicle", "licensePlate")
+DEFAULT_THUMBNAIL_PRIORITY = ("person", "animal", "package", "vehicle")
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
 # Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
@@ -447,6 +449,7 @@ class AiPortConfig:
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
+    thumbnail_priority: list[str] = field(default_factory=lambda: list(DEFAULT_THUMBNAIL_PRIORITY))
     stationary_timeout_seconds: float = 12.0
     # Speech detection (Protect alrmSpeak / EventSmartAudio) via Silero VAD. Costs nothing until
     # Protect enables speech detection for an audio-capable camera (enableAlrmSpeak=1).
@@ -760,6 +763,21 @@ class Config:
         if not 0 <= reentry <= 60:
             raise ValueError("aiport.reentry_seconds must be between 0 and 60")
         self.aiport.reentry_seconds = reentry
+        raw_priority = self.aiport.thumbnail_priority
+        if isinstance(raw_priority, str):
+            raw_priority = _as_str_list(raw_priority)
+        valid_types = ", ".join(AIPORT_OBJECT_TYPES)
+        if not isinstance(raw_priority, list):
+            raise ValueError(f"aiport.thumbnail_priority must be a list of object types: {valid_types}")
+        types_by_name = {kind.lower(): kind for kind in AIPORT_OBJECT_TYPES}
+        thumbnail_priority: list[str] = []
+        for item in raw_priority:
+            canonical = types_by_name.get(item.strip().lower()) if isinstance(item, str) else None
+            if canonical is None:
+                raise ValueError(f"aiport.thumbnail_priority entries must be one of {valid_types} (got {item!r})")
+            if canonical not in thumbnail_priority:
+                thumbnail_priority.append(canonical)
+        self.aiport.thumbnail_priority = thumbnail_priority
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1337,6 +1355,7 @@ def load_config(
         ("AIPORT_RESTREAM_TLS", cfg.aiport, "restream_tls", _as_bool),
         ("AIPORT_DETECTOR_VARIANT", cfg.aiport, "detector_variant", str),
         ("AIPORT_REENTRY_SECONDS", cfg.aiport, "reentry_seconds", float),
+        ("AIPORT_THUMBNAIL_PRIORITY", cfg.aiport, "thumbnail_priority", _as_str_list),
         ("AIPORT_DETECT_FPS", cfg.aiport, "detect_fps", float),
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),

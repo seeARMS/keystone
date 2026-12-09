@@ -54,6 +54,7 @@ aiport:
   # that passes below the camera. Similar clothes at the same entrance can be grouped together; under
   # infrared a return starts a new event. This delays finalization of every event that ends this way.
   reentry_seconds: 0
+  thumbnail_priority: [person, animal, package, vehicle]  # Event thumbnail type order ([] = confidence-based ranking)
   # Speech detection (Protect alrmSpeak / EventSmartAudio) with the ~2 MB MIT Silero VAD model.
   # Unlocks Protect's speech detection + native Speech-to-Text for audio-capable paired cameras.
   # Nothing runs (no audio ffmpeg, no model download) until Protect enables speech or audio alarm

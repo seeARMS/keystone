@@ -10,6 +10,7 @@ from keystone.aiport_detector import (
     Detection,
     SmartDetectTracker,
     SmartLine,
+    SmartZone,
     SnapshotRingBuffer,
     crop_detection_jpeg,
     parse_protect_lines,
@@ -455,6 +456,118 @@ def test_leave_snapshots_are_square_and_full_fov_keeps_frame_resolution():
     with Image.open(BytesIO(snapshots.get(snap["smartDetectSnapshot"]))) as img:
         assert img.size == (512, 512)
     assert (leave["smartDetectSnapshotFullFoVWidth"], leave["smartDetectSnapshotFullFoVHeight"]) == (1920, 1080)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected", "winning_color"),
+    [
+        ({}, [("person", 66), ("animal", 75), ("vehicle", 98), ("vehicle", 97)], "red"),
+        ({"thumbnail_priority": ()}, [("vehicle", 98), ("vehicle", 97), ("vehicle", 96), ("vehicle", 95)], "blue"),
+        (
+            {"thumbnail_priority": ("person", "animal", "person", "vehicle")},
+            [("person", 66), ("animal", 75), ("vehicle", 98), ("vehicle", 97)],
+            "red",
+        ),
+    ],
+    ids=["default", "disabled", "duplicate-type"],
+)
+def test_thumbnail_priority_applies_before_track_cap(settings, expected, winning_color):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), confirm_hits=1, **settings)
+    vehicles = [
+        replace(_person(x, w=0.10), object_type="vehicle", confidence=score)
+        for x, score in zip((0.07, 0.27, 0.47, 0.67), (0.95, 0.96, 0.97, 0.98), strict=True)
+    ]
+    person = replace(_person(0.84), confidence=0.66)
+    animal = replace(_person(0.27, y=0.76, h=0.14), object_type="animal", confidence=0.75)
+    tracker.update(vehicles, _frame("blue"), wall_ms=1000, stream_ms=0)
+    (moving,) = tracker.update([*vehicles, person, animal], _frame("red"), wall_ms=1500, stream_ms=500)
+    assert len(moving["descriptors"]) == 6
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    descriptors = leave["descriptors"]
+    snapshots = leave["smartDetectSnapshots"]
+    assert [(desc["objectType"], desc["confidenceLevel"]) for desc in descriptors] == expected
+    assert [snap["smartDetectSnapshotType"] for snap in snapshots] == [kind for kind, _ in expected]
+    assert [snap["trackerID"] for snap in snapshots] == [desc["trackerID"] for desc in descriptors]
+    assert tracker.snapshots.get(leave["smartDetectSnapshotFullFoV"]) == _frame(winning_color)
+
+
+@pytest.mark.parametrize("settings", [{}, {"thumbnail_priority": ()}, {"thumbnail_priority": ("person", "animal")}])
+def test_thumbnail_priority_keeps_package_ahead_of_unranked_vehicle(settings):
+    tracker = SmartDetectTracker("CAM", SnapshotRingBuffer(), allowed_types={"package", "vehicle"}, **settings)
+    vehicle = replace(_person(0.67), object_type="vehicle", confidence=0.95)
+    package = replace(_person(0.27, h=0.12), object_type="package", confidence=0.58)
+    tracker.update([vehicle, package], _frame("blue"), wall_ms=1000, stream_ms=0)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [snap["smartDetectSnapshotType"] for snap in leave["smartDetectSnapshots"]] == ["package", "vehicle"]
+
+
+def test_thumbnail_priority_keeps_line_crossing_tiebreaker_within_type():
+    line = SmartLine(7, (500, 0), (500, 1000), (400, 500), direction="A2B", object_types={"person"})
+    tracker = SmartDetectTracker(
+        "CAM", SnapshotRingBuffer(), confirm_hits=1, lines=[line], thumbnail_priority=("person", "vehicle")
+    )
+    vehicle = replace(_person(0.67), object_type="vehicle", confidence=0.98)
+    other_person = replace(_person(0.10), confidence=0.90)
+    for wall_ms, x in [(1000, 0.415), (1500, 0.455)]:
+        crosser = replace(_person(x), confidence=0.73)
+        tracker.update([vehicle, other_person, crosser], _frame("blue"), wall_ms=wall_ms, stream_ms=wall_ms - 1000)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [(d["objectType"], d["confidenceLevel"], d["lines"]) for d in leave["descriptors"]] == [
+        ("person", 73, [7]), ("person", 90, []), ("vehicle", 98, []),
+    ]
+
+
+def test_thumbnail_priority_retains_package_snapshot_and_closes_all_zones():
+    person_zone = SmartZone(zone_id=1, polygon=[(0, 0), (600, 0), (600, 1000), (0, 1000)])
+    package_zone = SmartZone(zone_id=2, polygon=[(600, 0), (1000, 0), (1000, 1000), (600, 1000)])
+    tracker = SmartDetectTracker(
+        "CAM",
+        SnapshotRingBuffer(),
+        allowed_types={"person", "package"},
+        zones=[person_zone, package_zone],
+        confirm_hits=1,
+    )
+    people = [
+        replace(_person(x, w=0.08), confidence=score)
+        for x, score in zip((0.05, 0.18, 0.31, 0.44), (0.81, 0.85, 0.90, 0.94), strict=True)
+    ]
+    package = replace(_person(0.75, w=0.10, h=0.12), object_type="package", confidence=0.58)
+    (enter,) = tracker.update([*people, package], _frame("blue"), wall_ms=1000, stream_ms=0)
+    assert set(enter["zonesStatus"]) == {"1", "2"}
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert set(leave["zonesStatus"]) == {"1", "2"}
+    assert all(entry["status"] == "leave" for entry in leave["zonesStatus"].values())
+    assert [(s["smartDetectSnapshotType"], d["confidenceLevel"]) for s, d in zip(
+        leave["smartDetectSnapshots"], leave["descriptors"], strict=True
+    )] == [("person", 94), ("person", 90), ("person", 85), ("package", 58)]
+
+
+@pytest.mark.parametrize(
+    ("priority", "expected_order", "winning_color"),
+    [
+        (("licensePlate", "person", "vehicle"), [("vehicle", "ABC123"), ("person", ""), ("vehicle", "")], "blue"),
+        (("person", "licensePlate"), [("person", ""), ("vehicle", "ABC123"), ("vehicle", "")], "red"),
+        (("person", "animal", "package", "vehicle"), [("person", ""), ("vehicle", ""), ("vehicle", "ABC123")], "red"),
+    ],
+)
+def test_thumbnail_priority_applies_license_plate_rank_to_plated_vehicle(priority, expected_order, winning_color):
+    tracker = SmartDetectTracker(
+        "CAM",
+        SnapshotRingBuffer(),
+        allowed_types={"person", "vehicle", "licensePlate"},
+        confirm_hits=1,
+        thumbnail_priority=priority,
+    )
+    plated_vehicle = replace(_person(0.67, w=0.12), object_type="vehicle", confidence=0.88)
+    plain_vehicle = replace(_person(0.84, w=0.12), object_type="vehicle", confidence=0.96)
+    person = replace(_person(0.15), confidence=0.72)
+    (enter,) = tracker.update([plated_vehicle], _frame("blue"), wall_ms=1000, stream_ms=0)
+    vehicle_tid = enter["descriptors"][0]["trackerID"]
+    assert tracker.set_plate(vehicle_tid, "ABC123", 0.95, [("ABC123", 0.95)])
+    tracker.update([plated_vehicle, plain_vehicle, person], _frame("red"), wall_ms=1500, stream_ms=500)
+    (leave,) = tracker.update([], b"", wall_ms=7000, stream_ms=6000)
+    assert [(d["objectType"], d["name"]) for d in leave["descriptors"]] == expected_order
+    assert tracker.snapshots.get(leave["smartDetectSnapshotFullFoV"]) == _frame(winning_color)
 
 
 def test_leave_clock_best_wall_matches_published_track_timestamps():

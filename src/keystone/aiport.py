@@ -89,7 +89,13 @@ from .auth import (
     resolve_controller_ips,
     verify_credential_sync,
 )
-from .config import PROTECT_API_PORT, CameraContextConfig, Config, normalize_camera_id
+from .config import (
+    AIPORT_OBJECT_TYPES,
+    PROTECT_API_PORT,
+    CameraContextConfig,
+    Config,
+    normalize_camera_id,
+)
 from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
@@ -400,7 +406,7 @@ MOTION_CROP_MAX_LAG_MS = 4_000
 MOTION_CROP_QUIET_REF_INTERVAL_S = 30.0
 SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 # Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
-SMART_DETECT_OBJECT_TYPES = frozenset({"person", "vehicle", "animal", "licensePlate", "package"})
+SMART_DETECT_OBJECT_TYPES = frozenset(AIPORT_OBJECT_TYPES)
 
 
 def person_face_regions(
@@ -3187,6 +3193,7 @@ class AiPortService:
                 stationary_timeout_ms=int(self.config.aiport.stationary_timeout_seconds * 1000),
                 reentry_ms=int(self.config.aiport.reentry_seconds * 1000),
                 frame_aspect=cam.width / cam.height,
+                thumbnail_priority=tuple(self.config.aiport.thumbnail_priority),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(

@@ -27,7 +27,7 @@ from .color import (
     classify_person_color,
     classify_vehicle_color,
 )
-from .config import AccelerationConfig
+from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
 from .native_face import build_face_track_attributes, face_mask, link_person_tracker
@@ -1343,6 +1343,7 @@ class SmartDetectTracker:
     # Hold an event open this long after its objects leave view, for a return that looks the same.
     reentry_ms: int = field(default=0, kw_only=True)
     frame_aspect: float = field(default=16 / 9, kw_only=True)  # frame width / height
+    thumbnail_priority: Sequence[str] = field(default=DEFAULT_THUMBNAIL_PRIORITY, kw_only=True)
     camera_motion: bool | None = field(default=None, init=False)
     _camera_interval: _CameraMotionInterval | None = field(default=None, init=False)
     _last_camera_edge_ms: int | None = field(default=None, init=False)
@@ -2753,14 +2754,27 @@ class SmartDetectTracker:
         full_fov_w = 0
         full_fov_h = 0
 
-        # Keep top 4 tracks: line crossers / loiterers / packages first, then highest confidence
-        ranked = sorted(
-            self._leave_tracks(),
-            key=lambda t: (
-                not (t.lines_crossed or t.loiter_hit or t.object_type == "package"),
-                -t.best_conf,
-            ),
-        )[:4]
+        priority: dict[str, int] = {}
+        for object_type in self.thumbnail_priority:
+            priority.setdefault(object_type, len(priority))
+        default_rank = len(priority)
+
+        def _type_rank(track: _Track) -> int:
+            rank = priority.get(track.object_type, default_rank)
+            if self._plate_for(track):
+                rank = min(rank, priority.get("licensePlate", default_rank))
+            return rank
+
+        def _not_special(track: _Track) -> bool:
+            return not (track.lines_crossed or track.loiter_hit or track.object_type == "package")
+
+        leave_tracks = self._leave_tracks()
+        selected = (
+            sorted(leave_tracks, key=lambda t: (_not_special(t), _type_rank(t), -t.best_conf))[:4]
+            if len(leave_tracks) > 4
+            else leave_tracks
+        )
+        ranked = sorted(selected, key=lambda t: (_type_rank(t), _not_special(t), -t.best_conf))
         descriptors = self._descriptors(ranked, wall_ms, use_best=True, observed_durations=observed_durations)
         for tr in ranked:
             if not tr.best_frame_bytes:
@@ -2812,7 +2826,7 @@ class SmartDetectTracker:
             "clockStreamRate": 1000,
             "edgeType": "leave",
             "descriptors": descriptors,
-            "zonesStatus": self._zones_status(ranked, "leave", use_best=True),
+            "zonesStatus": self._zones_status(leave_tracks, "leave", use_best=True),
             "linesStatus": self._lines_status(final=True),
             "loiterZonesStatus": self._loiter_zones_status(final=True),
             "intelligenceZonesStatus": None,
