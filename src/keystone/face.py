@@ -582,19 +582,21 @@ def crop_square_jpeg(
     *,
     padding: float,
     max_side: int,
+    min_side: int = 1,
     quality: int = 90,
     y_bias: float = 0.0,
 ) -> tuple[bytes, int, int]:
     """Square JPEG around a box (``padding`` x the box's long side) -> (jpeg, width, height).
 
-    The square is shifted (never squashed) to stay inside the image and shrinks only when the
-    image itself is smaller; output is at most ``max_side`` px square. ``y_bias`` moves the
-    center down by that fraction of the side.
+    The square is at least ``min_side`` px (clamped to the frame), shifted (never squashed) to
+    stay inside the image, and shrinks only when the image itself is smaller; output is at most
+    ``max_side`` px square. ``y_bias`` moves the center down by that fraction of the side.
     """
     img = load_image(image_bytes)
     w, h = img.size
     x1, y1, x2, y2 = (float(v) for v in bbox_px[:4])
-    side = max(1, min(round(max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding))), w, h))
+    target = max(float(min_side), max(x2 - x1, y2 - y1, 1.0) * max(1.0, float(padding)))
+    side = max(1, min(round(target), w, h))
     cx = (x1 + x2) / 2.0
     cy = (y1 + y2) / 2.0 + y_bias * side
     left = min(max(0, round(cx - side / 2.0)), w - side)

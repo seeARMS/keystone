@@ -422,15 +422,18 @@ def _norm(rect, size=(1920, 1080)):
 
 
 @pytest.mark.parametrize(
-    ("rect", "side", "region"),
+    ("rect", "size", "side", "region"),
     [
-        ((900, 300, 1000, 800), 512, 650),  # tall person: 1.3 x 500px square, capped at 512
-        ((1850, 700, 1910, 900), 260, 260),  # at the right edge: shifted inside, never squashed
-        ((800, 0, 1200, 1080), 512, 1080),  # taller than the frame: clamped to the frame height
+        ((900, 300, 1000, 800), (1920, 1080), 512, 650),  # tall person: 1.3 x 500px square, capped at 512
+        ((1850, 700, 1910, 900), (1920, 1080), 260, 260),  # at the right edge: shifted inside, never squashed
+        ((800, 0, 1200, 1080), (1920, 1080), 512, 1080),  # taller than the frame: clamped to the frame height
+        ((612, 552, 660, 600), (1920, 1080), 256, 256),  # tiny 48x48 animal expands to 256x256 context square
+        ((1880, 370, 1920, 418), (1920, 1080), 256, 256),  # tiny edge box expands and shifts cleanly inside
+        ((400, 300, 436, 336), (1280, 720), 180, 180),  # 720p caps the context floor at short_side // 4
     ],
 )
-def test_detection_snapshot_is_square_around_whole_box(rect, side, region):
-    jpeg, w, h = crop_detection_jpeg(_canvas(rect), _norm(rect))
+def test_detection_snapshot_is_square_around_whole_box(rect, size, side, region):
+    jpeg, w, h = crop_detection_jpeg(_canvas(rect, size=size), _norm(rect, size=size))
     assert (w, h) == (side, side)
     with Image.open(BytesIO(jpeg)) as img:
         assert img.size == (side, side)
@@ -452,3 +455,53 @@ def test_leave_snapshots_are_square_and_full_fov_keeps_frame_resolution():
     with Image.open(BytesIO(snapshots.get(snap["smartDetectSnapshot"]))) as img:
         assert img.size == (512, 512)
     assert (leave["smartDetectSnapshotFullFoVWidth"], leave["smartDetectSnapshotFullFoVHeight"]) == (1920, 1080)
+
+
+def test_leave_clock_best_wall_matches_published_track_timestamps():
+    """Every leave snapshot's clockBestWall must match an emitted enter/moving descriptor timestamp."""
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), moving_interval_ms=500)
+    frame = _canvas((612, 552, 660, 600))
+    box_a = (0.319, 0.511, 0.344, 0.555)
+    box_b = (0.700, 0.511, 0.725, 0.555)
+
+    def det_a(conf: float) -> Detection:
+        return Detection("animal", conf, (319, 511, 25, 44), box_a, from_crop=True)
+
+    def det_b(conf: float) -> Detection:
+        return Detection("animal", conf, (700, 511, 25, 44), box_b, from_crop=True)
+
+    published: dict[int, set[int]] = {}
+
+    def record(events):
+        for ev in events:
+            if ev["edgeType"] in {"enter", "moving"}:
+                for desc in ev["descriptors"]:
+                    published.setdefault(desc["trackerID"], set()).add(desc["timestamp"])
+        return events
+
+    # 1. Tentative hit 1 (higher conf=0.72 at t=1000) confirms on hit 2 (lower conf=0.65 at t=1500):
+    # best_wall_ms must re-anchor to the published enter timestamp (1500), not unpublished 1000.
+    assert record(tracker.update([det_a(0.72)], frame, wall_ms=1000, stream_ms=1000)) == []
+    evs_enter = record(tracker.update([det_a(0.65)], frame, wall_ms=1500, stream_ms=1500))
+    assert [e["edgeType"] for e in evs_enter] == ["enter"]
+    tid_a = evs_enter[0]["descriptors"][0]["trackerID"]
+
+    # 2. Confidence upgrade on the identical box at +490ms (< moving_interval_ms=500) must emit
+    # moving so clockBestWall=1990 is present in Protect's smartDetectTracks.
+    evs_up = record(tracker.update([det_a(0.75)], frame, wall_ms=1990, stream_ms=1990))
+    assert [e["edgeType"] for e in evs_up] == ["moving"]
+    assert evs_up[0]["descriptors"][0]["timestamp"] == 1990
+
+    # 3. A second track confirming and joining the open event < 500ms after the last moving event
+    # must emit moving immediately with its own published timestamp (2200).
+    record(tracker.update([det_a(0.66), det_b(0.70)], frame, wall_ms=2050, stream_ms=2050))
+    evs_join = record(tracker.update([det_a(0.66), det_b(0.64)], frame, wall_ms=2200, stream_ms=2200))
+    assert [e["edgeType"] for e in evs_join] == ["moving"]
+
+    (leave,) = tracker.update([], b"", wall_ms=8000, stream_ms=8000)
+    assert leave["edgeType"] == "leave"
+    snaps = {s["trackerID"]: s["clockBestWall"] for s in leave["smartDetectSnapshots"]}
+    assert snaps[tid_a] == 1990
+    assert len(snaps) == 2
+    for tid, best_wall in snaps.items():
+        assert best_wall in published[tid], (tid, best_wall, published)

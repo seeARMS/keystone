@@ -4495,6 +4495,14 @@ class AiPortService:
                                 with self._live_detection():
                                     dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
                                 cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
+                                if (
+                                    self.animal_spotter.enabled
+                                    and "animal" in (cam.enabled_types & configured_crop_types)
+                                    and not any(d.object_type == "animal" for d in dets)
+                                ):
+                                    base_hi = await snapshot_frames.frame(frame_index) if snapshot_frames else None
+                                    quiet_ref = base_hi or frame
+                                    quiet_ref_at = now_mono
                                 schedule.checked(now_mono)
                                 continue
 
@@ -4574,7 +4582,7 @@ class AiPortService:
                                         hi_res = await snapshot_frames.frame(frame_index)
                                         snapshot_fetched = True
                                     crop_image = hi_res or frame
-                                    if quiet_ref_due and camera_idle and not frame_motion and not tracking:
+                                    if quiet_ref_due and not has_motion and not small_motion and not tracking:
                                         quiet_ref = crop_image
                                         quiet_ref_at = now_mono
                                     img_size = jpeg_dimensions(crop_image)

@@ -33,6 +33,7 @@ _WILDLIFE_NEGATIVE_PROMPTS: tuple[str, ...] = (
     "a photo of a person",
     "a photo of a car or vehicle",
     "a photo of tree branches and green leaves",
+    "a photo of shrubs, bushes, and rocks",
     "a photo of empty ground, mulch, rocks, or concrete",
     "a photo of shadows and sunlight",
     "a photo of outdoor patio furniture or a fence",
@@ -42,6 +43,14 @@ _SPOTTER_MIN_POS = 0.20
 _SPOTTER_MIN_MARGIN = 0.018
 _SPOTTER_MAX_BG_COS = 0.92
 _SPOTTER_MIN_BG_GAIN = 0.015
+# Even when moving clouds or tree shadows lower visual similarity below _SPOTTER_MAX_BG_COS,
+# a real animal entering the crop must make it more animal-like than the quiet background.
+_SPOTTER_MIN_REF_GAIN = 0.005
+_SPOTTER_MIN_REF_MARGIN_GAIN = 0.020
+# Without a quiet reference (e.g. right after a scene transition on a windy camera), require a
+# strong animal match so static rocks, railings, and shadows cannot trigger blindly.
+_SPOTTER_UNREF_MIN_POS = 0.24
+_SPOTTER_UNREF_MIN_MARGIN = 0.050
 _SPOTTER_MIN_CROP_PX = 112
 _SPOTTER_PAD_SCALE = 1.5
 # Cap below SmartDetectTracker.instant_confirm_conf (0.80) so CLIP-only finds always need 2 frames.
@@ -228,12 +237,23 @@ class ClipAnimalSpotter:
                 margin = curr_pos - float(curr_scores[idx, split:].max())
                 if ref_vecs is not None and ref_scores is not None:
                     cos_bg = float(curr_vecs[idx] @ ref_vecs[idx])
-                    gain = curr_pos - float(ref_scores[idx, :split].max())
-                    # Unchanged scenery or gently swaying foliage stays visually close to reference.
-                    if cos_bg > _SPOTTER_MAX_BG_COS and gain < _SPOTTER_MIN_BG_GAIN:
+                    ref_pos = float(ref_scores[idx, :split].max())
+                    ref_margin = ref_pos - float(ref_scores[idx, split:].max())
+                    gain = curr_pos - ref_pos
+                    margin_gain = margin - ref_margin
+                    # Unchanged scenery stays close to reference; moving shadows or wind-shaken
+                    # bushes/rocks also fail to increase animal likeness over the quiet background.
+                    if (
+                        (cos_bg > _SPOTTER_MAX_BG_COS and gain < _SPOTTER_MIN_BG_GAIN)
+                        or gain < _SPOTTER_MIN_REF_GAIN
+                        or margin_gain < _SPOTTER_MIN_REF_MARGIN_GAIN
+                    ):
                         self.rejected += 1
                         continue
-                if curr_pos < _SPOTTER_MIN_POS or margin < _SPOTTER_MIN_MARGIN:
+                    min_pos, min_margin = _SPOTTER_MIN_POS, _SPOTTER_MIN_MARGIN
+                else:
+                    min_pos, min_margin = _SPOTTER_UNREF_MIN_POS, _SPOTTER_UNREF_MIN_MARGIN
+                if curr_pos < min_pos or margin < min_margin:
                     self.rejected += 1
                     continue
                 conf = min(
