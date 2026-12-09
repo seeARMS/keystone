@@ -74,3 +74,8 @@ html > body[data-scroll-locked] {
 .prose table code {
   white-space: nowrap;
 }
+
+/* Legacy fragment targets sit just before the section they used to identify. */
+.prose div[id]:empty {
+  @apply scroll-m-28;
+}
