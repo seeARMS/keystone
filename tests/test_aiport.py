@@ -70,7 +70,9 @@ def _person_entry_frames() -> tuple[bytes, bytes]:
     return empty, _encode_jpeg(scene)
 
 
-def _standard_flv_tags(flv: bytes, *, extended: bool = False) -> list[tuple[int, int, bytes]]:
+def _standard_flv_tags(
+    flv: bytes, *, extended: bool = False, trailers: list[tuple[int, int, int]] | None = None,
+) -> list[tuple[int, int, bytes]]:
     assert flv[:4] == b"FLV\x01" and bool(flv[4] & 0x02) is extended
     tags = []
     offset = 13
@@ -82,7 +84,13 @@ def _standard_flv_tags(flv: bytes, *, extended: bool = False) -> list[tuple[int,
         assert int.from_bytes(flv[end:end + 4], "big") == size + 11
         offset = end + 4
         if extended:
-            assert struct.unpack(">IIq", flv[offset:offset + 16]) == (1000, 0, timestamp)
+            clockrate, cts, dts = struct.unpack_from(">IIq", flv, offset)
+            assert clockrate == {8: 48000, 9: 90000}.get(header[0], 1000)
+            assert cts == 0
+            if header[0] != 8:
+                assert dts == timestamp * clockrate // 1000
+            if trailers is not None:
+                trailers.append((clockrate, cts, dts))
             offset += 16
         tags.append((header[0], timestamp, flv[end - size:end]))
     assert offset == len(flv)
@@ -181,6 +189,92 @@ def test_flv_clock_sync_and_destination_parser():
     assert canon[10] == 0xE1  # single SPS
     assert canon[29] == 0x01  # single PPS
     assert normalize_avc_sequence_header(canon) == canon
+
+
+@pytest.mark.parametrize(("tag_type", "clockrate", "dts"), [(9, 90000, 1890), (8, 48000, 1008), (18, 1000, 21)])
+def test_build_flv_tag_defaults_to_native_clockrate(tag_type, clockrate, dts):
+    tag = build_flv_tag(tag_type, b"payload", 21)
+    assert tag[:-16] == build_flv_tag(tag_type, b"payload", 21, extended=False)
+    assert struct.unpack(">IIq", tag[-16:]) == (clockrate, 0, dts)
+
+
+def test_build_flv_tag_accepts_explicit_clockrate_and_dts():
+    tag = build_flv_tag(8, b"payload", 21, dts=1024)
+    assert struct.unpack(">IIq", tag[-16:]) == (48000, 0, 1024)
+    tag = build_flv_tag(8, b"payload", 21, clockrate=8000)
+    assert struct.unpack(">IIq", tag[-16:]) == (8000, 0, 168)
+    assert aiport_flv.build_extended_trailer(21) == struct.pack(">IIq", 1000, 0, 21)
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "expected"),
+    [
+        ([0, 21, 42, 64, 85, 106, 128], [0, 1024, 2048, 3072, 4096, 5120, 6144]),
+        ([0, 21, 43, 64, 85, 107, 128], [0, 1024, 2048, 3072, 4096, 5120, 6144]),
+        ([5000, 5021, 5043, 5064], [240000, 241024, 242048, 243072]),
+        ([0, 21, 500, 521, 521, 520, 542], [0, 1024, 24000, 25024, 25024, 25024, 26048]),
+        ([2147483628, 1, 22, 44], [2147483628 * 48, 48, 1072, 2096]),
+    ],
+)
+def test_flv_aac_sample_clock(timestamps, expected):
+    clock = aiport_flv._AacSampleClock()
+    assert [clock.advance(ts) for ts in timestamps] == expected
+    assert clock.config_dts(timestamps[-1]) >= expected[-1]
+    if timestamps[0] == 2147483628:
+        wrap_clock = aiport_flv._AacSampleClock()
+        wrap_clock.advance(2147483628)
+        assert wrap_clock.config_dts(1) == 48
+
+
+def test_bootstrap_sink_aac_sequence_header_dts():
+    from keystone.aiport_flv import FlvStreamRelay, _FlvChannelSink
+
+    ext_head = b"FLV\x01\x07\x00\x00\x00\x09\x00\x00\x00\x00"
+    avc_seq = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x04\x67\x42\x00\x1e\x01\x00\x01\x68"
+    aac_seq = b"\xaf\x00\x11\x88"
+
+    def bootstrap_audio_dts(gop_tags, ts_ms, last_audio_dts):
+        relay = FlvStreamRelay(
+            ffmpeg_path="ffmpeg",
+            device_id="CAM_BOOT",
+            rtsp_url="rtsp://192.0.2.10/stream",
+            destination="tcp://192.0.2.1:7550",
+            stream_name="CAM_BOOT_0",
+        )
+        written = bytearray()
+        relay._write_to_sink = lambda _sink, data: (written.extend(data), True)[1]  # type: ignore[method-assign]
+        sink = _FlvChannelSink(channel="video2", destination="tcp://192.0.2.1:7550", stream_name="CAM_BOOT_1")
+        assert relay._bootstrap_sink(
+            sink,
+            ext_head=ext_head,
+            cached_metadata=None,
+            cached_avc_seq=avc_seq,
+            cached_aac_seq=aac_seq,
+            gop_tags=gop_tags,
+            ts_ms=ts_ms,
+            now_mono=10.0,
+            last_audio_dts=last_audio_dts,
+        )
+        trailers: list[tuple[int, int, int]] = []
+        tags = _standard_flv_tags(bytes(written), extended=True, trailers=trailers)
+        return next(dts for (kind, _, _), (_, _, dts) in zip(tags, trailers, strict=True) if kind == 8)
+
+    cached_gop = [
+        (5000, build_flv_tag(9, b"\x17\x01\x00\x00\x00\x00\x00\x00\x01\x65", 5000)),
+        (5010, build_flv_tag(8, b"\xaf\x01\xaa", 5010, dts=240512)),
+    ]
+    assert bootstrap_audio_dts(cached_gop, ts_ms=5040, last_audio_dts=241536) == 240512
+    # Delayed audio in the cached GOP falls back to bootstrap_ts so the IDR stays inside the 1 s sync window.
+    delayed_gop = [
+        (0, build_flv_tag(9, b"\x17\x01\x00\x00\x00\x00\x00\x00\x01\x65", 0)),
+        (1479, build_flv_tag(8, b"\xaf\x01\xaa", 1479, dts=1479 * 48)),
+    ]
+    assert bootstrap_audio_dts(delayed_gop, ts_ms=1500, last_audio_dts=1479 * 48) == 0
+    # At a fresh keyframe boundary (empty cached GOP), inherit recent last_audio_dts.
+    assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=239488) == 239488
+    # Fall back to bootstrap_ts * 48 when last_audio_dts is missing or outside the 500 ms window.
+    assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=None) == 240000
+    assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=200000) == 240000
 
 
 def _avcc_nalus(*nals: bytes, length_size: int = 4) -> bytes:
@@ -1514,7 +1608,6 @@ def test_rewrite_metadata_stream_name_handles_arbitrary_lengths():
 async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monkeypatch):
     """One ffmpeg RTSP reader fans out to video1 + mid-stream video2 without restarting."""
     import stat
-    import struct
     import sys
 
     from keystone.aiport_flv import (
@@ -1558,12 +1651,12 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
                 "out.write(b'FLV\\x01\\x05\\x00\\x00\\x00\\x09\\x00\\x00\\x00\\x00')",
                 "out.write(meta + avc + aac)",
                 "out.flush()",
-                "ts = 0",
                 "for i in range(400):",
+                "    ts = i * 2048 // 48",
                 "    out.write(tag(0x09, kf if i % 20 == 0 else pf, ts))",
                 "    out.write(tag(0x08, au, ts + 10))",
+                "    out.write(tag(0x08, au, (i * 2048 + 1024) // 48 + 10))",
                 "    out.flush()",
-                "    ts += 40",
                 "    time.sleep(0.02)",
             ]
         ),
@@ -1656,7 +1749,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is False
 
         for _ in range(80):
-            if len(received) >= 2 and len(received[1]) > 200:
+            if len(received) >= 2 and received[1].count(audio_pkt) >= 3:
                 break
             await asyncio.sleep(0.05)
 
@@ -1673,9 +1766,6 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         assert avc_seq in received[1]
         assert aac_seq in received[1]
         assert keyframe in received[1]
-        # Verify 16-byte extendedFlv trailer structure is present on tags
-        assert struct.pack(">II", 1000, 0) in received[1]
-
         # Closing video2 must NOT disrupt video1
         assert relay.remove_channel("video2") is True
         await asyncio.wait_for(closed_flags[1].wait(), timeout=2.0)
@@ -1684,6 +1774,21 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         await asyncio.sleep(0.15)
         assert len(received[0]) > v1_after_remove
         assert relay.restarts == 0
+
+        await relay.stop()
+        await asyncio.wait_for(closed_flags[0].wait(), timeout=2.0)
+        for stream in received:
+            trailers: list[tuple[int, int, int]] = []
+            tags = _standard_flv_tags(bytes(stream), extended=True, trailers=trailers)
+            assert {rate for rate, _, _ in trailers} == {1000, 48000, 90000}
+            audio_times = [dts for (kind, _, _), (_, _, dts) in zip(tags, trailers, strict=True) if kind == 8]
+            config_dts, *media_dts = audio_times
+            assert len(media_dts) >= 3
+            assert config_dts <= media_dts[0]
+            assert all(b - a == 1024 for a, b in zip(media_dts, media_dts[1:], strict=False))
+            if stream is received[1]:
+                # Mid-GOP join matches media_dts[0]; keyframe-boundary join trails by one AAC frame.
+                assert media_dts[0] - config_dts <= 1024
     finally:
         await relay.stop()
         server.close()
