@@ -22,51 +22,46 @@ export async function syncIndex(env: Env): Promise<void> {
     if (result.length < PAGE_SIZE) break;
   }
 
-  // An item that failed to index is deleted first and uploaded again under the same key.
-  const failed = items.filter((item) => item.status === 'error');
-  const indexed = items.filter((item) => item.status !== 'error');
-  const indexedKeys = new Set(indexed.map((item) => item.key));
+  // AI Search marks an item for deletion before its delete call returns, and the call often
+  // times out after that, so an item already marked is left alone.
+  const live = items.filter((item) => item.next_action !== 'DELETE');
+  // Uploading a key again replaces its item, so a page that failed to index is uploaded again.
+  const indexedKeys = new Set(live.filter((item) => item.status !== 'error').map((item) => item.key));
   const missing = [...pages].filter(([key]) => !indexedKeys.has(key));
   // An edited page's old version stays until the new one is searchable, so Ask AI never
   // loses the page while AI Search indexes it.
   const stems = new Set([...pages.keys()].map(keyStem));
   const ready = new Set(
-    indexed.filter((item) => item.status === 'completed' && pages.has(item.key)).map((item) => keyStem(item.key)),
+    live.filter((item) => item.status === 'completed' && pages.has(item.key)).map((item) => keyStem(item.key)),
   );
-  const stale = indexed.filter((item) => {
+  const stale = live.filter((item) => {
     if (pages.has(item.key)) return false;
     const stem = keyStem(item.key);
     return ready.has(stem) || !stems.has(stem);
   });
 
-  let budget = MAX_CHANGES_PER_RUN;
-  let deleted = 0;
   let uploaded = 0;
-  for (const item of failed) {
-    if (budget-- <= 0) break;
-    await env.DOCS_SEARCH.items.delete(item.id);
-    deleted++;
-  }
-  for (const [key, page] of missing) {
-    if (budget-- <= 0) break;
+  for (const [key, page] of missing.slice(0, MAX_CHANGES_PER_RUN)) {
     const markdown = await fetchAsset(env, page.markdown);
     if (!markdown.ok) throw new Error(`Couldn't read ${page.markdown}: ${markdown.status}`);
     await env.DOCS_SEARCH.items.upload(key, await markdown.text());
     uploaded++;
   }
-  for (const item of stale) {
-    if (budget-- <= 0) break;
-    await env.DOCS_SEARCH.items.delete(item.id);
-    deleted++;
-  }
+  // A failed delete doesn't stop the others. The next run retries any item it didn't mark.
+  const deletes = await Promise.allSettled(
+    stale.slice(0, MAX_CHANGES_PER_RUN - uploaded).map((item) => env.DOCS_SEARCH.items.delete(item.id)),
+  );
+  const failures = deletes.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
 
   console.log(
     JSON.stringify({
       message: 'AI Search sync',
       pages: pages.size,
       uploaded,
-      deleted,
-      remaining: failed.length + missing.length + stale.length - uploaded - deleted,
+      deleted: deletes.length - failures.length,
+      failedDeletes: failures.length,
+      firstError: failures.length ? String(failures[0].reason) : undefined,
+      remaining: missing.length - uploaded + stale.length - deletes.length,
     }),
   );
 }
