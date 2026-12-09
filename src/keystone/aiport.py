@@ -91,6 +91,7 @@ from .auth import (
 )
 from .config import (
     AIPORT_OBJECT_TYPES,
+    FACE_SCAN_INTERVAL_S,
     PROTECT_API_PORT,
     CameraContextConfig,
     Config,
@@ -399,8 +400,6 @@ class MotionDecoderSchedule:
         return True
 
 
-# Target interval per camera. Queued frames can trigger native face scans closer together.
-FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
 _SUBSTREAM_RECOVERY_OUTAGE_DELAY_S = 2.0
 _SUBSTREAM_RECOVERY_BACKOFF_S = (300.0, 900.0, 3600.0)
@@ -1103,6 +1102,9 @@ class AiPortService:
             if cam_id and cam_mac:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
+        for cam in self._cameras.values():
+            if cam.tracker is not None:
+                cam.tracker.face_confirms_person = self._camera_face_confirms_person(cam.device_id)
 
     def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
         """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
@@ -1121,6 +1123,18 @@ class AiPortService:
             if entry.face_scan_rotations:
                 return tuple(entry.face_scan_rotations)
         return ()
+
+    def _camera_face_scan_interval_until_face(self, device_id: str) -> float | None:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_scan_interval_until_face is not None:
+                return entry.face_scan_interval_until_face
+        return None
+
+    def _camera_face_confirms_person(self, device_id: str) -> bool:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_confirms_person is not None:
+                return entry.face_confirms_person
+        return False
 
     def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
         for entry in self._camera_config_entries(device_id):
@@ -3518,6 +3532,7 @@ class AiPortService:
                 reentry_ms=int(self.config.aiport.reentry_seconds * 1000),
                 frame_aspect=cam.width / cam.height,
                 thumbnail_priority=tuple(self.config.aiport.thumbnail_priority),
+                face_confirms_person=self._camera_face_confirms_person(cam.device_id),
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
@@ -4056,6 +4071,16 @@ class AiPortService:
             await cam.relay.stop()
             cam.relay = None
 
+    def _face_scan_interval(self, cam: PairedCameraState, person_count: int) -> float:
+        fast = self._camera_face_scan_interval_until_face(cam.device_id)
+        if (
+            fast is not None
+            and cam.tracker is not None
+            and cam.tracker.has_unfaced_person(person_count=person_count)
+        ):
+            return fast
+        return FACE_SCAN_INTERVAL_S
+
     def _face_scan_due(self, cam: PairedCameraState, now_mono: float, interval: float) -> bool:
         """Schedule face scans by analyzed-frame stride with a wall-clock fallback for idle gaps."""
         if interval <= 0.0 or now_mono - cam.last_face_scan >= interval:
@@ -4082,7 +4107,8 @@ class AiPortService:
         regions = person_face_regions(dets)
         if not regions:
             return None
-        if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
+        person_count = sum(1 for d in dets if d.object_type == "person")
+        if not self._face_scan_due(cam, now_mono, self._face_scan_interval(cam, person_count)):
             return None
         if not cam.tracker.needs_face_scan():
             return None  # every visible person already has a sharp frontal face this event

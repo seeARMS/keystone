@@ -1357,6 +1357,7 @@ class SmartDetectTracker:
     line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
     line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
     face_good_quality: int = 90  # stop re-scanning a person once its face reaches this qualityScore
+    face_confirms_person: bool = False  # a linked quality face confirms a tentative foreground person track
 
     # Hold an event open this long after its objects leave view, for a return that looks the same.
     reentry_ms: int = field(default=0, kw_only=True)
@@ -1650,6 +1651,13 @@ class SmartDetectTracker:
             tr.face is None or tr.face.quality_score < self.face_good_quality for tr in persons
         )
 
+    def has_unfaced_person(self, *, person_count: int = 0) -> bool:
+        """True while an active person track lacks a linked face or a new person just appeared."""
+        all_persons = [tr for tr in self._tracks.values() if tr.object_type == "person"]
+        if not all_persons or len(all_persons) < person_count:
+            return True
+        return any(tr.face is None for tr in all_persons if not tr.stationary)
+
     def _attach_faces(
         self,
         faces: Sequence[DetectedFace],
@@ -1678,6 +1686,24 @@ class SmartDetectTracker:
                 continue
             tr.face_seen_ms = wall_ms
             tr.face_box_1000 = face.box_1000()
+            # hits stays 0 while a box still matches the static background (anchor_locked or no
+            # foreground on a new track); requiring hits >= 1 stops a face on a poster or TV from
+            # confirming a track.
+            if (
+                self.face_confirms_person
+                and face.detection.quality_ok
+                and not tr.confirmed
+                and tr.hits >= 1
+            ):
+                tr.confirmed = True
+                LOG.debug(
+                    "AI Port face confirmed tentative person track %d on %s (hits=%d, conf=%.2f, face_q=%d)",
+                    tr.tracker_id,
+                    self.device_id,
+                    tr.hits,
+                    tr.confidence,
+                    face.quality_score,
+                )
             if tr.face is None:
                 tr.face_tracker_id = self._next_id
                 self._next_id += 1

@@ -1659,3 +1659,53 @@ def test_camera_confidence_threshold_config_parsing_and_validation(tmp_path: Pat
         prog.cameras["cam_bad"] = CameraContextConfig(confidence_threshold=bad)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match=r"cameras\.cam_bad\.confidence_threshold"):
             prog.resolve_defaults()
+
+
+def test_camera_brief_face_capture_config_parsing_and_validation(tmp_path: Path):
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        f"state_dir: {tmp_path}\n"
+        "device:\n  advertise_ip: 127.0.0.1\n"
+        "cameras:\n"
+        "  cam_default:\n"
+        "    name: Hall\n"
+        "  cam_fast:\n"
+        "    face_scan_interval_until_face: 0.5\n"
+        "    face_confirms_person: true\n"
+        "  cam_zero:\n"
+        "    face_scan_interval_until_face: 0\n"
+        "    face_confirms_person: false\n"
+        "  cam_nulls:\n"
+        "    face_scan_interval_until_face: null\n"
+        "    face_confirms_person: null\n",
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_path, use_env=False)
+    assert loaded.cameras["cam_default"].face_scan_interval_until_face is None
+    assert loaded.cameras["cam_default"].face_confirms_person is None
+    assert loaded.cameras["cam_fast"].face_scan_interval_until_face == 0.5
+    assert loaded.cameras["cam_fast"].face_confirms_person is True
+    assert loaded.cameras["cam_zero"].face_scan_interval_until_face == 0.0
+    assert loaded.cameras["cam_zero"].face_confirms_person is False
+    assert loaded.cameras["cam_nulls"].face_scan_interval_until_face is None
+    assert loaded.cameras["cam_nulls"].face_confirms_person is None
+
+    # Values > 1.5 s must be rejected explicitly (no silent capping).
+    invalid = [
+        ("face_scan_interval_until_face", -0.1),
+        ("face_scan_interval_until_face", 1.51),
+        ("face_scan_interval_until_face", 2.0),
+        ("face_scan_interval_until_face", True),
+        ("face_scan_interval_until_face", "fast"),
+        ("face_confirms_person", "true"),
+        ("face_confirms_person", "false"),
+        ("face_confirms_person", "maybe"),
+        ("face_confirms_person", 1),
+        ("face_confirms_person", 0),
+    ]
+    for field_name, bad in invalid:
+        prog = Config(state_dir=tmp_path)
+        prog.device.advertise_ip = "127.0.0.1"
+        prog.cameras["cam_bad"] = CameraContextConfig(**{field_name: bad})  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=rf"cameras\.cam_bad\.{field_name}"):
+            prog.resolve_defaults()
