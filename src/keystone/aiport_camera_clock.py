@@ -36,6 +36,9 @@ class CameraClock:
 
     def __init__(self) -> None:
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
+        self._next_frame_index = 1
+        self._discard_before = 1
+        self._retained_index: int | None = None
         self.origin_mono_ms: float | None = None
         self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
@@ -184,6 +187,23 @@ class CameraClock:
                 device_id, self.samples, self.origin_mono_ms, not self.failed and self.samples > 0,
             )
 
+    def _prune_discarded(self) -> None:
+        if self._retained_index is not None:
+            return
+        while not self.frame_times.empty() and self._next_frame_index < self._discard_before:
+            self.frame_times.get_nowait()
+            self._next_frame_index += 1
+
+    def discard_before(self, frame_index: int) -> None:
+        """Drop queued PTS entries superseded by a newer live JPEG."""
+        if frame_index > self._discard_before:
+            self._discard_before = frame_index
+        self._prune_discarded()
+
+    def retain_frame(self, frame_index: int) -> None:
+        """Hold PTS pruning while fetching the timestamp for ``frame_index``."""
+        self._retained_index = frame_index
+
     async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
         tail = bytearray()
         while line := await stream.readline():
@@ -191,7 +211,10 @@ class CameraClock:
                 if not self.failed:
                     try:
                         _, ticks, time_base = line.split()
-                        self.frame_times.put_nowait(round(int(ticks) * Fraction(time_base.decode()) * 1000))
+                        pts_ms = round(int(ticks) * Fraction(time_base.decode()) * 1000)
+                        self._prune_discarded()
+                        self.frame_times.put_nowait(pts_ms)
+                        self._prune_discarded()
                     except (ValueError, ZeroDivisionError, asyncio.QueueFull):
                         self.failed = True
             else:
@@ -204,23 +227,38 @@ class CameraClock:
     ) -> tuple[int, object | None]:
         """Return the timestamp and its calibration identity, or None for read time."""
         source = self if pts_source is None else pts_source
-        if not source.failed:
-            try:
-                pts_ms = await asyncio.wait_for(source.frame_times.get(), timeout=0.5)
-            except TimeoutError:
-                # Losing one PTS makes the remaining FIFO association unsafe.
-                source.failed = True
-            else:
-                calibration = None if self.failed else self._calibration_for_pts(pts_ms)
-                if calibration is not None:
-                    pts_origin_ms, epoch = calibration
-                    # Arrival calibration stays on the monotonic clock. Apply host
-                    # and Protect wall-clock corrections only when stamping the frame.
-                    wall_offset_ms = read_wall_ms - read_mono_ms
-                    wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
-                    return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
-        # Read timestamps can be far ahead of the camera timeline during a backlog.
-        return read_wall_ms, None
+        target = source._retained_index
+        try:
+            if not source.failed:
+                if target is not None and source._next_frame_index > target:
+                    source.failed = True
+                else:
+                    try:
+                        async with asyncio.timeout(0.5):
+                            if target is not None:
+                                while source._next_frame_index < target:
+                                    await source.frame_times.get()
+                                    source._next_frame_index += 1
+                            pts_ms = await source.frame_times.get()
+                            source._next_frame_index += 1
+                    except TimeoutError:
+                        # Losing one PTS makes the remaining FIFO association unsafe.
+                        source.failed = True
+                    else:
+                        calibration = None if self.failed else self._calibration_for_pts(pts_ms)
+                        if calibration is not None:
+                            pts_origin_ms, epoch = calibration
+                            # Arrival calibration stays on the monotonic clock. Apply host
+                            # and Protect wall-clock corrections only when stamping the frame.
+                            wall_offset_ms = read_wall_ms - read_mono_ms
+                            wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
+                            return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
+            # Read timestamps can be far ahead of the camera timeline during a backlog.
+            return read_wall_ms, None
+        finally:
+            if target is not None:
+                source._retained_index = None
+                source._prune_discarded()
 
     def _timestamp_in_protect_clock(
         self, wall_ms: int, calibration_epoch: object, wall_offset_ms: int,

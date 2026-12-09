@@ -184,8 +184,9 @@ const MODEL_LABELS: Record<string, string> = {
 
 /** Providers only used when selected explicitly (acceleration.provider), as shown by providerLabel. */
 const GPU_PROVIDERS = ["CUDA", "MIGraphX"]
-// A relay-fed AI Port frame that waited this long to be analyzed reached Protect noticeably late.
+// Detections from frames delayed this long in the decoder reach Protect noticeably late.
 const ANALYZER_LAG_WARN_MS = 5_000
+const ANALYZER_DROPPED_WARN_COUNT = 5
 
 const COREML_UNITS: Record<string, string> = {
   CPUAndNeuralEngine: "ANE",
@@ -698,16 +699,32 @@ export function deriveServices(
 
   // Virtual AI Port X
   const paired = Array.isArray(ap.pairedCameras) ? ap.pairedCameras : []
-  const stalledNames = paired.filter((cam) => cam?.analyzerStalled)
-    .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
-  const incompatibleNames = paired.filter((cam) => cam?.avcIncompatible)
-    .map((cam) => resolveCameraName(str(cam.deviceId), cam.name, status.cameras))
-  const laggingNames = paired.filter((cam) => !cam?.analyzerStalled && num(cam?.analyzerLagMs) >= ANALYZER_LAG_WARN_MS)
-    .map((cam) => `${resolveCameraName(str(cam.deviceId), cam.name, status.cameras)} (${Math.round(num(cam.analyzerLagMs) / 1000)} s)`)
+  const stalledNames: string[] = []
+  const incompatibleNames: string[] = []
+  const laggingNames: string[] = []
+  const skippingNames: string[] = []
+  for (const cam of paired) {
+    if (!cam) continue
+    const lagMs = num(cam.analyzerLagMs)
+    const droppedRecent = num(cam.analyzerDroppedRecent)
+    const hasLagOrDrop = lagMs >= ANALYZER_LAG_WARN_MS || droppedRecent >= ANALYZER_DROPPED_WARN_COUNT
+    if (!cam.analyzerStalled && !cam.avcIncompatible && !hasLagOrDrop) continue
+    const name = resolveCameraName(str(cam.deviceId), cam.name, status.cameras)
+    if (cam.avcIncompatible) incompatibleNames.push(name)
+    if (cam.analyzerStalled) {
+      stalledNames.push(name)
+    } else if (lagMs >= ANALYZER_LAG_WARN_MS) {
+      laggingNames.push(`${name} (${Math.round(lagMs / 1000)} s)`)
+    } else if (droppedRecent >= ANALYZER_DROPPED_WARN_COUNT) {
+      skippingNames.push(`${name} (${Math.round(droppedRecent)} skipped)`)
+    }
+  }
+  const accelerationHint = "Turn on hardware acceleration or use a smaller detector."
   const apNotices = [
     stalledNames.length && `No frames analyzed for at least three minutes on ${stalledNames.join(", ")}.`,
     incompatibleNames.length && `High live view and recording are unavailable on ${incompatibleNames.join(", ")} because the main stream is not H.264. Set the camera's main stream encoding to H.264.`,
-    laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. Turn on hardware acceleration or use a smaller detector.`,
+    laggingNames.length && `In the last five minutes, analysis fell behind live video on ${laggingNames.join(", ")}, so detections reached Protect late. ${accelerationHint}`,
+    skippingNames.length && `In the last five minutes, analysis skipped frames to stay live on ${skippingNames.join(", ")}. ${accelerationHint}`,
   ].filter(Boolean)
   const pkg = packageDetector(ap)
   const pkgTotal = totalPackages(ap)
@@ -736,7 +753,7 @@ export function deriveServices(
   if (pkgTotal > 0 || pkg.enabled) apStats.push({ label: "Packages", value: fmtInt(pkgTotal) })
   const cameraWarning = stalledNames.length ? "No analyzed frames"
     : incompatibleNames.length ? "H.264 required"
-      : laggingNames.length ? "Analysis behind" : undefined
+      : laggingNames.length || skippingNames.length ? "Analysis behind" : undefined
   const aiport: ServiceView = {
     id: "aiport",
     title: "Virtual AI Port",

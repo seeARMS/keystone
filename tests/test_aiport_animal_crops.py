@@ -455,6 +455,9 @@ async def test_small_motion_triggers_crops_without_touching_snapshot_pipe_on_idl
         def advance(self, _idx):
             return None
 
+        def retain(self, _idx):
+            return None
+
         async def frame(self, idx, timeout=1.0):
             snap_calls.append(idx)
             return hi_moved

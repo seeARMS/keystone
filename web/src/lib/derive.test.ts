@@ -710,6 +710,43 @@ describe("services", () => {
     })
   })
 
+  it("keeps the AI Port online below five recently skipped frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", framesDropped: 100, analyzerDroppedRecent: 4 },
+    ] } }
+    const aiport = service("aiport", input, [])
+    expect(aiport).toMatchObject({ tone: "ok", state: "Online" })
+    expect(aiport.notice).toBeUndefined()
+  })
+
+  it("warns when an AI Port camera recently skipped five frames", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Porch", analyzerDroppedRecent: 5 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "Analysis behind",
+      notice: "In the last five minutes, analysis skipped frames to stay live on Porch (5 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
+  it("combines AI Port analysis notices and lists each camera only once", () => {
+    const input = { ...status, aiport: { ...status.aiport, pairedCameras: [
+      { name: "Back gate", analyzerStalled: true, analyzerDroppedRecent: 10 },
+      { name: "Garage", analyzerLagMs: 5_000, analyzerDroppedRecent: 8 },
+      { name: "Porch", analyzerLagMs: 4_999, analyzerDroppedRecent: 6 },
+    ] } }
+    expect(service("aiport", input, [])).toMatchObject({
+      tone: "warn",
+      state: "No analyzed frames",
+      notice: "No frames analyzed for at least three minutes on Back gate. In the last five minutes, analysis fell "
+        + "behind live video on Garage (5 s), so detections reached Protect late. Turn on hardware acceleration "
+        + "or use a smaller detector. In the last five minutes, analysis skipped frames to stay live on Porch (6 skipped). "
+        + "Turn on hardware acceleration or use a smaller detector.",
+    })
+  })
+
   it("renders an empty status without throwing", () => {
     const services = deriveServices({}, [], [])
     expect(services).toHaveLength(8)

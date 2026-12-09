@@ -41,9 +41,11 @@ LITE_MEMORY_OVERRIDES = {
     "KEYSTONE_EMBEDDINGS_LAZY_TEXT_MODEL": "true",
     "KEYSTONE_EMBEDDINGS_TEXT_MODEL_IDLE_UNLOAD_SECONDS": "300",
     "KEYSTONE_AIPORT_ANALYZE_MAX_WIDTH": "640",
+    "KEYSTONE_AIPORT_SNAPSHOT_MAX_WIDTH": "0",
     "KEYSTONE_AIPORT_DETECTOR_VARIANT": "yolox_tiny",
 }
-BALANCED_TUNING = ("int8", 2, 0, 960, "yolox_m")
+BALANCED_TUNING = ("int8", 2, 0, 960, 1920, "yolox_m")
+LITE_TUNING = ("int8", 2, 300, 640, 0, "yolox_tiny")
 INGRESS_ENV = {
     "KEYSTONE_WEB_BIND_HOST": "172.30.32.1",
     "KEYSTONE_WEB_ALLOWED_CLIENTS": "172.30.32.2",
@@ -90,13 +92,13 @@ def test_console_address_must_be_one_ipv4_address(address):
         pytest.param(
             {"memory_profile": "full"},
             {"KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32"},
-            ("fp32", 2, 0, 960, "yolox_m"),
+            ("fp32", *BALANCED_TUNING[1:]),
             id="full",
         ),
         pytest.param(
             {"memory_profile": "lite"},
             LITE_MEMORY_OVERRIDES,
-            ("int8", 2, 300, 640, "yolox_tiny"),
+            LITE_TUNING,
             id="lite",
         ),
         pytest.param(
@@ -105,7 +107,7 @@ def test_console_address_must_be_one_ipv4_address(address):
                 "KEYSTONE_EMBEDDINGS_MODEL": "laion-vit-l-14",
                 "KEYSTONE_EMBEDDINGS_QUANTIZATION": "fp32",
             },
-            ("fp32", 2, 300, 640, "yolox_tiny"),
+            ("fp32", *LITE_TUNING[1:]),
             id="laion-lite",
         ),
     ],
@@ -134,6 +136,7 @@ def test_memory_profile_environment_and_effective_config(profile_options, overri
         config.embeddings.threads,
         config.embeddings.text_model_idle_unload_seconds,
         config.aiport.analyze_max_width,
+        config.aiport.snapshot_max_width,
         config.aiport.detector_variant,
     ) == tuning
 

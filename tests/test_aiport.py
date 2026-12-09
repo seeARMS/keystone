@@ -2227,8 +2227,17 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
     launch = asyncio.create_subprocess_exec
     upstreams = []
     decoders = []
+    decoder_pts = []
     lookup = None
     ready = asyncio.get_running_loop().create_future()
+    camera_clock = aiport.CameraClock
+
+    def capture_decoder_pts():
+        clock = camera_clock()
+        pts = Mock(wraps=clock.frame_times.put_nowait)
+        monkeypatch.setattr(clock.frame_times, "put_nowait", pts)
+        decoder_pts.append(pts)
+        return clock
 
     async def listen(_endpoint, observe, *, on_status, **_kwargs):
         on_status("subscribed")
@@ -2273,6 +2282,7 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", synthetic_camera)
     monkeypatch.setattr(aiport, "listen_motion", listen)
+    monkeypatch.setattr(aiport, "CameraClock", capture_decoder_pts)
     cam.relay.start()
     svc._ensure_analyzer(cam)
     svc._start_motion_listener(cam)
@@ -2282,8 +2292,8 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         upstreams[-1].feed_data(encoded[:13])
         await observe(True, None)
         publish_clip(20_000)
-        await until(lambda: cam.frames_analyzed >= 4 and cam.tracker.camera_motion is True)
-        assert lookup.call_args_list[0].args[0] == 20_000
+        await until(lambda: cam.frames_analyzed > 0 and cam.tracker.camera_motion is True)
+        assert decoder_pts[0].call_args_list[0].args[0] == 20_000
         assert not cam.relay.running  # The shared reader has no Protect sink.
         if restart_reader:
             upstreams[-1].feed_eof()
@@ -2294,10 +2304,12 @@ async def test_shared_camera_clock_keeps_absolute_pts_after_analyzer_rejoin(tmp_
         await until(lambda: len(decoders) == 2)
         before_rejoin = len(lookup.call_args_list)
         publish_clip(23_000)
-        await until(lambda: len(lookup.call_args_list) >= before_rejoin + 2)
+        await until(lambda: len(lookup.call_args_list) > before_rejoin and decoder_pts[1].call_count >= 2)
         # FFmpeg can skip early frames while probing. Its first output still belongs
-        # to the cached 22-second GOP, with no rebasing or filler before that GOP.
-        first, second = (call.args[0] for call in lookup.call_args_list[before_rejoin:before_rejoin + 2])
+        # to the cached 22-second GOP. The analyzer may skip some of that output.
+        sampled = [call.args[0] for call in decoder_pts[1].call_args_list]
+        first, second = sampled[:2]
+        assert all(call.args[0] in sampled for call in lookup.call_args_list[before_rejoin:])
         if restart_reader:
             assert 23_000 <= first < 24_000
             assert cam.tracker.camera_motion is None
@@ -4008,12 +4020,15 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
 
 @pytest.mark.parametrize(("source", "last_tracked_wall_ms"), [
     ("frames", None), ("frames", 100_000), ("onvif_live", None), ("onvif_replay", None),
+    ("frames_after_pause", None), ("frames_after_pause", 100_000), ("frames_after_pause", 121_000),
 ])
 async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     tmp_path, monkeypatch, source, last_tracked_wall_ms
 ):
     """Frames that queued during slow inference used to carry the time they were read."""
-    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="off" if source == "frames" else "auto")
+    onvif = source.startswith("onvif_")
+    anchored = source == "frames_after_pause"
+    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="auto" if onvif else "off")
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     svc.config.aiport.snapshot_max_width = 0
     cam.tracker.stationary_timeout_ms = 120_000
@@ -4023,7 +4038,7 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     monkeypatch.setattr(aiport, "time", clock)
     monkeypatch.setattr(aiport_flv, "time", clock)
     monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
-    if source != "frames":
+    if onvif:
         cam.motion_uses_relay_clock = True
         cam.motion_subscription = "subscribed"
         cam.motion_video = MotionVideoBuffer()
@@ -4037,6 +4052,9 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
         for ts_ms in (48_000, 49_000, 50_000)
     ]
     relay.last_stream_clock_ms, relay.last_wall_clock_ms = 50_000, 100_250
+    if anchored:
+        relay._gop_anchors.extend((ts, ts + 50_250) for ts, _ in relay._gop)
+        relay.last_video_stream_clock_ms, relay.last_video_wall_clock_ms = 50_000, 100_250
     if replaying:
         for ts_ms, wire in relay._gop:
             cam.motion_video.append(relay._avc_sequence, wire, ts_ms == 48_000, ts_ms, ts_ms + 50_000)
@@ -4063,14 +4081,22 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
             # The relay keeps receiving video during the 20-second baseline inference. Its clock
             # last moved with an audio tag that runs 400 ms ahead of the video.
             now += 20
-            relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_400, 120_250
-            for ts_ms in range(50_500, 70_001, 500):
+            if anchored:
+                # A five-second video pause shifts the live offset while the JPEG
+                # we're about to analyze still comes from the pre-pause GOP.
+                relay.last_video_stream_clock_ms, relay.last_video_wall_clock_ms = 65_000, 120_250
+                relay.last_stream_clock_ms, relay.last_wall_clock_ms = 65_400, 120_250
+                assert svc._camera_clocks(cam, now) == (120_250, 65_000)
+            else:
+                relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_400, 120_250
+            for ts_ms in range(50_500, 65_001 if anchored else 70_001, 500):
                 wire = aiport_flv.build_flv_tag(9, b"\x27\x01" + bytes(8), ts_ms, extended=replaying)
                 if replaying:
                     cam.motion_video.append(relay._avc_sequence, wire, False, ts_ms, ts_ms + 50_000)
                 else:
-                    relay._publish_local(9, wire, ts_ms)
-            if source != "frames":
+                    wall_ms = ts_ms + (55_250 if ts_ms >= 60_000 else 50_250) if anchored else None
+                    relay._publish_local(9, wire, ts_ms, wall_ms=wall_ms)
+            if onvif:
                 cam.camera_motion_selected = True
                 cam.motion_edges.append((True, 101_000))  # Still in the future of the queued frame.
             return []
@@ -4093,15 +4119,18 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
     if replaying:
         # The last picture before the sample midpoint (49.5 s) had PTS 49 s.
         assert (event["clockWall"], event["clockStream"]) == (99_250, 49_000)
+    elif anchored:
+        expected = max(99_750, min(120_250, last_tracked_wall_ms or 0))
+        assert (event["clockWall"], event["clockStream"]) == (expected, 49_500 + expected - 99_750)
     elif last_tracked_wall_ms is None:
         assert (event["clockWall"], event["clockStream"]) == (99_350, 49_500)
     else:
         assert (event["clockWall"], event["clockStream"]) == (100_000, 50_150)
-    if source != "frames":
+    if onvif:
         assert list(cam.motion_edges) == [(True, 101_000)]
-    # Only the 20 seconds after the analyzer joined count as analysis lag.
+    # Only video that became available after the cached GOP counts toward lag.
     svc._cameras[cam.device_id] = cam
-    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 20_000
+    assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == (15_000 if anchored else 20_000)
     now += 300
     assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 0
 
@@ -4228,6 +4257,275 @@ def test_analyzer_lag_is_the_longest_wait_in_the_last_five_minutes():
     assert list(cam.analyzer_lags) == [(600.0, 20_000)]
 
 
+def _analyzer_stream_process():
+    return SimpleNamespace(
+        stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None),
+        stdout=asyncio.StreamReader(), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+
+
+async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.enabled = False
+    svc.config.aiport.camera_clock = "ALL"
+    svc.config.aiport.detect_fps = 2
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(aiport, "time", clock)
+    monkeypatch.setattr(aiport_flv, "time", clock)
+    relay = cam.relay = svc._create_camera_relay(cam)
+    monkeypatch.setattr(relay, "start", lambda: None)
+    local = relay.subscribe_local()
+    local.first_ts_ms = 10_000
+    local.mark_live(10_000)
+    timing = Mock(wraps=local.frame_timing)
+    monkeypatch.setattr(local, "frame_timing", timing)
+    monkeypatch.setattr(relay, "subscribe_local", lambda: local)
+
+    pts_clock = aiport.CameraClock()
+    for pts in (9_000, 9_500, 10_000):
+        prft = struct.pack(">IIQQ", 1 << 24, 1, ((2_208_988_800 + 100) << 32) + (pts << 32) // 1000, pts * 90)
+        pts_clock.observe(prft, 90_000 + pts)
+    lookup = Mock(wraps=pts_clock._calibration_for_pts)
+    monkeypatch.setattr(pts_clock, "_calibration_for_pts", lookup)
+    monkeypatch.setattr(aiport, "CameraClock", lambda: pts_clock)
+
+    proc = _analyzer_stream_process()
+    proc.stderr = asyncio.StreamReader()
+    proc.wait.side_effect = svc._cameras.clear
+    writer = None
+    started = asyncio.Event()
+    baseline = asyncio.Event()
+    busy = asyncio.Event()
+    release = asyncio.Event()
+    dropped = asyncio.Event()
+    visited = []
+    small = [_make_jpeg((x * 50, 0, 0)) for x in range(5)]
+    large = [_encode_jpeg(Image.new("RGB", (1280, 720), (x * 50, 0, 0))) for x in range(5)]
+
+    async def launch(*args, **kwargs):
+        nonlocal writer
+        assert args[args.index("-i") + 1] == "pipe:0"
+        writer = os.dup(kwargs["pass_fds"][0])
+        started.set()
+        return proc
+
+    async def detect(frame):
+        visited.append(frame)
+        if frame == small[0]:
+            baseline.set()
+            return []
+        if frame == small[1]:
+            busy.set()
+            await release.wait()
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+
+    record_drop = cam.record_analyzer_drop
+
+    def on_drop(at):
+        record_drop(at)
+        if cam.frames_dropped == 2:
+            dropped.set()
+
+    update = Mock(wraps=cam.tracker.update)
+    monkeypatch.setattr(
+        aiport, "MotionGate",
+        lambda **_kwargs: SimpleNamespace(
+            has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+            scene_transition=False,
+        ),
+    )
+    monkeypatch.setattr(cam, "record_analyzer_drop", on_drop)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            await asyncio.to_thread(os.write, writer, large[0])
+            proc.stderr.feed_data(b"keystone_frame 20 1/2\n")
+            proc.stdout.feed_data(small[0])
+            await baseline.wait()
+
+            now = 100.5
+            proc.stderr.feed_data(b"keystone_frame 21 1/2\n")
+            proc.stdout.feed_data(small[1])
+            await busy.wait()
+            # Inference is still on frame 2. Its snapshot may arrive even after
+            # the analyzer has discarded frames 3 and 4 from the mailbox.
+            now = 102.0
+            proc.stdout.feed_data(small[2][:2])
+            await asyncio.sleep(0)
+            proc.stdout.feed_data(small[2][2:] + small[3] + small[4])
+            await dropped.wait()
+            snapshots = cam.snapshot_frames
+            for image in large[1:]:
+                await asyncio.to_thread(os.write, writer, image)
+            assert await snapshots.frame(5) == large[4]
+            assert snapshots._frames == {2: large[1], 5: large[4]}
+            assert svc.status()["pairedCameras"][0]["analyzerDroppedRecent"] == 2
+
+            now = 104.0
+            release.set()
+            # Deliberately let the JPEG consumer reach the PTS queue before
+            # the corresponding lines become available on stderr.
+            await asyncio.sleep(0)
+            proc.stderr.feed_data(b"keystone_frame 22 1/2\nkeystone_frame 23 1/2\nkeystone_frame 24 1/2\n")
+            proc.stderr.feed_eof()
+            proc.stdout.feed_eof()
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if writer is not None:
+            os.close(writer)
+
+    assert visited == [small[0], small[1], small[4]]
+    assert [call.args for call in timing.call_args_list] == [(250, 100.0), (750, 100.5), (2250, 102.0)]
+    assert [call.args[0] for call in lookup.call_args_list] == [10_000, 10_500, 12_000]
+    assert pts_clock.frame_times.empty() and not pts_clock.failed
+    assert [call.args[1] for call in update.call_args_list] == [large[1], large[4]]
+    assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [100_500, 102_000]
+    svc._cameras[cam.device_id] = cam
+    assert svc.status()["pairedCameras"][0]["framesDropped"] == 2
+    now = 402.0
+    status = svc.status()["pairedCameras"][0]
+    assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (3, 2, 0)
+
+
+@pytest.mark.parametrize("while_busy", [False, True])
+async def test_live_analyzer_reconnects_on_local_overflow_without_draining_frames(tmp_path, monkeypatch, while_busy):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.acceleration.enabled = False
+    svc.config.aiport.snapshot_max_width = 0
+    relay = cam.relay = svc._create_camera_relay(cam)
+    monkeypatch.setattr(relay, "start", lambda: None)
+    monkeypatch.setattr(aiport_flv, "_LOCAL_QUEUE_BYTES", 32)
+    proc = _analyzer_stream_process()
+    restarted = _analyzer_stream_process()
+    restarted.stdout.feed_eof()
+    restarted.wait.side_effect = svc._cameras.clear
+    warning = Mock()
+    monkeypatch.setattr(svc, "_warn_analyzer_overflow", warning)
+    launches = asyncio.Queue()
+    busy = asyncio.Event()
+    release = asyncio.Event()
+
+    async def launch(*_args, **_kwargs):
+        launches.put_nowait(next(iter(relay._local_subscribers)))
+        return restarted if warning.called else proc
+
+    async def detect(_frame):
+        busy.set()
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        async with asyncio.timeout(5):
+            local = await launches.get()
+            if while_busy:
+                proc.stdout.feed_data(_make_jpeg())
+                await busy.wait()
+                proc.stdout.feed_data(_make_jpeg("blue") * 2)
+                await asyncio.sleep(0)  # Leave a complete JPEG in the mailbox.
+                assert cam.frames_dropped == 1
+            local.push(bytes(33))
+            assert local.overflowed
+            release.set()
+            # The first sampler never sends EOF. Overflow itself wakes the reader.
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    warning.assert_called_once_with(cam)
+    assert cam.frames_analyzed == int(while_busy)
+    assert not launches.empty()
+
+
+def test_direct_stream_lag_tracker_uses_a_rolling_minimum():
+    lag = aiport._DirectStreamLagTracker(window_ms=5000)
+    assert lag.observe(0, 10_000) == 0
+    assert lag.observe(1000, 12_000) == 1000
+    assert lag.observe(2000, 14_999) == 2999
+    assert lag.observe(3000, 15_000) == 1000  # The first minimum expires here.
+    assert lag.observe(4000, 15_000) == 0  # A lower offset replaces the older minima.
+
+
+async def test_direct_rtsp_backdates_detection_and_restarts_lagging_decoder(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc._started_at = 90.0
+    svc.config.aiport.detect_fps = 1
+    svc.config.aiport.snapshot_max_width = 0
+    cam.relay = svc._create_camera_relay(cam)
+    cam.relay.avc_incompatible = True  # H.265 without relay re-encoding.
+    empty, person = _person_entry_frames()
+    now = 100.0
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    hwaccel = AsyncMock(return_value=("videotoolbox", None))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", hwaccel)
+    warn = Mock()
+    monkeypatch.setattr(svc, "_warn_analyzer_overflow", warn)
+    launches = asyncio.Queue()
+    detections = asyncio.Queue()
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+
+    async def launch(*args, **kwargs):
+        assert kwargs["stdin"] is None
+        assert args[args.index("-i") + 1] == cam.stream_url
+        i = args.index("-rtsp_transport")
+        assert args[i:i + 6] == (
+            "-rtsp_transport", "tcp", "-probesize", "1000000", "-analyzeduration", "2000000",
+        )
+        assert "-fflags" not in args
+        assert args[args.index("-hwaccel") + 1] == "videotoolbox"
+        proc = _analyzer_stream_process()
+        proc.wait.side_effect = svc._cameras.clear
+        launches.put_nowait(proc.stdout)
+        return proc
+
+    async def detect(frame):
+        detections.put_nowait(frame)
+        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))] if frame == person else []
+
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    try:
+        async with asyncio.timeout(5):
+            first = await launches.get()
+            first.feed_data(empty)
+            assert await detections.get() == empty
+            now = 105.0
+            first.feed_data(person)
+            assert await detections.get() == person
+            assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == 4000
+            fn, event = send.await_args_list[0].args
+            assert (fn, event["clockWall"], event["clockStream"]) == ("EventSmartDetect", 101_000, 11_000)
+
+            now = 112.0
+            first.feed_data(person)
+            second = await launches.get()
+            warn.assert_called_once_with(cam)
+            assert svc.status()["pairedCameras"][0]["analyzerLagMs"] == aiport.DIRECT_RTSP_MAX_LAG_MS
+            assert cam.frames_analyzed == 2 and detections.empty()
+            now = 113.0
+            second.feed_data(person)
+            assert await detections.get() == person
+            second.feed_eof()
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not cam.hwaccel_disabled and hwaccel.await_count == 2
+    assert cam.frames_analyzed == 3
+
+
 async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, caplog):
     _svc, cam = _analyzer_camera(tmp_path)
     times = iter([100.0, 699.0, 700.0])
@@ -4240,10 +4538,26 @@ async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, 
     assert warnings[0].startswith("AI Port analysis for GATE fell behind live video, so Keystone dropped")
 
 
-async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch):
-    svc, cam = _analyzer_camera(tmp_path)
+@pytest.mark.parametrize("object_type", ["person", "vehicle", "licensePlate"])
+async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch, object_type):
+    lpr = SimpleNamespace(ready=True)
+    svc, cam = _analyzer_camera(tmp_path, lpr)
+    cam.enabled_types.add("licensePlate")
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    run_lpr = AsyncMock()
+    plate = PlateDetection("ABC123", 0.95, 0.95, (0.1, 0.2, 0.2, 0.8), (100, 200, 100, 600))
+    standalone = AsyncMock(return_value=[plate] if object_type == "licensePlate" else [])
+    monkeypatch.setattr(svc, "_run_lpr", run_lpr)
+    monkeypatch.setattr(svc, "_scan_plates", standalone)
+    snapshot_indexes = []
+    frame_at = aiport.AnalyzerSnapshotFrames.frame
+
+    async def snapshot_at(self, index):
+        snapshot_indexes.append(index)
+        return await frame_at(self, index)
+
+    monkeypatch.setattr(aiport.AnalyzerSnapshotFrames, "frame", snapshot_at)
     small = [_make_jpeg((0, 0, 0)), _make_jpeg((255, 255, 255))]
     big = []
     for color in ("black", "white"):
@@ -4275,7 +4589,9 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         return proc
 
     async def detect(_frame):
-        return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
+        if object_type == "licensePlate":
+            return []
+        return [Detection(object_type, 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
     monkeypatch.setattr(svc.detector, "detect", detect)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -4287,7 +4603,39 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch)
         os.close(writer)
     # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
     assert [call.args[1] for call in update.call_args_list] == [big[1]]
+    assert snapshot_indexes == [2]
+    if object_type == "vehicle":
+        run_lpr.assert_awaited_once_with(cam, big[1], cam.tracker.last_frame_wall_ms)
+        standalone.assert_not_awaited()
+    elif object_type == "licensePlate":
+        standalone.assert_awaited_once_with(cam, big[1], cam.tracker.last_frame_wall_ms, [])
+        run_lpr.assert_not_awaited()
     assert cam.latest_frame_at > 0 and cam.snapshot_frames is None
+
+
+async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.audio_vad_enabled = True
+    cam.ui_source = {"ip": "192.0.2.10", "port": 7447, "uri": "stream"}
+    relay = cam.relay = svc._create_camera_relay(cam)
+    assert not relay.active_channels and not relay._should_transcode_audio()
+    proc = SimpleNamespace(returncode=None, terminate=Mock())
+    relay._proc = proc
+    relay._stopped = False
+    monkeypatch.setattr(svc, "_audio_vad_camera_loop", lambda _: asyncio.Event().wait())
+    try:
+        cam.enabled_audio_types.add("alrmSpeak")
+        await svc._sync_audio_vad(cam)
+        assert relay._should_transcode_audio()
+        proc.terminate.assert_called_once()
+        assert cam.audio_vad_task is not None
+
+        cam.enabled_audio_types.clear()
+        await svc._sync_audio_vad(cam)
+        assert not relay._should_transcode_audio() and cam.audio_vad_task is None
+        proc.terminate.assert_called_once()
+    finally:
+        await svc._stop_audio_vad(cam)
 
 
 @pytest.mark.parametrize("enabled", [False, True])

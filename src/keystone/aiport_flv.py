@@ -690,6 +690,7 @@ class LocalFlvSubscription:
         # which it can emit only once video resumes.
         self.late_from_ms = 0
         self.late_until_ms = 0
+        self._clock_anchors: deque[tuple[int, int]] = deque(maxlen=512)
 
     def frame_timing(self, media_ms: float, now_mono: float) -> tuple[int, int] | None:
         """Return a decoded frame's FLV time and how long it waited to be decoded.
@@ -703,11 +704,36 @@ class LocalFlvSubscription:
         live_ms = self.live_ts_ms + round((now_mono - self.live_mono) * 1000)
         return frame_ms, max(0, live_ms - ready_ms)
 
-    def mark_live(self, ts_ms: int) -> None:
+    def record_wall_anchor(self, ts_ms: int, wall_ms: int) -> None:
+        """Sample the video wall clock and retain changes in its offset from FLV time."""
+        if self._clock_anchors:
+            last_ts, last_wall = self._clock_anchors[-1]
+            if ts_ms < last_ts:
+                self._clock_anchors.clear()
+            elif ts_ms - last_ts < 500 and abs((wall_ms - ts_ms) - (last_wall - last_ts)) < 50:
+                return
+        self._clock_anchors.append((ts_ms, wall_ms))
+
+    def frame_wall_ms(self, frame_ms: int) -> int | None:
+        """Map a decoded frame's FLV timestamp to the recording wall clock."""
+        if not self._clock_anchors:
+            return None
+        next_wall = None
+        for ts_ms, wall_ms in reversed(self._clock_anchors):
+            if ts_ms <= frame_ms:
+                wall = wall_ms + frame_ms - ts_ms
+                return min(wall, next_wall) if next_wall is not None else wall
+            next_wall = wall_ms
+        first_ts, first_wall = self._clock_anchors[0]
+        return max(0, first_wall - (first_ts - frame_ms))
+
+    def mark_live(self, ts_ms: int, *, wall_ms: int | None = None) -> None:
         if ts_ms - self.live_ts_ms > _LOCAL_GAP_MS:
             self.late_from_ms, self.late_until_ms = self.live_ts_ms, ts_ms
         self.live_ts_ms = ts_ms
         self.live_mono = time.monotonic()
+        if wall_ms is not None:
+            self.record_wall_anchor(ts_ms, wall_ms)
 
     def push(self, data: bytes) -> None:
         if self.closed:
@@ -786,6 +812,7 @@ class FlvStreamRelay:
         stream_name: str = "",
         channel: str = "video1",
         include_audio: bool = True,
+        audio_wanted: Callable[[], bool] | None = None,
         audio_header_timeout: float = DEFAULT_AUDIO_HEADER_TIMEOUT,
         video_header_timeout: float = DEFAULT_VIDEO_HEADER_TIMEOUT,
         audio_retry_cooldown: float = DEFAULT_AUDIO_RETRY_COOLDOWN,
@@ -810,6 +837,9 @@ class FlvStreamRelay:
         self.stream_name = stream_name
         self.include_audio = include_audio
         self._use_audio = include_audio
+        self._audio_wanted = audio_wanted
+        self._stream_has_audio: bool = False
+        self._audio_upgrade_pending = False
         self.audio_header_timeout = max(0.05, float(audio_header_timeout))
         self.video_header_timeout = max(0.05, float(video_header_timeout))
         self.audio_retry_cooldown = max(0.0, float(audio_retry_cooldown))
@@ -830,6 +860,7 @@ class FlvStreamRelay:
         self._keyframe: tuple[int, bytes] | None = None
         self._keyframe_at = 0.0
         self._gop: list[tuple[int, bytes]] = []
+        self._gop_anchors: list[tuple[int, int]] = []
         self._media_changed = asyncio.Event()
         self._snapshot_waiters = 0
         self._probe_waiters = 0
@@ -864,6 +895,8 @@ class FlvStreamRelay:
         self.running = False
         self.last_stream_clock_ms = 0
         self.last_wall_clock_ms = 0
+        self.last_video_stream_clock_ms: int = 0
+        self.last_video_wall_clock_ms: int = 0
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
@@ -881,6 +914,24 @@ class FlvStreamRelay:
     @property
     def audio_active(self) -> bool:
         return bool(self._use_audio)
+
+    def _should_transcode_audio(self) -> bool:
+        return self.include_audio and self._use_audio and (
+            self._audio_wanted is None or bool(self._sinks) or self._audio_wanted()
+        )
+
+    def refresh_audio(self) -> None:
+        """Reconnect a video-only upstream when a consumer starts requiring audio."""
+        proc = self._proc
+        if (
+            proc is None or proc.returncode is not None or self._stopped
+            or self._stream_has_audio or self._audio_upgrade_pending
+            or not self._should_transcode_audio()
+        ):
+            return
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+            self._audio_upgrade_pending = True
 
     @property
     def has_local_consumers(self) -> bool:
@@ -910,6 +961,9 @@ class FlvStreamRelay:
             sequence = build_flv_tag(tag_type, self._avc_sequence, video[0][0], extended=False)
             tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in video]
             subscription.first_ts_ms = video[0][0]
+            if self._gop_anchors and self._gop_anchors[0][0] == video[0][0]:
+                for ts_ms, wall_ms in self._gop_anchors:
+                    subscription.record_wall_anchor(ts_ms, wall_ms)
             subscription.mark_live(video[-1][0])
             subscription.late_until_ms = video[-1][0]
         elif tag_type == _FLV_AUDIO and self._use_audio and self._aac_sequence is not None:
@@ -921,13 +975,15 @@ class FlvStreamRelay:
         subscription.initialized = True
         subscription.push(b"".join([_local_header(tag_type), sequence, *tags]))
 
-    def _publish_local(self, tag_type: int, standard_wire: bytes, ts_ms: int) -> None:
+    def _publish_local(
+        self, tag_type: int, standard_wire: bytes, ts_ms: int, *, wall_ms: int | None = None,
+    ) -> None:
         for subscription in tuple(self._local_subscribers):
             if subscription.tag_type != tag_type:
                 continue
             if subscription.initialized:
                 subscription.live = True
-                subscription.mark_live(ts_ms)
+                subscription.mark_live(ts_ms, wall_ms=wall_ms)
                 subscription.push(standard_wire)
             else:
                 # The updated GOP or AAC configuration already includes this tag.
@@ -940,6 +996,7 @@ class FlvStreamRelay:
         self._keyframe = None
         self._keyframe_at = 0.0
         self._gop = []
+        self._gop_anchors.clear()
         self._media_changed.set()
 
     async def snapshot_keyframe_flv(
@@ -1013,7 +1070,7 @@ class FlvStreamRelay:
         }
 
     def set_channel(self, channel: str, destination: str, stream_name: str) -> bool:
-        """Add or update a Protect ingest channel sink without disturbing other channels."""
+        """Add or update a Protect ingest channel sink, enabling upstream audio if needed."""
         if self._sinks_closed:
             return False
         existing = self._sinks.get(channel)
@@ -1033,7 +1090,8 @@ class FlvStreamRelay:
         )
         self._sinks[channel] = sink
         self._refresh_primary_attrs()
-        if self._task is not None and not self._task.done():
+        self.refresh_audio()
+        if not self._audio_upgrade_pending and self._task is not None and not self._task.done():
             self._maybe_start_sink_connect(sink)
         return True
 
@@ -1192,11 +1250,19 @@ class FlvStreamRelay:
 
     def current_clocks(self) -> tuple[int, int]:
         """Return synchronized (wall_ms, stream_ms) for EventSmartDetect payloads."""
+        return self._clocks_since(self.last_wall_clock_ms, self.last_stream_clock_ms)
+
+    def current_video_clocks(self) -> tuple[int, int]:
+        """Return (wall_ms, stream_ms) based on the latest video media tag."""
+        if self.last_video_wall_clock_ms <= 0:
+            return self.current_clocks()
+        return self._clocks_since(self.last_video_wall_clock_ms, self.last_video_stream_clock_ms)
+
+    def _clocks_since(self, wall_ms: int, stream_ms: int) -> tuple[int, int]:
         now_wall = int(time.time() * 1000) + self._clock_offset_ms()
-        if self.last_wall_clock_ms > 0:
-            delta = max(0, now_wall - self.last_wall_clock_ms)
-            return now_wall, self.last_stream_clock_ms + delta
-        return now_wall, self.last_stream_clock_ms
+        if wall_ms > 0:
+            stream_ms += max(0, now_wall - wall_ms)
+        return now_wall, stream_ms
 
     def start(self) -> None:
         if (
@@ -1276,9 +1342,12 @@ class FlvStreamRelay:
             delay = 1.0
             try:
                 await self._stream_once()
-                backoff = 1.0
-                self._consecutive_failures = 0
-                last_warn_key = ""
+                if self._audio_upgrade_pending:
+                    delay = 0.0
+                else:
+                    backoff = 1.0
+                    self._consecutive_failures = 0
+                    last_warn_key = ""
             except asyncio.CancelledError:
                 raise
             except _ClockProbeStartupError:
@@ -1398,6 +1467,8 @@ class FlvStreamRelay:
                     )
             finally:
                 self.running = False
+                self._stream_has_audio = False
+                self._audio_upgrade_pending = False
                 self._reset_local_media()
                 if not self._stopped:
                     self.restarts += 1
@@ -1550,7 +1621,8 @@ class FlvStreamRelay:
             "-tag:v",
             str(_FLV_AVC_CODEC_TAG),
         ])
-        if self._use_audio:
+        self._stream_has_audio = self._should_transcode_audio()
+        if self._stream_has_audio:
             args.extend(["-map", "0:a:0?", "-c:a", "aac", "-ar", "48000", "-ac", "1", "-b:a", "64k"])
         else:
             args.append("-an")
@@ -1631,9 +1703,14 @@ class FlvStreamRelay:
         assert proc.stdout is not None
         stderr_task = asyncio.create_task(self._drain_stderr(proc))
         try:
+            # Demand may have changed while subprocess creation was in flight.
+            self.refresh_audio()
+            if self._audio_upgrade_pending:
+                return
             # Read 9-byte FLV header + 4-byte PreviousTagSize0; set Protect extendedFormat bit (0x02)
+            # Base startup handling on the launched command even if demand has since changed.
             header_timeout = (
-                self.audio_header_timeout if self._use_audio else self.video_header_timeout
+                self.audio_header_timeout if self._stream_has_audio else self.video_header_timeout
             )
             try:
                 flv_head = await asyncio.wait_for(
@@ -1641,7 +1718,7 @@ class FlvStreamRelay:
                     timeout=header_timeout,
                 )
             except TimeoutError as exc:
-                if self._use_audio:
+                if self._stream_has_audio:
                     raise _AudioHeaderError(
                         f"FLV header timed out after {header_timeout:.1f}s with audio enabled"
                     ) from exc
@@ -1649,6 +1726,8 @@ class FlvStreamRelay:
             except asyncio.IncompleteReadError as exc:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
+                if self._audio_upgrade_pending:
+                    return
                 if _FLV_AVC_TAG_REJECTION in self._last_stderr:
                     if self._vaapi_transcode is not None and not self.transcoding:
                         self.transcoding = True
@@ -1662,14 +1741,14 @@ class FlvStreamRelay:
                         "AI Port live view and recording require H.264 (AVC). "
                         "Set the camera's main stream encoding to H.264"
                     ) from exc
-                if self._use_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
+                if self._stream_has_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
                     raise _AudioHeaderError(
                         "FFmpeg could not initialize audio before writing the FLV header"
                     ) from exc
                 raise
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
-            if self._use_audio:
+            if self._stream_has_audio:
                 self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
@@ -1685,7 +1764,9 @@ class FlvStreamRelay:
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
 
-            while not self._stopped and (self._sinks or self.has_local_consumers):
+            while not (self._stopped or self._audio_upgrade_pending) and (
+                self._sinks or self.has_local_consumers
+            ):
                 tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
                 tag_type = tag_hdr[0]
                 data_size = (tag_hdr[1] << 16) | (tag_hdr[2] << 8) | tag_hdr[3]
@@ -1722,6 +1803,7 @@ class FlvStreamRelay:
                         local_gop_tags = []
                         local_gop_bytes = 0
                         self._gop = []
+                        self._gop_anchors.clear()
                     self._avc_sequence = data
                     self._publish_local(tag_type, build_flv_tag(_FLV_VIDEO, data, ts_ms, extended=False), ts_ms)
                     seq_wire = build_flv_tag(_FLV_VIDEO, cached_avc_seq, ts_ms)
@@ -1782,6 +1864,9 @@ class FlvStreamRelay:
                             self._consecutive_failures = 0
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
+                if tag_type == _FLV_VIDEO:
+                    self.last_video_stream_clock_ms = ts_ms
+                    self.last_video_wall_clock_ms = wall_ms
 
                 # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
                 local_gop_tags, local_gop_bytes = _update_gop_cache(
@@ -1791,8 +1876,14 @@ class FlvStreamRelay:
                     self._keyframe = local_gop_tags[0]
                     self._keyframe_at = now_mono
                     self._media_changed.set()
+                if is_keyframe or not local_gop_tags:
+                    self._gop_anchors.clear()
                 self._gop = local_gop_tags
-                if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
+                if tag_type == _FLV_VIDEO:
+                    if local_gop_tags:
+                        self._gop_anchors.append((ts_ms, wall_ms))
+                    self._publish_local(tag_type, std_wire, ts_ms, wall_ms=wall_ms)
+                elif tag_type == _FLV_AUDIO:
                     self._publish_local(tag_type, std_wire, ts_ms)
 
                 if protect_data is None:
@@ -1839,6 +1930,9 @@ class FlvStreamRelay:
                         any_active = True
 
                 self.running = any_active and bool(self._sinks)
+        except (asyncio.IncompleteReadError, TimeoutError):
+            if not self._audio_upgrade_pending:
+                raise
         finally:
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))

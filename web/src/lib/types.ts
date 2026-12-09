@@ -245,9 +245,13 @@ export interface PairedCamera {
   enabledAudioTypes?: string[]
   smartDetectAudioTypes?: string[]
   framesAnalyzed?: number
+  /** Total sampled frames skipped to stay live since pairing. */
+  framesDropped?: number
   analyzerStalled?: boolean
-  /** Longest time a frame waited to be analyzed in the last five minutes. */
+  /** Longest time a frame waited to be decoded in the last five minutes. */
   analyzerLagMs?: number
+  /** Sampled frames skipped to stay live in the last five minutes. */
+  analyzerDroppedRecent?: number
   eventsEmitted?: number
   audioEventsEmitted?: number
   facesDetected?: number
