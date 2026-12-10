@@ -430,7 +430,7 @@ async def test_invalid_retroactive_thumbnail_limit_releases_backfill_slot(tmp_pa
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path):
+async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path, advance_clock):
     cfg = _config(tmp_path, retroactive_batch_delay_ms=200)
     worker = _worker(cfg)
     ran: list[str] = []
@@ -443,13 +443,14 @@ async def test_batch_delay_paces_retro_jobs_without_blocking_live(tmp_path: Path
     try:
         await worker.submit(_retro_envelope("r0"))
         await worker.submit(_retro_envelope("r1"))
-        await asyncio.sleep(0.05)
+        await advance_clock(0)  # let the first job enter its 200 ms pacing delay
+        await advance_clock(0.19)
         assert ran == ["indexImages:r0"]  # r1 waits for the pacing delay
         assert worker.status()["active"] == 0  # pausing is not reported as active work
         await worker.submit(_live_video("v1"))
-        await asyncio.sleep(0.02)
+        await advance_clock(0)
         assert ran[-1] == "recognizeKeyFrames:v1"  # live work is not delayed
-        await asyncio.sleep(0.3)
+        await advance_clock(0.02)
         assert ran[-1] == "indexImages:r1"
     finally:
         for t in tasks:

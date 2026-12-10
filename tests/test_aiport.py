@@ -1653,7 +1653,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
                 "out.flush()",
                 "for i in range(400):",
                 "    ts = i * 2048 // 48",
-                "    out.write(tag(0x09, kf if i % 20 == 0 else pf, ts))",
+                # Keep one GOP so local decoders always join after the observed P-frame.
+                "    out.write(tag(0x09, kf if i == 0 else pf, ts))",
                 "    out.write(tag(0x08, au, ts + 10))",
                 "    out.write(tag(0x08, au, (i * 2048 + 1024) // 48 + 10))",
                 "    out.flush()",
@@ -1665,21 +1666,26 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
     fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
 
     received: list[bytearray] = []
-    writers: list[asyncio.StreamWriter] = []
     closed_flags: list[asyncio.Event] = []
+    data_received = asyncio.Condition()
+
+    async def wait_for_data(predicate) -> None:
+        async with asyncio.timeout(5), data_received:
+            await data_received.wait_for(predicate)
 
     async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         buf = bytearray()
         done = asyncio.Event()
         received.append(buf)
-        writers.append(writer)
         closed_flags.append(done)
         try:
             while True:
                 chunk = await reader.read(8192)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                async with data_received:
+                    buf.extend(chunk)
+                    data_received.notify_all()
         finally:
             done.set()
             writer.close()
@@ -1700,10 +1706,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
     )
     try:
         relay.start()
-        for _ in range(80):
-            if received and len(received[0]) > 200:
-                break
-            await asyncio.sleep(0.05)
+        await wait_for_data(lambda: received and pframe in received[0])
         assert len(received) == 1
         assert bytes(received[0][:4]) == b"FLV\x01"
         assert received[0][4] & 0x02  # Protect extendedFormat bit
@@ -1714,9 +1717,6 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         assert keyframe in received[0]
 
         # Local decoders join the current GOP and receive only their selected track.
-        async with asyncio.timeout(1):
-            while pframe not in received[0]:
-                await asyncio.sleep(0.01)
         video = relay.subscribe_local()
         audio = relay.subscribe_local(video=False, audio=True)
         bootstrap = await asyncio.wait_for(video.read(), 1)
@@ -1739,7 +1739,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
             while not video.closed:
                 await asyncio.sleep(0.02)
         assert video.source_ended and await video.read() is None
-        assert len(received[0]) > before_overflow and not closed_flags[0].is_set()
+        await wait_for_data(lambda: len(received[0]) > before_overflow)
+        assert not closed_flags[0].is_set()
         assert relay.restarts == 0
 
         # Mid-stream: Protect opens video2 (live view) while video1 is recording!
@@ -1748,15 +1749,12 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         # Identical set_channel is a no-op
         assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is False
 
-        for _ in range(80):
-            if len(received) >= 2 and received[1].count(audio_pkt) >= 3:
-                break
-            await asyncio.sleep(0.05)
+        await wait_for_data(lambda: len(received) >= 2 and received[1].count(audio_pkt) >= 3)
+        await wait_for_data(lambda: len(received[0]) > v1_bytes_before)
 
         assert len(received) == 2
         assert relay.restarts == 0  # ffmpeg was NEVER restarted!
         assert not closed_flags[0].is_set()  # video1 NEVER disconnected!
-        assert len(received[0]) > v1_bytes_before  # video1 kept streaming!
         # video2 received its own streamName, extended header, seq headers, clock sync & IDR GOP
         assert bytes(received[1][:4]) == b"FLV\x01"
         assert received[1][4] & 0x02
@@ -1771,8 +1769,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         await asyncio.wait_for(closed_flags[1].wait(), timeout=2.0)
         assert not closed_flags[0].is_set()
         v1_after_remove = len(received[0])
-        await asyncio.sleep(0.15)
-        assert len(received[0]) > v1_after_remove
+        await wait_for_data(lambda: len(received[0]) > v1_after_remove)
         assert relay.restarts == 0
 
         await relay.stop()
@@ -5766,8 +5763,9 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
     try:
         relay.start()
         async with asyncio.timeout(3):
-            while not relay.avc_incompatible:
-                await asyncio.sleep(0.05)
+            assert relay._task is not None
+            await relay._task
+        assert relay.avc_incompatible
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
         assert passthrough[passthrough.index("-fflags") + 1] == "+genpts+nobuffer"
