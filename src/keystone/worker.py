@@ -1618,6 +1618,7 @@ class WorkerService:
     def _pick_activity_thumb(
         face_result: FaceEventResult | None,
         plate_result: PlateEventResult | None,
+        fallback_jpeg: bytes | None = None,
     ) -> bytes | None:
         if face_result is not None and face_result.faces:
             matched = [f for f in face_result.faces if f.match is not None]
@@ -1633,7 +1634,7 @@ class WorkerService:
             best_plate = plate_result.best
             if best_plate is not None and best_plate.crop_jpeg:
                 return best_plate.crop_jpeg
-        return None
+        return fallback_jpeg
 
     def _camera_hint(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
@@ -4799,7 +4800,11 @@ class WorkerService:
         await self.record_activity(
             {**event_record, "kind": "caption"},
             worker_event=True,
-            thumb_jpeg=self._pick_activity_thumb(face_result, plate_result),
+            thumb_jpeg=self._pick_activity_thumb(
+                face_result,
+                plate_result,
+                vlm_frames[len(vlm_frames) // 2] if vlm_frames else None,
+            ),
         )
         await self.notifier.notify(
             camera_id=camera_id,
@@ -5018,7 +5023,10 @@ class WorkerService:
         }
         if skip_reason is not None:
             activity["captionSkipped"] = skip_reason
-        await self.record_activity(activity, thumb_jpeg=self._pick_activity_thumb(face_result, None))
+        await self.record_activity(
+            activity,
+            thumb_jpeg=self._pick_activity_thumb(face_result, None, img_bytes),
+        )
         if skip_reason is None:
             LOG.info(
                 "Described image event=%s cam=%s in %.1fs: %r",
@@ -5353,7 +5361,11 @@ class WorkerService:
                 "faces": face_result.to_dict() if face_result else None,
                 "elapsedMs": elapsed_ms,
             },
-            thumb_jpeg=self._pick_activity_thumb(face_result, None),
+            thumb_jpeg=self._pick_activity_thumb(
+                face_result,
+                None,
+                images[0] if images else None,
+            ),
         )
         LOG.info(
             "On-demand AI Summary event=%s cam=%s in %.1fs: %r%s (%s)",

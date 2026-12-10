@@ -45,7 +45,7 @@ class EventFrameCache:
         max_events: int = 120,
         max_frames_per_event: int = 8,
         max_total_bytes: int = 24 * 1024 * 1024,
-        ttl_seconds: float = 3600,
+        ttl_seconds: float = 86400,
     ) -> None:
         if min(max_events, max_frames_per_event, max_total_bytes, ttl_seconds) <= 0:
             raise ValueError("Frame cache limits must be positive")

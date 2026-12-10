@@ -169,6 +169,7 @@ async def recognize(worker, ram_type):
 )
 async def test_recognition_caches_extracted_frames(worker, ram_type, offsets):
     assert await recognize(worker, ram_type) == offsets
+    assert worker.recent_activity[0]["thumbnail"].startswith("data:image/jpeg;base64,")
 
 
 async def test_slow_failing_write_does_not_delay_callback(worker, monkeypatch):
