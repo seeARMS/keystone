@@ -706,6 +706,13 @@ def test_motion_blobs_reject_sparse_spiderweb_trails_but_keep_small_and_compact_
     gate._local_shift = 0.0
     assert gate.motion_blobs(2) == []
 
+    # An axis-aligned 1x40 strand fills 100% of its bbox (40/40) but has 40:1 aspect ratio -> rejected.
+    vert_delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    vert_delta[5:45, 40] = 40.0
+    gate._last_local_delta = vert_delta
+    gate._last_bg_delta = vert_delta.copy()
+    assert gate.motion_blobs(2) == []
+
     # A small 8-cell L-shape (bbox 4x4 = 16 < 20 cells) is still accepted for tiny distant wildlife.
     l_delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
     for row in range(30, 34):
@@ -787,6 +794,43 @@ async def test_clip_spotter_skips_static_focus_boxes_and_disjoint_yolox_lookalik
         box_foreground_fn=lambda _b: True,
     ) == []
 
+    # 4. A stationary track cannot be woken on a single shifted CLIP-only detection (nor without
+    # fresh local motion); it requires two fresh-motion CLIP detections to wake and emit enter.
+    wake_tracker = SmartDetectTracker(device_id="COOP", snapshots=SimpleNamespace(put=lambda *a: None))
+    wake_tracker.seed_baseline([_det(SQUIRREL, 0.90, from_crop=False)], wall_ms=1000)
+    shifted = (SQUIRREL[0] + 0.015, SQUIRREL[1], SQUIRREL[2] + 0.015, SQUIRREL[3])
+    assert wake_tracker.update(
+        [_det(shifted, 0.72, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=1500,
+        stream_ms=1500,
+        box_motion_fn=lambda _b: True,
+    ) == []
+    # A CLIP detection without local motion resets wake progress instead of waking.
+    assert wake_tracker.update(
+        [_det(shifted, 0.72, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=2000,
+        stream_ms=2000,
+        box_motion_fn=lambda _b: False,
+    ) == []
+    # Two fresh-motion CLIP detections wake the stationary track on the second hit.
+    assert wake_tracker.update(
+        [_det(shifted, 0.72, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=2500,
+        stream_ms=2500,
+        box_motion_fn=lambda _b: True,
+    ) == []
+    evs = wake_tracker.update(
+        [_det(shifted, 0.72, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=3000,
+        stream_ms=3000,
+        box_motion_fn=lambda _b: True,
+    )
+    assert [e["edgeType"] for e in evs] == ["enter"]
+
 
 async def test_clip_animal_spotter_rejects_oversized_blobs_high_bg_cos_and_borderline_margins():
     ref_vec = _clip_vec(0.20, 0.20)
@@ -813,6 +857,13 @@ async def test_clip_animal_spotter_rejects_oversized_blobs_high_bg_cos_and_borde
     assert await spotter.spot(b"wildlife", b"ref", [huge_blob], img_size=(1920, 1080)) == []
     assert embedder.calls == 0
     assert spotter.checked == 1 and spotter.rejected == 1
+
+    # Two oversized blobs ahead of a small blob must not starve the eligible 3rd blob (motion_crops >= 3).
+    huge_blob_2 = (0.50, 0.10, 0.80, 0.40)
+    spotted = await spotter.spot(b"wildlife", b"ref", [huge_blob, huge_blob_2, SQUIRREL], img_size=(1920, 1080))
+    assert [d.box_norm for d in spotted] == [SQUIRREL]
+    assert embedder.calls == 2  # current crop + quiet ref crop for the 1 eligible blob
+    assert spotter.checked == 4 and spotter.rejected == 3
 
     # High-similarity flare/illumination shift (cos_bg > 0.95) is rejected unconditionally.
     assert await spotter.spot(b"flare", b"ref", [SQUIRREL], img_size=(1920, 1080)) == []

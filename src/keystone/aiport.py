@@ -4059,16 +4059,6 @@ class AiPortService:
             return []
         gate = crops.gate
         blobs = gate.motion_blobs(limit, [d.box_norm for d in found], mask=crops.zone_mask)
-        focus = cam.tracker.crop_focus_boxes(crops.types, limit) if cam.tracker is not None else []
-        # Fresh foreground-moving blobs come first so moving objects aren't starved by an old box;
-        # active crop tracks stay focused only while they still stand out from the background.
-        targets: list[tuple[float, float, float, float]] = list(blobs)
-        for box in focus:
-            if gate.box_has_foreground(box) and not any(_iou_norm(box, tb) >= 0.2 for tb in targets):
-                targets.append(box)
-        targets = targets[:limit]
-        if not targets:
-            return []
 
         def _center_in(inner: tuple[float, float, float, float], outer: tuple[float, float, float, float]) -> bool:
             return (
@@ -4083,6 +4073,14 @@ class AiPortService:
 
         extra: list[Detection] = []
         if crops.size is not None:
+            focus = cam.tracker.crop_focus_boxes(crops.types, limit) if cam.tracker is not None else []
+            # Fresh foreground-moving blobs come first so moving objects aren't starved by an old box;
+            # active crop tracks stay focused only while they still stand out from the background.
+            targets: list[tuple[float, float, float, float]] = list(blobs)
+            for box in focus:
+                if gate.box_has_foreground(box) and not any(_iou_norm(box, tb) >= 0.2 for tb in targets):
+                    targets.append(box)
+            targets = targets[:limit]
             crop_rects: list[tuple[float, float, float, float]] = []
             for tb in targets:
                 rect = center_crop_box(tb, *crops.size)
@@ -4106,7 +4104,7 @@ class AiPortService:
                         continue
                     extra.append(d)
 
-        if "animal" in crops.types and self.animal_spotter.enabled:
+        if blobs and "animal" in crops.types and self.animal_spotter.enabled:
             known = found + extra
             # Classify only fresh moving blobs with CLIP; static paused crop-focus boxes would
             # re-score identical pixels against the same quiet reference and self-confirm.

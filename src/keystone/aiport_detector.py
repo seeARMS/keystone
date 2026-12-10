@@ -715,6 +715,7 @@ class MotionGate:
         min_cells: int = 8,
         max_area_fraction: float = 0.15,
         min_fill_ratio: float = 0.25,
+        max_aspect_ratio: float = 8.0,
     ) -> list[tuple[float, float, float, float]]:
         """Compact foreground-moving connected-component boxes outside ``exclude`` and inside ``mask``.
 
@@ -773,11 +774,16 @@ class MotionGate:
                             stack.append((ny, nx))
             if count < min_count:
                 continue
-            bbox_cells = (max_y + 1 - min_y) * (max_x + 1 - min_x)
+            bbox_w = max_x + 1 - min_x
+            bbox_h = max_y + 1 - min_y
+            bbox_cells = bbox_w * bbox_h
             area_frac = bbox_cells / active.size
             if area_frac > max_area_fraction:
                 continue
-            if bbox_cells >= _MIN_BLOB_FILL_BBOX_CELLS and count / bbox_cells < min_fill_ratio:
+            if bbox_cells >= _MIN_BLOB_FILL_BBOX_CELLS and (
+                count / bbox_cells < min_fill_ratio
+                or max(bbox_w, bbox_h) > max_aspect_ratio * min(bbox_w, bbox_h)
+            ):
                 continue
             cx = (min_x + max_x) // 2
             cy = (min_y + max_y) // 2
@@ -2198,9 +2204,17 @@ class SmartDetectTracker:
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
                 waking = False
                 if tr.stationary:
-                    if iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift:
+                    clip_moving = (
+                        not det.clip_verified
+                        or exempt
+                        or box_motion_fn is None
+                        or box_motion_fn(det.box_norm)
+                    )
+                    if clip_moving and (iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift):
                         tr.wake_hits += 1
-                        waking = tr.wake_hits >= 2 or iou_anchor < 0.45 or shift_anchor >= 0.12
+                        waking = tr.wake_hits >= 2 or (
+                            not det.clip_verified and (iou_anchor < 0.45 or shift_anchor >= 0.12)
+                        )
                     else:
                         tr.wake_hits = 0
                     if waking and was_camera_motion and self._event_tracks.get(best_tid) is tr:

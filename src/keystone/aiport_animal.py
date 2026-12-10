@@ -59,8 +59,8 @@ _SPOTTER_MIN_REF_MARGIN_GAIN = 0.020
 # strong animal match so static rocks, railings, and shadows cannot trigger blindly.
 _SPOTTER_UNREF_MIN_POS = 0.24
 _SPOTTER_UNREF_MIN_MARGIN = 0.050
-# CLIP spotting targets small non-COCO wildlife YOLOX misses; larger blobs are lighting shifts,
-# lens flare, or close-up spiderwebs (real animals that large are detected by YOLOX directly).
+# CLIP spotting targets small non-COCO wildlife YOLOX misses; larger blobs are usually lighting
+# shifts, lens flare, or close-up spiderwebs (common large animals are detected by YOLOX directly).
 _SPOTTER_MAX_AREA_FRAC = 0.04
 _SPOTTER_MIN_CROP_PX = 112
 _SPOTTER_PAD_SCALE = 1.5
@@ -302,12 +302,14 @@ class ClipAnimalSpotter:
         if not boxes or not self.enabled:
             return []
         batch: list[Box] = []
-        for box in boxes[:2]:
+        for box in boxes:
             if max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1]) > _SPOTTER_MAX_AREA_FRAC:
                 self.checked += 1
                 self.rejected += 1
             else:
                 batch.append(box)
+                if len(batch) == 2:
+                    break
         if not batch:
             return []
         if self._pending is not None or time.monotonic() < self._retry_after:
