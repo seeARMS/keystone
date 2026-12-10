@@ -78,7 +78,8 @@ async def test_segment_routes(worker, video):
         worker.detector = SimpleNamespace(
             detect=AsyncMock(
                 return_value=[
-                    SimpleNamespace(object_type="person", box_norm=(0.1, 0.2, 0.4, 0.9)),
+                    SimpleNamespace(object_type="person", box_norm=(0.1019, 0.2, 0.4, 0.9)),
+                    SimpleNamespace(object_type="vehicle", box_norm=(0.0, 0.0, 1.0, 1.0)),
                     SimpleNamespace(object_type="animal", box_norm=(0.5, 0.6, 0.7, 0.8)),
                 ]
             )
@@ -88,18 +89,53 @@ async def test_segment_routes(worker, video):
     )
     url, data = worker._post_json_callback.await_args.args
     assert url.endswith("/result")
+    assert len(data["results"]) == 1
     person = data["results"][0]
-    assert person["embedding"] == VECTOR and person["reidEmbedding"] == [50.0] + [0.0] * 1023
-    assert person["reidModel"] == "keystone-clip-reid-v1" and person["objectType"] == "person"
+    assert set(person) == {"embedding", "bbox", "contour", "contours", "objectType"}
+    assert person["embedding"] == [50.0] + [0.0] * 1023
+    assert person["objectType"] == "person"
+    assert person["contours"] == [person["contour"]]
+    assert all(type(coord) is int for coord in person["bbox"])
     if video:
         worker._extract_frame.assert_awaited_once_with(b"media", 2.5)
         assert "format=mp4" in worker._fetch_bytes.await_args.args[0]
-        assert person["bbox"] == [0, 0, 1, 1]
+        assert person["bbox"] == [0, 0, 1000, 1000]
+        assert person["contour"] == [[0, 0], [1000, 0], [1000, 1000], [0, 1000]]
+        worker.embedder.embed_image_crops.assert_awaited_once_with(
+            b"frame", [(0.0, 0.0, 1.0, 1.0)]
+        )
     else:
         worker._extract_frame.assert_not_awaited()
-        assert person["bbox"] == [0.1, 0.2, 0.4, 0.9]
-        assert person["contour"] == [[0.1, 0.2], [0.4, 0.2], [0.4, 0.9], [0.1, 0.9]]
-        assert "reidEmbedding" not in data["results"][1]
+        assert person["bbox"] == [101, 200, 400, 900]
+        assert person["contour"] == [[101, 200], [400, 200], [400, 900], [101, 900]]
+        worker.embedder.embed_image_crops.assert_awaited_once_with(
+            b"media", [(0.1019, 0.2, 0.4, 0.9)]
+        )
+
+
+async def test_person_scan_vectors_match_the_indexed_person_space(worker):
+    boxes = [(0.1, 0.2, 0.4, 0.9), (0.5, 0.1, 0.9, 0.8)]
+    vectors = [[3.0, 4.0] + [0.0] * 766, [0.0, 2.0] + [0.0] * 766]
+    worker.detector = SimpleNamespace(detect=AsyncMock(return_value=[
+        SimpleNamespace(object_type="person", box_norm=box) for box in boxes
+    ]))
+    worker.embedder.embed_image_crops.side_effect = None
+    worker.embedder.embed_image_crops.return_value = vectors
+    await execute(worker, "RequestAI", {
+        "targetUri": ":7445/segment-url",
+        "resUrl": "/result",
+        "payload": {"imageUrl": "/image"},
+    })
+    results = worker._post_json_callback.await_args.args[1]["results"]
+    assert len(results) == 2
+    assert [r["bbox"] for r in results] == [[100, 200, 400, 900], [500, 100, 900, 800]]
+    assert results[0]["embedding"] == [30.0, 40.0] + [0.0] * 1022
+    assert results[1]["embedding"] == [0.0, 50.0] + [0.0] * 1022
+    # The paused-frame query and event indexing must use identical vectors,
+    # including scaling, padding and normalization of non-unit CLIP output.
+    for result, vector in zip(results, vectors, strict=True):
+        assert result["embedding"] == worker._thumbnail_reid("person", vector)["reidEmbed"]
+    worker.embedder.embed_image_crops.assert_awaited_once_with(b"media", boxes)
 
 
 EXPORT_START = 1_700_000_010_000
@@ -591,8 +627,11 @@ async def test_recognize_person_and_wildlife(worker):
     assert worker.recent_activity[0]["wildlife"] == [{"species": "hawk", "isPredator": True}]
 
 
-async def test_empty_detection_posts_empty_results(worker):
-    worker.detector = SimpleNamespace(detect=AsyncMock(return_value=[]))
+@pytest.mark.parametrize("kinds", [[], ["vehicle", "animal", "package"]])
+async def test_no_people_posts_empty_segment_results(worker, kinds):
+    worker.detector = SimpleNamespace(detect=AsyncMock(return_value=[
+        SimpleNamespace(object_type=kind, box_norm=(0.0, 0.0, 1.0, 1.0)) for kind in kinds
+    ]))
     await execute(
         worker,
         "RequestAI",

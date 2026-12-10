@@ -52,7 +52,7 @@ from .lpr_reader import OpenAIPlateReader
 from .native_face import build_face_inference_payload, deduplicate_event_faces
 from .notifier import EventNotifier
 from .ram_tags import RamTagVocabulary
-from .reid import REID_MODEL, project_to_reid_1024
+from .reid import project_to_reid_1024
 from .stt import (
     Transcriber,
     build_stt_payload,
@@ -3815,26 +3815,27 @@ class WorkerService:
         else:
             frame = await self._fetch_bytes(url)
 
-        objects = [("person", (0.0, 0.0, 1.0, 1.0))]
+        boxes = [(0.0, 0.0, 1.0, 1.0)]
         if self.detector is not None:
-            objects = [(d.object_type, d.box_norm) for d in await self.detector.detect(frame)
-                       if d.object_type in _SNAPSHOT_TYPES]
+            boxes = [
+                d.box_norm for d in await self.detector.detect(frame) if d.object_type == "person"
+            ]
         results = []
-        if objects:
-            vectors = await self.embedder.embed_image_crops(frame, [box for _, box in objects])
-            for (kind, box), vec in zip(objects, vectors, strict=True):
-                if len(vec) != CLIP_DIM:
-                    raise ValueError("Invalid CLIP segment embedding dimension")
-                x1, y1, x2, y2 = box
-                item = {
-                    "objectType": kind,
-                    "bbox": list(box),
-                    "contour": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
-                    "embedding": [round(v, 6) for v in vec],
-                }
-                if kind == "person":
-                    item.update(reidEmbedding=project_to_reid_1024(vec), reidModel=REID_MODEL)
-                results.append(item)
+        if boxes:
+            vectors = await self.embedder.embed_image_crops(frame, boxes)
+            for box, vec in zip(boxes, vectors, strict=True):
+                # AI Key's scan protocol uses integer xyxy/contours on a 0–1000 scale.
+                x1, y1, x2, y2 = [int(coord * 1000) for coord in box]
+                contour = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+                results.append({
+                    "objectType": "person",
+                    "bbox": [x1, y1, x2, y2],
+                    "contour": contour,
+                    "contours": [contour],
+                    # Protect queries the person index with this field. Use the same
+                    # projection as thumbnail reidEmbed, not the raw CLIP search vector.
+                    "embedding": project_to_reid_1024(vec),
+                })
         await self._post_json_callback(job.res_url, {"results": results})
 
     async def _run_speech_to_text(self, job: _QueuedJob) -> None:
