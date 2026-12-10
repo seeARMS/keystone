@@ -14,7 +14,7 @@ from keystone.frame_cache import EventFrameCache
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.web_ui import create_status_app
-from keystone.worker import WorkerService
+from keystone.worker import MediaClip, WorkerService
 
 
 @pytest.fixture
@@ -191,6 +191,32 @@ async def test_slow_failing_write_does_not_delay_callback(worker, monkeypatch):
     monkeypatch.setattr(worker.frame_cache, "put", failing_put)
     assert await recognize(worker, "image") == []
     assert write_saw_callback == [True]
+
+
+async def test_late_clip_clamps_cached_frame_timestamps(worker):
+    clip = MediaClip(b"mp4")
+    clip.lead_s = -3.5
+    worker._fetch_bytes.return_value = clip
+    assert await recognize(worker, "video") == [3500, 4000]
+
+
+async def test_frames_are_cached_before_event_is_published(worker, monkeypatch):
+    seen_in_notify = []
+    original_put = worker.frame_cache.put
+
+    def slow_put(event_id, frames):
+        Event().wait(0.05)
+        original_put(event_id, frames)
+
+    async def notify(**kwargs):
+        seen_in_notify.append(
+            (bool(worker.recent_events), len(worker.frame_cache.get(kwargs["event_id"])))
+        )
+
+    monkeypatch.setattr(worker.frame_cache, "put", slow_put)
+    worker.notifier.notify = AsyncMock(side_effect=notify)
+    assert await recognize(worker, "video") == [2000, 3000, 4000]
+    assert seen_in_notify == [(True, 3)]
 
 
 @pytest.mark.parametrize("event_id", ["summary", ""])

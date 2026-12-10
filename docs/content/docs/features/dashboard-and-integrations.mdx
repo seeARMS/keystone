@@ -94,7 +94,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 
-Event frames are held in memory for up to 24 hours (bounded to 120 events and 24 MiB). Unknown, evicted, and expired events return HTTP 404.
+Event frames expire after 24 hours (bounded to 120 events and 24 MiB in memory); expired entries are never returned and are pruned on subsequent cache activity. Unknown, evicted, and expired events return HTTP 404.
 
 Useful `/api/status` fields include `search.semanticIndex.ready` (false with zero tags while the search index loads at startup), `embeddings.modelProfile` (the active Find Anything model profile) and the AI Port's per-camera `framesAnalyzed` and `eventsEmitted` counters, which reset on restart.
 
