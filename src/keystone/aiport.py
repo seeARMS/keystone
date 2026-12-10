@@ -404,6 +404,8 @@ LPR_MOTION_INTERVAL_S = 2.5
 # Skip optional motion crops when current frame lag exceeds this threshold.
 MOTION_CROP_MAX_LAG_MS = 4_000
 MOTION_CROP_QUIET_REF_INTERVAL_S = 30.0
+# Drop an unrefreshed quiet reference once sun/shadow angles have drifted significantly.
+MOTION_CROP_QUIET_REF_MAX_AGE_S = 180.0
 SMART_DETECT_TYPES = frozenset({"person", "vehicle", "animal", "package"})
 # Smart detect object types Protect may enable via ChangeSmartDetectSettings objectTypes.
 SMART_DETECT_OBJECT_TYPES = frozenset(AIPORT_OBJECT_TYPES)
@@ -4074,6 +4076,11 @@ class AiPortService:
                 and outer[1] <= (inner[1] + inner[3]) * 0.5 <= outer[3]
             )
 
+        def _boxes_overlap(
+            a: tuple[float, float, float, float], b: tuple[float, float, float, float],
+        ) -> bool:
+            return not (a[2] + 0.01 < b[0] or b[2] + 0.01 < a[0] or a[3] + 0.01 < b[1] or b[3] + 0.01 < a[1])
+
         extra: list[Detection] = []
         if crops.size is not None:
             crop_rects: list[tuple[float, float, float, float]] = []
@@ -4088,6 +4095,9 @@ class AiPortService:
                 for d in raw:
                     if d.object_type not in crops.types:
                         continue
+                    # Drop unrelated static background lookalikes elsewhere in the 640x640 crop.
+                    if not any(_boxes_overlap(d.box_norm, tb) for tb in targets):
+                        continue
                     if any(
                         o.object_type == d.object_type
                         and (_center_in(d.box_norm, o.box_norm) or _iou_norm(o.box_norm, d.box_norm) >= nms_thresh)
@@ -4098,8 +4108,10 @@ class AiPortService:
 
         if "animal" in crops.types and self.animal_spotter.enabled:
             known = found + extra
+            # Classify only fresh moving blobs with CLIP; static paused crop-focus boxes would
+            # re-score identical pixels against the same quiet reference and self-confirm.
             unexplained = [
-                tb for tb in targets
+                tb for tb in blobs
                 if not any(
                     _iou_norm(tb, d.box_norm) >= 0.25 or _center_in(tb, d.box_norm)
                     for d in known
@@ -4513,7 +4525,9 @@ class AiPortService:
                                 schedule.checked(now_mono)
                                 continue
 
-                        if motion_gate.scene_transition:
+                        if motion_gate.scene_transition or (
+                            quiet_ref and now_mono - quiet_ref_at >= MOTION_CROP_QUIET_REF_MAX_AGE_S
+                        ):
                             quiet_ref = b""
                         crop_types = (
                             frozenset(cam.enabled_types & configured_crop_types)

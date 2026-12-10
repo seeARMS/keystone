@@ -33,15 +33,23 @@ _WILDLIFE_NEGATIVE_PROMPTS: tuple[str, ...] = (
     "a photo of a person",
     "a photo of a car or vehicle",
     "a photo of tree branches and green leaves",
+    "a photo of a tree trunk and bark",
     "a photo of shrubs, bushes, and rocks",
-    "a photo of empty ground, mulch, rocks, or concrete",
+    "a photo of empty ground, mulch, or dirt",
     "a photo of shadows and sunlight",
+    "a photo of shadows on concrete, pavement, or patio tiles",
+    "a photo of sunlight glare or lens flare",
     "a photo of outdoor patio furniture or a fence",
+    "a photo of a roof, shed, or house wall",
     "a photo of a garden light or yard object",
+    "a photo of a spiderweb or cobweb",
+    "a photo of a dark empty yard at night",
 )
 _SPOTTER_MIN_POS = 0.20
-_SPOTTER_MIN_MARGIN = 0.018
+_SPOTTER_MIN_MARGIN = 0.022
 _SPOTTER_MAX_BG_COS = 0.92
+# Crops >= 95% CLIP-similar to the quiet background are illumination or flare shifts, not arrivals.
+_SPOTTER_MAX_BG_COS_HARD = 0.95
 _SPOTTER_MIN_BG_GAIN = 0.015
 # Even when moving clouds or tree shadows lower visual similarity below _SPOTTER_MAX_BG_COS,
 # a real animal entering the crop must make it more animal-like than the quiet background.
@@ -51,6 +59,9 @@ _SPOTTER_MIN_REF_MARGIN_GAIN = 0.020
 # strong animal match so static rocks, railings, and shadows cannot trigger blindly.
 _SPOTTER_UNREF_MIN_POS = 0.24
 _SPOTTER_UNREF_MIN_MARGIN = 0.050
+# CLIP spotting targets small non-COCO wildlife YOLOX misses; larger blobs are lighting shifts,
+# lens flare, or close-up spiderwebs (real animals that large are detected by YOLOX directly).
+_SPOTTER_MAX_AREA_FRAC = 0.04
 _SPOTTER_MIN_CROP_PX = 112
 _SPOTTER_PAD_SCALE = 1.5
 # Cap below SmartDetectTracker.instant_confirm_conf (0.80) so CLIP-only finds always need 2 frames.
@@ -241,10 +252,11 @@ class ClipAnimalSpotter:
                     ref_margin = ref_pos - float(ref_scores[idx, split:].max())
                     gain = curr_pos - ref_pos
                     margin_gain = margin - ref_margin
-                    # Unchanged scenery stays close to reference; moving shadows or wind-shaken
-                    # bushes/rocks also fail to increase animal likeness over the quiet background.
+                    # Unchanged scenery stays close to reference; moving shadows, lens flare, or
+                    # wind-shaken bushes/rocks also fail to increase animal likeness over quiet bg.
                     if (
-                        (cos_bg > _SPOTTER_MAX_BG_COS and gain < _SPOTTER_MIN_BG_GAIN)
+                        cos_bg > _SPOTTER_MAX_BG_COS_HARD
+                        or (cos_bg > _SPOTTER_MAX_BG_COS and gain < _SPOTTER_MIN_BG_GAIN)
                         or gain < _SPOTTER_MIN_REF_GAIN
                         or margin_gain < _SPOTTER_MIN_REF_MARGIN_GAIN
                     ):
@@ -286,10 +298,18 @@ class ClipAnimalSpotter:
     async def spot(
         self, image: bytes, ref_image: bytes | None, boxes: Sequence[Box], *, img_size: tuple[int, int],
     ) -> list[Detection]:
-        """Classify up to two candidate boxes; skips rather than queueing when CLIP is busy."""
+        """Classify up to two small candidate boxes; skips rather than queueing when CLIP is busy."""
         if not boxes or not self.enabled:
             return []
-        batch = list(boxes[:2])
+        batch: list[Box] = []
+        for box in boxes[:2]:
+            if max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1]) > _SPOTTER_MAX_AREA_FRAC:
+                self.checked += 1
+                self.rejected += 1
+            else:
+                batch.append(box)
+        if not batch:
+            return []
         if self._pending is not None or time.monotonic() < self._retry_after:
             self.skipped += len(batch)
             return []

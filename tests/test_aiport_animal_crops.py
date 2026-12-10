@@ -693,3 +693,169 @@ async def test_onvif_alarm_mode_captures_quiet_ref_and_direct_rtsp_lag_sheds_cro
     monkeypatch.setattr(svc_lag, "_emit_smart_event", AsyncMock())
     await asyncio.wait_for(svc_lag._analyze_camera_loop(cam_lag), timeout=2)
     assert lag_detector.detect_crops.await_count == 0
+
+
+def test_motion_blobs_reject_sparse_spiderweb_trails_but_keep_small_and_compact_blobs():
+    gate = _gate(_scene())
+    # A diagonal spiderweb strand across 25x25 cells has only 25/625 = 4% fill -> rejected.
+    delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    for k in range(25):
+        delta[10 + k, 20 + k] = 40.0
+    gate._last_local_delta = delta
+    gate._last_bg_delta = delta.copy()
+    gate._local_shift = 0.0
+    assert gate.motion_blobs(2) == []
+
+    # A small 8-cell L-shape (bbox 4x4 = 16 < 20 cells) is still accepted for tiny distant wildlife.
+    l_delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    for row in range(30, 34):
+        l_delta[row, 50] = 40.0
+    for col in range(50, 54):
+        l_delta[33, col] = 40.0
+    l_delta[32, 51] = 40.0
+    gate._last_local_delta = l_delta
+    gate._last_bg_delta = l_delta.copy()
+    assert len(gate.motion_blobs(2)) == 1
+
+
+async def test_clip_spotter_skips_static_focus_boxes_and_disjoint_yolox_lookalikes(tmp_path):
+    # 1. A disjoint static lookalike (e.g. a garden light elsewhere in the 640x640 crop) is dropped,
+    # while a detection overlapping the motion blob is kept.
+    disjoint_light = _det((0.476, 0.266, 0.485, 0.283), confidence=0.59, from_crop=True)
+    overlapping_animal = _det(SQUIRREL, confidence=0.71, from_crop=True)
+    detector = _CropDetector([disjoint_light, overlapping_animal])
+    svc, cam = _service(tmp_path, detector, motion_crops=1, crop_types=["animal"])
+    gate = _gate(_scene((0.7, 0.4, 30)))
+    hi_res = _scene((0.7, 0.4, 30), size=(1920, 1080))
+    crops = MotionCrops(gate, hi_res, SIZE, (1920, 1080), frozenset({"animal"}))
+    extra = await svc._detect_in_motion_crops(cam, crops, [])
+    assert [d.box_norm for d in extra] == [SQUIRREL]
+
+    # 2. A tentative CLIP-spotted track in crop_focus_boxes must NOT be re-sent to ClipAnimalSpotter
+    # when the next frame has no fresh motion blobs (only static foreground), preventing 1-frame
+    # shadow/flare blips from self-confirming. YOLOX detect_crops still scans the paused focus box.
+    spot_detector = _CropDetector([])
+    svc2, cam2 = _service(
+        tmp_path / "focus", spot_detector, motion_crops=1, clip_animals=True, embedder=_FakeClipEmbedder({}),
+    )
+    assert cam2.tracker is not None
+    # Seed a tentative CLIP-spotted track on frame 1 (moved).
+    cam2.tracker.update(
+        [_det(SQUIRREL, confidence=0.62, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=1000,
+        stream_ms=1000,
+        box_motion_fn=lambda _b: True,
+        box_foreground_fn=lambda _b: True,
+    )
+    assert cam2.tracker.crop_focus_boxes({"animal"}, 1) == [SQUIRREL]
+
+    # Frame 2: static foreground (paused/settled) -> motion_blobs() is empty, box_has_foreground() is True.
+    paused_gate = _gate(_scene((0.7, 0.4, 30)))
+    paused_gate.has_motion(_scene((0.7, 0.4, 30)))
+    assert paused_gate.motion_blobs(1) == []
+    assert paused_gate.box_has_foreground(SQUIRREL) is True
+    spot_calls: list[list[tuple[float, float, float, float]]] = []
+
+    async def spy_spot(_img, _ref, boxes, *, img_size):
+        spot_calls.append(list(boxes))
+        return []
+
+    svc2.animal_spotter.spot = spy_spot  # type: ignore[method-assign]
+    paused_crops = MotionCrops(paused_gate, hi_res, SIZE, (1920, 1080), frozenset({"animal"}), quiet_ref=b"ref")
+    assert await svc2._detect_in_motion_crops(cam2, paused_crops, []) == []
+    assert spot_detector.detect_crops.await_count == 1
+    assert spot_calls == []
+
+    # 3. Tracker boundary: even if a CLIP-only detection arrives without local motion on frame 2,
+    # it must NOT confirm via the paused-crop exception (only YOLOX crops may pause-confirm).
+    tracker = SmartDetectTracker(device_id="COOP", snapshots=SimpleNamespace(put=lambda *a: None))
+    assert tracker.update(
+        [_det(SQUIRREL, confidence=0.65, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=1000,
+        stream_ms=1000,
+        box_motion_fn=lambda _b: True,
+        box_foreground_fn=lambda _b: True,
+    ) == []
+    assert tracker.update(
+        [_det(SQUIRREL, confidence=0.65, from_crop=True, clip_verified=True)],
+        hi_res,
+        wall_ms=1500,
+        stream_ms=1500,
+        box_motion_fn=lambda _b: False,
+        box_foreground_fn=lambda _b: True,
+    ) == []
+
+
+async def test_clip_animal_spotter_rejects_oversized_blobs_high_bg_cos_and_borderline_margins():
+    ref_vec = _clip_vec(0.20, 0.20)
+    # Near-identical illumination/flare flicker (cos_bg ~ 0.996 > 0.95) even with gain=+0.025 and margin=+0.030.
+    flare_vec = _clip_vec(0.225, 0.195)
+    # Borderline margin (+0.020 < 0.022) even with low cos_bg and high gain/margin_gain.
+    borderline_ref = _clip_vec(0.18, 0.20)
+    borderline_curr = _clip_vec(0.22, 0.20, shared_ortho=0.75)
+    # Genuine wildlife arrival (margin=+0.045, cos_bg ~ 0.85).
+    wildlife_curr = _clip_vec(0.23, 0.185, shared_ortho=0.80)
+
+    embedder = _FakeClipEmbedder({
+        b"ref": ref_vec,
+        b"flare": flare_vec,
+        b"border_ref": borderline_ref,
+        b"border_curr": borderline_curr,
+        b"wildlife": wildlife_curr,
+    })
+    cfg = AiPortConfig(motion_crops=1, motion_crop_types=["animal"], motion_crop_clip_animals=True)
+    spotter = ClipAnimalSpotter(cfg, embedder)
+
+    # Oversized blob (0.30 x 0.30 = 9% > 4% max area) is rejected before invoking CLIP.
+    huge_blob = (0.10, 0.10, 0.40, 0.40)
+    assert await spotter.spot(b"wildlife", b"ref", [huge_blob], img_size=(1920, 1080)) == []
+    assert embedder.calls == 0
+    assert spotter.checked == 1 and spotter.rejected == 1
+
+    # High-similarity flare/illumination shift (cos_bg > 0.95) is rejected unconditionally.
+    assert await spotter.spot(b"flare", b"ref", [SQUIRREL], img_size=(1920, 1080)) == []
+    # Borderline margin (< 0.022) is rejected.
+    assert await spotter.spot(b"border_curr", b"border_ref", [SQUIRREL], img_size=(1920, 1080)) == []
+    # Genuine wildlife passes.
+    assert len(await spotter.spot(b"wildlife", b"ref", [SQUIRREL], img_size=(1920, 1080))) == 1
+
+
+async def test_stale_quiet_ref_expires_on_continuously_windy_camera(tmp_path, monkeypatch):
+    detector = _CropDetector([])
+    embedder = _FakeClipEmbedder({})
+    svc, cam = _service(tmp_path, detector, motion_crops=1, clip_animals=True, embedder=embedder)
+    seen_refs: list[bytes | None] = []
+
+    async def spy_spot(_image, ref_image, _boxes, *, img_size):
+        seen_refs.append(ref_image)
+        return []
+
+    svc.animal_spotter.spot = spy_spot  # type: ignore[method-assign]
+    still = _scene()
+    moved_a = _scene((0.7, 0.4, 30))
+    moved_b = _scene((0.3, 0.6, 30))
+    # Frame 1 seeds quiet_ref at t=10; frame 2 at t=100 (<180s) still sees `still`;
+    # frame 3 at t=250 (>=180s without any quiet frame) expires the stale ref and passes None.
+    seq = [(10.0, still), (100.0, moved_a), (250.0, moved_b)]
+    idx = 0
+    mono = [10.0]
+
+    async def read(_size):
+        nonlocal idx
+        if idx >= len(seq):
+            svc._cameras.clear()
+            return b""
+        mono[0], frame = seq[idx]
+        idx += 1
+        return frame
+
+    proc = SimpleNamespace(
+        stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0),
+    )
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: mono[0])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    monkeypatch.setattr("keystone.aiport.build_analyzer_ffmpeg_args", lambda **kw: ["ffmpeg"])
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=2)
+    assert seen_refs == [still, None]
