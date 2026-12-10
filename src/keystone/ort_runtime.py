@@ -34,6 +34,7 @@ LOG = logging.getLogger(__name__)
 
 ACCEL_PROVIDERS = ("auto", "cpu", "openvino", "coreml", "cuda", "migraphx")
 OPENVINO_PRECISIONS = ("FP16", "FP32", "ACCURACY")
+OPENVINO_ONNX_BACKENDS = ("auto", "onnxruntime", "openvino")
 COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
 COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
 MIGRAPHX_PRECISIONS = ("FP16", "FP32")
@@ -952,6 +953,93 @@ def _migraphx_options(acceleration: AccelerationConfig) -> dict[str, str]:
     return options
 
 
+_OV_TO_ORT_TYPES = {
+    "f32": "tensor(float)", "f16": "tensor(float16)", "f64": "tensor(double)", "bf16": "tensor(bfloat16)",
+    "i64": "tensor(int64)", "i32": "tensor(int32)", "i16": "tensor(int16)", "i8": "tensor(int8)",
+    "u64": "tensor(uint64)", "u32": "tensor(uint32)", "u16": "tensor(uint16)", "u8": "tensor(uint8)",
+    "boolean": "tensor(bool)",
+}
+
+
+@dataclass(frozen=True)
+class _OpenVinoNodeArg:
+    """The ``onnxruntime.NodeArg`` fields Keystone reads: name, shape (None for a dynamic dim) and type."""
+
+    name: str
+    shape: list[int | None]
+    type: str
+
+
+class _OpenVinoGpuSession:
+    """An ONNX model compiled for a GPU by the ``openvino`` package, behind the ``InferenceSession`` API.
+
+    onnxruntime-openvino ships its own OpenVINO build with its own GPU plugin. When the
+    OpenVINO caption model (openvino_genai, from the ``openvino`` package) runs in the same
+    process, two GPU plugins drive the same Intel GPU, and the caption model can segfault
+    when an ONNX Runtime session runs at the same time. Compiling the ONNX models with the
+    ``openvino`` package leaves one GPU plugin in the process, and the models still run in
+    parallel. Callers run sessions from several threads, so each thread gets its own infer request.
+    """
+
+    def __init__(self, path: str, device: str, *, cache_dir: str, precision: str, large_allocations: bool) -> None:
+        import openvino as ov
+
+        config: dict[str, str] = {}
+        if cache_dir:
+            config["CACHE_DIR"] = cache_dir
+        if precision == "ACCURACY":
+            config["EXECUTION_MODE_HINT"] = "ACCURACY"
+        elif precision:
+            config["INFERENCE_PRECISION_HINT"] = {"FP16": "f16", "FP32": "f32"}[precision]
+        if large_allocations:
+            config["GPU_ENABLE_LARGE_ALLOCATIONS"] = "YES"
+        self._compiled = ov.Core().compile_model(path, device, config)
+        self._inputs = [self._node_arg(port) for port in self._compiled.inputs]
+        self._outputs = [self._node_arg(port) for port in self._compiled.outputs]
+        self._output_index = {
+            name: index for index, port in enumerate(self._compiled.outputs) for name in port.get_names()
+        }
+        self._local = threading.local()
+
+    @staticmethod
+    def _node_arg(port: Any) -> _OpenVinoNodeArg:
+        shape = [dim.get_length() if dim.is_static else None for dim in port.get_partial_shape()]
+        element = port.get_element_type().get_type_name()
+        return _OpenVinoNodeArg(port.get_any_name(), shape, _OV_TO_ORT_TYPES.get(element, f"tensor({element})"))
+
+    def get_inputs(self) -> list[_OpenVinoNodeArg]:
+        return list(self._inputs)
+
+    def get_outputs(self) -> list[_OpenVinoNodeArg]:
+        return list(self._outputs)
+
+    def get_providers(self) -> list[str]:
+        return [OPENVINO_EP]
+
+    def run(self, output_names: list[str] | None, input_feed: dict[str, Any], run_options: Any = None) -> list[Any]:
+        import numpy as np
+
+        request = getattr(self._local, "request", None)
+        if request is None:
+            request = self._local.request = self._compiled.create_infer_request()
+        result = request.infer(input_feed)
+        ports = self._compiled.outputs
+        if output_names is not None:
+            ports = [ports[self._output_index[name]] for name in output_names]
+        # The infer request reuses its output buffers on the next call.
+        return [np.array(result[port], copy=True) for port in ports]
+
+
+def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, device: str) -> bool:
+    """Whether ONNX models for this OpenVINO GPU device are compiled by the ``openvino`` package.
+
+    ``Config.validate`` resolves ``openvino_onnx_backend: auto`` to ``openvino`` when the
+    OpenVINO caption model runs in the process; an unresolved ``auto`` keeps ONNX Runtime.
+    """
+    backend = getattr(acceleration, "openvino_onnx_backend", "auto")
+    return backend == "openvino" and openvino_targets_gpu(device)
+
+
 def create_onnx_session(
     model_path: str | Path,
     *,
@@ -1100,6 +1188,36 @@ def create_onnx_session(
             resolved_device, fallback_reason = _resolve_openvino_device(device)
         if fallback_reason:
             LOG.warning("%s for %s: %s Using CPU.", OPENVINO_EP, tag, fallback_reason)
+
+    if resolved_device is not None and _onnx_gpu_through_openvino_package(acceleration, resolved_device):
+        LOG.info("Compiling %s with the openvino package on %s", tag, resolved_device)
+        # No fallback to ONNX Runtime's OpenVINO provider: it would bring back the second GPU plugin.
+        for large_allocations in dict.fromkeys((gpu_large_allocations, False)):
+            try:
+                session = _OpenVinoGpuSession(
+                    path_str, resolved_device, cache_dir=cache_dir, precision=precision,
+                    large_allocations=large_allocations,
+                )
+            except Exception as exc:
+                if large_allocations and _is_load_config_rejection(exc):
+                    LOG.warning(
+                        "OpenVINO rejected GPU_ENABLE_LARGE_ALLOCATIONS for %s (device=%s): %s; retrying without it",
+                        tag, resolved_device, exc,
+                    )
+                    continue
+                fallback_reason = f"The openvino package could not compile the model: {exc}"
+                break
+            active = f"{OPENVINO_EP}({resolved_device})"
+            return GuardedSession(
+                session, label=tag, provider=active, requested_provider=requested_provider,
+                fallback_reason=fallback_reason, cpu_fallback=create_cpu if openvino_require_finite else None,
+                openvino_require_finite=openvino_require_finite,
+            ), active
+        LOG.warning("%s for %s (device=%s): %s Using CPU.", OPENVINO_EP, tag, resolved_device, fallback_reason)
+        return GuardedSession(
+            create_cpu(), label=tag, provider=CPU_EP, requested_provider=requested_provider,
+            fallback_reason=fallback_reason,
+        ), CPU_EP
 
     if resolved_device is not None:
         # Before the compile, so a host that runs out of memory still logs the backend.
