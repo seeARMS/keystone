@@ -18,6 +18,7 @@ from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
 from .face import FaceRecognizer
+from .frame_cache import EventFrameCache
 from .history import HistoryStore
 from .lpr import LicensePlateRecognizer
 from .notifier import EventNotifier
@@ -66,6 +67,7 @@ class KeystoneRuntime:
             DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
         )
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
+        self.frame_cache = EventFrameCache() if self.config.web.enabled else None
         self.vocab = RamTagVocabulary()
         self.vision: VisionClient | None = (
             vision
@@ -468,6 +470,7 @@ class KeystoneRuntime:
                 stt=self.stt,
                 lpr=self.lpr,
                 history=self.history,
+                frame_cache=self.frame_cache,
                 on_indexed_delivery=(
                     self.search_db.record_indexed_delivery if self.search_db.monitored else None
                 ),
@@ -552,6 +555,7 @@ class KeystoneRuntime:
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                frame_cache=self.frame_cache,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
