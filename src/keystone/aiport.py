@@ -607,6 +607,8 @@ def build_analyzer_ffmpeg_args(
                 vaapi_device,
                 "-hwaccel_output_format",
                 "vaapi",
+                "-hwaccel_flags",
+                "+allow_profile_mismatch",
             ]
         )
     video_filter = analyzer_video_filter(
