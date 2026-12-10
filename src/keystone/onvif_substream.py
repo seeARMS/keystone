@@ -27,6 +27,8 @@ _TR2_NS = "http://www.onvif.org/ver20/media/wsdl"
 _TT_NS = "http://www.onvif.org/ver10/schema"
 
 _SUBSTREAM_PREFERRED_MAX_WIDTH = 1280
+_H264_ENCODINGS = ("H264", "H.264")
+_H265_ENCODINGS = ("H265", "H.265", "HEVC")
 _DEFAULT_ONVIF_HTTP_PORTS = (80, 8000, 8080)
 _DEFAULT_ONVIF_HTTPS_PORTS = (443, 8443)
 _MAX_SOAP_RESPONSE_BYTES = 512 * 1024
@@ -325,30 +327,32 @@ def _parse_stream_uri(xml_text: str) -> str | None:
 
 
 def select_substream_profiles(
-    profiles: list[OnvifProfile], *, main_width: int = 0
+    profiles: list[OnvifProfile], *, main_width: int = 0, allow_h265: bool = False
 ) -> list[OnvifProfile]:
     """Return H.264 substream candidates ordered from best to fallback.
 
     Prefers the highest-resolution H.264 profile strictly smaller than ``main_width`` and
     at most 1280px wide (e.g. 1280x720 over 640x360 on a 4K camera). If all sub-profiles
     are wider than 1280px (e.g. 1080p substream on a 4K camera), falls back to the smallest
-    H.264 profile still strictly smaller than ``main_width``.
+    H.264 profile still strictly smaller than ``main_width``. With ``allow_h265``, H.265
+    profiles follow the H.264 ones in the same order.
     """
-    h264 = [p for p in profiles if p.encoding.upper() in ("H264", "H.264")]
-    if not h264:
+    encodings = (_H264_ENCODINGS, _H265_ENCODINGS) if allow_h265 else (_H264_ENCODINGS,)
+    by_codec = [[p for p in profiles if p.encoding.upper() in names] for names in encodings]
+    usable = [p for group in by_codec for p in group]
+    if not usable:
         return []
 
-    ceiling = main_width if main_width > 0 else max(p.width for p in h264)
-    smaller = [p for p in h264 if 0 < p.width < ceiling]
-    if not smaller:
-        return []
-
-    preferred = [p for p in smaller if p.width <= _SUBSTREAM_PREFERRED_MAX_WIDTH]
-    oversized = [p for p in smaller if p.width > _SUBSTREAM_PREFERRED_MAX_WIDTH]
-
-    preferred.sort(key=lambda p: (-p.width, -p.height, p.bitrate_kbps or 10**9))
-    oversized.sort(key=lambda p: (p.width, p.height, p.bitrate_kbps or 10**9))
-    return [*preferred, *oversized]
+    ceiling = main_width if main_width > 0 else max(p.width for p in usable)
+    candidates: list[OnvifProfile] = []
+    for group in by_codec:
+        smaller = [p for p in group if 0 < p.width < ceiling]
+        preferred = [p for p in smaller if p.width <= _SUBSTREAM_PREFERRED_MAX_WIDTH]
+        oversized = [p for p in smaller if p.width > _SUBSTREAM_PREFERRED_MAX_WIDTH]
+        preferred.sort(key=lambda p: (-p.width, -p.height, p.bitrate_kbps or 10**9))
+        oversized.sort(key=lambda p: (p.width, p.height, p.bitrate_kbps or 10**9))
+        candidates += [*preferred, *oversized]
+    return candidates
 
 
 def _normalize_endpoint_url(
@@ -632,6 +636,7 @@ async def _discover_on_port(
     stream_url: str,
     main_parsed: urllib.parse.ParseResult,
     main_width: int,
+    allow_h265: bool,
     username: str,
     password: str,
     timeout: float,
@@ -772,7 +777,7 @@ async def _discover_on_port(
         target_source = next(iter(matched_sources))
         profiles = [p for p in profiles if p.source_token == target_source]
 
-    candidates = select_substream_profiles(profiles, main_width=main_width)
+    candidates = select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265)
     for profile in candidates:
         sub_url, wsse_created = await _fetch_profile_uri(
             session,
@@ -805,11 +810,12 @@ async def discover_onvif_substream(
     stream_url: str,
     *,
     main_width: int = 0,
+    allow_h265: bool = False,
     timeout: float = 3.0,
     ports: tuple[int, ...] | None = None,
     session: aiohttp.ClientSession | None = None,
 ) -> OnvifSubstream | None:
-    """Discover a lower-resolution H.264 RTSP sub-stream from an ONVIF camera.
+    """Discover a lower-resolution H.264 (or, with ``allow_h265``, H.265) RTSP sub-stream from an ONVIF camera.
 
     Returns ``None`` on any network, auth, or profile-selection miss so callers can fall
     back cleanly to fanning out the main stream.
@@ -849,6 +855,7 @@ async def discover_onvif_substream(
                 stream_url=stream_url,
                 main_parsed=parsed,
                 main_width=main_width,
+                allow_h265=allow_h265,
                 username=username,
                 password=password,
                 timeout=timeout,

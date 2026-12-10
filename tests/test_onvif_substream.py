@@ -538,7 +538,7 @@ async def test_aiport_routes_video2_video3_after_probe_and_falls_back_on_runtime
     """Substream only takes over after readiness probe; runtime unavailability restores cam.relay."""
     gate = asyncio.Event()
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         await gate.wait()
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
@@ -681,7 +681,7 @@ async def test_recreated_recording_relay_owns_motion_buffer_across_substream_fal
 async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path, monkeypatch):
     """If the discovered substream fails readiness probe, video2/video3 never leave cam.relay."""
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",
@@ -750,7 +750,7 @@ async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path
 async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -784,7 +784,7 @@ async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path
 async def test_substream_discovery_yaml_string_coercion(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -854,7 +854,7 @@ async def test_substream_probe_handoff_survives_change_video_settings_and_banks_
     release_probe = asyncio.Event()
     seen_timeouts: list[float] = []
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",

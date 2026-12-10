@@ -2384,6 +2384,7 @@ class AiPortService:
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
             vaapi_transcode=self._relay_vaapi_transcode(),
+            h265_passthrough=self.config.aiport.h265_passthrough,
         )
         for channel, (destination, stream_name) in cam.channels.items():
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):
@@ -2418,6 +2419,7 @@ class AiPortService:
             camera_clock=False,
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
+            h265_passthrough=self.config.aiport.h265_passthrough,
         )
         relay_box.append(relay)
         return relay
@@ -2487,7 +2489,9 @@ class AiPortService:
         self, cam: PairedCameraState, stream_url: str
     ) -> None:
         try:
-            sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            sub = await discover_onvif_substream(
+                stream_url, main_width=cam.width, allow_h265=self.config.aiport.h265_passthrough
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

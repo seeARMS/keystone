@@ -480,6 +480,8 @@ class AiPortConfig:
     flv_audio_header_timeout: float = 15.0
     # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
     substream_discovery: bool = True
+    # Send H.265 camera streams to Protect as they are instead of requiring H.264 or re-encoding.
+    h265_passthrough: bool = False
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -778,10 +780,13 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
-        if isinstance(self.aiport.substream_discovery, str):
-            self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
-        if not isinstance(self.aiport.substream_discovery, bool):
-            raise ValueError("aiport.substream_discovery must be a boolean")
+        for name in ("substream_discovery", "h265_passthrough"):
+            value = getattr(self.aiport, name)
+            if isinstance(value, str):
+                value = _as_bool(value)
+                setattr(self.aiport, name, value)
+            if not isinstance(value, bool):
+                raise ValueError(f"aiport.{name} must be a boolean")
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
@@ -1391,6 +1396,7 @@ def load_config(
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
+        ("AIPORT_H265_PASSTHROUGH", cfg.aiport, "h265_passthrough", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
         ("AIPORT_ANIMAL_CLIP_TIMEOUT_SECONDS", cfg.aiport, "animal_clip_timeout_seconds", float),
