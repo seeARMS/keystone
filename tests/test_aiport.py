@@ -3584,17 +3584,7 @@ def test_vaapi_analyzer_filter_modes():
         snapshot_max_width=1920,
         snapshot_fd=7,
     )
-    i_idx = sync_args.index("-i")
-    assert sync_args[i_idx - 8 : i_idx] == [
-        "-hwaccel",
-        "vaapi",
-        "-hwaccel_device",
-        "/dev/dri/renderD128",
-        "-hwaccel_output_format",
-        "vaapi",
-        "-hwaccel_flags",
-        "+allow_profile_mismatch",
-    ]
+    assert sync_args[: sync_args.index("-i")] == default_args[: default_args.index("-i")]
     assert sync_args[sync_args.index("-filter_complex") + 1] == sync_dual_wider_snap
 
 
