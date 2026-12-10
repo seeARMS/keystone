@@ -57,7 +57,7 @@ This refreshes the AI Key setting without re-adoption. For AI Port cameras, use 
 ## How it works [#how-it-works]
 
 - **AI Key (G4/G5 cameras):** For each person event, Keystone sends Protect one face track per distinct face (duplicates in the same event collapse, keeping the sharpest frame), with a face embedding, a square head-and-shoulders crop and a link to Protect's person tracker.
-- **AI Port (paired cameras):** Keystone scans head-and-shoulders regions while a person is visible, at most every 1.5 s per camera, and stops once it holds a sharp frontal face. It reports `face` detections linked to the person.
+- **AI Port (paired cameras):** Keystone scans head-and-shoulders regions on the matching snapshot frame (up to `aiport.snapshot_max_width`, 1920 px by default). If that snapshot is unavailable or disabled, it scans the analyzer frame. It scans at most every 1.5 s per camera while a person is visible, stops once it holds a sharp frontal face, and reports `face` detections linked to the person.
 - **Conservative by default:** Blurry, distant (`min_face_px: 40`) or side-profile faces are skipped. A person is only named when their match clears `min_similarity` (`0.45`) and beats the runner-up by `min_margin` (`0.10`). The vision model is never allowed to guess a name.
 - **Cross-camera carryover:** When a person is clearly recognized on one camera, Keystone can carry their name to nearby cameras within 90 seconds if the appearance or a companion object (car, dog, package) matches with high confidence and no conflicting face is visible.
 - **Webhooks and MQTT:** Payloads include `identities` and `people` ([Webhooks and MQTT](/docs/features/dashboard-and-integrations/#webhooks-and-mqtt)).
@@ -145,7 +145,7 @@ enhance:
 | `recognizer` | `w600k_r50` | `w600k_r50`, `w600k_mbf` or `sface`. |
 | `threads` | `2` | CPU threads. |
 | `min_det_score` | `0.6` | Face detector score. |
-| `min_face_px` | `40` | Faces smaller than this (short side, px) are never matched. |
+| `min_face_px` | `40` | Minimum short side of a face, in pixels of the scanned image. |
 | `min_similarity` | `0.45` | Conservative: strangers should score well below this. |
 | `min_margin` | `0.10` | Required gap over the second-best person. |
 | `propagate` | `true` | Carry recognized names across cameras (person CLIP and companion-object continuity). |

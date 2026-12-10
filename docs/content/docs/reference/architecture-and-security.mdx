@@ -136,7 +136,7 @@ Protect calls this `supportFaceRecognition` on the AI Key and `face` on the AI P
 - a square head-and-shoulders crop;
 - a link to Protect's person tracker.
 
-**AI Port (paired ONVIF and Nest cameras):** Keystone scans head-and-shoulders regions while a person is visible, at most every 1.5 s per camera, and stops once it holds a sharp frontal face. It emits `objectType: "face"` tracks in `EventSmartDetect`, linked to the person.
+**AI Port (paired ONVIF and Nest cameras):** Keystone scans head-and-shoulders regions on the snapshot JPEG for the same sampled frame, with the analyzer JPEG as fallback. It scans at most every 1.5 s per camera while a person is visible and stops once it holds a sharp frontal face. It emits `objectType: "face"` tracks in `EventSmartDetect`, linked to the person.
 
 **Cross-camera identity propagation** carries recognized names to other cameras within `faces.propagation_seconds` when no conflicting local face is visible (`unknown_quality_faces == 0`). It uses either direct multi-view person CLIP matching (`≥ 0.85` fail-safe default) or companion-object/episode continuity with VLM visual corroboration.
 

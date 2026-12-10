@@ -43,7 +43,9 @@ aiport:
   camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
-  snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
+  # Width cap for snapshot JPEGs used for thumbnails and face scans (never upscales).
+  # At or below analyze_max_width (including 0), both use the analyzer frame.
+  snapshot_max_width: 1920
   motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
   motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
   motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
@@ -257,7 +259,7 @@ faces:
   recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
   threads: 2
   min_det_score: 0.6
-  min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
+  min_face_px: 40                   # Minimum short side of a face, in pixels of the scanned image
   min_similarity: 0.45              # Conservative: strangers should score well below this
   min_margin: 0.10                  # Required gap over the second-best person
   propagate: true                   # Carry recognized names across cameras (person CLIP + companion-object continuity)

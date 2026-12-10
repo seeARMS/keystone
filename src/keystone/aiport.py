@@ -4653,7 +4653,6 @@ class AiPortService:
                                 ):
                                     quiet_ref = crop_image
                                     quiet_ref_at = now_mono
-                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
                                     dets,
@@ -4670,12 +4669,13 @@ class AiPortService:
                                     and self._lpr_ready_for(cam)
                                     and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
                                 )
-                                # Tracks, motion crops, and plate scans share one higher-resolution frame.
+                                # Tracks, face scans, motion crops, and plate scans share the higher-resolution frame.
                                 if all_dets or scan_standalone_plates:
                                     if snapshot_fetched:
                                         snapshot_frame = hi_res or frame
                                     elif snapshot_frames is not None:
                                         snapshot_frame = await snapshot_frames.frame(frame_index) or frame
+                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono)
                                 if scan_standalone_plates:
                                     for plate in await self._scan_plates(cam, snapshot_frame, wall_ms, []):
                                         det = Detection(

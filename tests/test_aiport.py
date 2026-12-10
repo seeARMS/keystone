@@ -5113,11 +5113,22 @@ async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, 
     assert warnings[0].startswith("AI Port analysis for GATE fell behind live video, so Keystone dropped")
 
 
-@pytest.mark.parametrize("object_type", ["person", "vehicle", "licensePlate"])
-async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch, object_type):
+@pytest.mark.parametrize(
+    ("object_type", "has_snapshot"),
+    [
+        pytest.param("person", True, id="person"),
+        pytest.param("person", False, id="person-missing-snapshot"),
+        pytest.param("vehicle", True, id="vehicle"),
+        pytest.param("licensePlate", True, id="licensePlate"),
+    ],
+)
+async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch, object_type, has_snapshot):
     lpr = SimpleNamespace(ready=True)
     svc, cam = _analyzer_camera(tmp_path, lpr)
-    cam.enabled_types.add("licensePlate")
+    cam.enabled_types.update({"face", "licensePlate"})
+    svc.config.faces.enabled = True
+    face_scan = Mock(return_value=[])
+    svc.face_recognizer = SimpleNamespace(ready=True, detect_faces_in_frame=face_scan)
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
     run_lpr = AsyncMock()
@@ -5139,18 +5150,24 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch,
         buf = BytesIO()
         Image.new("RGB", (1280, 720), color).save(buf, format="JPEG")
         big.append(buf.getvalue())
-    frames = iter(zip(small, big, strict=True))
+    frames = iter(zip(small, [big[0], big[1] if has_snapshot else None], strict=True))
     writer = None
 
     async def next_frame(_size):
+        nonlocal writer
         item = next(frames, None)
         if item is None:
             svc._cameras.clear()
             return b""
-        # A full-size JPEG can exceed the OS pipe capacity. FFmpeg normally writes
-        # in a separate process while the event loop drains its snapshot output.
-        await asyncio.to_thread(os.write, writer, item[1])
-        return item[0]
+        frame, snapshot = item
+        if snapshot is None:
+            os.close(writer)
+            writer = None
+        else:
+            # A full-size JPEG can exceed the OS pipe capacity. FFmpeg normally writes
+            # in a separate process while the event loop drains its snapshot output.
+            await asyncio.to_thread(os.write, writer, snapshot)
+        return frame
 
     proc = SimpleNamespace(
         stdout=SimpleNamespace(read=next_frame), stderr=None, returncode=0, wait=AsyncMock(return_value=0)
@@ -5175,10 +5192,19 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch,
     try:
         await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
     finally:
-        os.close(writer)
-    # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
-    assert [call.args[1] for call in update.call_args_list] == [big[1]]
+        if writer is not None:
+            os.close(writer)
+    # The first frame only seeds the baseline. Use its successor's same-index snapshot if present.
+    expected_frame = big[1] if has_snapshot else small[1]
+    assert [call.args[1] for call in update.call_args_list] == [expected_frame]
     assert snapshot_indexes == [2]
+    if object_type == "person":
+        face_scan.assert_called_once()
+        face_frame, regions = face_scan.call_args.args
+        assert face_frame == expected_frame
+        assert regions == [pytest.approx((0.06, 0.14, 0.34, 0.56))]
+    else:
+        face_scan.assert_not_called()
     if object_type == "vehicle":
         run_lpr.assert_awaited_once_with(cam, big[1], cam.tracker.last_frame_wall_ms)
         standalone.assert_not_awaited()
