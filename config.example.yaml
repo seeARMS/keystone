@@ -44,7 +44,7 @@ aiport:
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
   # Width cap for snapshot JPEGs used for thumbnails and face scans (never upscales).
-  # At or below analyze_max_width (including 0), both use the analyzer frame.
+  # Use 0 or a width of at least 320. Only widths above analyze_max_width enable the extra JPEG.
   snapshot_max_width: 1920
   motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
   motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
