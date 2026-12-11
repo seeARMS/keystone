@@ -701,6 +701,7 @@ class _AnalyzerFrameReader:
         self._max_pending = min(ANALYZER_CATCHUP_MAX_FRAMES, math.ceil(detect_fps * ANALYZER_CATCHUP_SECONDS))
         self._on_drop = on_drop
         self._pending: deque[_AnalyzerFrame] = deque()
+        self._skip_until_next_frame = False
         self._arrived = asyncio.Event()
         self._done = False
         self._discarding = False
@@ -724,11 +725,14 @@ class _AnalyzerFrameReader:
         pts_clock = self._camera_clock
         media_clock = (self._local.camera_clock if self._local is not None else None) or pts_clock
         if (
-            pts_clock is not None and not pts_clock.failed and media_clock is not None and media_clock.calibrated
+            not self._skip_until_next_frame
+            and pts_clock is not None and not pts_clock.failed and media_clock is not None and media_clock.calibrated
             and len(self._pending) <= self._max_pending
             and now - self._pending[0].arrival_mono < ANALYZER_CATCHUP_SECONDS
         ):
             return
+        # Keep replacing the pending frame until the analyzer resumes, even across pipe reads.
+        self._skip_until_next_frame = True
         while len(self._pending) > 1:
             self._pending.popleft()
             self._on_drop(self._pending[0].frame_index, now)
@@ -769,6 +773,7 @@ class _AnalyzerFrameReader:
             return None
         if self._pending:
             self._discard_backlog(time.monotonic())
+            self._skip_until_next_frame = False
             return self._pending.popleft()
         if self._error is not None:
             raise self._error
@@ -4522,9 +4527,9 @@ class AiPortService:
                         analysis_mono = time.monotonic()
                         queue_ms = (
                             max(0, round((analysis_mono - now_mono) * 1000))
-                            if frame_reader is not None and camera_clock is not None else 0
+                            if frame_reader is not None else 0
                         )
-                        if clock_epoch is not None:
+                        if clock_epoch is not None and timing is None:
                             current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms)
                         current_lag_ms += queue_ms
                         if timing is not None or clock_epoch is not None:
