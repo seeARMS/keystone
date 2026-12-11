@@ -993,6 +993,7 @@ class FlvStreamRelay:
         stream_name: str = "",
         channel: str = "video1",
         include_audio: bool = True,
+        repair_audio_timestamps: bool = False,
         audio_wanted: Callable[[], bool] | None = None,
         audio_header_timeout: float = DEFAULT_AUDIO_HEADER_TIMEOUT,
         video_header_timeout: float = DEFAULT_VIDEO_HEADER_TIMEOUT,
@@ -1017,6 +1018,7 @@ class FlvStreamRelay:
         self.destination = destination
         self.stream_name = stream_name
         self.include_audio = include_audio
+        self._repair_audio_timestamps = repair_audio_timestamps
         self._use_audio = include_audio
         self._audio_wanted = audio_wanted
         self._stream_has_audio: bool = False
@@ -1837,6 +1839,11 @@ class FlvStreamRelay:
             args.extend([
                 "-map", "0:a:0?", "-c:a", "aac", "-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k",
             ])
+            if self._repair_audio_timestamps:
+                # Resample input discontinuities, then derive continuous AAC PTS from sample counts.
+                args.extend([
+                    "-af", f"aresample={_FLV_AUDIO_CLOCKRATE}:async=1000:first_pts=0,asetpts=N/SR/TB",
+                ])
         else:
             args.append("-an")
         args.extend(
