@@ -394,6 +394,9 @@ _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 ANALYZER_STALL_SECONDS = 180
+# A camera clock lets the analyzer catch up on short bursts in capture order.
+ANALYZER_CATCHUP_SECONDS = 2.0
+ANALYZER_CATCHUP_MAX_FRAMES = 32
 # The dashboard reports the longest analysis delay of this window.
 ANALYZER_LAG_WINDOW_S = 300.0
 ANALYZER_OVERFLOW_WARN_INTERVAL_S = 600.0
@@ -690,14 +693,19 @@ class _AnalyzerFrameReader:
         *,
         local: LocalFlvSubscription | None = None,
         feeder: asyncio.Task[None] | None = None,
+        camera_clock: CameraClock | None = None,
+        detect_fps: float = 1.0,
     ) -> None:
         self._local = local
-        self._latest: _AnalyzerFrame | None = None
+        self._camera_clock = camera_clock
+        self._max_pending = min(ANALYZER_CATCHUP_MAX_FRAMES, math.ceil(detect_fps * ANALYZER_CATCHUP_SECONDS))
+        self._on_drop = on_drop
+        self._pending: deque[_AnalyzerFrame] = deque()
         self._arrived = asyncio.Event()
         self._done = False
         self._discarding = False
         self._error: Exception | None = None
-        self._task = asyncio.create_task(self._read(stream, clocks, on_drop))
+        self._task = asyncio.create_task(self._read(stream, clocks))
         if local is not None and feeder is not None:
             # Overflow closes the subscription and wakes its feeder even if stdout is idle.
             feeder.add_done_callback(self._input_ended)
@@ -710,11 +718,25 @@ class _AnalyzerFrameReader:
         if self._overflowed:
             self._arrived.set()
 
+    def _discard_backlog(self, now: float) -> None:
+        if len(self._pending) <= 1:
+            return
+        pts_clock = self._camera_clock
+        media_clock = (self._local.camera_clock if self._local is not None else None) or pts_clock
+        if (
+            pts_clock is not None and not pts_clock.failed and media_clock is not None and media_clock.calibrated
+            and len(self._pending) <= self._max_pending
+            and now - self._pending[0].arrival_mono < ANALYZER_CATCHUP_SECONDS
+        ):
+            return
+        while len(self._pending) > 1:
+            self._pending.popleft()
+            self._on_drop(self._pending[0].frame_index, now)
+
     async def _read(
         self,
         stream: asyncio.StreamReader,
         clocks: Callable[[float], tuple[int, int, int]],
-        on_drop: Callable[[int, float], None],
     ) -> None:
         buf = bytearray()
         frame_index = 0
@@ -729,10 +751,9 @@ class _AnalyzerFrameReader:
                     frame_index += 1
                     now = time.monotonic()
                     wall_ms, stream_ms, mono_ms = clocks(now)
-                    if self._latest is not None:
-                        on_drop(frame_index, now)
-                    self._latest = _AnalyzerFrame(frame_index, frame, now, wall_ms, stream_ms, mono_ms)
-                if self._latest is not None:
+                    self._pending.append(_AnalyzerFrame(frame_index, frame, now, wall_ms, stream_ms, mono_ms))
+                    self._discard_backlog(now)
+                if self._pending:
                     self._arrived.set()
         except Exception as exc:
             self._error = exc
@@ -741,20 +762,22 @@ class _AnalyzerFrameReader:
             self._arrived.set()
 
     async def next_frame(self) -> _AnalyzerFrame | None:
-        while self._latest is None and not (self._done or self._discarding or self._overflowed):
+        while not self._pending and not (self._done or self._discarding or self._overflowed):
             await self._arrived.wait()
             self._arrived.clear()
         if self._discarding or self._overflowed:
             return None
-        frame, self._latest = self._latest, None
-        if frame is None and self._error is not None:
+        if self._pending:
+            self._discard_backlog(time.monotonic())
+            return self._pending.popleft()
+        if self._error is not None:
             raise self._error
-        return frame
+        return None
 
     def discard_pending(self) -> None:
         """Stop publishing frames while keeping stdout drained until FFmpeg exits."""
         self._discarding = True
-        self._latest = None
+        self._pending.clear()
         self._arrived.set()
 
     async def close(self) -> None:
@@ -4387,7 +4410,10 @@ class AiPortService:
                         if pts_clock is not None:
                             pts_clock.discard_before(frame_index)
 
-                    frame_reader = _AnalyzerFrameReader(proc.stdout, arrival_clocks, on_drop, local=local, feeder=feeder)
+                    frame_reader = _AnalyzerFrameReader(
+                        proc.stdout, arrival_clocks, on_drop, local=local, feeder=feeder,
+                        camera_clock=camera_clock, detect_fps=detect_fps,
+                    )
                 # Measuring decoder lag requires arrival times independent of inference.
                 direct_lag = (
                     _DirectStreamLagTracker()
@@ -4464,7 +4490,6 @@ class AiPortService:
                         current_lag_ms = 0
                         if timing is not None:
                             current_lag_ms = timing[1]
-                            cam.record_analyzer_lag(timing[1], now_mono)
                         elif replay is None:
                             if frames_this_run == 1 or frame_read_wait_ms >= 50.0:
                                 live_origin_mono = now_mono - sampled_ms / 1000
@@ -4494,6 +4519,12 @@ class AiPortService:
                                 )
                         if local is not None and local.overflowed:
                             break
+                        analysis_mono = time.monotonic()
+                        if clock_epoch is not None:
+                            queue_ms = max(0, round((analysis_mono - now_mono) * 1000))
+                            current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms) + queue_ms
+                        if timing is not None or clock_epoch is not None:
+                            cam.record_analyzer_lag(current_lag_ms, analysis_mono)
                         if clock_epoch is None:
                             last_wall_ms = cam.tracker.last_frame_wall_ms
                             behind_ms = 0
@@ -4510,7 +4541,7 @@ class AiPortService:
                             elif direct_lag is not None:
                                 behind_ms = direct_behind_ms
                                 current_lag_ms = max(current_lag_ms, behind_ms)
-                                cam.record_analyzer_lag(behind_ms, now_mono)
+                                cam.record_analyzer_lag(behind_ms, analysis_mono)
                                 if frames_this_run > 1 and behind_ms >= DIRECT_RTSP_MAX_LAG_MS:
                                     direct_overflowed = True
                                     break

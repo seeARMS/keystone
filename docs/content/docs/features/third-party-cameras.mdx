@@ -279,6 +279,8 @@ aiport:
 
 To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
 
+Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame.
+
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
 
 ## ONVIF sub-stream relay [#substreams]

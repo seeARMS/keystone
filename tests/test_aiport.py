@@ -4810,7 +4810,12 @@ def _analyzer_stream_process():
     )
 
 
-async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("release_at", "processed_indices"),
+    [(102.5, [0, 1, 2, 3, 4]), (104.0, [0, 1, 4])],
+    ids=["short-burst", "stale-backlog"],
+)
+async def test_live_analyzer_keeps_snapshot_and_pts_alignment(tmp_path, monkeypatch, release_at, processed_indices):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.enabled = False
     svc.config.aiport.camera_clock = "ALL"
@@ -4844,7 +4849,6 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
     baseline = asyncio.Event()
     busy = asyncio.Event()
     release = asyncio.Event()
-    dropped = asyncio.Event()
     visited = []
     small = [_make_jpeg((x * 50, 0, 0)) for x in range(5)]
     large = [_encode_jpeg(Image.new("RGB", (1280, 720), (x * 50, 0, 0))) for x in range(5)]
@@ -4866,13 +4870,6 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             await release.wait()
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
-    record_drop = cam.record_analyzer_drop
-
-    def on_drop(at):
-        record_drop(at)
-        if cam.frames_dropped == 2:
-            dropped.set()
-
     update = Mock(wraps=cam.tracker.update)
     monkeypatch.setattr(
         aiport, "MotionGate",
@@ -4881,7 +4878,6 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             scene_transition=False,
         ),
     )
-    monkeypatch.setattr(cam, "record_analyzer_drop", on_drop)
     monkeypatch.setattr(cam.tracker, "update", update)
     monkeypatch.setattr(svc.detector, "detect", detect)
     monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
@@ -4899,21 +4895,19 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             proc.stderr.feed_data(b"keystone_frame 21 1/2\n")
             proc.stdout.feed_data(small[1])
             await busy.wait()
-            # Inference is still on frame 2. Its snapshot may arrive even after
-            # the analyzer has discarded frames 3 and 4 from the mailbox.
+            # Inference is still on frame 2 when three frames arrive together.
             now = 102.0
             proc.stdout.feed_data(small[2][:2])
             await asyncio.sleep(0)
             proc.stdout.feed_data(small[2][2:] + small[3] + small[4])
-            await dropped.wait()
             snapshots = cam.snapshot_frames
             for image in large[1:]:
                 await asyncio.to_thread(os.write, writer, image)
             assert await snapshots.frame(5) == large[4]
-            assert snapshots._frames == {2: large[1], 5: large[4]}
-            assert svc.status()["pairedCameras"][0]["analyzerDroppedRecent"] == 2
+            assert snapshots._frames == dict(enumerate(large[1:], start=2))
+            assert cam.frames_dropped == 0
 
-            now = 104.0
+            now = release_at
             release.set()
             # Deliberately let the JPEG consumer reach the PTS queue before
             # the corresponding lines become available on stderr.
@@ -4928,17 +4922,41 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
         if writer is not None:
             os.close(writer)
 
-    assert visited == [small[0], small[1], small[4]]
-    assert [call.args for call in timing.call_args_list] == [(250, 100.0), (750, 100.5), (2250, 102.0)]
-    assert [call.args[0] for call in lookup.call_args_list] == [10_000, 10_500, 12_000]
+    assert visited == [small[i] for i in processed_indices]
+    assert [call.args for call in timing.call_args_list] == [
+        (250 + 500 * i, (100.0, 100.5, 102.0, 102.0, 102.0)[i]) for i in processed_indices
+    ]
+    assert [call.args[0] for call in lookup.call_args_list] == [10_000 + 500 * i for i in processed_indices]
     assert pts_clock.frame_times.empty() and not pts_clock.failed
-    assert [call.args[1] for call in update.call_args_list] == [large[1], large[4]]
-    assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [100_500, 102_000]
+    assert [call.args[1] for call in update.call_args_list] == [large[i] for i in processed_indices[1:]]
+    assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [
+        100_000 + 500 * i for i in processed_indices[1:]
+    ]
+    drops = len(small) - len(processed_indices)
     svc._cameras[cam.device_id] = cam
-    assert svc.status()["pairedCameras"][0]["framesDropped"] == 2
-    now = 402.0
+    assert svc.status()["pairedCameras"][0]["analyzerDroppedRecent"] == drops
+    now = release_at + 300.0
     status = svc.status()["pairedCameras"][0]
-    assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (3, 2, 0)
+    assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (
+        len(processed_indices), drops, 0,
+    )
+
+
+async def test_live_analyzer_limits_a_timestamped_burst_to_two_seconds_of_samples():
+    stream = asyncio.StreamReader()
+    dropped = Mock()
+    camera_clock = SimpleNamespace(calibrated=True, failed=False)
+    reader = aiport._AnalyzerFrameReader(
+        stream, lambda _: (0, 0, 0), dropped, camera_clock=camera_clock, detect_fps=2,
+    )
+    try:
+        stream.feed_data(_make_jpeg() * 5)
+        stream.feed_eof()
+        assert (await reader.next_frame()).frame_index == 5
+        assert await reader.next_frame() is None
+        assert [call.args[0] for call in dropped.call_args_list] == [2, 3, 4, 5]
+    finally:
+        await reader.close()
 
 
 @pytest.mark.parametrize("while_busy", [False, True])
