@@ -274,3 +274,37 @@ async def test_audio_refresh_preserves_header_failure_cooldown(monkeypatch, ffmp
             assert relay._next_audio_retry_mono == retry_at
     finally:
         await relay.stop()
+
+
+async def test_relay_reconnects_when_video_stops_but_audio_continues(monkeypatch, ffmpeg_launches):
+    now = 100.0
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    relay = make_relay()
+    audio = relay.subscribe_local(video=False, audio=True)
+
+    async def feed(at: float, *tags: tuple[int, bytes]) -> None:
+        nonlocal now
+        now = at
+        for tag_type, payload in tags:
+            proc.tag(tag_type, payload, int((at - 100) * 1000))
+        assert await audio.read() is not None
+
+    try:
+        async with asyncio.timeout(2):
+            proc = await ffmpeg_launches.get()
+            proc.stdout.feed_data(_FLV_HEADER)
+            await feed(100, (_VIDEO, _AVC_SEQUENCE), (_AUDIO, b"\xaf\x00\x11\x88"))
+            await feed(125, (_AUDIO, b"\xaf\x01\x01"))  # A long wait for the first keyframe is not a stall.
+            await feed(125, (_VIDEO, _KEYFRAME), (_AUDIO, b"\xaf\x01\x01"))
+            await feed(140, (_VIDEO, _INTERFRAME), (_AUDIO, b"\xaf\x01\x01"))
+            await feed(159, (_AUDIO, b"\xaf\x01\x01"))
+            assert not relay.restarts
+
+            now = 161.0
+            proc.tag(_AUDIO, b"\xaf\x01\x01", 61_000)
+            while not relay.restarts:
+                await asyncio.sleep(0.01)
+        assert relay.last_error == "TimeoutError: no video for 20s while audio continues"
+        proc.terminate.assert_called_once()
+    finally:
+        await relay.stop()
