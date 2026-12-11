@@ -14,7 +14,12 @@ from keystone.ram_tags import RamTagVocabulary
 from keystone.search import parse_time_window
 from keystone.ucp4 import UCP4Error, decode_message, encode_message, make_request, make_response
 from keystone.vlm import VisionClient, parse_vision_output
-from keystone.worker import extract_meta_regions, rewrite_export_to_mp4, select_vlm_timestamps
+from keystone.worker import (
+    extract_meta_regions,
+    resolve_caption_moments,
+    rewrite_export_to_mp4,
+    select_vlm_timestamps,
+)
 
 
 def test_ucp4_roundtrip():
@@ -287,6 +292,44 @@ def test_select_vlm_timestamps_motion_brackets():
     assert select_vlm_timestamps([4760], 0, 12527, 1) == [4760]
 
 
+@pytest.mark.parametrize(
+    ("detections", "max_frames", "expected"),
+    [
+        # Active frames stay tight even in a much longer clip.
+        ([(1000, "vehicle", 0.8), (4000, "vehicle", 0.9)], 3, [1000, 2500, 4000]),
+        ([(1000, "vehicle", 0.8), (6000, "vehicle", 0.9)], 3, [1000, 6000]),
+        # Sample both sides of a later phase without filling the idle gap.
+        ([(0, "vehicle", 0.9), (7290, "vehicle", 0.8), (25_607, "person", 0.7),
+          (29_599, "person", 0.9)], 3, [0, 25_607, 29_599]),
+        ([(1000, "animal", 0.8), (2000, "animal", 0.9), (25_000, "animal", 0.6),
+          (27_000, "animal", 0.7)], 3, [1000, 25_000, 27_000]),
+        # Cover a distinct class even when the first and last timestamps have the same class.
+        ([(1000, "animal", 0.9), (9000, "person", 0.5), (17_000, "animal", 0.9)], 3, [1000, 9000, 17_000]),
+        ([(1000, "animal", 0.9), (9000, "person", 0.5), (17_000, "animal", 0.9)], 2, [1000, 9000]),
+        # Ignore out-of-event detections and duplicate timestamps. Keep the single-frame anchor.
+        ([(1000, "person", 0.8), (1000, "vehicle", 0.8), (1900, "vehicle", 0.9),
+          (-100, "animal", 1.0), (35_000, "person", 1.0)], 3, [1000, 1450, 1900]),
+        ([(1000, "animal", 0.9), (25_000, "person", 0.9)], 1, [3000]),
+    ],
+)
+def test_vlm_selection_uses_active_detection_timestamps(detections, max_frames, expected):
+    assert select_vlm_timestamps(
+        [3000], 0, 30_000, max_frames, bracket_ms=2000,
+        detections=list(reversed(detections)), window=(0, 15_000),
+    ) == expected
+
+
+@pytest.mark.parametrize(("window_ms", "expected"), [(15_000, (2200, 17_200)), (6000, (0, 6000))])
+def test_resolve_caption_window_fits_detections_when_possible(window_ms, expected):
+    detections = [(4000, "vehicle", 0.9), (17_000, "person", 0.8), (35_000, "animal", 1.0)]
+    moments, window = resolve_caption_moments(
+        [3000], [(ts, conf) for ts, _, conf in detections], 0, 30_000, window_ms,
+    )
+    assert moments == [3000]
+    assert window == expected
+    assert select_vlm_timestamps(moments, 0, 30_000, 3, detections=detections, window=window) == [4000, 17_000]
+
+
 async def test_vision_describe_multiframe_prompt(monkeypatch):
     from io import BytesIO
 
@@ -547,7 +590,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     from keystone.config import Config
     from keystone.control import DeviceStateStore
     from keystone.notifier import EventNotifier
-    from keystone.worker import WorkerService, resolve_caption_moments
+    from keystone.worker import WorkerService
 
     # Short 11.7s AI Port clip: Protect keyMoment landed at leave tail (+9s), real person at +5s
     moments, window = resolve_caption_moments(
@@ -559,6 +602,7 @@ async def test_resolve_caption_moments_and_404_video_retry(tmp_path):
     )
     assert moments == [105_000]
     assert window is None
+    assert select_vlm_timestamps(moments, 100_000, 111_700, 3) == [104_000, 105_000, 106_000]
 
     # 16.7s clip: keyMoment at +14s, real person at +2s (within 15s window yet >2s away)
     moments_long, window_long = resolve_caption_moments(

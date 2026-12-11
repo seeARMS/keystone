@@ -208,6 +208,18 @@ def test_vision_extra_body_requires_mapping(tmp_path: Path, value: str):
 # ---------------------------------------------------------------------------
 
 
+def test_vehicle_motion_and_occupant_guidance():
+    assert "If a vehicle changes position, describe its motion" in DEFAULT_SYSTEM_PROMPT
+    assert "Say parked only if stationary across all frames" in DEFAULT_SYSTEM_PROMPT
+    assert "Do not guess parked vs moving from a single still" in _SUMMARY_SYSTEM_PROMPT
+    for prompt in (DEFAULT_SYSTEM_PROMPT, _SUMMARY_SYSTEM_PROMPT):
+        assert "Mention occupants only if visible" in prompt
+        assert 'empty, unoccupied, or say "no occupants"' in prompt
+        assert "Never infer absence through windows or panels" in prompt
+    assert "occupant (visible in/entering/exiting)" in DEFAULT_SYSTEM_PROMPT
+    assert set(_JSON_SCHEMA["properties"]["vehicle_interaction"]["enum"]) == {"occupant", "passing", "none"}
+
+
 def test_compact_prompt_rules_and_schema_compatibility():
     # Preserves NAME_RULES verbatim and core accuracy/motion rules
     assert NAME_RULES.strip() in DEFAULT_SYSTEM_PROMPT

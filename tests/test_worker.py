@@ -202,6 +202,41 @@ def long_recognize_event():
     }
 
 
+@pytest.mark.parametrize(
+    ("late_source", "fail_first_extra"),
+    [("thumbnailMeta", False), ("roiMeta", False), ("roiMeta", True)],
+)
+async def test_caption_frames_span_distant_detections(worker, long_recognize_event, late_source, fail_first_extra):
+    worker.config.vision.max_frames = 3
+    # The thumbnail variant also checks that indexing reuses the caption's extra frames.
+    worker.config.embeddings.enabled = late_source == "thumbnailMeta"
+    start = EXPORT_START
+    body = long_recognize_event
+    body["keyMoments"] = [start + 2000]
+    body["thumbnailMeta"] = [object_meta(1, start + ts, "vehicle") for ts in (0, 2000, 4000, 7290)]
+    body.setdefault(late_source, []).extend(
+        [object_meta(2, start + 25_607, "person"), object_meta(3, start + 29_599, "person")]
+    )
+    worker._fetch_bytes.side_effect = [
+        b"main", MediaFetchError(EXPORT_PATH, 404) if fail_first_extra else b"first person", b"last person",
+    ]
+    worker._extract_frame.side_effect = lambda clip, _: clip
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert [export_window(c.args[0]) for c in worker._fetch_bytes.await_args_list] == [
+        (start, start + 15_000),
+        (start + 25_107, start + 26_107),
+        (start + 29_099, start + 30_000),
+    ]
+    frames = [b"main", b"last person"] if fail_first_extra else [b"main", b"first person", b"last person"]
+    offsets = [0.0, 29.599] if fail_first_extra else [0.0, 25.607, 29.599]
+    assert worker.vision.describe.await_args.args[0] == frames
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == offsets
+    if worker.config.embeddings.enabled:
+        assert {c.args[0] for c in worker.embedder.embed_image_crops.await_args_list} >= set(frames)
+
+
 def object_meta(tracker, ts, kind=None, confidence=0.9):
     roi = {"trackerId": tracker, "coord": [200, 100, 300, 400], "confidence": confidence}
     if kind is not None:
@@ -396,7 +431,11 @@ async def test_describe_image_splits_protect_identity_labels(worker, with_person
     assert kwargs["vehicles"] == ["14T734 (vehicle identified by UniFi Protect license plate)"]
 
 
-async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(worker, long_recognize_event):
+@pytest.mark.parametrize("max_frames", [1, 3])
+async def test_recognize_out_of_window_object_does_not_inherit_caption_attributes(
+    worker, long_recognize_event, max_frames,
+):
+    worker.config.vision.max_frames = max_frames
     body = long_recognize_event
     body["thumbnailMeta"] = [
         object_meta(1, EXPORT_START + 3500, "vehicle"),
@@ -413,8 +452,73 @@ async def test_recognize_out_of_window_object_does_not_inherit_caption_attribute
         t["trackerID"]: {tag["tag"] for tag in t["tags"]}
         for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
     }
-    assert {"vehicle", "red", "tesla"} <= tags_by_id[1]
     assert tags_by_id[2] == {"vehicle"}
+    if max_frames == 1:
+        assert {"vehicle", "red", "tesla"} <= tags_by_id[1]
+    else:
+        assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == [3.5, 25.0]
+        assert tags_by_id[1] == {"vehicle"}
+
+
+async def test_failed_caption_slice_retries_for_indexing_and_keeps_motion_bracket(worker, long_recognize_event):
+    worker.config.vision.max_frames = 3
+    start = EXPORT_START
+    body = long_recognize_event
+    body["keyMoments"] = [start + 2000]
+    body["thumbnailMeta"] = [
+        object_meta(1, start, "vehicle"), object_meta(2, body["end"], "person"),
+    ]
+    worker._fetch_bytes.side_effect = [b"main", MediaFetchError(EXPORT_PATH, 404), b"index"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert [export_window(c.args[0]) for c in worker._fetch_bytes.await_args_list] == [
+        (start, start + 15_000),
+        (body["end"] - 500, body["end"]),
+        (body["end"] - 500, body["end"] + 500),
+    ]
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == [0.2, 2.0, 4.2]
+    assert [t["trackerID"] for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]] == [1, 2]
+
+
+async def test_object_type_filter_skips_extra_caption_exports_but_indexes_late_detection(
+    worker, long_recognize_event,
+):
+    worker.config.vision.max_frames = 3
+    worker.config.vision.caption_object_types = ["person"]
+    start = EXPORT_START
+    body = long_recognize_event
+    body["keyMoments"] = [start + 2000]
+    body["thumbnailMeta"] = [object_meta(1, start, "vehicle"), object_meta(2, body["end"], "vehicle")]
+    worker._fetch_bytes.side_effect = [b"main", b"index"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker.vision.describe.assert_not_awaited()
+    assert [export_window(c.args[0]) for c in worker._fetch_bytes.await_args_list] == [
+        (start, start + 15_000),
+        (body["end"] - 500, body["end"] + 500),
+    ]
+    assert [t["trackerID"] for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]] == [1, 2]
+
+
+async def test_distant_caption_person_counts_toward_identity_guard(worker, long_recognize_event):
+    worker.config.vision.max_frames = 3
+    worker.config.embeddings.max_objects_per_event = 1
+    start = EXPORT_START
+    body = long_recognize_event
+    body["keyMoments"] = [start + 2000]
+    first = object_meta(1, start + 2000, "person", confidence=1.0)
+    first["roi"]["attributes"] = {"matchedName": "Alice"}
+    body["thumbnailMeta"] = [first, object_meta(2, start + 25_000, "person")]
+    worker.vision.describe.return_value = VisionResult(description="Two people walk through the yard.")
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == [2.0, 25.0]
+    assert [t["trackerID"] for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]] == [1]
+    assert worker._recent_sightings
+    assert all(not s.identities for s in worker._recent_sightings)
 
 
 async def test_recognize_failed_extra_export_backfills_and_falls_back_to_snapshot(worker, long_recognize_event):

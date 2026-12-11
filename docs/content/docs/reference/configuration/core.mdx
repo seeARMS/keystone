@@ -15,7 +15,7 @@ Top-level keys.
 | `log_level` | `INFO` | `KEYSTONE_LOG_LEVEL` | Python log level: `DEBUG`, `INFO`, `WARNING` or `ERROR`. Unrecognized values use `INFO`. |
 | `ffmpeg_path` | `ffmpeg` on `PATH` (on macOS, also Homebrew's), else `/usr/bin/ffmpeg` | `KEYSTONE_FFMPEG_PATH` | FFmpeg executable for event frame and audio decoding, the AI Port relay, `keystone doctor` and `keystone faces test`. |
 | `max_queue_size` | `64` | — | Size of the bounded queue for live jobs from Protect. Backfill uses its own queue, sized by `embeddings.retroactive_max_queued`. |
-| `caption_window_ms` | `15000` | — | For events longer than this, caption frames come from a window of this length around the key moment. |
+| `caption_window_ms` | `15000` | — | Maximum duration of each caption video export. The primary export uses the key moment and nearby detections. Keystone can fetch short additional exports for selected frames in distant detection phases. |
 
 ## controller [#controller]
 

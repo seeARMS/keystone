@@ -10,7 +10,9 @@ Descriptions need a vision model. Run one with Ollama on a computer with a GPU, 
 
 ## How it works [#how-it-works]
 
-For each event, Keystone samples 3 chronological frames (±1.0 s around the event's key moment, widened to ±2.0 s on clips of 15 s or longer, at up to 960 px) and asks the vision model for a caption and tags. It maps the result onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
+By default, Keystone sends up to 3 chronological frames to the vision model. It uses Protect detection timestamps to cover different phases of an event and requests short additional clips when selected frames are outside the primary export. When detection timestamps are sparse, Keystone samples around the event's key moment.
+
+Keystone maps the resulting caption and tags onto Protect's built-in tag vocabulary (`ramTags`, 5,375 tags such as `tesla`, `ups`, `dog`, `backpack` and `red`), so Protect's filters and automations work with it. Optional [camera layout hints](#camera-hints) and recent sightings from other cameras give the model more context.
 
 <VisionPipelineDiagram />
 
@@ -288,6 +290,8 @@ These lines break down the time spent in the queue (`queued`), preparing media (
 With `vision.provider: openvino`, `separate` is treated as `strip`.
 
 For three landscape frames of the same size at the default limits, a strip has about 29% as many pixels as sending the frames separately. This can shorten image processing. The total gain can be small when generating the answer takes most of the time, as it can on a CPU or integrated GPU.
+
+Prefer `separate` for motion-sensitive captions when your model accepts multiple images. The smaller panels in `hybrid` can make motion hard to see, especially for distant subjects. Some models give more weight to the large keyframe and describe a moving vehicle as stationary.
 
 ## Camera layout hints [#camera-hints]
 

@@ -139,11 +139,14 @@ vision:
   # offers structured output. On-demand AI Summaries use a separate fixed prompt.
   # custom_prompt: |-
   #   Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+  #   Compare chronological frames. Describe changes in vehicle position as motion.
+  #   Say parked only if stationary across all frames. Mention occupants only if visible.
+  #   Never call a moving vehicle empty or infer absence through windows or panels.
   #   Describe the visible action in one sentence. Name local carriers such as
   #   Royal Mail or DPD when their markings are visible.
   #   Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
   #   subjects: classes in description ([] if empty). animals: visible species ([] if none).
-  #   vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.
+  #   vehicle_interaction for people: occupant (visible in/entering/exiting), passing (near vehicle), else none.
   #   attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
   # extra_body:                     # Optional request fields for openai and openai-compatible
   #   reasoning_effort: "none"      # Disable reasoning on servers that support it
@@ -157,7 +160,7 @@ vision:
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
-  frame_layout: separate            # separate | strip (one tiled image) | hybrid (smaller tiles + keyframe)
+  frame_layout: separate            # Prefer separate for motion. Other options: strip (one image), hybrid (tiles + keyframe).
   max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
   # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
