@@ -5918,6 +5918,37 @@ def test_aiport_status_reports_avc_incompatible_relay(tmp_path: Path, monkeypatc
     assert incompatible["avcIncompatible"] is True and incompatible["relayError"] == relay.last_error
 
 
+@pytest.mark.parametrize("camera_id", ["020000000001", "020000000002"])
+async def test_onvif_stream_override_is_scoped_to_one_camera(tmp_path, monkeypatch, camera_id):
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.onvif_stream_paths = {"02:00:00:00:00:01": "/Preview_02_sub"}
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())
+    monkeypatch.setattr(svc, "_ensure_analyzer", lambda cam: None)
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", lambda self: None)
+    discover = AsyncMock()
+    monkeypatch.setattr(svc, "_discover_and_attach_substream", discover)
+
+    source = "rtsp://user:example@192.0.2.10:8554/Preview_01_main?transport=tcp"
+    try:
+        await svc._dispatch_rpc("OnvifStreamControl", {
+            "deviceID": camera_id, "streaming": True, "streamUrl": source, "audio": True,
+        })
+        cam = svc._cameras[camera_id]
+        if camera_id == "020000000001":
+            assert cam.relay.rtsp_url == source.replace("Preview_01_main", "Preview_02_sub")
+            assert cam.substream_task is None
+            discover.assert_not_called()
+        else:
+            assert cam.relay.rtsp_url == source
+            await cam.substream_task
+            discover.assert_awaited_once_with(cam, source)
+    finally:
+        await svc._clear_camera_pipelines()
+
+
 async def test_onvif_stream_control_recreates_avc_incompatible_relay(tmp_path: Path, monkeypatch):
     """A fresh OnvifStreamControl with the same URL/audio retries AVC ingest after H.265 -> H.264."""
     cfg = Config(state_dir=tmp_path / "state")

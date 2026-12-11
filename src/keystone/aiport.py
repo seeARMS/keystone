@@ -2332,6 +2332,13 @@ class AiPortService:
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
 
+        override_path = self.config.aiport.onvif_stream_paths.get(normalize_camera_id(dev_id)) if onvif else None
+        if override_path is not None:
+            source = urlsplit(stream_url)
+            if source.scheme not in {"rtsp", "rtsps"} or not source.hostname:
+                return {"status": "error", "description": "stream path override requires an RTSP source"}
+            stream_url = source._replace(path=override_path).geturl()
+
         audio = bool(payload.get("audio", True))
         cam = self._cameras.get(dev_id)
         if cam is None:
@@ -2379,6 +2386,7 @@ class AiPortService:
         cam.relay.start()
         if (
             onvif
+            and override_path is None
             and self.config.aiport.substream_discovery
             and not cam.substream_url
             and (cam.substream_task is None or cam.substream_task.done())
@@ -2424,6 +2432,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
             include_audio=cam.audio,
+            repair_audio_timestamps=self.config.aiport.repair_audio_timestamps,
             audio_wanted=lambda: self._audio_vad_wanted(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2459,6 +2468,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
             include_audio=cam.audio,
+            repair_audio_timestamps=self.config.aiport.repair_audio_timestamps,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,

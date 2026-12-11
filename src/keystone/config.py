@@ -521,8 +521,10 @@ class AiPortConfig:
     audio_alarms_min_dbfs: float = DEFAULT_AUDIO_ALARMS_MIN_DBFS
     # Initial FLV audio header wait before falling back to video-only (retried on reconnect).
     flv_audio_header_timeout: float = 15.0
+    repair_audio_timestamps: bool = False
     # Query ONVIF Media GetProfiles/GetStreamUri so Protect video2/video3 use a native H.264 substream.
     substream_discovery: bool = True
+    onvif_stream_paths: dict[str, str] = field(default_factory=dict)
     # Optional CLIP check before a YOLOX animal candidate reaches the smart-event tracker.
     animal_clip_verify: bool = False
     animal_clip_min_margin: float = -0.02
@@ -825,13 +827,14 @@ class Config:
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
             raise ValueError("aiport.substream_discovery must be a boolean")
+        self.aiport.onvif_stream_paths = _parse_onvif_stream_paths(self.aiport.onvif_stream_paths)
         self.validate_aiport_audio()
         self.validate_aiport_animals()
         self.validate_aiport_package()
         self.validate_enhance()
 
     def validate_aiport_audio(self) -> None:
-        """Normalize and validate aiport.audio_vad_*, audio_alarms_*, and flv_audio_header_timeout."""
+        """Normalize and validate AI Port audio detection and relay settings."""
         ap = self.aiport
         for key in (
             "audio_vad_enabled",
@@ -839,9 +842,12 @@ class Config:
             "audio_vad_yamnet_verify",
             "audio_alarms_enabled",
             "audio_alarms_auto_download",
+            "repair_audio_timestamps",
         ):
             if isinstance(getattr(ap, key), str):
                 setattr(ap, key, _as_bool(getattr(ap, key)))
+        if not isinstance(ap.repair_audio_timestamps, bool):
+            raise ValueError("aiport.repair_audio_timestamps must be a boolean")
         ap.audio_vad_threads = int(ap.audio_vad_threads)
         if not 1 <= ap.audio_vad_threads <= 16:
             raise ValueError("aiport.audio_vad_threads must be between 1 and 16")
@@ -1279,6 +1285,26 @@ def _parse_onvif_motion_sources(raw: Any) -> dict[str, OnvifMotionSource]:
     return parsed
 
 
+def _parse_onvif_stream_paths(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("aiport.onvif_stream_paths must map paired camera MACs to RTSP paths")
+    parsed: dict[str, str] = {}
+    for mac, path in raw.items():
+        key = normalize_mac(str(mac))
+        if key in parsed:
+            raise ValueError(f"Duplicate aiport.onvif_stream_paths entry for {mac!r}")
+        if (
+            not isinstance(path, str)
+            or not path.startswith("/")
+            or path.startswith("//")
+            or any(char in path for char in "?#\\")
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in path)
+        ):
+            raise ValueError(f"aiport.onvif_stream_paths entry for {mac!r} must be an absolute RTSP path")
+        parsed[key] = path
+    return parsed
+
+
 def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix: str = "") -> None:
     field_names = {item.name for item in fields(obj)}
     for key, value in data.items():
@@ -1433,6 +1459,7 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_REPAIR_AUDIO_TIMESTAMPS", cfg.aiport, "repair_audio_timestamps", _as_bool),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),
