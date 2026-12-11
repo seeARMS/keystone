@@ -695,3 +695,131 @@ async def test_semantic_index_cache_and_zero_shot_retrieval(tmp_path: Path):
     raw_only = await embedder2.embed_text("dark hoodie")
     assert pytest.approx(float(np.linalg.norm(res_hoodie.txt_embed)), abs=1e-5) == 1.0
     assert res_hoodie.txt_embed != raw_only
+
+
+def _make_reconnect_search_service(ws_factory) -> SearchService:
+    store = SimpleNamespace(mac="020000000001", adopted=True, timezone=TZ.key)
+    embed = SimpleNamespace(
+        embed_text=AsyncMock(return_value=[0.0] * 768), model_name="clip", dimensions=768
+    )
+    svc = SearchService(
+        Config(),
+        store,  # type: ignore[arg-type]
+        embed,  # type: ignore[arg-type]
+        RamTagVocabulary(tags={"car"}),
+        client_ssl_context=None,  # type: ignore[arg-type]
+        search_fingerprint="ab" * 32,
+        media_fingerprint="",
+    )
+
+    class _FakeSession:
+        closed = False
+
+        def ws_connect(self, *args, **kwargs):
+            return ws_factory()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _FakeSession()  # type: ignore[assignment]
+    return svc
+
+
+class _ClosingSearchWS:
+    def __init__(self, close_code: int, on_iter=None) -> None:
+        self.close_code = close_code
+        self.closed = False
+        self._on_iter = on_iter
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._on_iter is not None:
+            self._on_iter()
+        raise StopAsyncIteration
+
+
+@pytest.mark.parametrize(
+    ("close_code", "expected_error"),
+    [
+        (1006, "ConnectionError: Search WSS closed (close_code=1006)"),
+        (1008, "ConnectionError: Search WSS closed (close_code=1008)"),
+        (4403, "ConnectionError: Search WSS closed (close_code=4403)"),
+        (1000, None),
+    ],
+)
+async def test_search_run_loop_backs_off_on_immediate_server_close(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    close_code: int,
+    expected_error: str | None,
+):
+    caplog.set_level(logging.WARNING, logger="keystone.search")
+    connects = 0
+
+    def next_ws() -> _ClosingSearchWS:
+        nonlocal connects
+        connects += 1
+        return _ClosingSearchWS(close_code)
+
+    svc = _make_reconnect_search_service(next_ws)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if len(sleeps) >= 6:
+            svc._stopping = True
+
+    monkeypatch.setattr("keystone.search.asyncio.sleep", fake_sleep)
+    await svc._run_loop()
+
+    assert connects == 6
+    assert sleeps == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
+    assert svc.last_error == expected_error
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 6
+    assert "retrying in 2s" in warnings[0]
+    assert "retrying in 4s" in warnings[1]
+    assert "retrying in 30s" in warnings[4]
+    if expected_error is not None:
+        assert expected_error in warnings[0]
+    else:
+        assert "closed by controller" in warnings[0]
+
+
+async def test_search_run_loop_resets_backoff_after_stable_connection(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = 100.0
+    durations = [0.01, 0.01, 15.0, 0.01]
+
+    def advance(duration: float) -> None:
+        nonlocal now
+        now += duration
+
+    def next_ws() -> _ClosingSearchWS:
+        duration = durations.pop(0)
+        return _ClosingSearchWS(1006, on_iter=lambda: advance(duration))
+
+    svc = _make_reconnect_search_service(next_ws)
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        if not durations:
+            svc._stopping = True
+
+    monkeypatch.setattr("keystone.search.time.monotonic", lambda: now)
+    monkeypatch.setattr("keystone.search.asyncio.sleep", fake_sleep)
+    await svc._run_loop()
+
+    # Two short drops escalate 2 -> 4; the 15s stable connection resets back to 2, then 4.
+    assert sleeps == [2.0, 4.0, 2.0, 4.0]
+

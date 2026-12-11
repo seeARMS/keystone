@@ -16,7 +16,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `mgmt_port` | `443` | `KEYSTONE_AIPORT_MGMT_PORT` | Protect hardcodes TCP `443` for AI Port adoption, so changing this alone fails adoption. Move conflicting host services off `443` or use a dedicated LAN IP. For macOS development with a PF redirect, use `8443`. |
 | `bind_host` | empty (`device.bind_host`) | `KEYSTONE_AIPORT_BIND_HOST` | Optional dedicated IP to bind `:443` |
 | `advertise_ip` | empty (`device.advertise_ip`) | `KEYSTONE_AIPORT_ADVERTISE_IP` | Optional dedicated LAN IP advertised to Protect |
-| `mac` | empty | `KEYSTONE_AIPORT_MAC` | Auto-generated and persisted under `<state_dir>/aiport` if blank |
+| `mac` | empty | `KEYSTONE_AIPORT_MAC` | Auto-generated (unicast Ubiquiti OUI prefix for Protect 7.4.118+ compatibility) and persisted under `<state_dir>/aiport` if blank. Changing it clears stale adoption state so Protect can re-adopt. |
 | `restream_tls` | `false` | `KEYSTONE_AIPORT_RESTREAM_TLS` | Pull paired UniFi cameras from Protect's RTSPS restream (TCP `7441`) instead of plain RTSP (`7447`). Protect serves the same stream token on both. |
 | `username`, `password` | `ubnt`, `ubnt` | — | Initial adoption credentials. A custom password disables the factory `ubnt`/`ui` fallbacks. |
 | `model`, `sysid`, `firmware_version`, `mgmt_use_tls` | `UP AI PORT X`, `0xa5f5`, `5.0.0`, `true` | — | Identity Keystone reports to Protect. The `0xa5f5` profile has `3.0` capacity points (vs. `1.0` on a standard `UP-AI-Port`), enough for up to 10× 1080p ONVIF cameras. Leave them at their defaults. |

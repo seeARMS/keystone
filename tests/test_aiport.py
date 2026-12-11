@@ -8259,3 +8259,134 @@ async def test_motion_preview_respects_policy_and_subscription_boundary(ordinary
     await frame(14_400, (None, 14_050), (True, 14_100))
     await frame(15_500, (False, 15_400))
     assert send.await_args_list[-1].args[1]["clockBestWall"] == 14_400
+
+
+def _make_reconnect_aiport_service(
+    tmp_path: Path, ws_factory: Any, *, mac: str | None = None
+) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    if mac is not None:
+        svc.store.state["mac"] = mac
+    svc.store.state["adopted"] = True
+    svc.store.save()
+
+    class _FakeSession:
+        closed = False
+
+        async def ws_connect(self, *args: Any, **kwargs: Any) -> Any:
+            return ws_factory()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _FakeSession()  # type: ignore[assignment]
+    return svc
+
+
+class _ClosingAiPortWS:
+    def __init__(self, close_code: int, on_iter: Any = None) -> None:
+        self.close_code = close_code
+        self.closed = False
+        self.protocol = None
+        self._on_iter = on_iter
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._on_iter is not None:
+            self._on_iter()
+        raise StopAsyncIteration
+
+    async def send_str(self, data: str) -> None:
+        pass
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("close_code", "mac", "expect_error_sub", "expect_hint"),
+    [
+        (1006, "BE9934112233", "AI Port WSS closed (close_code=1006)", True),
+        (1006, "942A6F112233", "AI Port WSS closed (close_code=1006)", False),
+        (1008, "942A6F112233", "AI Port WSS closed (close_code=1008)", False),
+        (1000, "942A6F112233", None, False),
+    ],
+)
+async def test_aiport_run_loop_backs_off_on_immediate_server_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    close_code: int,
+    mac: str,
+    expect_error_sub: str | None,
+    expect_hint: bool,
+):
+    caplog.set_level(logging.WARNING, logger="keystone.aiport")
+    connects = 0
+
+    def next_ws() -> _ClosingAiPortWS:
+        nonlocal connects
+        connects += 1
+        return _ClosingAiPortWS(close_code)
+
+    svc = _make_reconnect_aiport_service(tmp_path, next_ws, mac=mac)
+    sleeps: list[float] = []
+
+    async def fake_wait_for(coro: Any, *, timeout: float) -> Any:
+        coro.close()
+        sleeps.append(timeout)
+        if len(sleeps) >= 6:
+            svc._stopping = True
+        raise TimeoutError
+
+    monkeypatch.setattr("keystone.aiport.asyncio.wait_for", fake_wait_for)
+    await svc._run_loop()
+
+    assert connects == 6
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    if expect_error_sub is None:
+        assert svc.last_error is None
+    else:
+        assert svc.last_error is not None and expect_error_sub in svc.last_error
+        assert ("Protect 7.4.118+" in svc.last_error) is expect_hint
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 6
+    assert "retrying in 1s" in warnings[0]
+    assert "retrying in 30s" in warnings[5]
+
+
+async def test_aiport_run_loop_resets_backoff_after_stable_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = 100.0
+    durations = [0.01, 0.01, 15.0, 0.01]
+
+    def advance(duration: float) -> None:
+        nonlocal now
+        now += duration
+
+    def next_ws() -> _ClosingAiPortWS:
+        duration = durations.pop(0)
+        return _ClosingAiPortWS(1006, on_iter=lambda: advance(duration))
+
+    svc = _make_reconnect_aiport_service(tmp_path, next_ws)
+    sleeps: list[float] = []
+
+    async def fake_wait_for(coro: Any, *, timeout: float) -> Any:
+        coro.close()
+        sleeps.append(timeout)
+        if not durations:
+            svc._stopping = True
+        raise TimeoutError
+
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: now)
+    monkeypatch.setattr("keystone.aiport.asyncio.wait_for", fake_wait_for)
+    await svc._run_loop()
+
+    assert sleeps == [1.0, 2.0, 1.0, 2.0]

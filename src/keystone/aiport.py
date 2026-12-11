@@ -94,6 +94,7 @@ from .config import (
     PROTECT_API_PORT,
     CameraContextConfig,
     Config,
+    non_ubiquiti_mac_hint,
     normalize_camera_id,
 )
 from .control import DeviceStateStore, join_cancelled_task
@@ -121,6 +122,9 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+_AIPORT_INITIAL_BACKOFF_S = 1.0
+_AIPORT_MAX_BACKOFF_S = 30.0
+_AIPORT_STABLE_SECONDS = 10.0
 _FULL_FRAME = {(0, 0), (1000, 0), (1000, 1000), (0, 1000)}
 
 
@@ -972,6 +976,7 @@ class AiPortService:
         self._retiring_tasks: dict[int, asyncio.Task[None]] = {}
 
         self.connected = False
+        self._connected_at: float | None = None
         self.authenticated = False
         self.connections = 0
         self.last_error: str | None = None
@@ -1648,6 +1653,7 @@ class AiPortService:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
         self.connected = False
+        self._connected_at = None
         self.authenticated = False
         return cleanup_ok
 
@@ -1670,27 +1676,46 @@ class AiPortService:
         return url, headers
 
     async def _run_loop(self) -> None:
-        backoff = 1.0
+        backoff = _AIPORT_INITIAL_BACKOFF_S
         while not self._stopping:
             self._wake.clear()
             has_token = bool((self.store.state.get("management") or {}).get("token"))
             if not self.adopted and not has_token:
+                backoff = _AIPORT_INITIAL_BACKOFF_S
                 # Wait until Protect calls POST /api/1.2/manage
                 await self._wake.wait()
                 continue
+            self._connected_at = None
             try:
                 await self._connect_once()
-                backoff = 1.0
+                if self._stopping:
+                    return
+                if not self.adopted and not (self.store.state.get("management") or {}).get("token"):
+                    backoff = _AIPORT_INITIAL_BACKOFF_S
+                    continue
+                reason = "closed by controller"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._stopping:
+                    return
                 self.connected = False
                 self.authenticated = False
                 self.last_error = redact_credentials(f"{type(exc).__name__}: {exc}")
-                LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
-                backoff = min(30.0, backoff * 2)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+                reason = self.last_error
+            if (
+                self._connected_at is not None
+                and (time.monotonic() - self._connected_at) >= _AIPORT_STABLE_SECONDS
+            ):
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            wait_s = backoff
+            backoff = min(_AIPORT_MAX_BACKOFF_S, backoff * 2)
+            LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", reason, wait_s)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            except TimeoutError:
+                pass
 
     async def _send_msg(
         self,
@@ -1751,6 +1776,7 @@ class AiPortService:
                 if not superseded:
                     self._ws = ws
                     self.connected = True
+                    self._connected_at = time.monotonic()
                     self.authenticated = False
                     self.last_error = None
                     self.connections += 1
@@ -1794,6 +1820,7 @@ class AiPortService:
 
             time_sync_task = asyncio.create_task(self._time_sync_loop(), name="keystone-aiport-ts")
 
+            factory_reset_committed = False
             try:
                 async for msg in ws:
                     raw_text: str | None = None
@@ -1820,6 +1847,7 @@ class AiPortService:
                         # handler before it persists the unadopted state. A failed or
                         # superseded reset leaves the connection alive.
                         if await self._handle_msg(parsed, epoch, generation):
+                            factory_reset_committed = True
                             break
                         continue
                     task = asyncio.create_task(
@@ -1827,6 +1855,26 @@ class AiPortService:
                     )
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
+                close_code = getattr(ws, "close_code", None)
+                if (
+                    not self._stopping
+                    and not factory_reset_committed
+                    and generation == self._adoption_generation
+                    and close_code not in (None, 1000, 1001)
+                ):
+                    hint = ""
+                    if (
+                        close_code == 1006
+                        and self.adopted
+                        and self._connected_at is not None
+                        and (time.monotonic() - self._connected_at) < _AIPORT_STABLE_SECONDS
+                    ):
+                        hint = non_ubiquiti_mac_hint(
+                            self.mac,
+                            configured_mac=self.config.aiport.mac,
+                            config_key="aiport.mac",
+                        )
+                    raise ConnectionError(f"AI Port WSS closed (close_code={close_code}){hint}")
             finally:
                 owned: list[asyncio.Task[None]] = []
                 if time_sync_task is not None:

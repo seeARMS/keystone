@@ -45,7 +45,7 @@ The virtual AI Key (`UP-AI-KEY`, `0xa5f0`).
 | --- | --- | --- | --- |
 | `enabled` | `true` | `KEYSTONE_DEVICE_ENABLED` | Set `false` for a standalone AI-Port-only instance. It disables the virtual AI Key, search database sync, CLIP embeddings and the VLM worker, so the instance needs no PostgreSQL. At least one of `device.enabled` and `aiport.enabled` must be true. |
 | `hostname` | `keystone` | `KEYSTONE_DEVICE_HOSTNAME` | Name the AI Key advertises to Protect |
-| `mac` | empty | `KEYSTONE_DEVICE_MAC` | Auto-generated (locally administered unicast) and persisted in `state_dir` if blank. Accepts colons or hyphens and must be unicast. |
+| `mac` | empty | `KEYSTONE_DEVICE_MAC` | Auto-generated (unicast Ubiquiti OUI prefix for Protect 7.4.118+ compatibility) and persisted in `state_dir` if blank. Accepts colons or hyphens and must be unicast. Changing it clears stale adoption state so Protect can re-adopt. |
 | `advertise_ip` | empty (auto) | `KEYSTONE_DEVICE_ADVERTISE_IP` | LAN IP advertised to Protect. Auto-detected toward `controller.host` if blank. Set it to the address Protect can reach behind NAT, a LoadBalancer or a dedicated IP. |
 | `bind_host` | `0.0.0.0` | `KEYSTONE_DEVICE_BIND_HOST` | Listen address for the AI Key management port. Also the default for `aiport.bind_host`. |
 | `mgmt_port` | `8080` | `KEYSTONE_DEVICE_MGMT_PORT` | AI Key adoption management HTTPS (`/api/info`, `/api/adopt`, `/api/readopt`) |
