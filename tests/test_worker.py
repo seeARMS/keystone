@@ -1180,6 +1180,32 @@ async def test_video_notification_uses_event_start_and_middle_frame(worker, has_
     assert notification["thumbnail_jpeg"] == frames[1]
 
 
+async def test_video_caption_preserves_key_moments_when_start_missing_from_payload_and_url(worker):
+    worker.config.vision.max_frames = 1
+    worker.config.embeddings.enabled = False
+    worker._extract_frame.side_effect = [b"key-moment-frame"]
+    end_ms = EXPORT_START + 15_000
+    key_moment_ms = end_ms - 11_000
+    body = caption_request("evt-no-start")["payload"]
+    body.update(
+        end=end_ms,
+        keyMoments=[key_moment_ms],
+        thumbnailMeta=[{
+            "ts": key_moment_ms,
+            "roi": {"trackerId": 1, "coord": [200, 100, 300, 400], "objectType": "person"},
+        }],
+    )
+    body["reqUrl"] = "/proxy/protect/api/video/export"
+    del body["start"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert [m["keyMomentMs"] for m in payload["keyMomentsTags"]] == [key_moment_ms]
+    worker.notifier.notify.assert_awaited_once()
+    assert worker.notifier.notify.await_args.kwargs["event_timestamp_ms"] is None
+
+
 def on_demand_request(event="manual"):
     return {
         "command": "RequestAI",

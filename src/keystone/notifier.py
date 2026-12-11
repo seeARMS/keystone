@@ -85,12 +85,12 @@ class EventNotifier:
 
     async def _send_webhook(self, payload: dict[str, Any], *, thumbnail_jpeg: bytes | None) -> None:
         try:
-            body = json.dumps(payload).encode("utf-8")
-            if thumbnail_jpeg and len(body) < _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
+            body = aiohttp.JsonPayload(payload)
+            if thumbnail_jpeg and (body.size or 0) < _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
                 thumbnail = await asyncio.to_thread(_webhook_thumbnail, thumbnail_jpeg)
                 if thumbnail:
-                    with_thumbnail = json.dumps({**payload, "thumbnail": thumbnail}).encode("utf-8")
-                    if len(with_thumbnail) <= _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
+                    with_thumbnail = aiohttp.JsonPayload({**payload, "thumbnail": thumbnail})
+                    if (with_thumbnail.size or 0) <= _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
                         body = with_thumbnail
             if self._session is None or self._session.closed:
                 self._session = aiohttp.ClientSession(
@@ -99,7 +99,7 @@ class EventNotifier:
                 )
             async with self._session.post(
                 self.config.webhook_url,
-                data=aiohttp.BytesPayload(body, content_type="application/json"),
+                data=body,
                 headers=self.config.webhook_headers,
             ) as resp:
                 if resp.status >= 300:

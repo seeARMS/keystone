@@ -3983,13 +3983,10 @@ class WorkerService:
         base_media_url = self._resolve_controller_url(str(body["reqUrl"]))
         event_start_ms = int(body.get("start") or 0)
         end_ms = int(body["end"])
-        start_ms = event_start_ms
-        if not start_ms:
-            query = dict(parse_qsl(urlsplit(base_media_url).query))
-            start_ms = int(query.get("start") or end_ms)
-        moments = sorted({int(m) for m in (body.get("keyMoments") or []) if start_ms <= int(m) <= end_ms})
-        if not moments:
-            moments = [(start_ms + end_ms) // 2]
+        query_start_ms = int(dict(parse_qsl(urlsplit(base_media_url).query)).get("start") or 0)
+        raw_moments = sorted({int(m) for m in (body.get("keyMoments") or []) if int(m) <= end_ms})
+        start_ms = event_start_ms or query_start_ms or (raw_moments[0] if raw_moments else end_ms)
+        moments = [m for m in raw_moments if start_ms <= m <= end_ms] or [(start_ms + end_ms) // 2]
         primary_key_moment_ms = moments[0]
 
         thumb_regions = [
@@ -4178,7 +4175,7 @@ class WorkerService:
                     and not query_embeddings
                     and self.config.vision.cross_camera_context_seconds > 0
                 )
-                if (needs_context or fallback_animal) and vlm_frames:
+                if needs_context or fallback_animal:
                     [full_vec] = await self.embedder.embed_image_crops(mid_frame, [(0.0, 0.0, 1.0, 1.0)])
                     if needs_context:
                         query_embeddings.append((None, full_vec))
