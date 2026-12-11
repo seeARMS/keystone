@@ -8354,6 +8354,7 @@ async def test_aiport_run_loop_backs_off_on_immediate_server_close(
     else:
         assert svc.last_error is not None and expect_error_sub in svc.last_error
         assert ("Protect 7.4.118+" in svc.last_error) is expect_hint
+        assert ("--target aiport --yes" in svc.last_error) is expect_hint
     warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
     assert len(warnings) == 6
     assert "retrying in 1s" in warnings[0]

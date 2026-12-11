@@ -2014,9 +2014,9 @@ async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti
         assert "close_code=1006" in ctrl.last_error
         if expect_hint:
             assert "Protect 7.4.118+" in ctrl.last_error
+            assert "keystone reset-adoption --target aikey --yes" in ctrl.last_error
             if pinned:
                 assert "device.mac=" in ctrl.last_error
-            else:
-                assert "reset-adoption" in ctrl.last_error
+                assert "update device.mac to a Ubiquiti OUI MAC" in ctrl.last_error
         else:
             assert "Protect 7.4.118+" not in ctrl.last_error

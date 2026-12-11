@@ -54,7 +54,7 @@ Protect discovers an unadopted AI Key exclusively via **UDP port `10001`**.
 UniFi Protect 7.4.118 and later refuse AI Key and AI Port connections whose MAC address does not use a Ubiquiti OUI prefix. Newer Keystone releases generate Ubiquiti-prefixed MACs automatically for fresh installs and after a reset, but installs adopted on an older Keystone release keep their persisted locally administered MAC until reset.
 
 1. Upgrade Keystone to the latest release (and clear `device.mac` / `aiport.mac` if you previously pinned a non-Ubiquiti MAC).
-2. Stop Keystone, run `keystone reset-adoption --yes`, and start Keystone again (commands for Docker, Linux/Proxmox, macOS, and Home Assistant are in [Resetting adoption](/docs/after-adoption/#resetting-adoption)). Downloaded models, your face gallery, activity history, and search index are preserved.
+2. Stop Keystone, run `keystone reset-adoption --keep-tls-pins --yes` (or pass `--target aikey` / `--target aiport` if only one virtual device needs a new MAC, which also keeps controller TLS pins), and start Keystone again. Platform commands for Docker, Linux/Proxmox, macOS, and Home Assistant are in [Resetting adoption](/docs/after-adoption/#resetting-adoption). Downloaded models, your face gallery, activity history, and search index are preserved.
 3. Adopt the new **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, re-pair any AI Port cameras, and remove the old offline device card(s) in Protect.
 
 ## "Connected to another console" or "Reassign this device" [#reset-adoption]

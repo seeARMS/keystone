@@ -1820,7 +1820,6 @@ class AiPortService:
 
             time_sync_task = asyncio.create_task(self._time_sync_loop(), name="keystone-aiport-ts")
 
-            factory_reset_committed = False
             try:
                 async for msg in ws:
                     raw_text: str | None = None
@@ -1847,8 +1846,7 @@ class AiPortService:
                         # handler before it persists the unadopted state. A failed or
                         # superseded reset leaves the connection alive.
                         if await self._handle_msg(parsed, epoch, generation):
-                            factory_reset_committed = True
-                            break
+                            return
                         continue
                     task = asyncio.create_task(
                         self._handle_msg(parsed, epoch, generation)
@@ -1858,7 +1856,6 @@ class AiPortService:
                 close_code = getattr(ws, "close_code", None)
                 if (
                     not self._stopping
-                    and not factory_reset_committed
                     and generation == self._adoption_generation
                     and close_code not in (None, 1000, 1001)
                 ):
@@ -1873,6 +1870,7 @@ class AiPortService:
                             self.mac,
                             configured_mac=self.config.aiport.mac,
                             config_key="aiport.mac",
+                            target="aiport",
                         )
                     raise ConnectionError(f"AI Port WSS closed (close_code={close_code}){hint}")
             finally:

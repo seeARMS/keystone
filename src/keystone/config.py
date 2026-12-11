@@ -59,18 +59,22 @@ def is_ubiquiti_mac(mac: str) -> bool:
     return f"{factory_first:02X}{normalized[2:6]}" in UBIQUITI_MAC_PREFIXES
 
 
-def non_ubiquiti_mac_hint(mac: str, *, configured_mac: str, config_key: str) -> str:
+def non_ubiquiti_mac_hint(
+    mac: str, *, configured_mac: str, config_key: str, target: str
+) -> str:
     """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
     if is_ubiquiti_mac(mac):
         return ""
+    reset_cmd = f"keystone reset-adoption --target {target} --yes"
     if configured_mac:
         return (
             f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
-            f"clear or update {config_key} and restart Keystone to re-adopt in Protect"
+            f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
+            "then restart Keystone to re-adopt in Protect"
         )
     return (
         f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
-        "stop Keystone, run 'keystone reset-adoption --yes', restart, and re-adopt in Protect"
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
     )
 
 
