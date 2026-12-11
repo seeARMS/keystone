@@ -177,11 +177,18 @@ sudo launchctl bootstrap system "$plist"
 </Tab>
 <Tab value="Home Assistant">
 
-Open **Advanced SSH & Web Terminal** (with **Protection mode** off), reset adoption inside Keystone's container, then restart the Keystone app from Home Assistant's **Info** tab:
+Open **Advanced SSH & Web Terminal** (with **Protection mode** off). First capture Keystone's image and `/data` mount while it is running:
 
 ```bash
 container=$(docker ps --filter name=keystone --format '{{.Names}}')
-docker exec "$container" keystone reset-adoption --yes
+image=$(docker inspect -f '{{.Config.Image}}' "$container")
+data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$container")
+```
+
+Stop the Keystone app from Home Assistant's **Info** tab so the daemon cannot write `device-state.json` back, then run `reset-adoption` against `/data` and start the app again:
+
+```bash
+docker run --rm -v "$data:/data" --entrypoint /app/ha-bin/keystone "$image" reset-adoption --yes
 ```
 
 </Tab>
