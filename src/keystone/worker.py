@@ -3980,8 +3980,13 @@ class WorkerService:
         body = job.payload
         camera_id = str(body["camera"])
         event_id = str(body["event"])
-        start_ms = int(body["start"])
+        base_media_url = self._resolve_controller_url(str(body["reqUrl"]))
+        event_start_ms = int(body.get("start") or 0)
         end_ms = int(body["end"])
+        start_ms = event_start_ms
+        if not start_ms:
+            query = dict(parse_qsl(urlsplit(base_media_url).query))
+            start_ms = int(query.get("start") or end_ms)
         moments = sorted({int(m) for m in (body.get("keyMoments") or []) if start_ms <= int(m) <= end_ms})
         if not moments:
             moments = [(start_ms + end_ms) // 2]
@@ -4003,7 +4008,6 @@ class WorkerService:
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_metadata(job, start_ms, end_ms, window)
 
-        base_media_url = self._resolve_controller_url(str(body["reqUrl"]))
         media_url = rewrite_export_to_mp4(base_media_url, window=window)
         mp4_bytes = await self._fetch_bytes(media_url)
 
@@ -4021,6 +4025,7 @@ class WorkerService:
             frame_cache[ts] = frame
             cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
         vlm_frames = [frame_cache[ts] for ts in chosen]
+        mid_frame = vlm_frames[len(vlm_frames) // 2]
         vlm_offsets = [(ts - clip_start) / 1000.0 for ts in chosen]
 
         # Precompute CLIP crop embeddings before VLM so they can both corroborate
@@ -4174,7 +4179,6 @@ class WorkerService:
                     and self.config.vision.cross_camera_context_seconds > 0
                 )
                 if (needs_context or fallback_animal) and vlm_frames:
-                    mid_frame = vlm_frames[len(vlm_frames) // 2]
                     [full_vec] = await self.embedder.embed_image_crops(mid_frame, [(0.0, 0.0, 1.0, 1.0)])
                     if needs_context:
                         query_embeddings.append((None, full_vec))
@@ -4822,7 +4826,7 @@ class WorkerService:
             thumb_jpeg=self._pick_activity_thumb(
                 face_result,
                 plate_result,
-                vlm_frames[len(vlm_frames) // 2],
+                mid_frame,
             ),
         )
         await self.notifier.notify(
@@ -4833,6 +4837,8 @@ class WorkerService:
             tags=tag_names,
             attributes=vlm_result.attributes,
             identities=identity_dicts,
+            event_timestamp_ms=event_start_ms or None,
+            thumbnail_jpeg=mid_frame,
         )
 
     async def _run_describe_image(self, job: _QueuedJob) -> None:

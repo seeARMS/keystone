@@ -1155,6 +1155,31 @@ def caption_request(event, ram_type="video"):
     }
 
 
+@pytest.mark.parametrize("has_event_start", [True, False])
+async def test_video_notification_uses_event_start_and_middle_frame(worker, has_event_start):
+    worker.config.vision.max_frames = 3
+    worker.config.caption_window_ms = 6000
+    worker.config.embeddings.enabled = False
+    frames = [b"first frame", b"middle frame", b"last frame"]
+    worker._extract_frame.side_effect = frames
+    start = EXPORT_START
+    body = caption_request("evt")["payload"]
+    body.update(start=start, end=start + 15_000, keyMoments=[start + 10_000], thumbnailMeta=[])
+    body["reqUrl"] = EXPORT_URL
+    if not has_event_start:
+        del body["start"]
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    media_url = worker._fetch_bytes.await_args.args[0]
+    assert parse_qs(urlsplit(media_url).query)["start"] == [str(start + 7000)]
+    assert worker.vision.describe.await_args.args[0] == frames
+    worker.notifier.notify.assert_awaited_once()
+    notification = worker.notifier.notify.await_args.kwargs
+    assert notification["event_timestamp_ms"] == (start if has_event_start else None)
+    assert notification["thumbnail_jpeg"] == frames[1]
+
+
 def on_demand_request(event="manual"):
     return {
         "command": "RequestAI",

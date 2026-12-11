@@ -205,12 +205,13 @@ Keystone sends one notification for each video event Protect asks the AI Key to 
 
 ### Payload [#payload]
 
-The webhook and MQTT message carry the same JSON object:
+Webhooks and MQTT messages share these JSON fields. Webhooks can also include a `thumbnail`.
 
 ```json
 {
   "source": "keystone",
   "timestamp": 1765200000000,
+  "eventTimestampMs": 1765199940000,
   "cameraId": "<Protect camera ID>",
   "cameraName": "Front Door",
   "eventId": "<Protect event ID>",
@@ -225,7 +226,8 @@ The webhook and MQTT message carry the same JSON object:
 | Field | Contents |
 | --- | --- |
 | `source` | Always `keystone` |
-| `timestamp` | When Keystone sent the notification, in Unix epoch milliseconds |
+| `timestamp` | When Keystone created the notification after processing, in Unix epoch milliseconds |
+| `eventTimestampMs` | When the event started according to Protect, in Unix epoch milliseconds. Falls back to `timestamp` when Protect doesn't supply a start time. |
 | `cameraId` | Protect's camera ID, the same key `cameras:` entries in `config.yaml` use |
 | `cameraName` | The camera's display name: its `name` in `config.yaml` if set, otherwise its name in Protect, or the camera ID if neither is known |
 | `eventId` | Protect's event ID |
@@ -234,6 +236,7 @@ The webhook and MQTT message carry the same JSON object:
 | `attributes` | Details the vision model reported, when present: `vehicle_color`, `vehicle_make`, `vehicle_type`, `clothing`, `accessories`, `carrier`. Empty keys are omitted. |
 | `identities` | Verified identities (see below); empty when nobody was recognized |
 | `people` | Just the names from `identities`, as a list of strings |
+| `thumbnail` | Optional JPEG data URL (`data:image/jpeg;base64,...`) from the middle of the selected event frames. Only webhooks include it. Keystone omits the image if it cannot encode it within 32 KiB or if adding it would make the JSON body exceed 56 KiB. |
 
 Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) or `propagated` (carried over from a recent sighting on another camera). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
 
