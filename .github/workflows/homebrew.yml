@@ -81,7 +81,14 @@ jobs:
       - name: Install Homebrew Python on Intel
         if: runner.arch == 'X64'
         # The Intel image ships python.org symlinks where Homebrew links its versioned commands.
-        run: brew install --overwrite python@3.13
+        run: |
+          # The Intel image's legacy OpenSSL link blocks Homebrew's OpenSSL dependency upgrade.
+          brew_prefix=$(brew --prefix)
+          openssl_link="$brew_prefix/bin/openssl"
+          if [[ -L "$openssl_link" && "$openssl_link" -ef "$brew_prefix/opt/openssl@1.1/bin/openssl" ]]; then
+            rm -- "$openssl_link"
+          fi
+          brew install --overwrite python@3.13
       - name: Install and test formula
         shell: bash
         run: |
