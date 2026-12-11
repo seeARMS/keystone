@@ -4520,9 +4520,13 @@ class AiPortService:
                         if local is not None and local.overflowed:
                             break
                         analysis_mono = time.monotonic()
+                        queue_ms = (
+                            max(0, round((analysis_mono - now_mono) * 1000))
+                            if frame_reader is not None and camera_clock is not None else 0
+                        )
                         if clock_epoch is not None:
-                            queue_ms = max(0, round((analysis_mono - now_mono) * 1000))
-                            current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms) + queue_ms
+                            current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms)
+                        current_lag_ms += queue_ms
                         if timing is not None or clock_epoch is not None:
                             cam.record_analyzer_lag(current_lag_ms, analysis_mono)
                         if clock_epoch is None:
@@ -4540,8 +4544,9 @@ class AiPortService:
                                     stream_ms = timing[0] + wall_ms - anchored_wall_ms
                             elif direct_lag is not None:
                                 behind_ms = direct_behind_ms
-                                current_lag_ms = max(current_lag_ms, behind_ms)
-                                cam.record_analyzer_lag(behind_ms, analysis_mono)
+                                decoder_lag_ms = behind_ms + queue_ms
+                                current_lag_ms = max(current_lag_ms, decoder_lag_ms)
+                                cam.record_analyzer_lag(decoder_lag_ms, analysis_mono)
                                 if frames_this_run > 1 and behind_ms >= DIRECT_RTSP_MAX_LAG_MS:
                                     direct_overflowed = True
                                     break

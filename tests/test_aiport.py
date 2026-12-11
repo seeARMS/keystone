@@ -4811,11 +4811,17 @@ def _analyzer_stream_process():
 
 
 @pytest.mark.parametrize(
-    ("release_at", "processed_indices"),
-    [(102.5, [0, 1, 2, 3, 4]), (104.0, [0, 1, 4])],
-    ids=["short-burst", "stale-backlog"],
+    ("release_at", "processed_indices", "missing_timestamp", "expected_lag"),
+    [
+        (102.5, [0, 1, 2, 3, 4], False, 1500),
+        (102.5, [0, 1, 2, 3, 4], True, 1250),
+        (104.25, [0, 1, 4], False, 2250),
+    ],
+    ids=["short-burst", "short-burst-with-read-time-fallback", "stale-backlog"],
 )
-async def test_live_analyzer_keeps_snapshot_and_pts_alignment(tmp_path, monkeypatch, release_at, processed_indices):
+async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
+    tmp_path, monkeypatch, release_at, processed_indices, missing_timestamp, expected_lag,
+):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.enabled = False
     svc.config.aiport.camera_clock = "ALL"
@@ -4828,7 +4834,7 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(tmp_path, monkeypa
     monkeypatch.setattr(relay, "start", lambda: None)
     local = relay.subscribe_local()
     local.first_ts_ms = 10_000
-    local.mark_live(10_000)
+    local.mark_live(10_000, wall_ms=100_000)
     timing = Mock(wraps=local.frame_timing)
     monkeypatch.setattr(local, "frame_timing", timing)
     monkeypatch.setattr(relay, "subscribe_local", lambda: local)
@@ -4837,7 +4843,8 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(tmp_path, monkeypa
     for pts in (9_000, 9_500, 10_000):
         prft = struct.pack(">IIQQ", 1 << 24, 1, ((2_208_988_800 + 100) << 32) + (pts << 32) // 1000, pts * 90)
         pts_clock.observe(prft, 90_000 + pts)
-    lookup = Mock(wraps=pts_clock._calibration_for_pts)
+    calibration_for_pts = pts_clock._calibration_for_pts
+    lookup = Mock(side_effect=lambda pts: None if missing_timestamp and pts == 11_000 else calibration_for_pts(pts))
     monkeypatch.setattr(pts_clock, "_calibration_for_pts", lookup)
     monkeypatch.setattr(aiport, "CameraClock", lambda: pts_clock)
 
@@ -4930,11 +4937,13 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(tmp_path, monkeypa
     assert pts_clock.frame_times.empty() and not pts_clock.failed
     assert [call.args[1] for call in update.call_args_list] == [large[i] for i in processed_indices[1:]]
     assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [
-        100_000 + 500 * i for i in processed_indices[1:]
+        100_000 + 500 * i + (250 if missing_timestamp and i == 2 else 0) for i in processed_indices[1:]
     ]
     drops = len(small) - len(processed_indices)
     svc._cameras[cam.device_id] = cam
-    assert svc.status()["pairedCameras"][0]["analyzerDroppedRecent"] == drops
+    status = svc.status()["pairedCameras"][0]
+    assert status["analyzerDroppedRecent"] == drops
+    assert status["analyzerLagMs"] == expected_lag
     now = release_at + 300.0
     status = svc.status()["pairedCameras"][0]
     assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (
