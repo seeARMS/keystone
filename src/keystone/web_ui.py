@@ -28,6 +28,7 @@ from aiohttp.typedefs import Handler
 
 from .auth import normalize_ip
 from .brand import APP_NAME
+from .event_clips import EventClips
 from .frame_cache import EventFrameCache
 from .history import HistoryStore
 from .history_query import HistoryQuery, query_history
@@ -244,6 +245,7 @@ def create_status_app(
     *,
     history: HistoryStore | None = None,
     frame_cache: EventFrameCache | None = None,
+    event_clips: EventClips | None = None,
     allowed_clients: Iterable[str] = (),
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
@@ -375,6 +377,8 @@ def create_status_app(
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/events/{event_id:[^/]*}/frames", api_event_frames)
+    if event_clips is not None:
+        app.router.add_get("/api/events/{event_id}/clip.mp4", event_clips.serve, allow_head=False)
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)

@@ -89,12 +89,19 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `/api/status` | The full status snapshot as JSON, the same data the service cards use |
 | `/api/events` | Recent event captions as JSON |
 | `GET /api/events/{event_id}/frames` | Up to eight recent keyframes with epoch timestamps, offsets from the first frame (both in milliseconds), and JPEG data URLs |
+| `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 
 Event frames expire after 24 hours (bounded to 120 events and 24 MiB in memory); expired entries are never returned and are pruned on subsequent cache activity. Unknown, evicted, and expired events return HTTP 404.
+
+Event clips are available when the dashboard is enabled. By default, the same clients that can read event frames can fetch clips. If `web.allowed_clients` is empty, anyone who can reach the dashboard can retrieve recent clips. FFmpeg with libx264 and ffprobe are required.
+
+To require an additional credential for clips, set a strong secret in the Keystone service environment as `KEYSTONE_EVENT_CLIP_TOKEN` and restart Keystone. Clients must then send `Authorization: Bearer <token>` over a trusted private network or HTTPS. The token never overrides the dashboard allowlist.
+
+Only new Protect video caption jobs supply clips. For events up to 30 seconds Keystone requests the event with a short lead-in. Longer events use the available caption window. Original exports (which can include audio) stay in memory for up to three minutes, limited to 32 events, 48 MiB each and 96 MiB total. Keystone uses temporary files during conversion and returns only silent video, up to 40 seconds and 8 MiB. Missing or expired clips return 404. If a token is required, missing or incorrect credentials return 401. A busy or unavailable encoder returns 503.
 
 Useful `/api/status` fields include `search.semanticIndex.ready` (false with zero tags while the search index loads at startup), `embeddings.modelProfile` (the active Find Anything model profile) and the AI Port's per-camera `framesAnalyzed` and `eventsEmitted` counters, which reset on restart.
 

@@ -2097,3 +2097,19 @@ async def test_waiting_caption_leaves_worker_available_for_speech(worker):
         await asyncio.wait_for(worker._queue.join(), 1)
 
     assert order == ["first", "speech", "queued"]
+
+
+async def test_playback_extends_export_without_shifting_caption(worker, seeks):
+    del worker._fetch_bytes, worker._extract_frame
+    worker.event_clips = Mock()
+    worker._fetch_media = AsyncMock(
+        return_value=(b"mp4", {"x-start-timestamp": str(EXPORT_START - 4000)})
+    )
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": EXPORT_URL, "resUrl": "/result", "camera": "cam",
+        "event": "evt", "start": EXPORT_START, "end": EXPORT_START + 15_000,
+        "keyMoments": [EXPORT_START + 3000],
+    })
+    assert f"start={EXPORT_START - 3000}" in worker._fetch_media.await_args.args[0]
+    worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
+    assert seeks == ["7.000"]
