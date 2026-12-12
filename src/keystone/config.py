@@ -225,6 +225,10 @@ class AccelerationConfig:
     # buffers bypass Intel NEO's 16 MiB device USM pool, preventing xe CCS page-fault
     # CAT errors on Intel Xe2/Xe3 GPUs. Ignored on CPU/NPU-only configs.
     openvino_gpu_large_allocations: bool = True
+    # Who runs ONNX models on an OpenVINO GPU: "onnxruntime" (onnxruntime-openvino's bundled
+    # OpenVINO), "openvino" (the openvino package, the one the OpenVINO caption model uses) or
+    # "auto" (openvino when vision.provider is openvino, so one GPU plugin drives the GPU).
+    openvino_onnx_backend: str = "auto"
     coreml_compute_units: str = "CPUAndNeuralEngine"
     coreml_model_format: str = "MLProgram"
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
@@ -629,6 +633,11 @@ class Config:
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
+        if self.acceleration.openvino_onnx_backend == "auto":
+            # Two OpenVINO GPU plugins in one process can crash the caption model (see ort_runtime).
+            # Only the AI Key starts a caption client, so an AI-Port-only instance keeps ONNX Runtime.
+            captions = self.device.enabled and self.vision.provider == "openvino"
+            self.acceleration.openvino_onnx_backend = "openvino" if captions else "onnxruntime"
         self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
@@ -985,6 +994,7 @@ class Config:
             COREML_COMPUTE_UNITS,
             COREML_MODEL_FORMATS,
             MIGRAPHX_PRECISIONS,
+            OPENVINO_ONNX_BACKENDS,
             normalize_accel_provider,
             normalize_ffmpeg_hwaccel,
             normalize_openvino_precision,
@@ -1000,6 +1010,13 @@ class Config:
         acc.cpu_models = [label.strip() for label in acc.cpu_models]
         acc.openvino_device = (acc.openvino_device or "AUTO:GPU,CPU").strip() or "AUTO:GPU,CPU"
         acc.openvino_precision = normalize_openvino_precision(acc.openvino_precision)
+        backend = str(acc.openvino_onnx_backend or "auto").strip().lower()
+        if backend not in OPENVINO_ONNX_BACKENDS:
+            raise ValueError(
+                f"acceleration.openvino_onnx_backend must be one of {OPENVINO_ONNX_BACKENDS} "
+                f"(got {acc.openvino_onnx_backend!r})"
+            )
+        acc.openvino_onnx_backend = backend
         acc.openvino_gpu_large_allocations = (
             _as_bool(acc.openvino_gpu_large_allocations)
             if isinstance(acc.openvino_gpu_large_allocations, str)
@@ -1486,6 +1503,7 @@ def load_config(
         ("ACCEL_COREML_CACHE_DIR", cfg.acceleration, "coreml_cache_dir", str),
         ("ACCEL_MIGRAPHX_PRECISION", cfg.acceleration, "migraphx_precision", str),
         ("ACCEL_MIGRAPHX_CACHE_DIR", cfg.acceleration, "migraphx_cache_dir", str),
+        ("ACCEL_OPENVINO_ONNX_BACKEND", cfg.acceleration, "openvino_onnx_backend", str),
         (
             "ACCEL_OPENVINO_GPU_LARGE_ALLOCATIONS",
             cfg.acceleration,
