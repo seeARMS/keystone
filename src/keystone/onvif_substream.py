@@ -718,14 +718,14 @@ async def _discover_on_port(
             )
         )
 
-    media_url: str | None = None
-    media_ns = _TRT_NS
-    profiles: list[OnvifProfile] = []
-    for endpoint, ns, req_body in media_attempts:
+    # A camera can list only its main profile on Media1 and the sub-stream on Media2, so a
+    # service with no usable candidate does not end the search.
+    spoke_media = False
+    for media_url, media_ns, req_body in media_attempts:
         try:
             p_status, p_xml, wsse_created = await _authenticated_soap(
                 session,
-                endpoint,
+                media_url,
                 req_body,
                 device_url=device_url,
                 username=username,
@@ -736,26 +736,45 @@ async def _discover_on_port(
             )
         except (OSError, aiohttp.ClientError, TimeoutError):
             continue
-        if p_status == 200:
-            found = _parse_profiles(p_xml)
-            if found:
-                profiles = found
-                media_url = endpoint
-                media_ns = ns
-                break
+        profiles = _parse_profiles(p_xml) if p_status == 200 else []
+        if not profiles:
+            continue
+        spoke_media = True
 
-    if not profiles or media_url is None:
-        return False, None
+        uri_cache: dict[str, str | None] = {}
 
-    uri_cache: dict[str, str | None] = {}
+        # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
+        # stream_url to its video source token so we never attach another camera's substream.
+        distinct_sources = {p.source_token for p in profiles if p.source_token}
+        if len(distinct_sources) > 1 or (distinct_sources and any(not p.source_token for p in profiles)):
+            matched_sources: set[str] = set()
+            for profile in profiles:
+                prof_url, wsse_created = await _fetch_profile_uri(
+                    session,
+                    media_url=media_url,
+                    media_ns=media_ns,
+                    profile_token=profile.token,
+                    main_parsed=main_parsed,
+                    device_url=device_url,
+                    username=username,
+                    password=password,
+                    timeout=timeout,
+                    nonce_counts=nonce_counts,
+                    wsse_created=wsse_created,
+                    uri_cache=uri_cache,
+                )
+                if prof_url and _same_stream_target(prof_url, stream_url):
+                    if not profile.source_token:
+                        return True, None
+                    matched_sources.add(profile.source_token)
+            if len(matched_sources) != 1:
+                return True, None
+            target_source = next(iter(matched_sources))
+            profiles = [p for p in profiles if p.source_token == target_source]
 
-    # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
-    # stream_url to its video source token so we never attach another camera's substream.
-    distinct_sources = {p.source_token for p in profiles if p.source_token}
-    if len(distinct_sources) > 1 or (distinct_sources and any(not p.source_token for p in profiles)):
-        matched_sources: set[str] = set()
-        for profile in profiles:
-            prof_url, wsse_created = await _fetch_profile_uri(
+        candidates = select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265)
+        for profile in candidates:
+            sub_url, wsse_created = await _fetch_profile_uri(
                 session,
                 media_url=media_url,
                 media_ns=media_ns,
@@ -769,42 +788,17 @@ async def _discover_on_port(
                 wsse_created=wsse_created,
                 uri_cache=uri_cache,
             )
-            if prof_url and _same_stream_target(prof_url, stream_url):
-                if not profile.source_token:
-                    return True, None
-                matched_sources.add(profile.source_token)
-        if len(matched_sources) != 1:
-            return True, None
-        target_source = next(iter(matched_sources))
-        profiles = [p for p in profiles if p.source_token == target_source]
-
-    candidates = select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265)
-    for profile in candidates:
-        sub_url, wsse_created = await _fetch_profile_uri(
-            session,
-            media_url=media_url,
-            media_ns=media_ns,
-            profile_token=profile.token,
-            main_parsed=main_parsed,
-            device_url=device_url,
-            username=username,
-            password=password,
-            timeout=timeout,
-            nonce_counts=nonce_counts,
-            wsse_created=wsse_created,
-            uri_cache=uri_cache,
-        )
-        if not sub_url or _same_stream_target(sub_url, stream_url):
-            continue
-        return True, OnvifSubstream(
-            url=sub_url,
-            profile_token=profile.token,
-            width=profile.width,
-            height=profile.height,
-            fps=profile.fps,
-            bitrate_kbps=profile.bitrate_kbps,
-        )
-    return True, None
+            if not sub_url or _same_stream_target(sub_url, stream_url):
+                continue
+            return True, OnvifSubstream(
+                url=sub_url,
+                profile_token=profile.token,
+                width=profile.width,
+                height=profile.height,
+                fps=profile.fps,
+                bitrate_kbps=profile.bitrate_kbps,
+            )
+    return spoke_media, None
 
 
 async def discover_onvif_substream(
