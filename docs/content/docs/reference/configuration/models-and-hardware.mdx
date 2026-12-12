@@ -73,6 +73,8 @@ The default InsightFace weights are licensed for non-commercial research. YuNet 
 
 For OpenCV Zoo models, set `detector: yunet`, `det_size: 640` and `recognizer: sface`. For offline installs, place `face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx` in `faces.model_dir` and set `faces.auto_download: false`.
 
+For tilted or ceiling-corner cameras where faces appear sideways in the frame, configure per-camera [`cameras.<camera-id>.face_scan_rotations`](/docs/reference/configuration/core/#cameras) (see [Tilted or ceiling-corner cameras](/docs/features/face-recognition/#tilted-cameras)).
+
 ## enhance [#enhance]
 
 Native Protect **Face Image Enhancement** (`supportFaceEnhancement` / `enhanceImage`). Protect sends face crops; Keystone restores them and posts the JPEG back to Protect's `enhancedImages` table. See [Enhance Face](/docs/features/face-recognition/#enhance-face).

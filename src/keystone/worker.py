@@ -39,7 +39,12 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 import aiohttp
 from PIL import Image, ImageColor
 
-from .config import PROTECT_RETRO_BUDGET_PER_PROCESSOR, Config, normalize_camera_id
+from .config import (
+    PROTECT_RETRO_BUDGET_PER_PROCESSOR,
+    Config,
+    lookup_camera_config,
+    normalize_camera_id,
+)
 from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
@@ -1656,14 +1661,11 @@ class WorkerService:
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
     def _lookup_camera_config(self, camera_id: str) -> Any:
-        cam = self.config.cameras.get(camera_id)
-        if cam is not None:
-            return cam
-        norm = normalize_camera_id(camera_id)
-        for key, entry in self.config.cameras.items():
-            if normalize_camera_id(key) == norm:
-                return entry
-        return None
+        return lookup_camera_config(self.config.cameras, camera_id)
+
+    def _camera_face_scan_rotations(self, camera_id: str) -> tuple[int, ...]:
+        cam = self._lookup_camera_config(camera_id)
+        return tuple(cam.face_scan_rotations) if cam and cam.face_scan_rotations else ()
 
     def _camera_label(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
@@ -2399,7 +2401,9 @@ class WorkerService:
             for ts in ordered[: max(1, self.config.faces.max_frames)]
         ]
         try:
-            return await self.faces.analyze_frames(frames)
+            return await self.faces.analyze_frames(
+                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Face recognition failed (event=%s): %s", body.get("event"), exc)
@@ -2459,12 +2463,17 @@ class WorkerService:
         )
         return payload, images
 
-    async def _scan_faces_images(self, images: list[bytes]) -> FaceEventResult | None:
+    async def _scan_faces_images(
+        self, images: list[bytes], camera_id: str = ""
+    ) -> FaceEventResult | None:
         if not self.faces_active or not images:
             return None
         assert self.faces is not None
         try:
-            return await self.faces.analyze_frames([(None, img, []) for img in images[:2]])
+            return await self.faces.analyze_frames(
+                [(None, img, []) for img in images[:2]],
+                rotations=self._camera_face_scan_rotations(camera_id),
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Face recognition failed: %s", exc)
@@ -2496,7 +2505,9 @@ class WorkerService:
                 regions = [box for _tr, box, _conf in veh_by_ts[nearest_ts][:4]]
             frames.append((ts, frame_cache[ts], regions))
         try:
-            return await self.faces.analyze_frames(frames)
+            return await self.faces.analyze_frames(
+                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+            )
         except Exception as exc:
             self.faces.last_error = str(exc)
             LOG.warning("Vehicle face check failed (event=%s): %s", body.get("event"), exc)
@@ -4967,7 +4978,9 @@ class WorkerService:
             [full_vec] = await self.embedder.embed_image_crops(img_bytes, [(0.0, 0.0, 1.0, 1.0)])
             query_embeddings.append((None, full_vec))
         face_result = (
-            await self._scan_faces_images([img_bytes]) if event_may_contain_people(body) else None
+            await self._scan_faces_images([img_bytes], camera_id)
+            if event_may_contain_people(body)
+            else None
         )
         self._log_face_result(event_id, camera_id, face_result)
         identities = self._merge_identities(
@@ -5446,7 +5459,7 @@ class WorkerService:
             query_embeddings.append((None, full_vec))
         # Reuse identities already established for this event by recognizeKeyFrames, plus a
         # fresh face scan of the summary frame.
-        face_result = await self._scan_faces_images(images)
+        face_result = await self._scan_faces_images(images, cam_id)
         self._log_face_result(evt_id, cam_id or "?", face_result)
         identities = self._merge_identities(
             list(self._event_identities.get(evt_id, [])),

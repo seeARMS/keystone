@@ -399,7 +399,7 @@ Re-scans the gallery and refreshes the embedding cache, then prints the same rep
 
 ### faces test [#faces-test]
 
-Detects and matches faces in images or video files. Videos (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, `.ts`) are sampled with FFmpeg; other files are read as images (`.jpg`, `.png`, `.webp`). For each face it prints the file, time, face size, detector score, sharpness and yaw, then `MATCH <name> (<similarity>, margin <margin>)` or `no match (<reason>)` with the top three scores. It prints `No faces detected.` when it finds none.
+Detects and matches faces in images or video files. Videos (`.mp4`, `.mov`, `.mkv`, `.avi`, `.webm`, `.ts`) are sampled with FFmpeg; other files are read as images (`.jpg`, `.png`, `.webp`). For each face it prints the file, time, face size, detector score, sharpness and yaw, then `MATCH <name> (<similarity>, margin <margin>)` or `no match (<reason>)` with the top three scores. It prints `No faces detected.` when it finds none. It has no camera selector and skips per-camera [`cameras.<camera-id>.face_scan_rotations`](/docs/reference/configuration/core/#cameras).
 
 | Argument / flag | Default | Description |
 | --- | --- | --- |

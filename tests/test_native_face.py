@@ -17,7 +17,7 @@ from PIL import Image
 
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
-from keystone.config import Config, FacesConfig, load_config
+from keystone.config import CameraContextConfig, Config, FacesConfig, load_config
 from keystone.control import ControlService, DeviceStateStore
 from keystone.face import (
     ARCFACE_TEMPLATE,
@@ -266,7 +266,7 @@ class _FakeAnalyzer:
     def prepare_sync(self) -> None:
         self.prepared += 1
 
-    def detect(self, img, *, regions=None, full_frame=True):
+    def detect(self, img, *, regions=None, full_frame=True, rotations=()):
         self.regions.append(list(regions or []))
         kps = ARCFACE_TEMPLATE + np.array([200.0, 100.0])
         return [
@@ -355,7 +355,7 @@ class _ScriptedRecognizer:
         self.gallery = type("G", (), {"redact_names": staticmethod(lambda t: t)})()
         self.calls = 0
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, *, rotations=()):
         self.calls += 1
         result = FaceEventResult(frames_scanned=len(frames))
         alice = _unit(21)
@@ -502,7 +502,7 @@ class _FakeFaceRecognizer:
         self.faces = faces or []
         self.calls: list[Any] = []
 
-    def detect_faces_in_frame(self, frame, regions):
+    def detect_faces_in_frame(self, frame, regions, *, rotations=()):
         self.calls.append((frame, list(regions)))
         return list(self.faces)
 
@@ -800,3 +800,37 @@ async def test_aiport_face_scan_cadence_resists_arrival_jitter(tmp_path):
     assert await svc._maybe_scan_faces(cam_direct, [person], frame, 100.0) == []
     assert await svc._maybe_scan_faces(cam_direct, [person], frame, 101.4) is None
     assert await svc._maybe_scan_faces(cam_direct, [person], frame, 101.5) == []
+
+
+async def test_aiport_face_scan_rotations_per_camera_and_default_off(tmp_path):
+    class _SpyRecognizer:
+        ready = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, tuple[int, ...]]] = []
+
+        def detect_faces_in_frame(self, frame, regions, *, rotations=()):
+            self.calls.append((len(regions), tuple(rotations)))
+            return []
+
+    rec = _SpyRecognizer()
+    svc = _aiport(tmp_path, recognizer=rec)
+    svc.config.cameras["02:11:22:33:44:AA"] = CameraContextConfig(
+        name="Corner MAC", face_scan_rotations=[90]
+    )
+    svc.config.cameras["6b039e9301c6cf03e415a5a9"] = CameraContextConfig(
+        name="Corner Protect ID", face_scan_rotations=[60, 90]
+    )
+    svc._update_camera_names(
+        [{"id": "6b039e9301c6cf03e415a5a9", "mac": "02:11:22:33:44:BB", "name": "Corner"}]
+    )
+
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    frame = _jpeg()
+    for dev_id in ("0211223344CC", "0211223344AA", "0211223344BB"):
+        cam = PairedCameraState(device_id=dev_id, stream_url="rtsp://x", enabled_types={"person", "face"})
+        cam.tracker = SmartDetectTracker(device_id=dev_id, snapshots=SnapshotRingBuffer(), allowed_types=set(cam.enabled_types))
+        await svc._maybe_scan_faces(cam, [person], frame, 100.0)
+
+    # Unconfigured camera gets empty tuple (); MAC-keyed gets (90,); Protect-ID-keyed gets (60, 90).
+    assert rec.calls == [(1, ()), (1, (90,)), (1, (60, 90))]

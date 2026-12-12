@@ -94,6 +94,7 @@ from .config import (
     PROTECT_API_PORT,
     CameraContextConfig,
     Config,
+    lookup_camera_config,
     non_ubiquiti_mac_hint,
     normalize_camera_id,
 )
@@ -964,6 +965,7 @@ class AiPortService:
         self._camera_names_task: asyncio.Task[None] | None = None
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
+        self._protect_camera_ids_by_mac: dict[str, str] = {}
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -1020,6 +1022,27 @@ class AiPortService:
         self._protect_camera_names, self._protect_camera_display_names = (
             parse_protect_camera_names(cameras, self.config.cameras)
         )
+        ids_by_mac: dict[str, str] = {}
+        for camera in cameras:
+            if not isinstance(camera, dict):
+                continue
+            raw_id = camera.get("id")
+            raw_mac = camera.get("mac")
+            cam_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            cam_mac = raw_mac.strip() if isinstance(raw_mac, str) else ""
+            if cam_id and cam_mac:
+                ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
+        self._protect_camera_ids_by_mac = ids_by_mac
+
+    def _camera_face_scan_rotations(self, device_id: str) -> tuple[int, ...]:
+        if not self.config.cameras:
+            return ()
+        protect_id = self._protect_camera_ids_by_mac.get(normalize_camera_id(device_id), "")
+        for ident in (device_id, protect_id):
+            entry = lookup_camera_config(self.config.cameras, ident) if ident else None
+            if entry and entry.face_scan_rotations:
+                return tuple(entry.face_scan_rotations)
+        return ()
 
     @property
     def native_faces_enabled(self) -> bool:
@@ -3830,8 +3853,11 @@ class AiPortService:
             return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
         cam.last_face_scan_frame = cam.frames_analyzed
+        rotations = self._camera_face_scan_rotations(cam.device_id)
         try:
-            faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
+            faces = await asyncio.to_thread(
+                recognizer.detect_faces_in_frame, frame, regions, rotations=rotations
+            )
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None

@@ -199,9 +199,14 @@ acceleration:
   gpu_loss_max_restarts: 3          # after this many GPU-loss restarts...
   gpu_loss_window_minutes: 30       # ...within this window, start on the CPU instead (no restart loop)
 
-# Optional per-camera spatial hints (keyed by UniFi Protect camera ID).
-# Helps the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
+# Optional per-camera hints and overrides (keyed by UniFi Protect camera ID, or paired AI Port camera MAC).
+# Hints help the vision model tell entering vs. exiting, toward vs. away from the house, or passing street traffic.
 # Find camera IDs in the Keystone status dashboard or Protect URLs.
+# face_scan_rotations (default: [], off) runs extra full-frame face-detector passes at the listed
+# clockwise angles (-180..180, up to 4) for ceiling-corner or tilted cameras where faces appear
+# sideways in the frame. Multiples of 90 use lossless transposes. Boxes and landmarks are mapped
+# back into original coordinates before NMS and alignment; person detection and Protect coordinates
+# stay unchanged. Cameras without face_scan_rotations pay zero extra cost.
 # cameras:
 #   cam_driveway_gate:
 #     name: Driveway Gate
@@ -209,6 +214,9 @@ acceleration:
 #   cam_front_yard:
 #     name: Front Yard
 #     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+#   cam_ceiling_corner:
+#     name: Ceiling Corner
+#     face_scan_rotations: [90]       # Extra clockwise face-scan angle(s) in degrees; default [] (off)
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.

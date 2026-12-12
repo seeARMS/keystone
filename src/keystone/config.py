@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import socket
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -244,10 +245,62 @@ class AccelerationConfig:
     enabled: bool = True
 
 
+MAX_CAMERA_FACE_SCAN_ROTATIONS = 4
+
+
+def normalize_face_scan_rotations(
+    raw: Any, *, field_name: str = "face_scan_rotations"
+) -> list[int]:
+    """Normalize clockwise face-scan rotation angles (degrees in -180..180, excluding 0)."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, int) and not isinstance(raw, bool) else raw
+    if not isinstance(items, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of integer degrees between -180 and 180")
+    normalized: list[int] = []
+    seen_mod: set[int] = set()
+    for value in items:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(
+                f"{field_name} entries must be integers between -180 and 180 (got {value!r})"
+            )
+        if not -180 <= value <= 180:
+            raise ValueError(f"{field_name} angles must be between -180 and 180 (got {value})")
+        mod = value % 360
+        if mod == 0 or mod in seen_mod:
+            continue
+        seen_mod.add(mod)
+        normalized.append(180 if value == -180 else value)
+    if len(normalized) > MAX_CAMERA_FACE_SCAN_ROTATIONS:
+        raise ValueError(
+            f"{field_name} accepts at most {MAX_CAMERA_FACE_SCAN_ROTATIONS} angles "
+            f"(got {len(normalized)})"
+        )
+    return normalized
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
     hint: str = ""
+    face_scan_rotations: list[int] = field(default_factory=list)
+
+
+def lookup_camera_config(
+    cameras: Mapping[str, CameraContextConfig],
+    camera_id: str,
+) -> CameraContextConfig | None:
+    """Look up a camera entry by exact key first, then normalized Protect ID or MAC."""
+    if not cameras or not camera_id:
+        return None
+    entry = cameras.get(camera_id)
+    if entry is not None:
+        return entry
+    norm = normalize_camera_id(camera_id)
+    for key, entry in cameras.items():
+        if normalize_camera_id(key) == norm:
+            return entry
+    return None
 
 
 @dataclass
@@ -629,6 +682,7 @@ class Config:
         self.validate_web()
         self.validate_acceleration()
         self.validate_vision()
+        self.validate_cameras()
         self.validate_search()
         self.validate_resource_tuning()
         self.validate_stt()
@@ -652,6 +706,14 @@ class Config:
             self.controller.trusted_peers = normalize_trusted_peers(self.controller.trusted_peers)
         except ValueError as exc:
             raise ValueError(f"controller.trusted_peers: {exc}") from exc
+
+    def validate_cameras(self) -> None:
+        """Normalize and validate per-camera settings under cameras.*."""
+        for key, entry in self.cameras.items():
+            entry.face_scan_rotations = normalize_face_scan_rotations(
+                entry.face_scan_rotations,
+                field_name=f"cameras.{key}.face_scan_rotations",
+            )
 
     def validate_web(self) -> None:
         """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
@@ -1250,6 +1312,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
             parsed[key] = CameraContextConfig(
                 name=str(entry.get("name") or "").strip(),
                 hint=str(entry.get("hint") or "").strip(),
+                face_scan_rotations=entry.get("face_scan_rotations", []),
             )
     return parsed
 

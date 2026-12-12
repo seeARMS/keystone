@@ -92,7 +92,7 @@ class _FakeRecognizer:
         self.script: list[FaceEventResult] = []
         self.calls: list[int] = []
 
-    async def analyze_frames(self, frames):
+    async def analyze_frames(self, frames, *, rotations=()):
         self.calls.append(len(frames))
         return self.script.pop(0) if self.script else FaceEventResult(frames_scanned=len(frames))
 

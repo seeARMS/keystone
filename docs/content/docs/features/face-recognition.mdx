@@ -66,6 +66,19 @@ This refreshes the AI Key setting without re-adoption. For AI Port cameras, use 
 
 Keystone's face clusters start separate from G6 cameras' built-in clusters in Protect. Merge the same person's groups once in **Protect → Faces**, and later sightings follow automatically.
 
+### Tilted or ceiling-corner cameras [#tilted-cameras]
+
+Face detectors expect upright faces and often miss people rolled 45°–90° in-plane on ceiling-corner or rotated mounts. Add `face_scan_rotations` under that camera's [`cameras:`](/docs/reference/configuration/core/#cameras) entry with up to 4 clockwise angles in `-180..180` (keyed by Protect camera ID, or by the paired camera MAC on an AI Port without `controller.api_key`):
+
+```yaml title="config.yaml"
+cameras:
+  cam_ceiling_corner:
+    name: Ceiling Corner
+    face_scan_rotations: [90]       # extra clockwise pass(es) in degrees; default [] (off)
+```
+
+Keystone runs one extra full-frame face-detector pass per listed angle (using a lossless transpose for `±90°` and `180°`), maps boxes and 5-point landmarks back into original image coordinates before NMS and alignment, and leaves person detection, Protect coordinates and all other cameras untouched. `keystone faces test` has no camera selector and skips per-camera `face_scan_rotations`.
+
 ## OpenCV Zoo models [#opencv-zoo]
 
 To use the OpenCV Zoo models instead of InsightFace:
@@ -154,4 +167,4 @@ enhance:
 | `propagation_companion_min_similarity` | `0.40` | Companion-object (vehicle, animal, package) CLIP floor when unambiguous. |
 | `native_protect` | `true` | Sends faces to Protect's Faces (AI Key and AI Port). Works with an empty gallery. Env: `KEYSTONE_FACES_NATIVE_PROTECT`. |
 
-See [`faces`](/docs/reference/configuration/models-and-hardware/#faces) and [`enhance`](/docs/reference/configuration/models-and-hardware/#enhance) in the configuration reference.
+See [`faces`](/docs/reference/configuration/models-and-hardware/#faces), [`enhance`](/docs/reference/configuration/models-and-hardware/#enhance) and [`cameras`](/docs/reference/configuration/core/#cameras) in the configuration reference.

@@ -88,12 +88,13 @@ The local status dashboard, `/api/status` and Prometheus `/metrics`. See [Dashbo
 
 ## cameras [#cameras]
 
-Optional per-camera names and spatial hints, keyed by UniFi Protect camera ID. Hints help the vision model tell entering from exiting, toward from away from the house, or passing street traffic. Find camera IDs in the Keystone status dashboard or Protect URLs; they also appear as `cam=` in Keystone's event log lines. No environment variable.
+Optional per-camera names, spatial hints and face-scan overrides, keyed by UniFi Protect camera ID (AI Port `name` and `face_scan_rotations` also match a paired camera MAC when `controller.api_key` is not set). Hints help the vision model tell entering from exiting, toward from away from the house, or passing street traffic. Find camera IDs in the Keystone status dashboard or Protect URLs; they also appear as `cam=` in Keystone's event log lines. No environment variable.
 
 | Key | Default | Description |
 | --- | --- | --- |
 | `cameras.<camera-id>.name` | empty | Display name. On AI Port cameras, an explicit name here takes precedence over the name from `controller.api_key`. |
 | `cameras.<camera-id>.hint` | empty | Layout hint added to caption prompts for that camera. A plain string value for the camera ID is also read as its hint. |
+| `cameras.<camera-id>.face_scan_rotations` | `[]` | Extra clockwise face-detector angles in degrees (up to 4 integer values in `-180..180`; `0` is ignored) for tilted or ceiling-corner cameras where faces appear sideways in the frame. Multiples of `90` use lossless transposes. Boxes and landmarks map back into original image coordinates before NMS and alignment; person detection, Protect coordinates and other cameras are untouched. See [Tilted or ceiling-corner cameras](/docs/features/face-recognition/#tilted-cameras). |
 
 ```yaml title="config.yaml"
 cameras:
@@ -103,6 +104,9 @@ cameras:
   cam_front_yard:
     name: Front Yard
     hint: "House is on the left/foreground; uphill driveway at top-center leads away from the house toward the gate."
+  cam_ceiling_corner:
+    name: Ceiling Corner
+    face_scan_rotations: [90]
 ```
 
 ## vehicles [#vehicles]
