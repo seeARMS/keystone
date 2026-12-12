@@ -353,6 +353,74 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
         await r2.cleanup()
 
 
+async def test_discover_onvif_substream_tries_media2_when_media1_has_no_candidate():
+    """A camera whose Media1 lists only the main profile still offers its sub-stream on Media2."""
+    envelope = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>{}</s:Body></s:Envelope>'
+
+    def profile(token: str, encoding: str, width: int, height: int) -> str:
+        return (
+            f'<Profiles token="{token}"><Configurations>'
+            f"<VideoEncoder><Encoding>{encoding}</Encoding>"
+            f"<Resolution><Width>{width}</Width><Height>{height}</Height></Resolution>"
+            "<RateControl><FrameRateLimit>15</FrameRateLimit><BitrateLimit>1024</BitrateLimit></RateControl>"
+            "</VideoEncoder></Configurations></Profiles>"
+        )
+
+    def soap(body: str) -> web.Response:
+        return web.Response(text=envelope.format(body), content_type="application/soap+xml")
+
+    async def handle_device(request: web.Request) -> web.Response:
+        if "GetServices" not in await request.text():
+            return web.Response(status=404)
+        base = f"http://127.0.0.1:{request.url.port}/onvif"
+        return soap(
+            "<GetServicesResponse>"
+            f"<Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace><XAddr>{base}/media</XAddr></Service>"
+            f"<Service><Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace><XAddr>{base}/media2</XAddr></Service>"
+            "</GetServicesResponse>"
+        )
+
+    media1_requests: list[str] = []
+
+    async def handle_media1(request: web.Request) -> web.Response:
+        media1_requests.append(await request.text())
+        if "GetProfiles" in media1_requests[-1]:
+            return soap(f"<GetProfilesResponse>{profile('main', 'H265', 2560, 1440)}</GetProfilesResponse>")
+        return web.Response(status=400)
+
+    async def handle_media2(request: web.Request) -> web.Response:
+        body = await request.text()
+        if "GetProfiles" in body:
+            profiles = profile("main", "H265", 2560, 1440) + profile("sub", "H265", 640, 360)
+            return soap(f"<GetProfilesResponse>{profiles}</GetProfilesResponse>")
+        if "GetStreamUri" in body and "sub" in body:
+            return soap("<GetStreamUriResponse><Uri>rtsp://127.0.0.1/stream_sub</Uri></GetStreamUriResponse>")
+        return web.Response(status=400)
+
+    app = web.Application()
+    app.router.add_post("/onvif/device_service", handle_device)
+    app.router.add_post("/onvif/media", handle_media1)
+    app.router.add_post("/onvif/media2", handle_media2)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        sub = await discover_onvif_substream(
+            "rtsp://admin:pw@127.0.0.1/stream_main", main_width=2560, ports=(port,), allow_h265=True,
+        )
+        assert sub is not None and (sub.profile_token, sub.width) == ("sub", 640)
+        assert sub.url == "rtsp://admin:pw@127.0.0.1/stream_sub"
+        assert len(media1_requests) == 1  # Media1 was asked first and had only the main profile.
+        # Without H.265 passthrough neither service has a candidate, and no other port is needed.
+        assert await discover_onvif_substream(
+            "rtsp://admin:pw@127.0.0.1/stream_main", main_width=2560, ports=(port, 1),
+        ) is None
+    finally:
+        await runner.cleanup()
+
+
 async def test_discover_onvif_substream_multisource_matches_only_paired_camera():
     """Multi-channel ONVIF NVR/dual-lens camera must match source token and refuse ambiguous matches."""
     uris = {
@@ -538,7 +606,7 @@ async def test_aiport_routes_video2_video3_after_probe_and_falls_back_on_runtime
     """Substream only takes over after readiness probe; runtime unavailability restores cam.relay."""
     gate = asyncio.Event()
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         await gate.wait()
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
@@ -681,7 +749,7 @@ async def test_recreated_recording_relay_owns_motion_buffer_across_substream_fal
 async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path, monkeypatch):
     """If the discovered substream fails readiness probe, video2/video3 never leave cam.relay."""
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",
@@ -750,7 +818,7 @@ async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path
 async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -784,7 +852,7 @@ async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path
 async def test_substream_discovery_yaml_string_coercion(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -854,7 +922,7 @@ async def test_substream_probe_handoff_survives_change_video_settings_and_banks_
     release_probe = asyncio.Event()
     seen_timeouts: list[float] = []
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",
