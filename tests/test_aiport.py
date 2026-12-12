@@ -2103,6 +2103,14 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
     # The red box appears for half a second and has already vanished when the alarm arrives.
     clip = await _motion_clip(svc.config.ffmpeg_path, 8, 1.25, 1.70)
     video = cam.motion_video = MotionVideoBuffer()
+    waiting_for_packets = asyncio.Event()
+    wait_for_packets = video._arrived.wait
+
+    async def wait_for_more_video():
+        waiting_for_packets.set()
+        await wait_for_packets()
+
+    monkeypatch.setattr(video._arrived, "wait", wait_for_more_video)
     cam.camera_motion_selected = cam.motion_uses_relay_clock = True
     cam.motion_listener = asyncio.create_task(asyncio.Event().wait())
     svc._motion_policies[cam.device_id] = BasicMotionPolicy((1,))
@@ -2183,12 +2191,14 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
             cam.relay.running = True
             for packet in frames[:24]:
                 video.append(*packet)
+        waiting_for_packets.clear()
         cam.motion_edges.extend([(True, start + 1250), (False, start + 2000)])
         video.motion_changed.set()
-        await asyncio.sleep(.02)
-        for packet in frames[24:]:
-            video.append(*packet)
         async with asyncio.timeout(6):
+            # Advancing the recording can evict its first GOP before FFmpeg receives it.
+            await waiting_for_packets.wait()
+            for packet in frames[24:]:
+                video.append(*packet)
             while not any(p.get("edgeType") in {"leave", "stop"} for _, p in sent):
                 await asyncio.sleep(.02)
             if stop:
