@@ -30,7 +30,6 @@ jobs:
   generate:
     runs-on: macos-latest
     outputs:
-      runners: ${{ steps.runners.outputs.runners }}
       release_tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Select release source
@@ -63,20 +62,6 @@ jobs:
         with:
           ref: ${{ inputs.release_tag && format('refs/tags/{0}', steps.release.outputs.tag) || '' }}
           persist-credentials: false
-          # A pull request's merge commit and its base, for the runner choice below
-          fetch-depth: 2
-      # Intel installs its own wheel resources, so test it when those can change. Source-only
-      # pull requests run the same Python on both architectures.
-      - name: Choose smoke-test runners
-        id: runners
-        shell: bash
-        run: |
-          runners='["macos-latest", "macos-15-intel"]'
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]] &&
-             git diff --quiet HEAD^1 HEAD -- pyproject.toml scripts/generate-brew-formula.py .github/workflows/homebrew.yml; then
-            runners='["macos-latest"]'
-          fi
-          echo "runners=$runners" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -103,17 +88,42 @@ jobs:
 
   smoke-test:
     needs: generate
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: ${{ fromJSON(needs.generate.outputs.runners) }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - &download-formula
+        uses: actions/download-artifact@v4
         with:
           name: homebrew-formula
-      - name: Install Homebrew Python on Intel
-        if: runner.arch == 'X64'
+      - &install-and-test
+        name: Install and test formula
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            # The generate job's workspace path may differ from this runner's.
+            sed -i '' "s|file://.*/keystone-|file://$PWD/keystone-|" Formula/keystone.rb
+          fi
+          git init
+          git add Formula/keystone.rb
+          git -c user.name=CI -c user.email=ci@example.com commit -m "Stage formula for smoke test"
+          brew tap seearms/keystone "$PWD"
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust --formula seearms/keystone/keystone
+          fi
+          brew install --build-from-source seearms/keystone/keystone
+          brew test seearms/keystone/keystone
+      - name: Audit formula
+        run: brew audit --formula seearms/keystone/keystone
+
+  # Homebrew builds no bottles for Intel Macs (Tier 3), so this job compiles Python, FFmpeg,
+  # PostgreSQL and their dependencies from source, which takes hours. Releases run it to report
+  # Intel problems, but pull requests skip it and publishing does not wait for it.
+  smoke-test-intel:
+    needs: generate
+    if: github.event_name != 'pull_request'
+    runs-on: macos-15-intel
+    steps:
+      - *download-formula
+      - name: Install Homebrew Python
         # Python.org links on the Intel image can block Homebrew from linking Python dependencies.
         run: |
           # The Intel image's legacy OpenSSL link blocks Homebrew's OpenSSL dependency upgrade.
@@ -129,26 +139,7 @@ jobs:
             fi
           done
           brew install --overwrite python@3.13
-      - name: Install and test formula
-        shell: bash
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            # GitHub's runner-specific workspace path may differ across architectures.
-            sed -i '' "s|file://.*/keystone-|file://$PWD/keystone-|" Formula/keystone.rb
-          fi
-          git init
-          git add Formula/keystone.rb
-          git -c user.name=CI -c user.email=ci@example.com commit -m "Stage formula for smoke test"
-          brew tap seearms/keystone "$PWD"
-          if brew trust --help >/dev/null 2>&1; then
-            brew trust --formula seearms/keystone/keystone
-          fi
-          brew install --build-from-source seearms/keystone/keystone
-          brew test seearms/keystone/keystone
-      # The formula file is identical on both runners, so audit it once.
-      - name: Audit formula
-        if: runner.arch == 'ARM64'
-        run: brew audit --formula seearms/keystone/keystone
+      - *install-and-test
 
   publish:
     if: github.repository == 'seeARMS/keystone' && needs.generate.outputs.release_tag != ''
