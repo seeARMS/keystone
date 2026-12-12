@@ -2113,3 +2113,37 @@ async def test_playback_extends_export_without_shifting_caption(worker, seeks):
     assert f"start={EXPORT_START - 3000}" in worker._fetch_media.await_args.args[0]
     worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
     assert seeks == ["7.000"]
+
+
+@pytest.mark.parametrize("reason", ["rejected", "stalled", "tight_deadline"])
+async def test_playback_fallback_uses_original_export_clock(worker, seeks, monkeypatch, reason):
+    del worker._fetch_bytes, worker._extract_frame
+    worker.event_clips = Mock()
+    monkeypatch.setattr("keystone.worker._EXTRA_EXPORT_FETCH_TIMEOUT_S", 0.05)
+    original = EXPORT_START - 1000
+    requests = []
+
+    async def fetch(url):
+        start = int(parse_qs(urlsplit(url).query)["start"][0])
+        requests.append(start)
+        if start != original:
+            if reason == "stalled":
+                await asyncio.Event().wait()
+            raise MediaFetchError(EXPORT_PATH, 400)
+        return b"mp4", {"x-start-timestamp": str(EXPORT_START - 4000)}
+
+    worker._fetch_media = fetch
+    await worker.submit({"command": "recognizeKeyFrames", "payload": {
+        "ramType": "video", "reqUrl": EXPORT_URL.replace(str(EXPORT_START), str(original)),
+        "resUrl": "/result", "camera": "cam", "event": "evt", "start": EXPORT_START,
+        "end": EXPORT_START + 15_000, "keyMoments": [EXPORT_START + 3000],
+    }})
+    job = worker._queue.get_nowait()
+    if reason == "tight_deadline":
+        job.deadline = time.monotonic() + 10
+    async with asyncio.timeout(2):
+        await worker._execute(job)
+    assert requests == ([original] if reason == "tight_deadline" else [EXPORT_START - 3000, original])
+    worker._post_ram_callback.assert_awaited_once()
+    worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
+    assert seeks == ["7.000"]

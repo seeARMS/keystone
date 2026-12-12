@@ -4095,25 +4095,29 @@ class WorkerService:
         if LOG.isEnabledFor(logging.DEBUG):
             _log_index_metadata(job, start_ms, end_ms, window)
 
-        # Request a short lead-in for playback without changing caption sampling or
-        # seeking. A recorder that rejects the wider window still gets the normal job.
+        # Keep enough time for the original export and caption if the wider request stalls.
         media_url = rewrite_export_to_mp4(base_media_url, window=window)
         playback = self.event_clips if is_export else None
-        if playback and 0 < end_ms - start_ms <= 30_000 and query_start_ms:
+        requested_start = clip_start if window else (query_start_ms or clip_start)
+        remaining = job.deadline - time.monotonic() - _EXTRA_EXPORT_HEADROOM_S
+        if playback and 0 < end_ms - start_ms <= 30_000 and query_start_ms and remaining > 0:
             early = min(query_start_ms, start_ms - 3000)
             early = max(start_ms - 6000, early)
             extended = rewrite_export_to_mp4(base_media_url, (early, end_ms))
             try:
-                mp4_bytes = await self._fetch_bytes(extended)
+                async with asyncio.timeout(min(_EXTRA_EXPORT_FETCH_TIMEOUT_S, remaining)):
+                    mp4_bytes = await self._fetch_bytes(extended)
             except (MediaFetchError, aiohttp.ClientError, TimeoutError):
                 mp4_bytes = await self._fetch_bytes(media_url)
             else:
-                if isinstance(mp4_bytes, MediaClip):
-                    mp4_bytes.lead_s += (clip_start - early) / 1000
+                requested_start = early
         else:
             mp4_bytes = await self._fetch_bytes(media_url)
         if playback and isinstance(mp4_bytes, MediaClip):
-            playback.put(event_id, clip_start - round(mp4_bytes.lead_s * 1000), mp4_bytes)
+            # The recorder lead is relative to the URL. Caption offsets use clip_start.
+            actual_start = requested_start - round(mp4_bytes.lead_s * 1000)
+            mp4_bytes.lead_s = (clip_start - actual_start) / 1000
+            playback.put(event_id, actual_start, mp4_bytes)
 
         bracket_ms = 2000 if (end_ms - start_ms) >= 15_000 else 1000
         caption_ts = select_vlm_timestamps(
