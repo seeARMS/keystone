@@ -96,12 +96,12 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_STT_ENABLED` | Turn transcripts on. Off by default to avoid surprise model downloads and RAM use. |
-| `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper) or `openai` (`POST /v1/audio/transcriptions` on speaches, a whisper.cpp server, OpenAI and similar) |
+| `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`) |
 | `model` | `whisper-base` | `KEYSTONE_STT_MODEL` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small` (`whisper-base.en` and `whisper-small.en` are also accepted). `openai`: the server's model ID. |
 | `quantization` | `int8` | `KEYSTONE_STT_QUANTIZATION` | `onnx` only: `int8` (base ~77 MB, ~0.3 GiB RAM) or `fp32` (about 278 MiB for base); `fp16` and `q4` are also accepted |
 | `cuda_encoder` | `false` | `KEYSTONE_STT_CUDA_ENCODER` | Run the Whisper encoder on CUDA. Requires `quantization: fp32` and `acceleration.provider: cuda`; the decoder runs on CPU. See [Whisper on NVIDIA](/docs/hardware/nvidia/#whisper). |
-| `model_dir` | `<state_dir>/models/<model>` | `KEYSTONE_STT_MODEL_DIR` | `onnx` model folder |
-| `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned weights on first use |
+| `model_dir` | `<state_dir>/models/<model>` for ONNX | `KEYSTONE_STT_MODEL_DIR` | ONNX model folder or, for `openvino`, the required local Whisper export directory |
+| `auto_download` | `true` | `KEYSTONE_STT_AUTO_DOWNLOAD` | Download pinned ONNX weights or the Silero detector used by `openvino` |
 | `language` | empty | `KEYSTONE_STT_LANGUAGE` | Empty (or `auto`) auto-detects per 30 s window; or an ISO code such as `en` |
 | `threads` | `2` | `KEYSTONE_STT_THREADS` | At least `1` |
 | `base_url` | empty | `KEYSTONE_STT_BASE_URL` | `openai` backend, for example `http://192.0.2.30:8000/v1`. Required when `backend: openai` is enabled. |
@@ -111,6 +111,8 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | `max_audio_seconds` | `120` | `KEYSTONE_STT_MAX_AUDIO_SECONDS` | Most audio sent per job. Greater than `0`. |
 
 `stt.model`, `stt.api_key` and `stt.base_url` are independent of the `vision.*` caption settings.
+
+For `backend: openvino`, install the OpenVINO GenAI runtime and set `model_dir` to a local GenAI Whisper export such as [Whisper Large V3 Turbo INT8](https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov). The backend runs one transcription at a time on `GPU`. It shares the Silero model cache at `aiport.audio_vad_model_dir` and runs speech detection on CPU. `language: nl` selects Dutch.
 
 ## lpr [#lpr]
 

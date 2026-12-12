@@ -103,7 +103,9 @@ class KeystoneRuntime:
             else None
         )
         self.stt: Transcriber | None = (
-            (stt or create_transcriber(self.config.stt, acceleration=accel))
+            (stt or create_transcriber(
+                self.config.stt, acceleration=accel, vad_model_dir=self.config.aiport.audio_vad_model_dir,
+            ))
             if ai_key and self.config.stt.enabled
             else None
         )

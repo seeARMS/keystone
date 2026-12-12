@@ -359,10 +359,10 @@ class SttConfig:
     """Native Protect Speech-to-Text (featureFlag supportTts / speechToText command)."""
 
     enabled: bool = False  # Off by default: avoids surprise model downloads and RAM use
-    backend: str = "onnx"  # "onnx" (local Whisper via onnxruntime) | "openai" (/v1/audio/transcriptions)
+    backend: str = "onnx"  # "onnx" | "openvino" (native GPU) | "openai" (/v1/audio/transcriptions)
     model: str = "whisper-base"  # onnx: whisper-tiny | whisper-base | whisper-small; openai: server model id
     quantization: str = "int8"  # onnx only: int8 (default, ~77 MB for base) | fp32
-    model_dir: str = ""  # Defaults to <state_dir>/models/<model>
+    model_dir: str = ""  # Defaults to <state_dir>/models/<model> for ONNX; required for OpenVINO
     auto_download: bool = True
     language: str = ""  # "" / "auto" = detect per 30 s window, or an ISO code such as "en"
     threads: int = 2
@@ -675,7 +675,9 @@ class Config:
         if stt.backend == "onnx":
             stt.model = normalize_stt_model(stt.model)
             stt.quantization = normalize_stt_quantization(stt.quantization)
-        elif stt.enabled and not stt.base_url:
+        elif stt.enabled and stt.backend == "openvino" and not stt.model_dir:
+            raise ValueError("stt.model_dir is required when stt.backend is 'openvino'")
+        elif stt.enabled and stt.backend == "openai" and not stt.base_url:
             raise ValueError("stt.base_url is required when stt.backend is 'openai'")
         stt.language = (stt.language or "").strip().lower()
         stt.threads = max(1, int(stt.threads))
