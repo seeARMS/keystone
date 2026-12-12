@@ -181,12 +181,12 @@ export function VisionPipelineDiagram() {
   return (
     <DiagramFrame
       title="Event caption pipeline"
-      caption="Keystone samples 3 chronological frames so passing cars aren't described as parked, maps tags to Protect's native vocabulary, and stays inside Protect's callback budget."
+      caption="Keystone samples chronological frames across detection phases and maps tags to Protect's native vocabulary."
     >
       <svg
         viewBox="0 0 760 132"
         role="img"
-        aria-label="Four-stage pipeline: Protect detection event, 3-frame sampler with camera hints and cross-camera context, vision model, and Protect timeline captions, tags, and webhooks"
+        aria-label="Four-stage pipeline: Protect detection event, frame sampler with camera hints and cross-camera context, vision model, and Protect timeline captions, tags, and webhooks"
         className="h-auto w-full min-w-[560px] font-sans"
       >
         <defs>
@@ -205,8 +205,8 @@ export function VisionPipelineDiagram() {
         {/* Step 2 */}
         <rect x="202" y="14" width="168" height="104" rx="10" fill="var(--color-fd-card)" stroke="var(--color-fd-border)" strokeWidth="1.25" />
         <text x="216" y="38" fontSize="11" fontFamily="var(--font-mono)" fill="var(--color-fd-primary)">2 · PREPARE</text>
-        <text x="216" y="58" fontSize="12.5" fontWeight="600" fill="var(--color-fd-foreground)">3 Frames + Context</text>
-        <text x="216" y="78" fontSize="11" fill="var(--color-fd-muted-foreground)">±1–2 s around peak</text>
+        <text x="216" y="58" fontSize="12.5" fontWeight="600" fill="var(--color-fd-foreground)">Frames + Context</text>
+        <text x="216" y="78" fontSize="11" fill="var(--color-fd-muted-foreground)">Detection phases</text>
         <text x="216" y="95" fontSize="11" fill="var(--color-fd-muted-foreground)">Hints · 90 s sightings</text>
 
         {/* Step 3 */}

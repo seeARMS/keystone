@@ -130,7 +130,7 @@ Set `embeddings.text_model_idle_unload_seconds: 300` to free the encoder again w
 
 `aiport.analyze_max_width: 640` (default `960`, minimum `320`) lowers decode CPU on paired ONVIF cameras without affecting detection zone accuracy.
 
-`aiport.snapshot_max_width` (default `1920`) is the resolution Protect's person and vehicle thumbnails are cropped from. ffmpeg encodes one extra JPEG per sampled frame at this width. Set it to `0`, or any value at or below `analyze_max_width`, to save that work and crop from the analyzer frame instead (lower-resolution thumbnails).
+`aiport.snapshot_max_width` (default `1920`) caps the width of the extra JPEG that FFmpeg encodes per sampled frame. AI Port uses it for thumbnails and live face scans. Set it to `0` to skip the extra encoding and use the analyzer frame. Valid widths from `320` through `analyze_max_width` have the same effect. At lower resolutions, thumbnails have less detail and distant faces may fall below `faces.min_face_px`.
 
 ### Re-entry window [#reentry]
 

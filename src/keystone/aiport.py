@@ -94,6 +94,7 @@ from .config import (
     PROTECT_API_PORT,
     CameraContextConfig,
     Config,
+    non_ubiquiti_mac_hint,
     normalize_camera_id,
 )
 from .control import DeviceStateStore, join_cancelled_task
@@ -121,6 +122,9 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+_AIPORT_INITIAL_BACKOFF_S = 1.0
+_AIPORT_MAX_BACKOFF_S = 30.0
+_AIPORT_STABLE_SECONDS = 10.0
 _FULL_FRAME = {(0, 0), (1000, 0), (1000, 1000), (0, 1000)}
 
 
@@ -302,6 +306,7 @@ class PairedCameraState:
     audio_events_emitted: int = 0
     audio_events_by_type: dict[str, int] = field(default_factory=dict)
     last_face_scan: float = 0.0  # monotonic seconds of the last native face scan
+    last_face_scan_frame: int | None = None  # frames_analyzed at the last native face scan
     faces_detected: int = 0
     lpr_last_mono: float = 0.0
     plates_recognized: int = 0
@@ -384,7 +389,7 @@ class MotionDecoderSchedule:
         return True
 
 
-# Native Protect face scans run at most this often per camera while a person is visible.
+# Target interval per camera. Queued frames can trigger native face scans closer together.
 FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
@@ -607,6 +612,8 @@ def build_analyzer_ffmpeg_args(
                 vaapi_device,
                 "-hwaccel_output_format",
                 "vaapi",
+                "-hwaccel_flags",
+                "+allow_profile_mismatch",
             ]
         )
     video_filter = analyzer_video_filter(
@@ -970,6 +977,7 @@ class AiPortService:
         self._retiring_tasks: dict[int, asyncio.Task[None]] = {}
 
         self.connected = False
+        self._connected_at: float | None = None
         self.authenticated = False
         self.connections = 0
         self.last_error: str | None = None
@@ -1646,6 +1654,7 @@ class AiPortService:
             await self._mgmt_runner.cleanup()
             self._mgmt_runner = None
         self.connected = False
+        self._connected_at = None
         self.authenticated = False
         return cleanup_ok
 
@@ -1668,27 +1677,46 @@ class AiPortService:
         return url, headers
 
     async def _run_loop(self) -> None:
-        backoff = 1.0
+        backoff = _AIPORT_INITIAL_BACKOFF_S
         while not self._stopping:
             self._wake.clear()
             has_token = bool((self.store.state.get("management") or {}).get("token"))
             if not self.adopted and not has_token:
+                backoff = _AIPORT_INITIAL_BACKOFF_S
                 # Wait until Protect calls POST /api/1.2/manage
                 await self._wake.wait()
                 continue
+            self._connected_at = None
             try:
                 await self._connect_once()
-                backoff = 1.0
+                if self._stopping:
+                    return
+                if not self.adopted and not (self.store.state.get("management") or {}).get("token"):
+                    backoff = _AIPORT_INITIAL_BACKOFF_S
+                    continue
+                reason = "closed by controller"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if self._stopping:
+                    return
                 self.connected = False
                 self.authenticated = False
                 self.last_error = redact_credentials(f"{type(exc).__name__}: {exc}")
-                LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
-                backoff = min(30.0, backoff * 2)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._wake.wait(), timeout=backoff)
+                reason = self.last_error
+            if (
+                self._connected_at is not None
+                and (time.monotonic() - self._connected_at) >= _AIPORT_STABLE_SECONDS
+            ):
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            wait_s = backoff
+            backoff = min(_AIPORT_MAX_BACKOFF_S, backoff * 2)
+            LOG.warning("AI Port avclient WSS disconnected (%s); retrying in %.0fs", reason, wait_s)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
+                backoff = _AIPORT_INITIAL_BACKOFF_S
+            except TimeoutError:
+                pass
 
     async def _send_msg(
         self,
@@ -1749,6 +1777,7 @@ class AiPortService:
                 if not superseded:
                     self._ws = ws
                     self.connected = True
+                    self._connected_at = time.monotonic()
                     self.authenticated = False
                     self.last_error = None
                     self.connections += 1
@@ -1818,13 +1847,33 @@ class AiPortService:
                         # handler before it persists the unadopted state. A failed or
                         # superseded reset leaves the connection alive.
                         if await self._handle_msg(parsed, epoch, generation):
-                            break
+                            return
                         continue
                     task = asyncio.create_task(
                         self._handle_msg(parsed, epoch, generation)
                     )
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
+                close_code = getattr(ws, "close_code", None)
+                if (
+                    not self._stopping
+                    and generation == self._adoption_generation
+                    and close_code not in (None, 1000, 1001)
+                ):
+                    hint = ""
+                    if (
+                        close_code == 1006
+                        and self.adopted
+                        and self._connected_at is not None
+                        and (time.monotonic() - self._connected_at) < _AIPORT_STABLE_SECONDS
+                    ):
+                        hint = non_ubiquiti_mac_hint(
+                            self.mac,
+                            configured_mac=self.config.aiport.mac,
+                            config_key="aiport.mac",
+                            target="aiport",
+                        )
+                    raise ConnectionError(f"AI Port WSS closed (close_code={close_code}){hint}")
             finally:
                 owned: list[asyncio.Task[None]] = []
                 if time_sync_task is not None:
@@ -3753,6 +3802,16 @@ class AiPortService:
             await cam.relay.stop()
             cam.relay = None
 
+    def _face_scan_due(self, cam: PairedCameraState, now_mono: float, interval: float) -> bool:
+        """Schedule face scans by analyzed-frame stride with a wall-clock fallback for idle gaps."""
+        if interval <= 0.0 or now_mono - cam.last_face_scan >= interval:
+            return True
+        if cam.last_face_scan_frame is None or cam.frames_analyzed <= cam.last_face_scan_frame:
+            return False
+        fps = max(float(self.config.aiport.detect_fps), 0.1)
+        stride = math.ceil(interval * fps - 1e-9)
+        return (cam.frames_analyzed - cam.last_face_scan_frame) >= stride
+
     async def _maybe_scan_faces(
         self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
     ) -> list[DetectedFace] | None:
@@ -3769,11 +3828,12 @@ class AiPortService:
         regions = person_face_regions(dets)
         if not regions:
             return None
-        if now_mono - cam.last_face_scan < FACE_SCAN_INTERVAL_S:
+        if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):
             return None
         if not cam.tracker.needs_face_scan():
             return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
+        cam.last_face_scan_frame = cam.frames_analyzed
         try:
             faces = await asyncio.to_thread(recognizer.detect_faces_in_frame, frame, regions)
         except Exception as exc:
@@ -4657,7 +4717,6 @@ class AiPortService:
                                 ):
                                     quiet_ref = crop_image
                                     quiet_ref_at = now_mono
-                                faces = await self._maybe_scan_faces(cam, dets, frame, now_mono)
                                 pkg_dets = await self._maybe_scan_packages(
                                     cam,
                                     dets,
@@ -4674,12 +4733,13 @@ class AiPortService:
                                     and self._lpr_ready_for(cam)
                                     and now_mono - cam.lpr_last_mono >= LPR_MOTION_INTERVAL_S
                                 )
-                                # Tracks, motion crops, and plate scans share one higher-resolution frame.
+                                # Tracks, face scans, motion crops, and plate scans share the higher-resolution frame.
                                 if all_dets or scan_standalone_plates:
                                     if snapshot_fetched:
                                         snapshot_frame = hi_res or frame
                                     elif snapshot_frames is not None:
                                         snapshot_frame = await snapshot_frames.frame(frame_index) or frame
+                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono)
                                 if scan_standalone_plates:
                                     for plate in await self._scan_plates(cam, snapshot_frame, wall_ms, []):
                                         det = Detection(

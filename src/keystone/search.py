@@ -33,6 +33,9 @@ __all__ = ["SearchService", "parse_time_window"]
 LOG = logging.getLogger(__name__)
 MAX_SEARCH_IMAGE_BYTES = 6 * 1024 * 1024
 _MAX_PENDING_REQUESTS = 4
+_SEARCH_INITIAL_BACKOFF_S = 2.0
+_SEARCH_MAX_BACKOFF_S = 30.0
+_SEARCH_STABLE_SECONDS = 10.0
 
 
 class SearchService:
@@ -78,6 +81,7 @@ class SearchService:
         self._session: aiohttp.ClientSession | None = None
         self._media_session: aiohttp.ClientSession | None = None
         self.connected = False
+        self._connected_at: float | None = None
         self.last_error: str | None = None
         self.queries_served = 0
         self.image_queries_served = 0
@@ -176,11 +180,13 @@ class SearchService:
             self.connected = False
 
     async def _run_loop(self) -> None:
-        backoff = 2.0
+        backoff = _SEARCH_INITIAL_BACKOFF_S
         while not self._stopping:
             if not self.store.adopted:
-                await asyncio.sleep(2.0)
+                backoff = _SEARCH_INITIAL_BACKOFF_S
+                await asyncio.sleep(_SEARCH_INITIAL_BACKOFF_S)
                 continue
+            self._connected_at = None
             try:
                 if self.search_fingerprint is None:
                     self.search_fingerprint, _ = await asyncio.to_thread(
@@ -196,7 +202,9 @@ class SearchService:
                     return
                 self._ensure_search_session()
                 await self._connect_once()
-                backoff = 2.0
+                if self._stopping:
+                    return
+                reason = "closed by controller"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -204,9 +212,16 @@ class SearchService:
                     return
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
-                LOG.warning("Search WSS disconnected (%s); retrying in %.0fs", self.last_error, backoff)
-                backoff = min(30.0, backoff * 2)
-                await asyncio.sleep(backoff)
+                reason = self.last_error
+            if (
+                self._connected_at is not None
+                and (time.monotonic() - self._connected_at) >= _SEARCH_STABLE_SECONDS
+            ):
+                backoff = _SEARCH_INITIAL_BACKOFF_S
+            wait_s = backoff
+            backoff = min(_SEARCH_MAX_BACKOFF_S, backoff * 2)
+            LOG.warning("Search WSS disconnected (%s); retrying in %.0fs", reason, wait_s)
+            await asyncio.sleep(wait_s)
 
     async def _connect_once(self) -> None:
         assert self._session is not None
@@ -219,9 +234,13 @@ class SearchService:
                 max_msg_size=MAX_RECORD_BYTES,
             ) as ws:
                 self.connected = True
+                self._connected_at = time.monotonic()
                 self.last_error = None
                 LOG.info("Connected Find Anything search WSS to %s", self.search_url)
                 await self._serve_requests(ws)
+                close_code = getattr(ws, "close_code", None)
+                if close_code not in (None, 1000, 1001):
+                    raise ConnectionError(f"Search WSS closed (close_code={close_code})")
         finally:
             self.connected = False
             if self._translator is not None:

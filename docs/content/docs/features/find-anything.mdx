@@ -67,6 +67,14 @@ Keystone parses time expressions in the Protect controller's timezone and turns 
 
 To search in Dutch, French, German or Russian, see [Search in other languages](/docs/features/languages/).
 
+## Person re-identification [#person-re-identification]
+
+Keystone also answers Protect's person-scan requests for paused recordings and images. Scan queries use the same CLIP-derived, 1024-value ReID vectors as Keystone's indexed person detections, so existing person vectors remain compatible when the CLIP model profile stays the same.
+
+With AI Port enabled, scans return a rectangular outline for each detected person. With AI Port disabled (the default), Keystone treats the entire frame as one person region, even if nobody is visible.
+
+This path supports **people only**. Use text or [photo search](#how-it-works) for vehicles, animals and other objects. Keystone uses visual similarity from CLIP rather than Ubiquiti's proprietary ReID model; it can confuse similar clothing and may miss a person after changes in clothing, lighting or viewpoint. ReID vectors from a physical AI Key are not interchangeable with Keystone's vectors, even when both use the LAION profile for ordinary Find Anything search. The rectangular outlines are bounding boxes, not pixel-level segmentation masks.
+
 ## Backfill older events [#backfill]
 
 Find Anything only finds events that Keystone has indexed. Backfill (retroactive processing) also indexes events recorded before Keystone was adopted. It's off by default so existing installs don't kick off a multi-hour backfill unexpectedly.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import logging
 import time
@@ -11,8 +13,23 @@ import aiohttp
 
 from .brand import APP_SLUG, USER_AGENT
 from .config import NotifierConfig
+from .vlm import prepare_image_jpeg
 
 LOG = logging.getLogger(__name__)
+
+_MAX_WEBHOOK_BYTES_WITH_THUMBNAIL = 56 * 1024
+_MAX_WEBHOOK_JPEG_BYTES = 32 * 1024
+
+
+def _webhook_thumbnail(frame_jpeg: bytes) -> str | None:
+    try:
+        for max_side in (640, 384):
+            jpeg = prepare_image_jpeg(frame_jpeg, max_side=max_side, quality=70)
+            if len(jpeg) <= _MAX_WEBHOOK_JPEG_BYTES:
+                return "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    except Exception:
+        LOG.debug("Unable to encode webhook thumbnail", exc_info=True)
+    return None
 
 
 class EventNotifier:
@@ -41,12 +58,16 @@ class EventNotifier:
         tags: list[str],
         attributes: dict[str, Any],
         identities: list[dict[str, Any]] | None = None,
+        event_timestamp_ms: int | None = None,
+        thumbnail_jpeg: bytes | None = None,
     ) -> None:
         if not self.enabled:
             return
+        timestamp = int(time.time() * 1000)
         payload = {
             "source": APP_SLUG,
-            "timestamp": int(time.time() * 1000),
+            "timestamp": timestamp,
+            "eventTimestampMs": event_timestamp_ms or timestamp,
             "cameraId": camera_id,
             "cameraName": camera_name,
             "eventId": event_id,
@@ -58,12 +79,19 @@ class EventNotifier:
             "people": [str(i.get("name")) for i in identities or [] if i.get("name")],
         }
         if self.config.webhook_url:
-            await self._send_webhook(payload)
+            await self._send_webhook(payload, thumbnail_jpeg=thumbnail_jpeg)
         if self.config.mqtt_host:
             await self._send_mqtt(camera_id, payload)
 
-    async def _send_webhook(self, payload: dict[str, Any]) -> None:
+    async def _send_webhook(self, payload: dict[str, Any], *, thumbnail_jpeg: bytes | None) -> None:
         try:
+            body = aiohttp.JsonPayload(payload)
+            if thumbnail_jpeg and (body.size or 0) < _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
+                thumbnail = await asyncio.to_thread(_webhook_thumbnail, thumbnail_jpeg)
+                if thumbnail:
+                    with_thumbnail = aiohttp.JsonPayload({**payload, "thumbnail": thumbnail})
+                    if (with_thumbnail.size or 0) <= _MAX_WEBHOOK_BYTES_WITH_THUMBNAIL:
+                        body = with_thumbnail
             if self._session is None or self._session.closed:
                 self._session = aiohttp.ClientSession(
                     timeout=aiohttp.ClientTimeout(total=10),
@@ -71,7 +99,7 @@ class EventNotifier:
                 )
             async with self._session.post(
                 self.config.webhook_url,
-                json=payload,
+                data=body,
                 headers=self.config.webhook_headers,
             ) as resp:
                 if resp.status >= 300:

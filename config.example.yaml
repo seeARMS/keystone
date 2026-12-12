@@ -43,7 +43,9 @@ aiport:
   camera_motion_events: "off"       # Set to auto to use a verified ONVIF camera after its first active alarm
   # onvif_motion_sources: {}        # Optional trusted Events URLs by paired camera MAC (see README)
   analyze_max_width: 960            # Analyzer frame width cap (never upscales, min 320); 640 saves CPU on small hosts
-  snapshot_max_width: 1920          # Width snapshots are cropped from (never upscales); at or below analyze_max_width (or 0), analyzer frames are used
+  # Width cap for snapshot JPEGs used for thumbnails and face scans (never upscales).
+  # Use 0 or a width of at least 320. Only widths above analyze_max_width enable the extra JPEG.
+  snapshot_max_width: 1920
   motion_crops: 0                   # Snapshot-resolution crops scanned per frame around compact foreground motion, e.g. 1 (0 = off, max 4)
   motion_crop_types: [animal]       # Protect object types kept from motion crops (animal, person, vehicle)
   motion_crop_clip_animals: true    # Also classify small unexplained foreground-motion blobs with shared CLIP (catches squirrels/wildlife COCO misses)
@@ -138,11 +140,14 @@ vision:
   # offers structured output. On-demand AI Summaries use a separate fixed prompt.
   # custom_prompt: |-
   #   Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).
+  #   Compare chronological frames. Describe changes in vehicle position as motion.
+  #   Say parked only if stationary across all frames. Mention occupants only if visible.
+  #   Never call a moving vehicle empty or infer absence through windows or panels.
   #   Describe the visible action in one sentence. Name local carriers such as
   #   Royal Mail or DPD when their markings are visible.
   #   Schema: {"description":"<=22 word sentence","tags":["lowercase"],"subjects":["person"|"vehicle"|"animal"|"package"],"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}
   #   subjects: classes in description ([] if empty). animals: visible species ([] if none).
-  #   vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.
+  #   vehicle_interaction for people: occupant (visible in/entering/exiting), passing (near vehicle), else none.
   #   attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys.
   # extra_body:                     # Optional request fields for openai and openai-compatible
   #   reasoning_effort: "none"      # Disable reasoning on servers that support it
@@ -156,7 +161,7 @@ vision:
   num_ctx: 4096
   max_image_side: 960
   max_frames: 3
-  frame_layout: separate            # separate | strip (one tiled image) | hybrid (smaller tiles + keyframe)
+  frame_layout: separate            # Prefer separate for motion. Other options: strip (one image), hybrid (tiles + keyframe).
   max_concurrency: 1                # Shared model slots. AI Summaries can interrupt an event caption's model request, which is then retried.
   process_past_deadline: true       # Finish late video and image event captions for local history
   # caption_object_types: [person, animal]  # Caption events with at least one listed type. Empty allows all events.
@@ -258,7 +263,7 @@ faces:
   recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
   threads: 2
   min_det_score: 0.6
-  min_face_px: 40                   # Faces smaller than this (short side, px) are never matched
+  min_face_px: 40                   # Minimum short side of a face, in pixels of the scanned image
   min_similarity: 0.45              # Conservative: strangers should score well below this
   min_margin: 0.10                  # Required gap over the second-best person
   propagate: true                   # Carry recognized names across cameras (person CLIP + companion-object continuity)

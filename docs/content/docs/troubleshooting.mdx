@@ -49,6 +49,14 @@ Protect discovers an unadopted AI Key exclusively via **UDP port `10001`**.
 - **macOS (`brew services`) blank host or no discovery replies:** User LaunchAgents can be blocked by macOS Local Network privacy. Switch to system LaunchDaemons with `sudo "$(brew --prefix)/bin/keystone" macos install-daemons` and re-check with `keystone doctor`. See [Local Network privacy on macOS](/docs/install/macos/#local-network-privacy).
 - **Docker without host networking:** Confirm the container uses `network_mode: host` (or `macvlan` / dedicated LAN IP with `KEYSTONE_DEVICE_ADVERTISE_IP` set).
 
+## Offline with `close_code=1006` after upgrading to Protect 7.4.118+ [#protect-7-4-118-mac]
+
+UniFi Protect 7.4.118 and later refuse AI Key and AI Port connections whose MAC address does not use a Ubiquiti OUI prefix. Newer Keystone releases generate Ubiquiti-prefixed MACs automatically for fresh installs and after a reset, but installs adopted on an older Keystone release keep their persisted locally administered MAC until reset.
+
+1. Upgrade Keystone to the latest release (and clear `device.mac` / `aiport.mac` if you previously pinned a non-Ubiquiti MAC).
+2. Stop Keystone, run `keystone reset-adoption --keep-tls-pins --yes` (or pass `--target aikey` / `--target aiport` if only one virtual device needs a new MAC, which also keeps controller TLS pins), and start Keystone again. Platform commands for Docker, Linux/Proxmox, macOS, and Home Assistant are in [Resetting adoption](/docs/after-adoption/#resetting-adoption). Downloaded models, your face gallery, activity history, and search index are preserved.
+3. Adopt the new **AI Key** (and **AI Port**, if enabled) in **UniFi Protect → UniFi Devices**, re-pair any AI Port cameras, and remove the old offline device card(s) in Protect.
+
 ## "Connected to another console" or "Reassign this device" [#reset-adoption]
 
 If Protect shows a stale Keystone card with no **Forget / Remove** button (for example after recreating a container without keeping `state_dir`, or moving to a new console), stop Keystone and wipe only its adoption identity while keeping downloaded models, face gallery, and history:

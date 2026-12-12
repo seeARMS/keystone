@@ -34,11 +34,54 @@ def detect_local_ip(target_host: str = "192.168.1.1") -> str:
         return "127.0.0.1"
 
 
+# IEEE-registered Ubiquiti OUI prefixes accepted by UniFi Protect 7.4.118+
+# for AI Key (aiprocessor) and AI Port (aiport) devices.
+UBIQUITI_MAC_PREFIXES: frozenset[str] = frozenset(
+    {
+        "00156D", "002722", "0418D6", "0CEA14", "18E829", "1C0B8B", "1C6A1B", "245A4C",
+        "24A43C", "28704E", "2CE5BD", "44D9E7", "58D61F", "602232", "682E3C", "687251",
+        "68D79A", "6C63F8", "70A741", "7483C2", "74ACB9", "74F92C", "74FA29", "784558",
+        "788A20", "802AA8", "847848", "8C3066", "8CEDE1", "9041B2", "942A6F", "9C05D6",
+        "A4F8FF", "A89C6C", "AC8BA9", "B4FBE4", "CC35D9", "D021F9", "D489C1", "D8B370",
+        "D8C262", "DC9FDB", "E063DA", "E43883", "F09FC2", "F492BF", "F4E2C6", "FCECDA",
+    }
+)
+_UBIQUITI_MAC_PREFIX_LIST: tuple[str, ...] = tuple(sorted(UBIQUITI_MAC_PREFIXES))
+
+
+def is_ubiquiti_mac(mac: str) -> bool:
+    """Return True if ``mac`` (or its factory equivalent without bit 0x02) has a Ubiquiti OUI."""
+    try:
+        normalized = normalize_mac(mac)
+    except ValueError:
+        return False
+    factory_first = int(normalized[:2], 16) & ~0x02
+    return f"{factory_first:02X}{normalized[2:6]}" in UBIQUITI_MAC_PREFIXES
+
+
+def non_ubiquiti_mac_hint(
+    mac: str, *, configured_mac: str, config_key: str, target: str
+) -> str:
+    """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
+    if is_ubiquiti_mac(mac):
+        return ""
+    reset_cmd = f"keystone reset-adoption --target {target} --yes"
+    if configured_mac:
+        return (
+            f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
+            f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
+            "then restart Keystone to re-adopt in Protect"
+        )
+    return (
+        f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
+    )
+
+
 def generate_unicast_mac() -> str:
-    """Generate a locally administered unicast MAC (12 uppercase hex chars, no separators)."""
-    raw = bytearray(secrets.token_bytes(6))
-    raw[0] = (raw[0] | 0x02) & 0xFE  # locally administered, unicast
-    return raw.hex().upper()
+    """Generate a unicast MAC with a Ubiquiti OUI prefix (12 uppercase hex chars, no separators)."""
+    prefix = secrets.choice(_UBIQUITI_MAC_PREFIX_LIST)
+    return prefix + secrets.token_bytes(3).hex().upper()
 
 
 def normalize_mac(mac: str) -> str:

@@ -16,6 +16,7 @@ It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) wit
 
 ## Requirements [#requirements]
 
+- A Turing or newer NVIDIA GPU (compute capability 7.5 or higher), such as a GTX 16 or RTX 20 series card or later. [CUDA 13.0 removed support](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html) for Maxwell, Pascal and Volta GPUs (for example GTX 10 series, Quadro P series and Tesla V100), so the CUDA build can't use them, even with a driver that installs and loads.
 - A CUDA 13.0-compatible NVIDIA driver.
 - For Docker: Docker Compose 2.30 or newer and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 

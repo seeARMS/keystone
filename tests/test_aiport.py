@@ -1653,7 +1653,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
                 "out.flush()",
                 "for i in range(400):",
                 "    ts = i * 2048 // 48",
-                "    out.write(tag(0x09, kf if i % 20 == 0 else pf, ts))",
+                # Keep one GOP so local decoders always join after the observed P-frame.
+                "    out.write(tag(0x09, kf if i == 0 else pf, ts))",
                 "    out.write(tag(0x08, au, ts + 10))",
                 "    out.write(tag(0x08, au, (i * 2048 + 1024) // 48 + 10))",
                 "    out.flush()",
@@ -1665,21 +1666,26 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
     fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IXUSR)
 
     received: list[bytearray] = []
-    writers: list[asyncio.StreamWriter] = []
     closed_flags: list[asyncio.Event] = []
+    data_received = asyncio.Condition()
+
+    async def wait_for_data(predicate) -> None:
+        async with asyncio.timeout(5), data_received:
+            await data_received.wait_for(predicate)
 
     async def handle_ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         buf = bytearray()
         done = asyncio.Event()
         received.append(buf)
-        writers.append(writer)
         closed_flags.append(done)
         try:
             while True:
                 chunk = await reader.read(8192)
                 if not chunk:
                     break
-                buf.extend(chunk)
+                async with data_received:
+                    buf.extend(chunk)
+                    data_received.notify_all()
         finally:
             done.set()
             writer.close()
@@ -1700,10 +1706,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
     )
     try:
         relay.start()
-        for _ in range(80):
-            if received and len(received[0]) > 200:
-                break
-            await asyncio.sleep(0.05)
+        await wait_for_data(lambda: received and pframe in received[0])
         assert len(received) == 1
         assert bytes(received[0][:4]) == b"FLV\x01"
         assert received[0][4] & 0x02  # Protect extendedFormat bit
@@ -1714,9 +1717,6 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         assert keyframe in received[0]
 
         # Local decoders join the current GOP and receive only their selected track.
-        async with asyncio.timeout(1):
-            while pframe not in received[0]:
-                await asyncio.sleep(0.01)
         video = relay.subscribe_local()
         audio = relay.subscribe_local(video=False, audio=True)
         bootstrap = await asyncio.wait_for(video.read(), 1)
@@ -1739,7 +1739,8 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
             while not video.closed:
                 await asyncio.sleep(0.02)
         assert video.source_ended and await video.read() is None
-        assert len(received[0]) > before_overflow and not closed_flags[0].is_set()
+        await wait_for_data(lambda: len(received[0]) > before_overflow)
+        assert not closed_flags[0].is_set()
         assert relay.restarts == 0
 
         # Mid-stream: Protect opens video2 (live view) while video1 is recording!
@@ -1748,15 +1749,12 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         # Identical set_channel is a no-op
         assert relay.set_channel("video2", dest, "MED_LIVE_002_LONGER") is False
 
-        for _ in range(80):
-            if len(received) >= 2 and received[1].count(audio_pkt) >= 3:
-                break
-            await asyncio.sleep(0.05)
+        await wait_for_data(lambda: len(received) >= 2 and received[1].count(audio_pkt) >= 3)
+        await wait_for_data(lambda: len(received[0]) > v1_bytes_before)
 
         assert len(received) == 2
         assert relay.restarts == 0  # ffmpeg was NEVER restarted!
         assert not closed_flags[0].is_set()  # video1 NEVER disconnected!
-        assert len(received[0]) > v1_bytes_before  # video1 kept streaming!
         # video2 received its own streamName, extended header, seq headers, clock sync & IDR GOP
         assert bytes(received[1][:4]) == b"FLV\x01"
         assert received[1][4] & 0x02
@@ -1771,8 +1769,7 @@ async def test_flv_relay_multichannel_fanout_and_isolation(tmp_path: Path, monke
         await asyncio.wait_for(closed_flags[1].wait(), timeout=2.0)
         assert not closed_flags[0].is_set()
         v1_after_remove = len(received[0])
-        await asyncio.sleep(0.15)
-        assert len(received[0]) > v1_after_remove
+        await wait_for_data(lambda: len(received[0]) > v1_after_remove)
         assert relay.restarts == 0
 
         await relay.stop()
@@ -3584,15 +3581,7 @@ def test_vaapi_analyzer_filter_modes():
         snapshot_max_width=1920,
         snapshot_fd=7,
     )
-    i_idx = sync_args.index("-i")
-    assert sync_args[i_idx - 6 : i_idx] == [
-        "-hwaccel",
-        "vaapi",
-        "-hwaccel_device",
-        "/dev/dri/renderD128",
-        "-hwaccel_output_format",
-        "vaapi",
-    ]
+    assert sync_args[: sync_args.index("-i")] == default_args[: default_args.index("-i")]
     assert sync_args[sync_args.index("-filter_complex") + 1] == sync_dual_wider_snap
 
 
@@ -5113,11 +5102,22 @@ async def test_analyzer_overflow_warning_is_rate_limited(tmp_path, monkeypatch, 
     assert warnings[0].startswith("AI Port analysis for GATE fell behind live video, so Keystone dropped")
 
 
-@pytest.mark.parametrize("object_type", ["person", "vehicle", "licensePlate"])
-async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch, object_type):
+@pytest.mark.parametrize(
+    ("object_type", "has_snapshot"),
+    [
+        pytest.param("person", True, id="person"),
+        pytest.param("person", False, id="person-missing-snapshot"),
+        pytest.param("vehicle", True, id="vehicle"),
+        pytest.param("licensePlate", True, id="licensePlate"),
+    ],
+)
+async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch, object_type, has_snapshot):
     lpr = SimpleNamespace(ready=True)
     svc, cam = _analyzer_camera(tmp_path, lpr)
-    cam.enabled_types.add("licensePlate")
+    cam.enabled_types.update({"face", "licensePlate"})
+    svc.config.faces.enabled = True
+    face_scan = Mock(return_value=[])
+    svc.face_recognizer = SimpleNamespace(ready=True, detect_faces_in_frame=face_scan)
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
     run_lpr = AsyncMock()
@@ -5139,18 +5139,24 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch,
         buf = BytesIO()
         Image.new("RGB", (1280, 720), color).save(buf, format="JPEG")
         big.append(buf.getvalue())
-    frames = iter(zip(small, big, strict=True))
+    frames = iter(zip(small, [big[0], big[1] if has_snapshot else None], strict=True))
     writer = None
 
     async def next_frame(_size):
+        nonlocal writer
         item = next(frames, None)
         if item is None:
             svc._cameras.clear()
             return b""
-        # A full-size JPEG can exceed the OS pipe capacity. FFmpeg normally writes
-        # in a separate process while the event loop drains its snapshot output.
-        await asyncio.to_thread(os.write, writer, item[1])
-        return item[0]
+        frame, snapshot = item
+        if snapshot is None:
+            os.close(writer)
+            writer = None
+        else:
+            # A full-size JPEG can exceed the OS pipe capacity. FFmpeg normally writes
+            # in a separate process while the event loop drains its snapshot output.
+            await asyncio.to_thread(os.write, writer, snapshot)
+        return frame
 
     proc = SimpleNamespace(
         stdout=SimpleNamespace(read=next_frame), stderr=None, returncode=0, wait=AsyncMock(return_value=0)
@@ -5175,10 +5181,19 @@ async def test_analyzer_tracks_snapshot_resolution_frames(tmp_path, monkeypatch,
     try:
         await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=5)
     finally:
-        os.close(writer)
-    # The first frame only seeds the baseline; the second is tracked with its 1280px twin.
-    assert [call.args[1] for call in update.call_args_list] == [big[1]]
+        if writer is not None:
+            os.close(writer)
+    # The first frame only seeds the baseline. Use its successor's same-index snapshot if present.
+    expected_frame = big[1] if has_snapshot else small[1]
+    assert [call.args[1] for call in update.call_args_list] == [expected_frame]
     assert snapshot_indexes == [2]
+    if object_type == "person":
+        face_scan.assert_called_once()
+        face_frame, regions = face_scan.call_args.args
+        assert face_frame == expected_frame
+        assert regions == [pytest.approx((0.06, 0.14, 0.34, 0.56))]
+    else:
+        face_scan.assert_not_called()
     if object_type == "vehicle":
         run_lpr.assert_awaited_once_with(cam, big[1], cam.tracker.last_frame_wall_ms)
         standalone.assert_not_awaited()
@@ -5748,8 +5763,9 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
     try:
         relay.start()
         async with asyncio.timeout(3):
-            while not relay.avc_incompatible:
-                await asyncio.sleep(0.05)
+            assert relay._task is not None
+            await relay._task
+        assert relay.avc_incompatible
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
         assert passthrough[passthrough.index("-fflags") + 1] == "+genpts+nobuffer"
@@ -8243,3 +8259,135 @@ async def test_motion_preview_respects_policy_and_subscription_boundary(ordinary
     await frame(14_400, (None, 14_050), (True, 14_100))
     await frame(15_500, (False, 15_400))
     assert send.await_args_list[-1].args[1]["clockBestWall"] == 14_400
+
+
+def _make_reconnect_aiport_service(
+    tmp_path: Path, ws_factory: Any, *, mac: str | None = None
+) -> AiPortService:
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_FakeDetector())  # type: ignore[arg-type]
+    if mac is not None:
+        svc.store.state["mac"] = mac
+    svc.store.state["adopted"] = True
+    svc.store.save()
+
+    class _FakeSession:
+        closed = False
+
+        async def ws_connect(self, *args: Any, **kwargs: Any) -> Any:
+            return ws_factory()
+
+        async def close(self) -> None:
+            self.closed = True
+
+    svc._session = _FakeSession()  # type: ignore[assignment]
+    return svc
+
+
+class _ClosingAiPortWS:
+    def __init__(self, close_code: int, on_iter: Any = None) -> None:
+        self.close_code = close_code
+        self.closed = False
+        self.protocol = None
+        self._on_iter = on_iter
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._on_iter is not None:
+            self._on_iter()
+        raise StopAsyncIteration
+
+    async def send_str(self, data: str) -> None:
+        pass
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    ("close_code", "mac", "expect_error_sub", "expect_hint"),
+    [
+        (1006, "BE9934112233", "AI Port WSS closed (close_code=1006)", True),
+        (1006, "942A6F112233", "AI Port WSS closed (close_code=1006)", False),
+        (1008, "942A6F112233", "AI Port WSS closed (close_code=1008)", False),
+        (1000, "942A6F112233", None, False),
+    ],
+)
+async def test_aiport_run_loop_backs_off_on_immediate_server_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    close_code: int,
+    mac: str,
+    expect_error_sub: str | None,
+    expect_hint: bool,
+):
+    caplog.set_level(logging.WARNING, logger="keystone.aiport")
+    connects = 0
+
+    def next_ws() -> _ClosingAiPortWS:
+        nonlocal connects
+        connects += 1
+        return _ClosingAiPortWS(close_code)
+
+    svc = _make_reconnect_aiport_service(tmp_path, next_ws, mac=mac)
+    sleeps: list[float] = []
+
+    async def fake_wait_for(coro: Any, *, timeout: float) -> Any:
+        coro.close()
+        sleeps.append(timeout)
+        if len(sleeps) >= 6:
+            svc._stopping = True
+        raise TimeoutError
+
+    monkeypatch.setattr("keystone.aiport.asyncio.wait_for", fake_wait_for)
+    await svc._run_loop()
+
+    assert connects == 6
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    if expect_error_sub is None:
+        assert svc.last_error is None
+    else:
+        assert svc.last_error is not None and expect_error_sub in svc.last_error
+        assert ("Protect 7.4.118+" in svc.last_error) is expect_hint
+        assert ("--target aiport --yes" in svc.last_error) is expect_hint
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+    assert len(warnings) == 6
+    assert "retrying in 1s" in warnings[0]
+    assert "retrying in 30s" in warnings[5]
+
+
+async def test_aiport_run_loop_resets_backoff_after_stable_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = 100.0
+    durations = [0.01, 0.01, 15.0, 0.01]
+
+    def advance(duration: float) -> None:
+        nonlocal now
+        now += duration
+
+    def next_ws() -> _ClosingAiPortWS:
+        duration = durations.pop(0)
+        return _ClosingAiPortWS(1006, on_iter=lambda: advance(duration))
+
+    svc = _make_reconnect_aiport_service(tmp_path, next_ws)
+    sleeps: list[float] = []
+
+    async def fake_wait_for(coro: Any, *, timeout: float) -> Any:
+        coro.close()
+        sleeps.append(timeout)
+        if not durations:
+            svc._stopping = True
+        raise TimeoutError
+
+    monkeypatch.setattr("keystone.aiport.time.monotonic", lambda: now)
+    monkeypatch.setattr("keystone.aiport.asyncio.wait_for", fake_wait_for)
+    await svc._run_loop()
+
+    assert sleeps == [1.0, 2.0, 1.0, 2.0]

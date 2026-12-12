@@ -137,9 +137,9 @@ Open the Keystone dashboard (`:8088`). Every service card shows whether it's **R
 
 ## Resetting adoption [#resetting-adoption]
 
-If UniFi Protect flags a virtual device as *"Connected to another console"* or *"Reassign this device"* with no Forget/Remove button (for example after recreating a container or migrating consoles), stop Keystone and run `keystone reset-adoption`. It wipes only Keystone's MAC identity, device certificates, and controller TLS pins, and keeps downloaded models, your face gallery, and activity history.
+If UniFi Protect flags a virtual device as *"Connected to another console"* or *"Reassign this device"* with no Forget/Remove button (for example after recreating a container or migrating consoles), or if an existing install goes offline with `close_code=1006` after upgrading to **UniFi Protect 7.4.118+**, stop Keystone and run `keystone reset-adoption`. It wipes only Keystone's MAC identity, device certificates, and controller TLS pins, and keeps downloaded models, your face gallery, activity history, and PostgreSQL search index.
 
-<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS Homebrew']}>
+<Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS Homebrew', 'Home Assistant']}>
 <Tab value="Docker Compose">
 
 Prefix each command with `sudo` on TrueNAS SCALE.
@@ -172,6 +172,23 @@ config=$(/usr/bin/plutil -extract ProgramArguments.3 raw "$plist") &&
   sudo launchctl bootout system/com.seearms.keystone &&
   env -u KEYSTONE_STATE_DIR keystone reset-adoption -c "$config"
 sudo launchctl bootstrap system "$plist"
+```
+
+</Tab>
+<Tab value="Home Assistant">
+
+Open **Advanced SSH & Web Terminal** (with **Protection mode** off). First capture Keystone's image and `/data` mount while it is running:
+
+```bash
+container=$(docker ps --filter name=keystone --format '{{.Names}}')
+image=$(docker inspect -f '{{.Config.Image}}' "$container")
+data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$container")
+```
+
+Stop the Keystone app from Home Assistant's **Info** tab so the daemon cannot write `device-state.json` back, then run `reset-adoption` against `/data` and start the app again:
+
+```bash
+docker run --rm -v "$data:/data" --entrypoint /app/ha-bin/keystone "$image" reset-adoption --yes
 ```
 
 </Tab>

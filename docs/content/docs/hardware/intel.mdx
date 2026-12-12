@@ -70,6 +70,7 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 - Active providers show up on the status dashboard and in `/api/status`.
 - At AI Port startup, Keystone warns and uses software decode if an explicitly requested `vaapi` or `videotoolbox` backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
 - `ffmpeg_hwaccel: auto` uses VA-API only when FFmpeg can initialize it and run `scale_vaapi` video processing. Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 can fail that check with the free `intel-media-va-driver`, which lacks video processing support, and then use software decode.
+- The AI Port analyzer tries VA-API decoding even when the camera's H.264 profile differs from the profiles the driver advertises. This lets compatible Baseline cameras use hardware decoding on Intel drivers that advertise Constrained Baseline.
 
 ### OpenVINO cache and defaults [#openvino-cache]
 

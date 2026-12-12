@@ -753,3 +753,50 @@ async def test_aiport_face_scan_requires_face_type_enabled(tmp_path):
     # Person events without faces are unchanged
     ev = cam.tracker.update([person], _jpeg(), wall_ms=1_000, stream_ms=0)
     assert [d["objectType"] for d in ev[0]["descriptors"]] == ["person"]
+
+
+async def test_aiport_face_scan_cadence_resists_arrival_jitter(tmp_path):
+    rec = _FakeFaceRecognizer([])
+    svc = _aiport(tmp_path, recognizer=rec)
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    frame = _jpeg()
+
+    # At 2 fps (stride=3), early arrival jitter (~40-60 ms) still scans every 3rd frame (1.5 s),
+    # rather than slipping to every 4th frame (~2.0 s).
+    svc.config.aiport.detect_fps = 2.0
+    cam_2fps = PairedCameraState(device_id="CAM_2FPS", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam_2fps.tracker = SmartDetectTracker(
+        device_id="CAM_2FPS", snapshots=SnapshotRingBuffer(), allowed_types=set(cam_2fps.enabled_types)
+    )
+    scanned_2fps = []
+    for idx, ts in enumerate((100.02, 100.51, 101.03, 101.46, 101.98, 102.49, 102.93), start=1):
+        cam_2fps.frames_analyzed = idx
+        if await svc._maybe_scan_faces(cam_2fps, [person], frame, ts) is not None:
+            scanned_2fps.append(idx)
+    assert scanned_2fps == [1, 4, 7]
+
+    # At the default 1 fps (stride=ceil(1.5)=2), cadence stays every 2nd frame (2.0 s), unchanged.
+    svc.config.aiport.detect_fps = 1.0
+    cam_1fps = PairedCameraState(device_id="CAM_1FPS", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam_1fps.tracker = SmartDetectTracker(
+        device_id="CAM_1FPS", snapshots=SnapshotRingBuffer(), allowed_types=set(cam_1fps.enabled_types)
+    )
+    scanned_1fps = []
+    for idx, ts in enumerate((100.02, 101.01, 101.96, 102.99, 103.94), start=1):
+        cam_1fps.frames_analyzed = idx
+        if await svc._maybe_scan_faces(cam_1fps, [person], frame, ts) is not None:
+            scanned_1fps.append(idx)
+    assert scanned_1fps == [1, 3, 5]
+
+    # Parked-decoder gap: only 1 frame decoded after 30 s idle -> wall-clock fallback triggers scan.
+    cam_1fps.frames_analyzed = 6
+    assert await svc._maybe_scan_faces(cam_1fps, [person], frame, 133.94) == []
+
+    # Direct callers that do not advance frames_analyzed still respect the 1.5 s wall-clock interval.
+    cam_direct = PairedCameraState(device_id="CAM_DIR", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam_direct.tracker = SmartDetectTracker(
+        device_id="CAM_DIR", snapshots=SnapshotRingBuffer(), allowed_types=set(cam_direct.enabled_types)
+    )
+    assert await svc._maybe_scan_faces(cam_direct, [person], frame, 100.0) == []
+    assert await svc._maybe_scan_faces(cam_direct, [person], frame, 101.4) is None
+    assert await svc._maybe_scan_faces(cam_direct, [person], frame, 101.5) == []

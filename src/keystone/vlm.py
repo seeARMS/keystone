@@ -68,20 +68,25 @@ NAME_RULES = (
     "person in the frames that the line refers to; describe everyone else generically.\n"
 )
 
+_OCCUPANCY_RULE = (
+    "Mention occupants only if visible. Never call a moving vehicle empty, unoccupied, "
+    'or say "no occupants" (even "no occupants visible"). Never infer absence through windows or panels.'
+)
+
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
-    "Multiple images or F1/F2/F3 panels are chronological frames (earliest to latest); compare positions for motion "
-    "(driving past, turning in, pulling out, walking, parked). Only say parked if stationary across frames or unmistakable.\n"
-    "Use layout hints for direction and related sightings to carry over details "
+    "Compare chronological frames. If a vehicle changes position, describe its motion "
+    "(driving past, turning, entering, exiting). Say parked only if stationary across all frames.\n"
+    f"{_OCCUPANCY_RULE}\n"
+    "Use layout hints for direction and related sightings for details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "State only clearly visible details — vehicles: color, make only if badged, carrier (UPS, FedEx, Amazon, USPS), body type (no guessed models); "
-    "people: clothing, accessories, action; animals: species, color.\n"
+    "Describe visible actions and details: color, badged make, body type, carrier, clothing, accessories, species.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
     '"animals":["species"],"vehicle_interaction":"none"|"passing"|"occupant","attributes":{}}\n'
-    "subjects: classes in description ([] if empty). animals: visible species ([] if none). "
-    "vehicle_interaction: occupant (drives/sits in/enters/exits), passing (walks/stands near), else none.\n"
+    "subjects: described classes ([] if empty). animals: visible species. "
+    "vehicle_interaction for people: occupant (visible in/entering/exiting), passing (near vehicle), else none.\n"
     "attributes (vehicle_color, vehicle_make, vehicle_type, clothing, accessories, carrier): omit empty keys."
 )
 
@@ -119,6 +124,7 @@ _SUMMARY_SYSTEM_PROMPT = (
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
     "Do not guess parked vs moving from a single still unless unmistakable. "
+    f"{_OCCUPANCY_RULE} "
     "Use camera layout hints for direction and related-camera sightings to carry over specific details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
     f"{NAME_RULES}"

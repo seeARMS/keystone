@@ -1377,6 +1377,7 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
     )
     assert "-hwaccel" not in sw
     assert "-hwaccel_device" not in sw
+    assert "-hwaccel_flags" not in sw
 
     hw = build_analyzer_ffmpeg_args(
         ffmpeg_path="/usr/bin/ffmpeg",
@@ -1386,13 +1387,15 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         vaapi_device="/dev/dri/renderD128",
     )
     i_idx = hw.index("-i")
-    assert hw[i_idx - 6 : i_idx] == [
+    assert hw[i_idx - 8 : i_idx] == [
         "-hwaccel",
         "vaapi",
         "-hwaccel_device",
         "/dev/dri/renderD128",
         "-hwaccel_output_format",
         "vaapi",
+        "-hwaccel_flags",
+        "+allow_profile_mismatch",
     ]
     vf = hw[hw.index("-vf") + 1]
     assert "scale_vaapi=w='trunc(min(iw,960)/2)*2':h=-2:format=nv12,hwdownload,format=nv12" in vf
@@ -1407,6 +1410,7 @@ def test_build_analyzer_ffmpeg_args_with_and_without_vaapi():
         analyze_max_width=960,
         hwaccel_backend="videotoolbox",
     )
+    assert "-hwaccel_flags" not in vt
     vt_i = vt.index("-i")
     assert vt[vt_i - 4 : vt_i] == [
         "-hwaccel",

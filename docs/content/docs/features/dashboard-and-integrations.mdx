@@ -88,10 +88,20 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `/` | The dashboard page, with a status snapshot embedded so it paints at once; it then polls the JSON endpoints while open |
 | `/api/status` | The full status snapshot as JSON, the same data the service cards use |
 | `/api/events` | Recent event captions as JSON |
+| `GET /api/events/{event_id}/frames` | Up to eight recent keyframes with epoch timestamps, offsets from the first frame (both in milliseconds), and JPEG data URLs |
+| `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
+
+Event frames expire after 24 hours (bounded to 120 events and 24 MiB in memory); expired entries are never returned and are pruned on subsequent cache activity. Unknown, evicted, and expired events return HTTP 404.
+
+Event clips are available when the dashboard is enabled. By default, the same clients that can read event frames can fetch clips. If `web.allowed_clients` is empty, anyone who can reach the dashboard can retrieve recent clips. FFmpeg with libx264 and ffprobe are required.
+
+To require an additional credential for clips, set a strong secret in the Keystone service environment as `KEYSTONE_EVENT_CLIP_TOKEN` and restart Keystone. Clients must then send `Authorization: Bearer <token>` over a trusted private network or HTTPS. The token never overrides the dashboard allowlist.
+
+Only new Protect video caption jobs supply clips. For events up to 30 seconds Keystone requests the event with a short lead-in. Longer events use the available caption window. Original exports (which can include audio) stay in memory for up to three minutes, limited to 32 events, 48 MiB each and 96 MiB total. Keystone uses temporary files during conversion and returns only silent video, up to 40 seconds and 8 MiB. Missing or expired clips return 404. If a token is required, missing or incorrect credentials return 401. A busy or unavailable encoder returns 503.
 
 Useful `/api/status` fields include `search.semanticIndex.ready` (false with zero tags while the search index loads at startup), `embeddings.modelProfile` (the active Find Anything model profile) and the AI Port's per-camera `framesAnalyzed` and `eventsEmitted` counters, which reset on restart.
 
@@ -202,12 +212,13 @@ Keystone sends one notification for each video event Protect asks the AI Key to 
 
 ### Payload [#payload]
 
-The webhook and MQTT message carry the same JSON object:
+Webhooks and MQTT messages share these JSON fields. Webhooks can also include a `thumbnail`.
 
 ```json
 {
   "source": "keystone",
   "timestamp": 1765200000000,
+  "eventTimestampMs": 1765199940000,
   "cameraId": "<Protect camera ID>",
   "cameraName": "Front Door",
   "eventId": "<Protect event ID>",
@@ -222,7 +233,8 @@ The webhook and MQTT message carry the same JSON object:
 | Field | Contents |
 | --- | --- |
 | `source` | Always `keystone` |
-| `timestamp` | When Keystone sent the notification, in Unix epoch milliseconds |
+| `timestamp` | When Keystone created the notification after processing, in Unix epoch milliseconds |
+| `eventTimestampMs` | When the event started according to Protect, in Unix epoch milliseconds. Falls back to `timestamp` when Protect doesn't supply a start time. |
 | `cameraId` | Protect's camera ID, the same key `cameras:` entries in `config.yaml` use |
 | `cameraName` | The camera's display name: its `name` in `config.yaml` if set, otherwise its name in Protect, or the camera ID if neither is known |
 | `eventId` | Protect's event ID |
@@ -231,6 +243,7 @@ The webhook and MQTT message carry the same JSON object:
 | `attributes` | Details the vision model reported, when present: `vehicle_color`, `vehicle_make`, `vehicle_type`, `clothing`, `accessories`, `carrier`. Empty keys are omitted. |
 | `identities` | Verified identities (see below); empty when nobody was recognized |
 | `people` | Just the names from `identities`, as a list of strings |
+| `thumbnail` | Optional JPEG data URL (`data:image/jpeg;base64,...`) from the middle of the selected event frames. Only webhooks include it. Keystone omits the image if it cannot encode it within 32 KiB or if adding it would make the JSON body exceed 56 KiB. |
 
 Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) or `propagated` (carried over from a recent sighting on another camera). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
 

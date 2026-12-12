@@ -352,7 +352,11 @@ async def test_missing_quantized_files_fail_fast_offline(
         await emb.prepare()
 
 
-async def test_idle_unload_and_transparent_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def test_idle_unload_and_transparent_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advance_clock
+):
+    clock = types.SimpleNamespace(monotonic=asyncio.get_running_loop().time)
+    monkeypatch.setattr(embedder_mod, "time", clock)
     fake = _install_fakes(monkeypatch)
     model_dir = tmp_path / "clip"
     _seed_model_dir(model_dir, "int8")
@@ -364,17 +368,16 @@ async def test_idle_unload_and_transparent_reload(tmp_path: Path, monkeypatch: p
             text_model_idle_unload_seconds=1,
         )
     )
-    emb.text_idle_unload_seconds = 0.1  # speed the test up
     await emb.prepare()
     first = await emb.embed_text("person at the door")
     assert emb.text_model_loaded is True
 
-    await asyncio.sleep(0.05)
+    await advance_clock(0.5)
     await emb.embed_text("still active")  # re-arms the idle timer
-    await asyncio.sleep(0.07)
-    assert emb.text_model_loaded is True  # 0.07s since last use < 0.1s
+    await advance_clock(0.7)
+    assert emb.text_model_loaded is True  # past the original deadline, before the new one
 
-    await asyncio.sleep(0.15)
+    await advance_clock(0.4)
     assert emb.text_model_loaded is False
     assert emb.text_model_unloads == 1
     # Vision keeps working while the text encoder is unloaded

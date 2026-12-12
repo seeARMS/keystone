@@ -1006,3 +1006,18 @@ async def test_flv_relay_audio_only_reconnects_still_trigger_on_unavailable(tmp_
         assert relay.unavailable is True
     finally:
         await relay.stop()
+
+
+def test_discover_substream_default_ports_include_tapo_onvif_port(monkeypatch):
+    probed: list[int] = []
+
+    async def fake_discover_on_port(session, *, port, **kwargs):
+        probed.append(port)
+        return port == 2020, None
+
+    monkeypatch.setattr("keystone.onvif_substream._discover_on_port", fake_discover_on_port)
+
+    result = asyncio.run(discover_onvif_substream("rtsp://user:pw@192.0.2.10:554/stream1", main_width=2560))
+
+    assert result is None
+    assert probed == [80, 8000, 8080, 2020]
