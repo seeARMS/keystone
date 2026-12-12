@@ -680,6 +680,29 @@ class _AnalyzerFrame:
     arrival_wall_ms: int
     arrival_stream_ms: int
     arrival_mono_ms: int
+    relay_timing: tuple[int, int] | None
+    relay_wall_ms: int | None
+
+    @classmethod
+    def capture(
+        cls,
+        frame_index: int,
+        frame: bytes,
+        clocks: Callable[[float], tuple[int, int, int]],
+        *,
+        local: LocalFlvSubscription | None,
+        detect_fps: float,
+    ) -> _AnalyzerFrame:
+        now = time.monotonic()
+        relay_timing = None
+        relay_wall_ms = None
+        if local is not None:
+            # FFmpeg selects the last frame before the midpoint to the next sample.
+            midpoint_ms = (frame_index - 0.5) * 1000 / detect_fps
+            relay_timing = local.frame_timing(midpoint_ms, now)
+            if relay_timing is not None:
+                relay_wall_ms = local.frame_wall_ms(relay_timing[0])
+        return cls(frame_index, frame, now, *clocks(now), relay_timing, relay_wall_ms)
 
 
 class _AnalyzerFrameReader:
@@ -698,6 +721,7 @@ class _AnalyzerFrameReader:
     ) -> None:
         self._local = local
         self._camera_clock = camera_clock
+        self._detect_fps = detect_fps
         self._max_pending = min(ANALYZER_CATCHUP_MAX_FRAMES, math.ceil(detect_fps * ANALYZER_CATCHUP_SECONDS))
         self._on_drop = on_drop
         self._pending: deque[_AnalyzerFrame] = deque()
@@ -753,10 +777,11 @@ class _AnalyzerFrameReader:
                 buf.extend(chunk)
                 for frame in iter_jpeg_frames(buf):
                     frame_index += 1
-                    now = time.monotonic()
-                    wall_ms, stream_ms, mono_ms = clocks(now)
-                    self._pending.append(_AnalyzerFrame(frame_index, frame, now, wall_ms, stream_ms, mono_ms))
-                    self._discard_backlog(now)
+                    sample = _AnalyzerFrame.capture(
+                        frame_index, frame, clocks, local=self._local, detect_fps=self._detect_fps,
+                    )
+                    self._pending.append(sample)
+                    self._discard_backlog(sample.arrival_mono)
                 if self._pending:
                     self._arrived.set()
         except Exception as exc:
@@ -778,6 +803,12 @@ class _AnalyzerFrameReader:
         if self._error is not None:
             raise self._error
         return None
+
+    def drop_if_superseded(self) -> bool:
+        if not self._pending:
+            return False
+        self._on_drop(self._pending[0].frame_index, time.monotonic())
+        return True
 
     def discard_pending(self) -> None:
         """Stop publishing frames while keeping stdout drained until FFmpeg exits."""
@@ -4276,10 +4307,6 @@ class AiPortService:
 
         arrival_clocks = partial(self._motion_clocks, cam)
 
-        def stamp_sequential_frame(index: int, frame: bytes) -> _AnalyzerFrame:
-            now = time.monotonic()
-            return _AnalyzerFrame(index, frame, now, *arrival_clocks(now))
-
         detect_fps = self.config.aiport.detect_fps
         analyze_width = self.config.aiport.analyze_max_width
         snapshot_width = self.config.aiport.snapshot_max_width
@@ -4446,7 +4473,9 @@ class AiPortService:
                         if chunk:
                             buf.extend(chunk)
                             samples = (
-                                stamp_sequential_frame(index, frame)
+                                _AnalyzerFrame.capture(
+                                    index, frame, arrival_clocks, local=local, detect_fps=detect_fps,
+                                )
                                 for index, frame in enumerate(iter_jpeg_frames(buf), frames_this_run + 1)
                             )
                     if local is not None and local.overflowed:
@@ -4486,12 +4515,7 @@ class AiPortService:
                             sample.arrival_wall_ms, sample.arrival_stream_ms, sample.arrival_mono_ms
                         )
                         read_wall_ms = wall_ms
-                        # FFmpeg's fps filter fills each sample with the last frame before the
-                        # midpoint to the next one, so that frame was recorded half a sample later.
-                        timing = (
-                            local.frame_timing(sampled_ms + 500 / detect_fps, now_mono)
-                            if local is not None else None
-                        )
+                        timing = sample.relay_timing
                         current_lag_ms = 0
                         if timing is not None:
                             current_lag_ms = timing[1]
@@ -4524,6 +4548,12 @@ class AiPortService:
                                 )
                         if local is not None and local.overflowed:
                             break
+                        # A fallback timestamp here would split a track between calibrated frames.
+                        if (
+                            camera_clock is not None and clock_epoch is None
+                            and frame_reader is not None and frame_reader.drop_if_superseded()
+                        ):
+                            continue
                         analysis_mono = time.monotonic()
                         queue_ms = (
                             max(0, round((analysis_mono - now_mono) * 1000))
@@ -4537,8 +4567,8 @@ class AiPortService:
                         if clock_epoch is None:
                             last_wall_ms = cam.tracker.last_frame_wall_ms
                             behind_ms = 0
-                            if local is not None and timing is not None:
-                                anchored_wall_ms = local.frame_wall_ms(timing[0])
+                            if timing is not None:
+                                anchored_wall_ms = sample.relay_wall_ms
                                 if anchored_wall_ms is None:
                                     behind_ms = max(0, stream_ms - timing[0])
                                 else:

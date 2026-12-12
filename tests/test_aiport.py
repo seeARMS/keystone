@@ -4811,17 +4811,18 @@ def _analyzer_stream_process():
 
 
 @pytest.mark.parametrize(
-    ("release_at", "processed_indices", "missing_timestamp", "cached_seconds", "expected_lag"),
+    ("release_at", "processed_indices", "invalid_pts", "cached_seconds", "relay_jump", "expected_lag"),
     [
-        (102.5, [0, 1, 2, 3, 4], False, 0, 1250),
-        (102.5, [0, 1, 2, 3, 4], True, 0, 1250),
-        (104.25, [0, 1, 4], False, 0, 2250),
-        (102.5, [0, 1, 2, 3, 4], False, 5, 2500),
+        pytest.param(102.5, [0, 1, 2, 3, 4], None, 0, False, 1250, id="short-burst"),
+        pytest.param(102.5, [0, 1, 3, 4], 11_000, 0, False, 750, id="calibration-gap"),
+        pytest.param(104.25, [0, 1, 4], 12_000, 0, False, 2250, id="newest-frame-fallback"),
+        pytest.param(104.25, [0, 1, 4], None, 0, False, 2250, id="stale-backlog"),
+        pytest.param(102.5, [0, 1, 2, 3, 4], None, 5, False, 2500, id="cached-gop"),
+        pytest.param(103.0, [0, 1, 2, 3, 4], None, 0, True, 1750, id="relay-jump"),
     ],
-    ids=["short-burst", "short-burst-with-read-time-fallback", "stale-backlog", "cached-gop"],
 )
 async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
-    tmp_path, monkeypatch, release_at, processed_indices, missing_timestamp, cached_seconds, expected_lag,
+    tmp_path, monkeypatch, release_at, processed_indices, invalid_pts, cached_seconds, relay_jump, expected_lag,
 ):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.enabled = False
@@ -4847,9 +4848,12 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
     for pts in (9_000, 9_500, 10_000):
         prft = struct.pack(">IIQQ", 1 << 24, 1, ((2_208_988_800 + 100) << 32) + (pts << 32) // 1000, pts * 90)
         media_clock.observe(prft, 90_000 + pts)
-    calibration_for_pts = media_clock._calibration_for_pts
-    lookup = Mock(side_effect=lambda pts: None if missing_timestamp and pts == 11_000 else calibration_for_pts(pts))
-    monkeypatch.setattr(media_clock, "_calibration_for_pts", lookup)
+    if invalid_pts is not None:
+        # Split a calibrated PTS interval around a gap, with a new epoch after it.
+        origin_ms, epoch = media_clock._calibration_for_pts(invalid_pts)
+        media_clock.calibration_history.append((9_000, invalid_pts, origin_ms, epoch))
+        media_clock.calibration_pts_ms = invalid_pts + 500
+        media_clock.epoch = object()
     monkeypatch.setattr(aiport, "CameraClock", lambda: pts_clock)
 
     proc = _analyzer_stream_process()
@@ -4891,7 +4895,8 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
     )
     monkeypatch.setattr(cam.tracker, "update", update)
     monkeypatch.setattr(svc.detector, "detect", detect)
-    monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     task = asyncio.create_task(svc._analyze_camera_loop(cam))
     try:
@@ -4907,6 +4912,11 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
             proc.stdout.feed_data(small[1])
             await busy.wait()
             # Inference is still on frame 2 when three frames arrive together.
+            if relay_jump:
+                now = 101.0
+                local.mark_live(11_000, wall_ms=101_000)
+                now = 102.0
+                local.mark_live(12_000, wall_ms=102_000)
             now = 102.0 + cached_seconds
             proc.stdout.feed_data(small[2][:2])
             await asyncio.sleep(0)
@@ -4919,6 +4929,8 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
             assert cam.frames_dropped == 0
 
             now = release_at + cached_seconds
+            if relay_jump:
+                local.mark_live(18_300, wall_ms=103_000)
             release.set()
             # Deliberately let the JPEG consumer reach the PTS queue before
             # the corresponding lines become available on stderr.
@@ -4935,14 +4947,19 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
 
     assert visited == [small[i] for i in processed_indices]
     assert [call.args for call in timing.call_args_list] == [
-        (250 + 500 * i, (100.0, 100.5, 102.0, 102.0, 102.0)[i] + cached_seconds) for i in processed_indices
+        (250 + 500 * i, arrived_at + cached_seconds)
+        for i, arrived_at in enumerate((100.0, 100.5, 102.0, 102.0, 102.0))
     ]
-    assert [call.args[0] for call in lookup.call_args_list] == [10_000 + 500 * i for i in processed_indices]
     assert pts_clock.frame_times.empty() and not pts_clock.failed
     assert [call.args[1] for call in update.call_args_list] == [large[i] for i in processed_indices[1:]]
     assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [
-        100_000 + 500 * i + (250 if missing_timestamp and i == 2 else 0) for i in processed_indices[1:]
+        100_000 + 500 * i for i in processed_indices[1:]
     ]
+    edges = [
+        call.args[1]["edgeType"] for call in send.await_args_list
+        if call.args[0] == "EventSmartDetect" and call.args[1]["edgeType"] != "moving"
+    ]
+    assert edges == (["enter", "leave", "enter"] if invalid_pts is not None else ["enter"])
     drops = len(small) - len(processed_indices)
     svc._cameras[cam.device_id] = cam
     status = svc.status()["pairedCameras"][0]
@@ -4990,7 +5007,7 @@ async def test_live_analyzer_skips_to_newest_when_camera_clock_stops_working(clo
     dropped = Mock()
     pts_clock = SimpleNamespace(calibrated=False, failed=False)
     media_clock = SimpleNamespace(calibrated=True)
-    local = SimpleNamespace(camera_clock=media_clock, overflowed=False)
+    local = SimpleNamespace(camera_clock=media_clock, overflowed=False, frame_timing=lambda *_: None)
     reader = aiport._AnalyzerFrameReader(
         stream, lambda _: (0, 0, 0), dropped, local=local, camera_clock=pts_clock, detect_fps=2,
     )
