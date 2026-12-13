@@ -145,6 +145,32 @@ class DeviceConfig:
     postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
 
 
+def _resolve_api_key_reference(key: str, setting: str) -> str:
+    """Resolve a vision API key, expanding a whole-value ${VAR} reference."""
+    if not key.startswith("${"):
+        return key
+    ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
+    if not ref:
+        raise ValueError(f"{setting} requires a reference in the form ${{VAR}}")
+    name = ref.group(1)
+    value = os.environ.get(name, "")
+    if not value.strip():
+        raise ValueError(f"{setting} references unset or empty environment variable {name}")
+    return value
+
+
+@dataclass(frozen=True)
+class VisionEndpoint:
+    """One resolved vision backend: provider, base URL, model, and request extras."""
+
+    provider: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    summary: bool = False
+
+
 @dataclass
 class VisionConfig:
     # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
@@ -152,6 +178,15 @@ class VisionConfig:
     base_url: str = "http://127.0.0.1:11434"
     model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
     api_key: str = ""
+    # Optional separate backend for on-demand AI Summaries (Protect RequestAI).
+    # When every summary_* setting is empty, summaries use the main provider
+    # above, exactly as before. A summary_* value overrides only its own field;
+    # the rest fall back to the main provider's settings.
+    summary_provider: str = ""
+    summary_base_url: str = ""
+    summary_model: str = ""
+    summary_api_key: str = ""
+    summary_extra_body: dict[str, Any] = field(default_factory=dict)
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
@@ -193,23 +228,55 @@ class VisionConfig:
         return self.provider.lower() != "disabled" and bool(self.model)
 
     @property
+    def summary_configured(self) -> bool:
+        """Whether any summary_* override is set (summaries then use a separate backend)."""
+        return bool(
+            (self.summary_provider or "").strip()
+            or (self.summary_base_url or "").strip()
+            or (self.summary_model or "").strip()
+            or (self.summary_api_key or "").strip()
+            or self.summary_extra_body
+        )
+
+    def resolved_summary_api_key(self) -> str:
+        """Resolve the summary API key, falling back to the main key (${VAR} refs supported)."""
+        return _resolve_api_key_reference(
+            str(self.summary_api_key or self.api_key), "vision.summary_api_key"
+        )
+
+    def endpoint(self, *, summary_only: bool) -> VisionEndpoint:
+        """Resolve the backend for a caption (main) or an on-demand summary.
+
+        Without any summary_* setting this is the main provider, exactly as
+        before. With summary settings, summaries resolve to the summary
+        backend; captions always use the main backend.
+        """
+        if not summary_only or not self.summary_configured:
+            return VisionEndpoint(
+                provider=self.provider,
+                base_url=self.base_url,
+                model=self.model,
+                api_key=self.api_key,
+                extra_body=self.extra_body,
+            )
+        provider = (self.summary_provider or "").strip().lower() or self.provider
+        return VisionEndpoint(
+            provider=provider,
+            base_url=(self.summary_base_url or "").strip() or self.base_url,
+            model=(self.summary_model or "").strip() or self.model,
+            api_key=self.summary_api_key or self.api_key,
+            extra_body=self.summary_extra_body,
+            summary=True,
+        )
+
+    @property
     def localized_description_language(self) -> str:
         """Return the configured language, or an empty string for default English behavior."""
         language = (self.language or "").strip()
         return "" if language.casefold() in {"english", "en"} else language
 
     def resolved_api_key(self) -> str:
-        key = str(self.api_key)
-        if not key.startswith("${"):
-            return key
-        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
-        if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
-        name = ref.group(1)
-        value = os.environ.get(name, "")
-        if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
-        return value
+        return _resolve_api_key_reference(str(self.api_key), "vision.api_key")
 
 
 @dataclass
@@ -1193,6 +1260,42 @@ class Config:
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
         self.vision.provider = self.vision.provider.strip().lower()
+        # Summary backend overrides: fail loudly on a half-configured split
+        # instead of silently routing summaries to the wrong backend.
+        summary_provider = (self.vision.summary_provider or "").strip().lower()
+        self.vision.summary_provider = summary_provider
+        if summary_provider and summary_provider not in {
+            "ollama",
+            "openai",
+            "openai-compatible",
+            "anthropic",
+        }:
+            raise ValueError(
+                "vision.summary_provider must be one of ollama, openai, openai-compatible, "
+                f"anthropic (got {self.vision.summary_provider!r}); the built-in openvino "
+                "model cannot serve as a separate summary backend"
+            )
+        if not isinstance(self.vision.summary_extra_body, dict):
+            raise ValueError("vision.summary_extra_body must be a mapping")
+        if self.vision.summary_configured and self.vision.provider == "disabled":
+            raise ValueError(
+                "vision.summary_* settings have no effect when vision.provider is disabled"
+            )
+        if self.vision.summary_configured and self.vision.provider == "openvino":
+            if not summary_provider or summary_provider == "openvino":
+                raise ValueError(
+                    "vision.summary_* settings cannot override the built-in openvino model; "
+                    "set vision.summary_provider and vision.summary_base_url to a remote backend"
+                )
+        if (
+            summary_provider
+            and summary_provider != self.vision.provider
+            and not (self.vision.summary_base_url or "").strip()
+        ):
+            raise ValueError(
+                "vision.summary_base_url is required when vision.summary_provider differs "
+                "from vision.provider"
+            )
 
 
 def _as_bool(val: str) -> bool:
@@ -1348,6 +1451,10 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
+        if isinstance(vision, dict) and not isinstance(
+            vision.get("summary_extra_body", {}), dict
+        ):
+            raise ValueError("vision.summary_extra_body must be a mapping")
         unknown_keys: list[str] = []
         _merge_dict(cfg, raw, unknown_keys)
         for key in unknown_keys:
@@ -1457,6 +1564,10 @@ def load_config(
         ("VISION_AUTO_DOWNLOAD", cfg.vision, "auto_download", _as_bool),
         ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
+        ("VISION_SUMMARY_PROVIDER", cfg.vision, "summary_provider", str),
+        ("VISION_SUMMARY_BASE_URL", cfg.vision, "summary_base_url", str),
+        ("VISION_SUMMARY_MODEL", cfg.vision, "summary_model", str),
+        ("VISION_SUMMARY_API_KEY", cfg.vision, "summary_api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),

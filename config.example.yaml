@@ -152,6 +152,16 @@ vision:
   #   reasoning_effort: "none"      # Disable reasoning on servers that support it
   #   chat_template_kwargs: {enable_thinking: false}  # On servers that support this option
   #   response_format: null       # Override structured_output and omit response_format
+  # Separate backend for on-demand AI Summaries only; event captions keep
+  # using the provider above. Leave every summary_* setting commented out to
+  # send summaries to the main provider, exactly as before. Each summary_*
+  # value overrides only its own field; the rest fall back to the main
+  # provider's settings. summary_extra_body is YAML-only (like extra_body).
+  # Example: a fast local model for summaries, a larger model for captions.
+  # summary_provider: ollama
+  # summary_base_url: http://192.0.2.30:11434
+  # summary_model: gemma4:12b-mlx
+  # summary_extra_body: {}  # Extra request fields for openai/openai-compatible summary backends
   keep_alive: 30m
   timeout_seconds: 75
   max_tokens: 220

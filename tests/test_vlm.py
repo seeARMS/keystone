@@ -498,6 +498,7 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
         *,
         schema: Any = None,
         max_tokens: int | None = None,
+        endpoint: Any = None,
     ) -> str:
         captured.append(
             {
@@ -1316,3 +1317,326 @@ async def test_reasoning_cut_off_retries_on_every_provider(vision_server, reply)
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
     assert [_budget(p) for p in payloads] == [220, 2048, 2048]
+
+
+# ---------------------------------------------------------------------------
+# Split vision providers: a separate backend for on-demand AI Summaries
+# ---------------------------------------------------------------------------
+
+
+def _summary_config_yaml(tmp_path: Path, vision_lines: str) -> Path:
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 192.0.2.10\nvision:\n{vision_lines}",
+        encoding="utf-8",
+    )
+    return yml
+
+
+def test_vision_summary_defaults_to_main_provider():
+    vision = VisionConfig()
+    assert vision.summary_provider == ""
+    assert vision.summary_base_url == ""
+    assert vision.summary_model == ""
+    assert vision.summary_api_key == ""
+    assert vision.summary_extra_body == {}
+    assert not vision.summary_configured
+
+    caption = vision.endpoint(summary_only=False)
+    summary = vision.endpoint(summary_only=True)
+    assert (caption.provider, caption.base_url, caption.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert (summary.provider, summary.base_url, summary.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert not summary.summary
+    assert summary.extra_body == {}
+
+
+def test_vision_summary_partial_override_inherits_main_settings():
+    vision = VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        summary_model="gemma4:12b-mlx",
+    )
+    assert vision.summary_configured
+    summary = vision.endpoint(summary_only=True)
+    assert summary.provider == "ollama"
+    assert summary.base_url == "http://127.0.0.1:11434"
+    assert summary.model == "gemma4:12b-mlx"
+    assert summary.summary
+    caption = vision.endpoint(summary_only=False)
+    assert caption.model == "qwen3.5:9b"
+    assert not caption.summary
+
+
+def test_vision_summary_config_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_provider == "openai-compatible"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+    assert vision.summary_model == "muse-glimmer"
+    assert vision.endpoint(summary_only=True).model == "muse-glimmer"
+
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_PROVIDER", "ollama")
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_MODEL", "gemma4:12b-mlx")
+    vision = load_config(yml).vision
+    assert vision.summary_provider == "ollama"
+    assert vision.summary_model == "gemma4:12b-mlx"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+
+
+def test_vision_summary_extra_body_config(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: openai-compatible\n"
+        "  summary_extra_body:\n"
+        "    chat_template_kwargs: {enable_thinking: false}\n"
+        "    reasoning_effort: none\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_extra_body == {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+    }
+    assert vision.extra_body == {}
+    assert vision.summary_configured
+
+
+def test_vision_summary_extra_body_requires_mapping(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, '  summary_extra_body: "not-a-mapping"\n')
+    with pytest.raises(ValueError, match="summary_extra_body must be a mapping"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_requires_base_url_when_provider_differs(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n  summary_provider: openai-compatible\n  summary_model: muse-glimmer\n",
+    )
+    with pytest.raises(ValueError, match="summary_base_url is required"):
+        load_config(yml, use_env=False)
+
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    assert load_config(yml, use_env=False).vision.summary_configured
+
+
+@pytest.mark.parametrize("provider", ["disabled", "openvino", "bogus"])
+def test_vision_summary_rejects_invalid_provider(tmp_path: Path, provider: str):
+    yml = _summary_config_yaml(
+        tmp_path,
+        f"  summary_provider: {provider}\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: some-model\n",
+    )
+    with pytest.raises(ValueError, match="summary_provider"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_provider_disabled(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, "  provider: disabled\n  summary_model: gemma4:12b-mlx\n")
+    with pytest.raises(ValueError, match="have no effect when vision.provider is disabled"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_is_openvino_without_remote(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path, "  provider: openvino\n  summary_model: qwen3-vl-4b\n"
+    )
+    with pytest.raises(ValueError, match="cannot override the built-in openvino"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_api_key_reference_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("KEYSTONE_TEST_MAIN_KEY", "test-main-key")
+    monkeypatch.setenv("KEYSTONE_TEST_SUMMARY_KEY", "test-summary-key")
+    vision = VisionConfig(
+        api_key="${KEYSTONE_TEST_MAIN_KEY}", summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}"
+    )
+    assert vision.resolved_summary_api_key() == "test-summary-key"
+    assert vision.resolved_api_key() == "test-main-key"
+
+    fallback = VisionConfig(api_key="${KEYSTONE_TEST_MAIN_KEY}")
+    assert fallback.resolved_summary_api_key() == "test-main-key"
+
+    monkeypatch.delenv("KEYSTONE_TEST_SUMMARY_KEY")
+    missing = VisionConfig(summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}")
+    with pytest.raises(ValueError, match="summary_api_key references unset"):
+        missing.resolved_summary_api_key()
+
+
+async def test_complete_reasoning_retry_tracks_models_separately():
+    client = VisionClient(
+        VisionConfig(provider="openai-compatible", base_url="http://127.0.0.1:9")
+    )
+
+    def _send_factory():
+        calls = {"n": 0}
+
+        async def send(_budget: int):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "", "reasoning"
+            return "done", None
+
+        return send
+
+    # Each model gets its own first attempt at the small budget plus one retry;
+    # a reasoning retry for one model must not poison the other model's budget.
+    assert await client._complete(_send_factory(), 10, "model-a") == "done"
+    assert await client._complete(_send_factory(), 10, "model-b") == "done"
+
+
+@contextlib.asynccontextmanager
+async def _paired_servers(route: str, base_path: str, reply: dict[str, Any]):
+    main_payloads: list[dict[str, Any]] = []
+    summary_payloads: list[dict[str, Any]] = []
+
+    def _handler(payloads: list[dict[str, Any]]):
+        async def handle(request: web.Request) -> web.Response:
+            payloads.append(await request.json())
+            return web.json_response(reply)
+
+        return handle
+
+    main_app = web.Application()
+    main_app.router.add_post(route, _handler(main_payloads))
+    summary_app = web.Application()
+    summary_app.router.add_post(route, _handler(summary_payloads))
+    async with TestServer(main_app) as main_server, TestServer(summary_app) as summary_server:
+        yield (
+            str(main_server.make_url(base_path)),
+            str(summary_server.make_url(base_path)),
+            main_payloads,
+            summary_payloads,
+        )
+
+
+async def test_describe_routes_summaries_to_summary_provider():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={"reasoning_effort": "none"},
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert "reasoning_effort" not in caption_request
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+
+
+async def test_describe_without_summary_config_uses_main_provider_for_summaries():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(provider="openai-compatible", base_url=main_url, model="main-model")
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert len(main_payloads) == 2
+    assert summary_payloads == []
+    assert all(request["model"] == "main-model" for request in main_payloads)
+
+
+async def test_describe_routes_ollama_summaries_to_summary_model_and_keeps_think_off():
+    reply = {
+        "message": {"content": '{"description": "Dog crosses the driveway."}'},
+        "done": True,
+        "done_reason": "stop",
+    }
+    async with _paired_servers("/api/chat", "", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="ollama",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="ollama",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert caption_request["think"] is False
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["think"] is False
+
+
+async def test_summary_extra_body_does_not_override_model_or_messages():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={
+                    "model": "wrong-model",
+                    "messages": [],
+                    "reasoning_effort": "none",
+                },
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert main_payloads == []
+    (summary_request,) = summary_payloads
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+    assert [message["role"] for message in summary_request["messages"]] == ["system", "user"]
