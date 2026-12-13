@@ -18,7 +18,7 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
 from .brand import USER_AGENT
-from .config import AccelerationConfig, VisionConfig
+from .config import AccelerationConfig, VisionConfig, VisionEndpoint
 from .taxonomy import (
     AMBIGUOUS_VEHICLE_MAKES,
     PROTECT_VEHICLE_MAKES,
@@ -582,11 +582,17 @@ class CameraNotAllowedError(RuntimeError):
 
 
 async def _post_with_retry(
-    session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
+    session: aiohttp.ClientSession,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None,
+    *,
+    timeout: aiohttp.ClientTimeout | None = None,
 ) -> aiohttp.ClientResponse:
     """Send a vision POST, retrying once if the connection drops before response headers."""
+    timeout_kwargs = {} if timeout is None else {"timeout": timeout}
     try:
-        return await session.post(url, json=payload, headers=headers)
+        return await session.post(url, json=payload, headers=headers, **timeout_kwargs)
     except aiohttp.ClientConnectorError:
         raise
     except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
@@ -595,7 +601,7 @@ async def _post_with_retry(
         if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
             error += f": {os.strerror(exc.errno)}"
         LOG.warning("Transient vision POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
-    return await session.post(url, json=payload, headers=headers)
+    return await session.post(url, json=payload, headers=headers, **timeout_kwargs)
 
 
 class VisionClient:
@@ -612,13 +618,21 @@ class VisionClient:
         self._api_key = ""
         if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
             self._api_key = config.resolved_api_key()
+        self._summary_api_key: str | None = None
+        if self.config.summary_configured:
+            if self.config.endpoint(summary_only=True).provider in {
+                "openai",
+                "openai-compatible",
+                "anthropic",
+            }:
+                self._summary_api_key = self.config.resolved_summary_api_key()
         self._session: aiohttp.ClientSession | None = None
         # Request changes each model's OpenAI-compatible server asked for, per response_format
         # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
         self._openai_fixes: dict[tuple[str, str], set[str]] = {}
         self._openai_last_url: str | None = None
         # A retry that reached the backend confirms it accepts the larger budget.
-        self._reasoning_model: str | None = None
+        self._reasoning_models: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -684,7 +698,8 @@ class VisionClient:
 
         max_side = min(640, self.config.max_image_side) if summary_only else self.config.max_image_side
         max_frames = 1 if summary_only else self.config.max_frames
-        max_tokens = min(100, self.config.max_tokens) if summary_only else self.config.max_tokens
+        endpoint = self.config.endpoint(summary_only=summary_only, camera_id=camera_id)
+        max_tokens = min(100, endpoint.max_tokens) if summary_only else endpoint.max_tokens
         selected = images[:max_frames]
         layout = (
             "separate"
@@ -786,26 +801,58 @@ class VisionClient:
                 'for the search metadata, including "tags".'
             )
 
-        provider = self.config.provider.lower()
-        b64_images = [] if self.local is not None else [base64.b64encode(img).decode("ascii") for img in prepared]
+        provider = endpoint.provider.lower()
+        b64_images = (
+            []
+            if provider == "openvino"
+            else [base64.b64encode(img).decode("ascii") for img in prepared]
+        )
+        if endpoint.camera_override:
+            # The override route carries its own resolved key (saved > summary > main).
+            api_key = endpoint.api_key
+            LOG.debug(
+                "Vision camera %s uses saved config %s (%s/%s)",
+                camera_id,
+                endpoint.camera_config_id,
+                endpoint.provider,
+                endpoint.model,
+            )
+        else:
+            api_key = self._summary_api_key if endpoint.summary else self._api_key
         if provider == "ollama":
             raw_text = await self._call_ollama(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
+                system_prompt,
+                user_prompt,
+                b64_images,
+                schema=schema,
+                max_tokens=max_tokens,
+                endpoint=endpoint,
             )
         elif provider in {"openai", "openai-compatible"}:
             raw_text = await self._call_openai(
-                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
+                system_prompt,
+                user_prompt,
+                b64_images,
+                schema=schema,
+                max_tokens=max_tokens,
+                endpoint=endpoint,
+                api_key=api_key,
             )
         elif provider == "anthropic":
             raw_text = await self._call_anthropic(
-                system_prompt, user_prompt, b64_images, max_tokens=max_tokens
+                system_prompt,
+                user_prompt,
+                b64_images,
+                max_tokens=max_tokens,
+                endpoint=endpoint,
+                api_key=api_key,
             )
-        elif self.local is not None:
+        elif provider == "openvino" and self.local is not None:
             raw_text = await self.local.generate(
                 system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
             )
         else:
-            raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
+            raise ValueError(f"Unsupported vision provider: {endpoint.provider!r}")
 
         return parse_vision_output(
             raw_text, description_is_english=not self.config.localized_description_language
@@ -819,18 +866,20 @@ class VisionClient:
         *,
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        base = endpoint.base_url.rstrip("/")
         url = f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
         payload: dict[str, Any] = {
-            "model": self.config.model,
+            "model": endpoint.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt, "images": b64_images},
             ],
             "format": schema,
             "stream": False,
-            "think": False,
+            "think": False,  # Thinking models answer directly, for captions and summaries alike.
             "keep_alive": self.config.keep_alive,
             "options": {
                 "temperature": 0,
@@ -839,9 +888,19 @@ class VisionClient:
         }
         async def send(budget: int) -> tuple[str, str | None]:
             payload["options"]["num_predict"] = budget
-            return _ollama_answer(await self._post_json("Ollama", url, payload))
+            return _ollama_answer(
+                await self._post_json(
+                    "Ollama", url, payload, timeout_seconds=endpoint.timeout_seconds
+                )
+            )
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        return await self._complete(
+            send,
+            max_tokens or endpoint.max_tokens,
+            endpoint.model,
+            reasoning_first=endpoint.reasoning_first,
+            reasoning_max_tokens=endpoint.reasoning_max_tokens,
+        )
 
     async def _call_openai(
         self,
@@ -851,8 +910,13 @@ class VisionClient:
         *,
         schema: dict[str, Any] = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
     ) -> str:
-        url, fallback_url = _openai_chat_urls(self.config.base_url)
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._api_key
+        url, fallback_url = _openai_chat_urls(endpoint.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -870,13 +934,13 @@ class VisionClient:
             }
 
         headers: dict[str, str] = {}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         payload: dict[str, Any] = {
             "temperature": 0,
             "response_format": response_format,
-            **self.config.extra_body,
-            "model": self.config.model,
+            **endpoint.extra_body,
+            "model": endpoint.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -885,46 +949,73 @@ class VisionClient:
         payload.pop("stream", None)
         if payload["response_format"] is None:
             payload.pop("response_format")
-        fix_key = (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
+        fix_key = (endpoint.model, json.dumps(payload.get("response_format"), sort_keys=True))
 
         async def send(budget: int) -> tuple[str, str | None]:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
             return _openai_answer(
-                await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
+                await self._post_openai(
+                    url,
+                    payload,
+                    headers,
+                    fix_key,
+                    fallback_url=fallback_url,
+                    timeout_seconds=endpoint.timeout_seconds,
+                )
             )
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        return await self._complete(
+            send,
+            max_tokens or endpoint.max_tokens,
+            endpoint.model,
+            reasoning_first=endpoint.reasoning_first,
+            reasoning_max_tokens=endpoint.reasoning_max_tokens,
+        )
 
     async def _complete(
-        self, send: Callable[[int], Awaitable[tuple[str, str | None]]], max_tokens: int
+        self,
+        send: Callable[[int], Awaitable[tuple[str, str | None]]],
+        max_tokens: int,
+        model: str | None = None,
+        *,
+        reasoning_first: bool | None = None,
+        reasoning_max_tokens: int | None = None,
     ) -> str:
         """Send with ``max_tokens`` and return the answer, retrying once with
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
-        reasoning_budget = self.config.reasoning_max_tokens
-        if self.config.reasoning_first or self._reasoning_model == self.config.model:
+        model = model or self.config.model
+        reasoning_budget = (
+            self.config.reasoning_max_tokens
+            if reasoning_max_tokens is None
+            else reasoning_max_tokens
+        )
+        start_with_reasoning = (
+            self.config.reasoning_first if reasoning_first is None else reasoning_first
+        )
+        if start_with_reasoning or model in self._reasoning_models:
             max_tokens = max(max_tokens, reasoning_budget)
         text, cut_off = await send(max_tokens)
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
             LOG.warning(
                 "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
-                self.config.model,
+                model,
                 max_tokens,
                 reasoning_budget,
             )
             max_tokens = reasoning_budget
             text, cut_off = await send(max_tokens)
-            self._reasoning_model = self.config.model
+            self._reasoning_models.add(model)
         if cut_off == "reasoning":
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
+                f"Vision model {model} spent its max_tokens={max_tokens} budget on "
                 "reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
                 "turn reasoning off for the model, or use a non-reasoning model"
             )
         if cut_off:
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
+                f"Vision model {model} spent its max_tokens={max_tokens} budget "
                 "before finishing its answer; raise vision.max_tokens"
             )
         return text
@@ -939,10 +1030,19 @@ class VisionClient:
             self.auth_error = None
 
     async def _post_json(
-        self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+        self,
+        label: str,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        *,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with await _post_with_retry(session, url, payload, headers) as resp:
+        timeout = None if timeout_seconds is None else aiohttp.ClientTimeout(total=timeout_seconds)
+        async with await _post_with_retry(
+            session, url, payload, headers, timeout=timeout
+        ) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -957,14 +1057,18 @@ class VisionClient:
         fix_key: tuple[str, str],
         *,
         fallback_url: str | None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         session = await self._get_session()
+        timeout = None if timeout_seconds is None else aiohttp.ClientTimeout(total=timeout_seconds)
         if fallback_url is not None and fallback_url == self._openai_last_url:
             url, fallback_url = fallback_url, url
         first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with await _post_with_retry(session, url, payload, headers) as resp:
+            async with await _post_with_retry(
+                session, url, payload, headers, timeout=timeout
+            ) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     data = await resp.json()
@@ -995,8 +1099,13 @@ class VisionClient:
         b64_images: list[str],
         *,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._api_key
+        base = endpoint.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         content: list[dict[str, Any]] = []
         for b64 in b64_images:
@@ -1008,17 +1117,31 @@ class VisionClient:
             )
         content.append({"type": "text", "text": user_prompt})
         headers = {
-            "x-api-key": self._api_key,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         }
         payload = {
-            "model": self.config.model,
+            "model": endpoint.model,
             "system": system_prompt,
             "messages": [{"role": "user", "content": content}],
         }
 
         async def send(budget: int) -> tuple[str, str | None]:
             payload["max_tokens"] = budget
-            return _anthropic_answer(await self._post_json("Anthropic", url, payload, headers))
+            return _anthropic_answer(
+                await self._post_json(
+                    "Anthropic",
+                    url,
+                    payload,
+                    headers,
+                    timeout_seconds=endpoint.timeout_seconds,
+                )
+            )
 
-        return await self._complete(send, max_tokens or self.config.max_tokens)
+        return await self._complete(
+            send,
+            max_tokens or endpoint.max_tokens,
+            endpoint.model,
+            reasoning_first=endpoint.reasoning_first,
+            reasoning_max_tokens=endpoint.reasoning_max_tokens,
+        )

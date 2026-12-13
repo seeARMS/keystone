@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from io import BytesIO
 from pathlib import Path
@@ -17,7 +19,13 @@ from aiohttp.test_utils import TestServer
 from PIL import Image
 
 from keystone.app import KeystoneRuntime
-from keystone.config import Config, VisionConfig, load_config
+from keystone.config import (
+    CameraVisionOverride,
+    Config,
+    SavedVisionConfig,
+    VisionConfig,
+    load_config,
+)
 from keystone.ram_tags import RamTagVocabulary
 from keystone.taxonomy import (
     AMBIGUOUS_VEHICLE_MAKES,
@@ -498,6 +506,7 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
         *,
         schema: Any = None,
         max_tokens: int | None = None,
+        endpoint: Any = None,
     ) -> str:
         captured.append(
             {
@@ -1316,3 +1325,1044 @@ async def test_reasoning_cut_off_retries_on_every_provider(vision_server, reply)
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
     assert [_budget(p) for p in payloads] == [220, 2048, 2048]
+
+
+# ---------------------------------------------------------------------------
+# Split vision providers: a separate backend for on-demand AI Summaries
+# ---------------------------------------------------------------------------
+
+
+def _summary_config_yaml(tmp_path: Path, vision_lines: str) -> Path:
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 192.0.2.10\nvision:\n{vision_lines}",
+        encoding="utf-8",
+    )
+    return yml
+
+
+def test_vision_summary_defaults_to_main_provider():
+    vision = VisionConfig()
+    assert vision.summary_provider == ""
+    assert vision.summary_base_url == ""
+    assert vision.summary_model == ""
+    assert vision.summary_api_key == ""
+    assert vision.summary_extra_body == {}
+    assert not vision.summary_configured
+
+    caption = vision.endpoint(summary_only=False)
+    summary = vision.endpoint(summary_only=True)
+    assert (caption.provider, caption.base_url, caption.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert (summary.provider, summary.base_url, summary.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert not summary.summary
+    assert summary.extra_body == {}
+
+
+def test_vision_summary_partial_override_inherits_main_settings():
+    vision = VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        summary_model="gemma4:12b-mlx",
+    )
+    assert vision.summary_configured
+    summary = vision.endpoint(summary_only=True)
+    assert summary.provider == "ollama"
+    assert summary.base_url == "http://127.0.0.1:11434"
+    assert summary.model == "gemma4:12b-mlx"
+    assert summary.summary
+    caption = vision.endpoint(summary_only=False)
+    assert caption.model == "qwen3.5:9b"
+    assert not caption.summary
+
+
+def test_vision_summary_config_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_provider == "openai-compatible"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+    assert vision.summary_model == "muse-glimmer"
+    assert vision.endpoint(summary_only=True).model == "muse-glimmer"
+
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_PROVIDER", "ollama")
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_MODEL", "gemma4:12b-mlx")
+    vision = load_config(yml).vision
+    assert vision.summary_provider == "ollama"
+    assert vision.summary_model == "gemma4:12b-mlx"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+
+
+def test_vision_summary_extra_body_config(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: openai-compatible\n"
+        "  summary_extra_body:\n"
+        "    chat_template_kwargs: {enable_thinking: false}\n"
+        "    reasoning_effort: none\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_extra_body == {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+    }
+    assert vision.extra_body == {}
+    assert vision.summary_configured
+
+
+def test_vision_summary_extra_body_requires_mapping(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, '  summary_extra_body: "not-a-mapping"\n')
+    with pytest.raises(ValueError, match="summary_extra_body must be a mapping"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_requires_base_url_when_provider_differs(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n  summary_provider: openai-compatible\n  summary_model: muse-glimmer\n",
+    )
+    with pytest.raises(ValueError, match="summary_base_url is required"):
+        load_config(yml, use_env=False)
+
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    assert load_config(yml, use_env=False).vision.summary_configured
+
+
+@pytest.mark.parametrize("provider", ["disabled", "openvino", "bogus"])
+def test_vision_summary_rejects_invalid_provider(tmp_path: Path, provider: str):
+    yml = _summary_config_yaml(
+        tmp_path,
+        f"  summary_provider: {provider}\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: some-model\n",
+    )
+    with pytest.raises(ValueError, match="summary_provider"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_provider_disabled(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, "  provider: disabled\n  summary_model: gemma4:12b-mlx\n")
+    with pytest.raises(ValueError, match="have no effect when vision.provider is disabled"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_is_openvino_without_remote(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path, "  provider: openvino\n  summary_model: qwen3-vl-4b\n"
+    )
+    with pytest.raises(ValueError, match="cannot override the built-in openvino"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_api_key_reference_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("KEYSTONE_TEST_MAIN_KEY", "test-main-key")
+    monkeypatch.setenv("KEYSTONE_TEST_SUMMARY_KEY", "test-summary-key")
+    vision = VisionConfig(
+        api_key="${KEYSTONE_TEST_MAIN_KEY}", summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}"
+    )
+    assert vision.resolved_summary_api_key() == "test-summary-key"
+    assert vision.resolved_api_key() == "test-main-key"
+
+    fallback = VisionConfig(api_key="${KEYSTONE_TEST_MAIN_KEY}")
+    assert fallback.resolved_summary_api_key() == "test-main-key"
+
+    monkeypatch.delenv("KEYSTONE_TEST_SUMMARY_KEY")
+    missing = VisionConfig(summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}")
+    with pytest.raises(ValueError, match="summary_api_key references unset"):
+        missing.resolved_summary_api_key()
+
+
+async def test_complete_reasoning_retry_tracks_models_separately():
+    client = VisionClient(
+        VisionConfig(provider="openai-compatible", base_url="http://127.0.0.1:9")
+    )
+
+    def _send_factory():
+        calls = {"n": 0}
+
+        async def send(_budget: int):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "", "reasoning"
+            return "done", None
+
+        return send
+
+    # Each model gets its own first attempt at the small budget plus one retry;
+    # a reasoning retry for one model must not poison the other model's budget.
+    assert await client._complete(_send_factory(), 10, "model-a") == "done"
+    assert await client._complete(_send_factory(), 10, "model-b") == "done"
+
+
+@contextlib.asynccontextmanager
+async def _paired_servers(route: str, base_path: str, reply: dict[str, Any]):
+    main_payloads: list[dict[str, Any]] = []
+    summary_payloads: list[dict[str, Any]] = []
+
+    def _handler(payloads: list[dict[str, Any]]):
+        async def handle(request: web.Request) -> web.Response:
+            payloads.append(await request.json())
+            return web.json_response(reply)
+
+        return handle
+
+    main_app = web.Application()
+    main_app.router.add_post(route, _handler(main_payloads))
+    summary_app = web.Application()
+    summary_app.router.add_post(route, _handler(summary_payloads))
+    async with TestServer(main_app) as main_server, TestServer(summary_app) as summary_server:
+        yield (
+            str(main_server.make_url(base_path)),
+            str(summary_server.make_url(base_path)),
+            main_payloads,
+            summary_payloads,
+        )
+
+
+async def test_describe_routes_summaries_to_summary_provider():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={"reasoning_effort": "none"},
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert "reasoning_effort" not in caption_request
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+
+
+async def test_describe_without_summary_config_uses_main_provider_for_summaries():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(provider="openai-compatible", base_url=main_url, model="main-model")
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert len(main_payloads) == 2
+    assert summary_payloads == []
+    assert all(request["model"] == "main-model" for request in main_payloads)
+
+
+async def test_describe_routes_ollama_summaries_to_summary_model_and_keeps_think_off():
+    reply = {
+        "message": {"content": '{"description": "Dog crosses the driveway."}'},
+        "done": True,
+        "done_reason": "stop",
+    }
+    async with _paired_servers("/api/chat", "", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="ollama",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="ollama",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert caption_request["think"] is False
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["think"] is False
+
+
+async def test_summary_extra_body_does_not_override_model_or_messages():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={
+                    "model": "wrong-model",
+                    "messages": [],
+                    "reasoning_effort": "none",
+                },
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert main_payloads == []
+    (summary_request,) = summary_payloads
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+    assert [message["role"] for message in summary_request["messages"]] == ["system", "user"]
+
+
+# ---------------------------------------------------------------------------
+# Per-camera provider overrides: saved configs + per-camera routing
+# ---------------------------------------------------------------------------
+
+
+def _per_camera_yaml(tmp_path: Path, vision_lines: str) -> Path:
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 192.0.2.10\nvision:\n{vision_lines}",
+        encoding="utf-8",
+    )
+    return yml
+
+
+def _stacked_vision() -> VisionConfig:
+    """Main ollama + summary openai-compatible + one saved config + one override."""
+    return VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        api_key="main-key",
+        extra_body={"shared": "main", "main_only": True},
+        reasoning_first=False,
+        reasoning_max_tokens=2048,
+        max_tokens=220,
+        timeout_seconds=75.0,
+        summary_provider="openai-compatible",
+        summary_base_url="http://192.0.2.20:1234/v1",
+        summary_model="muse-glimmer",
+        summary_api_key="summary-key",
+        summary_extra_body={"shared": "summary", "summary_only": True},
+        saved_configs=[
+            SavedVisionConfig(
+                id="printer",
+                provider="anthropic",
+                base_url="http://192.0.2.30/v1",
+                model="claude-vision",
+                api_key="saved-key",
+                extra_body={"shared": "saved", "saved_only": True},
+                reasoning_first=True,
+                reasoning_max_tokens=4096,
+                max_tokens=300,
+                timeout_seconds=30.0,
+            )
+        ],
+        camera_overrides={
+            "cam-printer": CameraVisionOverride(
+                config="printer",
+                max_tokens=400,
+                extra_body={"saved_only": False, "override_only": True},
+            )
+        },
+    )
+
+
+def test_per_camera_defaults_no_overrides():
+    vision = VisionConfig()
+    assert vision.saved_configs == []
+    assert vision.camera_overrides == {}
+    for summary_only in (False, True):
+        endpoint = vision.endpoint(summary_only=summary_only, camera_id="any-camera")
+        plain = vision.endpoint(summary_only=summary_only)
+        assert endpoint == plain
+        assert not endpoint.camera_override
+        assert endpoint.camera_config_id is None
+        assert endpoint.reasoning_first == vision.reasoning_first
+        assert endpoint.reasoning_max_tokens == vision.reasoning_max_tokens
+        assert endpoint.max_tokens == vision.max_tokens
+        assert endpoint.timeout_seconds == vision.timeout_seconds
+        assert not vision.summary_configured
+
+
+def test_per_camera_config_yaml_and_parsing(tmp_path: Path):
+    yml = _per_camera_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  saved_configs:\n"
+        "    - id: local-fast\n"
+        "      provider: ollama\n"
+        "      base_url: http://127.0.0.1:11434\n"
+        "      model: gemma4:12b-mlx\n"
+        "      reasoning_max_tokens: 1024\n"
+        "    - id: glimmer\n"
+        "      provider: openai-compatible\n"
+        "      base_url: http://192.0.2.20:1234/v1\n"
+        "      model: muse-glimmer\n"
+        "  camera_overrides:\n"
+        "    cam-printer: glimmer\n"
+        "    cam-entrance:\n"
+        "      config: local-fast\n"
+        "      max_tokens: 300\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert [saved.id for saved in vision.saved_configs] == ["local-fast", "glimmer"]
+    assert isinstance(vision.saved_configs[0], SavedVisionConfig)
+    assert vision.saved_configs[0].reasoning_max_tokens == 1024
+    assert vision.saved_configs[0].reasoning_first is None
+    printer = vision.camera_overrides["cam-printer"]
+    assert isinstance(printer, CameraVisionOverride)
+    assert printer.config == "glimmer"
+    assert printer.max_tokens is None
+    assert vision.camera_overrides["cam-entrance"].config == "local-fast"
+    assert vision.camera_overrides["cam-entrance"].max_tokens == 300
+    # Camera ids match ignoring case, colons and hyphens, like allowed_cameras.
+    assert vision.override_for_camera("CAM:PRINTER") is printer
+    assert vision.override_for_camera("cam:entrance") is not None
+    assert vision.override_for_camera("cam-other") is None
+    assert vision.override_for_camera(None) is None
+    assert vision.override_for_camera("  ") is None
+
+
+def test_per_camera_resolution_precedence(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("KEYSTONE_TEST_SAVED_KEY", "resolved-saved-key")
+    vision = _stacked_vision()
+    vision.saved_configs[0].api_key = "${KEYSTONE_TEST_SAVED_KEY}"
+
+    caption = vision.endpoint(summary_only=False, camera_id="cam-printer")
+    assert caption.provider == "anthropic"
+    assert caption.base_url == "http://192.0.2.30/v1"
+    assert caption.model == "claude-vision"
+    assert caption.api_key == "resolved-saved-key"
+    assert not caption.summary
+    assert caption.camera_override
+    assert caption.camera_config_id == "printer"
+    # Per-camera param > saved config > main.
+    assert caption.reasoning_first is True
+    assert caption.reasoning_max_tokens == 4096
+    assert caption.max_tokens == 400
+    assert caption.timeout_seconds == 30.0
+
+    summary = vision.endpoint(summary_only=True, camera_id="cam-printer")
+    assert summary.provider == "anthropic"
+    assert summary.model == "claude-vision"
+    assert summary.summary
+    assert summary.max_tokens == 400
+
+    # A camera without an override keeps the workload route exactly.
+    other_caption = vision.endpoint(summary_only=False, camera_id="cam-other")
+    assert (other_caption.provider, other_caption.base_url, other_caption.model) == (
+        "ollama",
+        "http://127.0.0.1:11434",
+        "qwen3.5:9b",
+    )
+    assert other_caption.api_key == "main-key"
+    assert other_caption.max_tokens == 220
+    other_summary = vision.endpoint(summary_only=True, camera_id="cam-other")
+    assert (other_summary.provider, other_summary.model) == ("openai-compatible", "muse-glimmer")
+    assert other_summary.api_key == "summary-key"
+
+    # No camera id at all also keeps the workload route, even with overrides set.
+    assert vision.endpoint(summary_only=False) == other_caption
+    assert vision.endpoint(summary_only=True) == other_summary
+
+
+def test_per_camera_saved_config_partial_inherits_workload():
+    vision = VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        summary_provider="openai-compatible",
+        summary_base_url="http://192.0.2.20:1234/v1",
+        summary_model="muse-glimmer",
+        saved_configs=[SavedVisionConfig(id="alt-model", model="gemma4:12b-mlx")],
+        camera_overrides={"cam-x": CameraVisionOverride(config="alt-model")},
+    )
+    caption = vision.endpoint(summary_only=False, camera_id="cam-x")
+    assert caption.provider == "ollama"
+    assert caption.base_url == "http://127.0.0.1:11434"
+    assert caption.model == "gemma4:12b-mlx"
+    summary = vision.endpoint(summary_only=True, camera_id="cam-x")
+    assert summary.provider == "openai-compatible"
+    assert summary.base_url == "http://192.0.2.20:1234/v1"
+    assert summary.model == "gemma4:12b-mlx"
+
+
+def test_per_camera_params_only_override_keeps_workload_backend():
+    vision = VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        summary_model="gemma4:12b-mlx",
+        camera_overrides={
+            "cam-printer": CameraVisionOverride(reasoning_first=True, max_tokens=300)
+        },
+    )
+    caption = vision.endpoint(summary_only=False, camera_id="cam-printer")
+    assert caption.provider == "ollama"
+    assert caption.model == "qwen3.5:9b"
+    assert caption.camera_override
+    assert caption.camera_config_id is None
+    assert caption.reasoning_first is True
+    assert caption.max_tokens == 300
+    assert caption.reasoning_max_tokens == vision.reasoning_max_tokens
+    summary = vision.endpoint(summary_only=True, camera_id="cam-printer")
+    assert summary.model == "gemma4:12b-mlx"
+    assert summary.reasoning_first is True
+
+
+def test_per_camera_extra_body_merges_layers():
+    vision = _stacked_vision()
+    caption = vision.endpoint(summary_only=False, camera_id="cam-printer")
+    assert caption.extra_body == {
+        "shared": "saved",
+        "main_only": True,
+        "saved_only": False,
+        "override_only": True,
+    }
+    summary = vision.endpoint(summary_only=True, camera_id="cam-printer")
+    # Summary workload starts from summary_extra_body (no main merge), then
+    # saved and per-camera layers merge over it.
+    assert summary.extra_body == {
+        "shared": "saved",
+        "summary_only": True,
+        "saved_only": False,
+        "override_only": True,
+    }
+    # Resolution must not mutate the configured dicts.
+    assert vision.extra_body == {"shared": "main", "main_only": True}
+    assert vision.summary_extra_body == {"shared": "summary", "summary_only": True}
+    assert vision.saved_configs[0].extra_body == {"shared": "saved", "saved_only": True}
+
+
+def test_per_camera_backwards_compat_without_overrides():
+    vision = VisionConfig(
+        provider="openai-compatible",
+        base_url="http://192.0.2.20:1234/v1",
+        model="main-model",
+        api_key="main-key",
+        extra_body={"effort": "main"},
+        summary_provider="ollama",
+        summary_base_url="http://127.0.0.1:11434",
+        summary_model="summary-model",
+        summary_api_key="summary-key",
+        summary_extra_body={"effort": "summary"},
+    )
+    caption = vision.endpoint(summary_only=False)
+    summary = vision.endpoint(summary_only=True)
+    assert caption.extra_body == {"effort": "main"}
+    assert summary.extra_body == {"effort": "summary"}
+    assert caption.api_key == "main-key"
+    assert summary.api_key == "summary-key"
+    assert caption.reasoning_first is False
+    assert caption.max_tokens == vision.max_tokens
+    assert summary.timeout_seconds == vision.timeout_seconds
+
+
+def test_per_camera_endpoint_unknown_config_id_raises():
+    vision = VisionConfig(camera_overrides={"cam-x": {"config": "nope"}})
+    with pytest.raises(ValueError, match="unknown saved config id"):
+        vision.endpoint(summary_only=False, camera_id="cam-x")
+
+
+@pytest.mark.parametrize(
+    ("vision_lines", "match"),
+    [
+        (
+            "  saved_configs:\n    - id: only\n      provider: ollama\n"
+            "  camera_overrides:\n    cam-x:\n      config: missing\n",
+            "unknown saved config id",
+        ),
+        (
+            "  saved_configs:\n"
+            "    - id: dup\n      provider: ollama\n"
+            "    - id: dup\n      provider: ollama\n",
+            "duplicate id",
+        ),
+        (
+            "  saved_configs:\n    - id: bad id\n      provider: ollama\n",
+            "must be a slug",
+        ),
+        (
+            "  saved_configs:\n    - id: bad\n      provider: openvino\n",
+            "must be one of",
+        ),
+        (
+            "  saved_configs:\n    - id: bad\n      provider: disabled\n",
+            "must be one of",
+        ),
+        (
+            "  saved_configs:\n    - id: bad\n      provider: bogus\n",
+            "must be one of",
+        ),
+        (
+            "  saved_configs:\n    - id: remote\n      provider: openai-compatible\n"
+            "  camera_overrides:\n    cam-x: remote\n",
+            "base_url is required",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "  camera_overrides:\n    'AA:BB': ok\n    'aa-bb': ok\n",
+            "duplicate camera id",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n      surprise: 1\n",
+            "unknown key",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "  camera_overrides:\n    cam-x:\n      config: ok\n      surprise: 1\n",
+            "unknown key",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n      extra_body: nope\n",
+            "must be a mapping",
+        ),
+        (
+            "  provider: disabled\n"
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "      base_url: http://127.0.0.1:11434\n"
+            "  camera_overrides:\n    cam-x: ok\n",
+            "have no effect when vision.provider is disabled",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n      max_tokens: 0\n",
+            "must be positive",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "      reasoning_max_tokens: -1\n",
+            "must be at least 0",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n      timeout_seconds: 0\n",
+            "must be positive",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "      reasoning_first: maybe\n",
+            "must be a boolean",
+        ),
+        (
+            "  saved_configs:\n    - id: ok\n      provider: ollama\n"
+            "  camera_overrides:\n    cam-x:\n      config: ok\n      max_tokens: many\n",
+            "must be an integer",
+        ),
+    ],
+)
+def test_per_camera_validation_failures(tmp_path: Path, vision_lines: str, match: str):
+    yml = _per_camera_yaml(tmp_path, vision_lines)
+    with pytest.raises(ValueError, match=match):
+        load_config(yml, use_env=False)
+
+
+def test_per_camera_api_key_reference_unset_raises_without_leak(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("KEYSTONE_TEST_MISSING_KEY", raising=False)
+    vision = VisionConfig(
+        saved_configs=[
+            SavedVisionConfig(
+                id="keyed",
+                provider="openai-compatible",
+                base_url="http://192.0.2.20:1234/v1",
+                model="m",
+                api_key="${KEYSTONE_TEST_MISSING_KEY}",
+            )
+        ],
+        camera_overrides={"cam-x": CameraVisionOverride(config="keyed")},
+    )
+    with pytest.raises(ValueError, match="references unset") as excinfo:
+        vision.endpoint(summary_only=False, camera_id="cam-x")
+    assert "KEYSTONE_TEST_MISSING_KEY" in str(excinfo.value)
+
+
+def test_per_camera_secret_never_in_repr_or_errors():
+    secret = "sk-test-SECRETVALUE-123"
+    vision = VisionConfig(
+        saved_configs=[
+            SavedVisionConfig(
+                id="keyed",
+                provider="openai-compatible",
+                base_url="http://192.0.2.20:1234/v1",
+                model="m",
+                api_key=secret,
+            )
+        ],
+        camera_overrides={"cam-x": CameraVisionOverride(config="keyed")},
+    )
+    assert secret not in repr(vision.saved_configs[0])
+    assert secret not in repr(vision)
+    endpoint = vision.endpoint(summary_only=False, camera_id="cam-x")
+    assert endpoint.api_key == secret
+    assert secret not in repr(endpoint)
+    # A validation error on another camera must not echo the key either.
+    bad = VisionConfig(
+        saved_configs=[SavedVisionConfig(id="keyed", provider="ollama", api_key=secret)],
+        camera_overrides={"cam-x": {"config": "missing"}},
+    )
+    with pytest.raises(ValueError) as excinfo:
+        bad.endpoint(summary_only=False, camera_id="cam-x")
+    assert secret not in str(excinfo.value)
+
+
+def test_per_camera_key_resolved_lazily_at_client_init(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("KEYSTONE_TEST_MISSING_KEY", raising=False)
+    vision = VisionConfig(
+        provider="ollama",
+        saved_configs=[
+            SavedVisionConfig(
+                id="keyed",
+                provider="openai-compatible",
+                base_url="http://192.0.2.20:1234/v1",
+                model="m",
+                api_key="${KEYSTONE_TEST_MISSING_KEY}",
+            )
+        ],
+        camera_overrides={"cam-x": CameraVisionOverride(config="keyed")},
+    )
+    # Client construction does not resolve per-camera keys; first use does.
+    VisionClient(vision)
+    with pytest.raises(ValueError, match="references unset"):
+        vision.endpoint(summary_only=False, camera_id="cam-x")
+
+
+def _warning_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_per_camera_summary_reasoning_guard_warns(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.WARNING)
+    yml = _per_camera_yaml(
+        tmp_path,
+        "  provider: openai-compatible\n"
+        "  base_url: http://192.0.2.20:1234/v1\n"
+        "  model: main-model\n"
+        "  reasoning_first: true\n"
+        "  summary_model: summary-model\n",
+    )
+    load_config(yml, use_env=False)
+    assert any("15-second" in message for message in _warning_messages(caplog))
+
+
+def test_per_camera_summary_reasoning_guard_camera_route(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.WARNING)
+    yml = _per_camera_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  saved_configs:\n"
+        "    - id: thinker\n"
+        "      provider: openai-compatible\n"
+        "      base_url: http://192.0.2.20:1234/v1\n"
+        "      model: thinker-model\n"
+        "      reasoning_first: true\n"
+        "  camera_overrides:\n"
+        "    cam-printer: thinker\n",
+    )
+    load_config(yml, use_env=False)
+    messages = _warning_messages(caplog)
+    assert any("cam-printer" in message and "15-second" in message for message in messages)
+
+
+@pytest.mark.parametrize(
+    "extra_body_lines",
+    [
+        "      extra_body:\n        reasoning_effort: none\n",
+        "      extra_body:\n        chat_template_kwargs: {enable_thinking: false}\n",
+        "",
+    ],
+)
+def test_per_camera_summary_reasoning_guard_quiet_when_off(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, extra_body_lines: str
+):
+    caplog.set_level(logging.WARNING)
+    yml = _per_camera_yaml(
+        tmp_path,
+        "  provider: openai-compatible\n"
+        "  base_url: http://192.0.2.20:1234/v1\n"
+        "  model: main-model\n"
+        "  reasoning_max_tokens: 2048\n"
+        "  saved_configs:\n"
+        "    - id: calm\n"
+        "      provider: openai-compatible\n"
+        "      base_url: http://192.0.2.20:1234/v1\n"
+        "      model: calm-model\n"
+        f"{extra_body_lines}"
+        "  camera_overrides:\n"
+        "    cam-x: calm\n",
+    )
+    load_config(yml, use_env=False)
+    assert not any("15-second" in message for message in _warning_messages(caplog))
+
+
+def test_per_camera_summary_reasoning_guard_extra_body_effort(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level(logging.WARNING)
+    yml = _per_camera_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  saved_configs:\n"
+        "    - id: effortful\n"
+        "      provider: openai-compatible\n"
+        "      base_url: http://192.0.2.20:1234/v1\n"
+        "      model: effort-model\n"
+        "      extra_body:\n"
+        "        reasoning_effort: high\n"
+        "  camera_overrides:\n"
+        "    cam-x: effortful\n",
+    )
+    load_config(yml, use_env=False)
+    assert any("15-second" in message for message in _warning_messages(caplog))
+
+
+@contextlib.asynccontextmanager
+async def _camera_servers(main_reply: dict[str, Any], openai_reply: dict[str, Any]):
+    """Three fake backends: main (Ollama /api/chat), saved + summary (OpenAI)."""
+    main_payloads: list[dict[str, Any]] = []
+    saved_payloads: list[dict[str, Any]] = []
+    summary_payloads: list[dict[str, Any]] = []
+
+    def _handler(payloads: list[dict[str, Any]], reply: dict[str, Any]):
+        async def handle(request: web.Request) -> web.Response:
+            payloads.append(
+                {
+                    "json": await request.json(),
+                    "auth": request.headers.get("Authorization"),
+                }
+            )
+            return web.json_response(reply)
+
+        return handle
+
+    main_app = web.Application()
+    main_app.router.add_post("/api/chat", _handler(main_payloads, main_reply))
+    saved_app = web.Application()
+    saved_app.router.add_post("/v1/chat/completions", _handler(saved_payloads, openai_reply))
+    summary_app = web.Application()
+    summary_app.router.add_post("/v1/chat/completions", _handler(summary_payloads, openai_reply))
+    async with (
+        TestServer(main_app) as main_server,
+        TestServer(saved_app) as saved_server,
+        TestServer(summary_app) as summary_server,
+    ):
+        yield (
+            str(main_server.make_url("")),
+            str(saved_server.make_url("/v1")),
+            str(summary_server.make_url("/v1")),
+            main_payloads,
+            saved_payloads,
+            summary_payloads,
+        )
+
+
+async def test_describe_routes_per_camera_override_to_saved_backend():
+    main_reply = {
+        "message": {"content": '{"description": "Dog crosses the driveway."}'},
+        "done": True,
+        "done_reason": "stop",
+    }
+    openai_reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _camera_servers(main_reply, openai_reply) as servers:
+        main_url, saved_url, summary_url = servers[0], servers[1], servers[2]
+        main_payloads, saved_payloads, summary_payloads = servers[3], servers[4], servers[5]
+        client = VisionClient(
+            VisionConfig(
+                provider="ollama",
+                base_url=main_url,
+                model="main-model",
+                extra_body={"shared": "main"},
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={"shared": "summary"},
+                saved_configs=[
+                    SavedVisionConfig(
+                        id="printer",
+                        provider="openai-compatible",
+                        base_url=saved_url,
+                        model="saved-model",
+                        api_key="saved-key",
+                        extra_body={"shared": "saved", "reasoning_effort": "none"},
+                        max_tokens=300,
+                    )
+                ],
+                camera_overrides={
+                    "cam-printer": CameraVisionOverride(
+                        config="printer", max_tokens=400, extra_body={"camera": True}
+                    ),
+                    "Cam:Printer-01": CameraVisionOverride(config="printer"),
+                },
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-other")
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-printer")
+            await client.describe(
+                [_jpeg((32, 32), (0, 0, 0))], camera_id="cam-other", summary_only=True
+            )
+            await client.describe(
+                [_jpeg((32, 32), (0, 0, 0))], camera_id="cam-printer", summary_only=True
+            )
+            # Normalised id: "Cam:Printer-01" override matches "camprinter01".
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="camprinter01")
+        finally:
+            await client.close()
+
+    assert len(main_payloads) == 1
+    assert main_payloads[0]["json"]["model"] == "main-model"
+    assert main_payloads[0]["json"]["think"] is False
+    assert len(summary_payloads) == 1
+    assert summary_payloads[0]["json"]["model"] == "summary-model"
+    assert len(saved_payloads) == 3
+    for saved in saved_payloads:
+        assert saved["json"]["model"] == "saved-model"
+        assert saved["auth"] == "Bearer saved-key"
+        assert saved["json"]["reasoning_effort"] == "none"
+    # Per-camera max_tokens wins for captions; summaries cap at 100.
+    assert saved_payloads[0]["json"]["max_tokens"] == 400
+    assert saved_payloads[0]["json"]["camera"] is True
+    assert saved_payloads[1]["json"]["max_tokens"] == 100
+    assert saved_payloads[2]["json"]["max_tokens"] == 300
+
+
+async def test_describe_per_camera_reasoning_budgets_stay_separate():
+    replies = [
+        {"message": {"content": "", "thinking": "The dog"}, "done_reason": "length"},
+        {
+            "message": {"content": '{"description": "Dog crosses the driveway."}'},
+            "done": True,
+            "done_reason": "stop",
+        },
+        {"message": {"content": "", "thinking": "The dog"}, "done_reason": "length"},
+        {
+            "message": {"content": '{"description": "Dog crosses the driveway."}'},
+            "done": True,
+            "done_reason": "stop",
+        },
+    ]
+    payloads: list[dict[str, Any]] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        payloads.append(await request.json())
+        return web.json_response(replies.pop(0))
+
+    app = web.Application()
+    app.router.add_post("/api/chat", handle)
+    async with TestServer(app) as server:
+        url = str(server.make_url(""))
+        client = VisionClient(
+            VisionConfig(
+                provider="ollama",
+                base_url=url,
+                model="main-model",
+                reasoning_max_tokens=2048,
+                saved_configs=[
+                    SavedVisionConfig(
+                        id="printer",
+                        provider="ollama",
+                        base_url=url,
+                        model="saved-model",
+                        reasoning_max_tokens=512,
+                    )
+                ],
+                camera_overrides={"cam-printer": CameraVisionOverride(config="printer")},
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-other")
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-printer")
+        finally:
+            await client.close()
+
+    assert [p["model"] for p in payloads] == [
+        "main-model",
+        "main-model",
+        "saved-model",
+        "saved-model",
+    ]
+    assert [p["options"]["num_predict"] for p in payloads] == [220, 2048, 220, 512]
+
+
+async def test_describe_per_camera_timeout():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+
+    async def handle(request: web.Request) -> web.Response:
+        await asyncio.sleep(1.0)
+        return web.json_response(reply)
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handle)
+    async with TestServer(app) as server:
+        url = str(server.make_url("/v1"))
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=url,
+                model="main-model",
+                timeout_seconds=75.0,
+                saved_configs=[
+                    SavedVisionConfig(
+                        id="quick",
+                        provider="openai-compatible",
+                        base_url=url,
+                        model="quick-model",
+                        timeout_seconds=0.1,
+                    )
+                ],
+                camera_overrides={"cam-quick": CameraVisionOverride(config="quick")},
+            )
+        )
+        try:
+            with pytest.raises(Exception) as excinfo:
+                await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-quick")
+            assert "timeout" in type(excinfo.value).__name__.lower()
+            result = await client.describe([_jpeg((32, 32), (0, 0, 0))], camera_id="cam-other")
+            assert result.description == "Dog crosses the driveway."
+        finally:
+            await client.close()
