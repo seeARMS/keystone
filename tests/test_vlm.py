@@ -1349,32 +1349,34 @@ async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
     assert parse_vision_output('{"description":"A fox","animal_evidence":"clear"}').animal_evidence == "uncertain"
 
 
-async def test_animal_zoom_translates_generic_caption_in_same_request(monkeypatch):
+async def test_animal_zoom_uses_trusted_localized_fallback(monkeypatch):
     client = VisionClient(VisionConfig(language="  Japanese "))
 
     async def answer(system, prompt, images, *, schema, max_tokens):
-        assert "generic_description in Japanese" in system
-        assert "generic_description" in schema["required"]
+        assert "description value in Japanese" in system
+        assert "generic_description" not in schema["properties"]
         assert "lowercase English" in prompt
         return json.dumps({
-            "description": "犬が見えます。", "generic_description": " 動物が見えます。 ",
+            "description": "犬が見えます。", "generic_description": "犬がいます。",
             "subjects": ["animal"], "animals": ["dog"], "tags": ["dog"], "animal_evidence": "uncertain",
         })
 
     monkeypatch.setattr(client, "_call_ollama", answer)
     result = await client.describe([_jpeg((64, 64), (0, 0, 0))], single_animal=True, detail_regions={0: (0.1, 0.1, 0.2, 0.2)})
-    generic = result.without_species(absent=False, localized=True)
+    generic = result.without_species(absent=False, language=client.config.localized_description_language)
     assert generic.description == "動物が見えます。"
     assert generic.tags == generic.subjects == ["animal"]
     assert generic.animals == []
 
 
-@pytest.mark.parametrize("generic", [None, 42, "Un chien."])
-def test_malformed_localized_fallback_does_not_republish_a_species(generic):
+@pytest.mark.parametrize("generic", [None, 42, "Un chien.", "Un chien est visible."])
+@pytest.mark.parametrize("animals", [[], ["dog"]])
+def test_malformed_localized_fallback_does_not_republish_a_species(generic, animals):
     result = parse_vision_output(json.dumps({
-        "description": "Un chien.", "generic_description": generic, "animals": ["dog"],
+        "description": "Un chien.", "generic_description": generic, "animals": animals,
     }), description_is_english=False)
-    assert result.without_species(absent=False, localized=True).description == ""
+    assert result.without_species(absent=False, language="fr-CA").description == "Un animal est visible."
+    assert result.without_species(absent=False, language="unlisted").description == ""
 
 
 @pytest.mark.parametrize("focus", [["person"], ["vehicle"], ["package"], ["animal", "person"]])

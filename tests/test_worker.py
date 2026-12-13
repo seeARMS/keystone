@@ -197,6 +197,28 @@ async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
     assert seeks == ["0.000", "1.500", "2.000"]
 
 
+async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch):
+    del worker._extract_frame
+
+    async def fake_ffmpeg(*args, **_kwargs):
+        if "-sseof" in args:
+            Path(args[-1]).write_bytes(b"fallback")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    monkeypatch.setattr("keystone.worker.asyncio.create_subprocess_exec", fake_ffmpeg)
+    await _run_detail_event(worker)
+    request = worker.vision.describe.await_args
+    assert request.args[0] == [b"fallback"]
+    assert "detail_regions" not in request.kwargs
+    for request in worker.embedder.embed_image_crops.await_args_list:
+        assert request.args[1] == [(0.0, 0.0, 1.0, 1.0)]
+    extra = await worker._fetch_extra_frames(
+        EXPORT_URL, [EXPORT_START + 2000], "evt", deadline=time.monotonic() + 10,
+        purpose="caption", detail_times=frozenset({EXPORT_START + 2000}),
+    )
+    assert not extra
+
+
 async def test_recognize_decodes_key_moments_at_their_real_time(worker, seeks):
     del worker._fetch_bytes, worker._extract_frame
     worker._fetch_media = AsyncMock(
@@ -2244,7 +2266,7 @@ async def test_localized_animal_fallback_reaches_activity_and_callback(worker, e
     worker.config.vision.language = "French"
     animals = [] if evidence == "absent" else ["dog"]
     worker.vision.describe.return_value = VisionResult(
-        description="Un chien." if animals else caption, generic_description=caption,
+        description="Un chien." if animals else caption,
         tags=animals, subjects=["animal"] if animals else [], animals=animals, animal_evidence=evidence,
     )
     await _run_detail_event(worker, "fox" if evidence == "clear" else None)

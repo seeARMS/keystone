@@ -1544,6 +1544,10 @@ _VIDEO_EXPORT_PATH = "/internal/aiprocessors/video/export"
 _MAX_EXPORT_LEAD_S = 60.0
 
 
+class _EndOfClipFrame(bytes):
+    """A fallback wide view whose time does not match the requested detector boxes."""
+
+
 class MediaClip(bytes):
     """A video export, with how far before the requested start its first frame is."""
 
@@ -3577,7 +3581,8 @@ class WorkerService:
                 )
                 _, stderr = await proc.communicate()
                 if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
-                    return dst.read_bytes()
+                    jpeg = dst.read_bytes()
+                    return _EndOfClipFrame(jpeg) if attempt else jpeg
                 if attempt == 1:
                     raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
         raise RuntimeError("ffmpeg produced no frame")
@@ -3691,7 +3696,9 @@ class WorkerService:
                     break
                 try:
                     async with asyncio.timeout(frame_remaining):
-                        frames[ts] = await self._caption_frame(clip, offset_s, ts in detail_times)
+                        frame = await self._caption_frame(clip, offset_s, ts in detail_times)
+                        if not isinstance(frame, _EndOfClipFrame):
+                            frames[ts] = frame
                 except Exception as exc:
                     LOG.warning("Skipping %s frame event=%s ts=%d: %s", purpose, event_id, ts, _format_exc(exc))
         return frames
@@ -4190,12 +4197,18 @@ class WorkerService:
         single_animal = evidence.single_subject == "animal" and protect_types == {"animal"}
         frame_cache: dict[int, bytes] = {}
         extra_frames: dict[int, bytes] = {}
+        wide_only: dict[int, bytes] = {}
 
         async def index_frame(ts: int) -> bytes | None:
             if not clip_start <= ts <= clip_end:
                 return extra_frames.get(ts)
+            if ts in wide_only:
+                return None
             if ts not in frame_cache:
                 frame = await self._caption_frame(mp4_bytes, (ts - clip_start) / 1000.0, ts in detail_boxes)
+                if isinstance(frame, _EndOfClipFrame):
+                    wide_only[ts] = frame
+                    return None
                 frame_cache[ts] = frame
                 cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
             return frame_cache[ts]
@@ -4222,13 +4235,13 @@ class WorkerService:
             for ts in chosen:
                 await index_frame(ts)
             caption_ts = chosen
-        caption_frames = frame_cache | caption_extras
+        caption_frames = frame_cache | caption_extras | wide_only
         caption_ts = [ts for ts in caption_ts if ts in caption_frames]
         # Extra exports can drop frames. A late clip start can also shift the image.
         aligned = {
             ts: i for i, ts in enumerate(caption_ts)
             if (ts in caption_extras and ts in detail_boxes) or
-            (ts not in caption_extras and self._clip_frame_ts(mp4_bytes, clip_start, ts) == ts)
+            (ts in frame_cache and self._clip_frame_ts(mp4_bytes, clip_start, ts) == ts)
         }
         regions = {i: detail_boxes[ts] for ts, i in aligned.items() if ts in detail_boxes}
         position_hint = evidence.position_hint(list(aligned))
@@ -4359,12 +4372,8 @@ class WorkerService:
                     if animal_roi:
                         _, ts, coord, _, _ = animal_roi
                         region = _pad_xywh_1000(coord)
-                        if _is_usable_context_region(region):
-                            if ts not in frame_cache:
-                                frame = await self._extract_frame(mp4_bytes, (ts - clip_start) / 1000)
-                                frame_cache[ts] = frame
-                                cached_frames[self._clip_frame_ts(mp4_bytes, clip_start, ts)] = frame
-                            [vec] = await self.embedder.embed_image_crops(frame_cache[ts], [region])
+                        if _is_usable_context_region(region) and (frame := await index_frame(ts)) is not None:
+                            [vec] = await self.embedder.embed_image_crops(frame, [region])
                             scene_wildlife = await self._classify_animal(vec)
                     else:
                         fallback_animal = "animal" in (body.get("smartDetectTypes") or [])
@@ -4704,10 +4713,8 @@ class WorkerService:
                         extra_wildlife_species.clear()
                         extra_wildlife_by_crop.clear()
                         vlm_result = vlm_result.without_species(
-                            absent=outcome == "absent", localized=not description_is_english,
+                            absent=outcome == "absent", language=self.config.vision.localized_description_language,
                         )
-                        if not description_is_english:
-                            vlm_result.description = self._redact_names(vlm_result.description)
 
                 reconciled_wildlife = reconcile_wildlife_with_vlm(
                     clip_species=clip_wildlife,

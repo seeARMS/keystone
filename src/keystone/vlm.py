@@ -128,10 +128,23 @@ _ANIMAL_SCHEMA = {
     "required": ["visible_features", "animal_evidence", "animals", *_JSON_SCHEMA["required"]],
 }
 
-_LOCALIZED_ANIMAL_SCHEMA = {
-    **_ANIMAL_SCHEMA,
-    "properties": {"generic_description": {"type": "string"}, **_ANIMAL_SCHEMA["properties"]},
-    "required": [*_ANIMAL_SCHEMA["required"], "generic_description"],
+# Never let a second free-form model field repeat a rejected identification.
+# Render only the verified presence/absence, or keep metadata alone for other locales.
+_ANIMAL_CAPTIONS = {
+    "de": ("Ein Tier ist zu sehen.", "Kein Tier zu sehen."),
+    "es": ("Se ve un animal.", "No se ve ningún animal."),
+    "fr": ("Un animal est visible.", "Aucun animal visible."),
+    "it": ("È visibile un animale.", "Nessun animale visibile."),
+    "ja": ("動物が見えます。", "動物は見えません。"),
+    "ko": ("동물이 보입니다.", "동물이 보이지 않습니다."),
+    "nl": ("Een dier is zichtbaar.", "Geen dier zichtbaar."),
+    "pt": ("Um animal está visível.", "Nenhum animal visível."),
+    "ru": ("Видно животное.", "Животных не видно."),
+    "zh": ("可以看到动物。", "未看到动物。"),
+}
+_LANGUAGE_CODES = {
+    "german": "de", "spanish": "es", "french": "fr", "italian": "it", "japanese": "ja",
+    "korean": "ko", "dutch": "nl", "portuguese": "pt", "russian": "ru", "chinese": "zh",
 }
 
 _SUMMARY_SYSTEM_PROMPT = (
@@ -165,17 +178,15 @@ class VisionResult:
     animals: list[str] | None = None
     vehicle_interaction: str | None = None
     animal_evidence: str | None = None
-    generic_description: str = ""
 
-    def without_species(self, *, absent: bool, localized: bool) -> VisionResult:
+    def without_species(self, *, absent: bool, language: str) -> VisionResult:
         subjects = [s for s in self.subjects or () if s != "animal"]
         if not absent:
             subjects.append("animal")
-        if localized:
-            # If the provider omits the translation, keep metadata only. Never reuse a rejected caption.
-            description = self.generic_description
-            if self.animals and description.casefold() == self.description.casefold():
-                description = ""
+        if language:
+            key = language.strip().casefold().replace("_", "-").split("-")[0]
+            captions = _ANIMAL_CAPTIONS.get(_LANGUAGE_CODES.get(key, key))
+            description = captions[int(absent)] if captions else ""
         else:
             description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
         return VisionResult(description=description, subjects=subjects, animals=[], tags=subjects)
@@ -502,7 +513,6 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
-    generic = parsed.get("generic_description")
     evidence = parsed.get("animal_evidence")
     features = parsed.get("visible_features")
     if evidence == "clear" and not (isinstance(features, str) and features.strip()):
@@ -515,7 +525,6 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         animals=animals,
         vehicle_interaction=vehicle_interaction,
         animal_evidence=evidence if evidence in ("clear", "uncertain", "absent") else None,
-        generic_description=" ".join(generic.split())[:300] if isinstance(generic, str) else "",
     )
 
 
@@ -853,12 +862,6 @@ class VisionClient:
                     user_prompt = "Analyze this security camera event and return the JSON object."
         if language := self.config.localized_description_language:
             system_prompt += f"\nWrite the description value in {language}."
-            if schema is _ANIMAL_SCHEMA:
-                schema = _LOCALIZED_ANIMAL_SCHEMA
-                system_prompt += (
-                    f" Write generic_description in {language} too. This short caption must only say "
-                    "whether an animal is visible. Never name a species, identity or count in it."
-                )
             if not summary_only:
                 system_prompt += (
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
@@ -875,13 +878,7 @@ class VisionClient:
             user_prompt += f"\n{focus_line}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
-        if schema is _LOCALIZED_ANIMAL_SCHEMA:
-            user_prompt += (
-                f"\nWrite both generic_description and description in {language}. First give a short "
-                f"species-free caption in {language} in generic_description. Use description for the "
-                "full caption. All other fields, including animals and tags, must be lowercase English."
-            )
-        elif language and not summary_only:
+        if language and not summary_only:
             user_prompt += (
                 f"\nFirst describe the scene in one natural sentence in {language} for the viewer. "
                 'Put that sentence in "description". Then switch to lowercase English '
