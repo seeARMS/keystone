@@ -17,12 +17,33 @@ Event descriptions (captions) and on-demand AI Summaries. See [Event description
 | `base_url` | `http://127.0.0.1:11434`; sample config sets `http://192.0.2.20:11434` | `KEYSTONE_VISION_BASE_URL` | Address of your vision server. For `openai` and `openai-compatible`, a bare host defaults to `/v1`; include the full API path for gateways with a prefix. Not used by `openvino`. |
 | `model` | `qwen3.5:9b` | `KEYSTONE_VISION_MODEL` | Any vision-capable model (for example `qwen3.5:9b`, `qwen3.5:4b`, `gpt-4o`), or the exact model ID an OpenAI-compatible server serves. With `openvino`: `qwen3-vl-2b` (1.8 GB), `qwen3-vl-4b` (3.1 GB, default) or `qwen3-vl-8b` (5.5 GB), or a folder exported with `optimum-cli`; the stock `qwen3.5:9b` selects `qwen3-vl-4b`. |
 | `api_key` | empty | `KEYSTONE_VISION_API_KEY` | Key for endpoints that require one. Accepts `"${VAR}"` to read another environment variable at startup. See [API keys](/docs/features/event-descriptions/#api-keys). |
+| `summary_provider` | empty (main `provider`) | `KEYSTONE_VISION_SUMMARY_PROVIDER` | Separate backend for on-demand AI Summaries only: `ollama`, `openai`, `openai-compatible` or `anthropic`. Empty means summaries use the main provider. See below. |
+| `summary_base_url` | empty (main `base_url`) | `KEYSTONE_VISION_SUMMARY_BASE_URL` | Address of the summary backend. Required when `summary_provider` differs from `provider`. |
+| `summary_model` | empty (main `model`) | `KEYSTONE_VISION_SUMMARY_MODEL` | Model served by the summary backend. |
+| `summary_api_key` | empty (main `api_key`) | `KEYSTONE_VISION_SUMMARY_API_KEY` | Key for the summary backend. Accepts `"${VAR}"` like `api_key`. |
+| `summary_extra_body` | `{}` | — | Extra request fields for `openai` and `openai-compatible` summary backends. Must be a mapping. Does not inherit `extra_body`. YAML only. |
 | `language` | empty | `KEYSTONE_VISION_LANGUAGE` | Caption and AI Summary language, for example `French`. Empty, `English` or `en` uses the default. Structured fields stay English. Quote YAML values such as `"no"`. |
 | `device` | empty | `KEYSTONE_VISION_DEVICE` | `openvino` only: `GPU`, `CPU` or `AUTO:GPU,CPU`. Empty uses `acceleration.openvino_device`, falling back to CPU. `acceleration.enabled: false` or `cpu_models: [vlm:qwen3-vl-4b]` keeps it on CPU. |
 | `model_dir` | `<state_dir>/models/vision` | `KEYSTONE_VISION_MODEL_DIR` | `openvino` only: where models are kept |
 | `auto_download` | `true` | `KEYSTONE_VISION_AUTO_DOWNLOAD` | `openvino` only: download the pinned model on first use. Set `false` to require files you placed in `model_dir` yourself. |
 
 `provider: openvino` needs the OpenVINO packages: the `-intel` Docker images, the Home Assistant app on amd64, or `KEYSTONE_ACCEL=intel` for native installs. It always uses one model slot and treats `frame_layout: separate` as `strip`. See [Built-in OpenVINO model](/docs/features/event-descriptions/#openvino).
+
+### Separate summary backend [#vision-summary-provider]
+
+By default, on-demand AI Summaries use the same provider, server, and model as event captions. Set any `summary_*` key to send summaries somewhere else instead — for example a small fast model for the 15-second summary deadline, while captions keep using a larger model with the 120-second window. Each `summary_*` key overrides only its own field; unset fields fall back to the main provider's settings, so setting only `summary_model` keeps the same server with a different model.
+
+```yaml title="config.yaml"
+vision:
+  provider: openai-compatible
+  base_url: http://192.0.2.20:1234/v1
+  model: your-caption-model
+  summary_provider: ollama
+  summary_base_url: http://192.0.2.30:11434
+  summary_model: gemma4:12b-mlx
+```
+
+Startup validation fails loudly instead of silently misrouting summaries: a `summary_provider` that differs from `provider` requires `summary_base_url`; `summary_provider` must be `ollama`, `openai`, `openai-compatible` or `anthropic` (the built-in `openvino` model cannot serve as a separate summary backend, and `disabled` is not allowed); and `summary_*` settings have no effect when `provider` is `disabled`. The reasoning and token budgets (`reasoning_first`, `reasoning_max_tokens`, `max_tokens`, `timeout_seconds`) are shared between the two backends. For `ollama` backends, Keystone always sends `think: false`, so thinking models answer directly for both captions and summaries; for `openai` and `openai-compatible` backends, use `summary_extra_body` (`reasoning_effort`, `chat_template_kwargs`) — whether the server honours it is server-dependent.
 
 ### Requests and budgets [#vision-requests]
 

@@ -613,7 +613,7 @@ async def test_vlm_prompt_injects_names_only_when_provided(monkeypatch, summary_
     client = VisionClient(VisionConfig(provider="ollama", model="m"))
     captured: list[tuple[str, str]] = []
 
-    async def fake_call(system_prompt, user_prompt, images, *, schema=None, max_tokens=None):
+    async def fake_call(system_prompt, user_prompt, images, *, schema=None, max_tokens=None, endpoint=None):
         captured.append((system_prompt, user_prompt))
         return '{"description": "Alice walks to the door", "tags": []}'
 
