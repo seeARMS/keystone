@@ -129,6 +129,12 @@ _ANIMAL_SCHEMA = {
     "required": ["visible_features", "animal_evidence", "animals", *_JSON_SCHEMA["required"]],
 }
 
+_LOCALIZED_ANIMAL_SCHEMA = {
+    **_ANIMAL_SCHEMA,
+    "properties": {"generic_description": {"type": "string"}, **_ANIMAL_SCHEMA["properties"]},
+    "required": [*_ANIMAL_SCHEMA["required"], "generic_description"],
+}
+
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
@@ -160,12 +166,19 @@ class VisionResult:
     animals: list[str] | None = None
     vehicle_interaction: str | None = None
     animal_evidence: str | None = None
+    generic_description: str = ""
 
-    def without_species(self, *, absent: bool) -> VisionResult:
+    def without_species(self, *, absent: bool, localized: bool) -> VisionResult:
         subjects = [s for s in self.subjects or () if s != "animal"]
         if not absent:
             subjects.append("animal")
-        description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
+        if localized:
+            # If the provider omits the translation, keep metadata only. Never reuse a rejected caption.
+            description = self.generic_description
+            if self.animals and description.casefold() == self.description.casefold():
+                description = ""
+        else:
+            description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
         return VisionResult(description=description, subjects=subjects, animals=[], tags=subjects)
 
 
@@ -486,6 +499,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
+    generic = parsed.get("generic_description")
     evidence = parsed.get("animal_evidence")
     features = parsed.get("visible_features")
     if evidence == "clear" and not (isinstance(features, str) and features.strip()):
@@ -498,6 +512,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         animals=animals,
         vehicle_interaction=vehicle_interaction,
         animal_evidence=evidence if evidence in ("clear", "uncertain", "absent") else None,
+        generic_description=" ".join(generic.split())[:300] if isinstance(generic, str) else "",
     )
 
 
@@ -831,6 +846,12 @@ class VisionClient:
                     user_prompt = "Analyze this security camera event and return the JSON object."
         if language := self.config.localized_description_language:
             system_prompt += f"\nWrite the description value in {language}."
+            if schema is _ANIMAL_SCHEMA:
+                schema = _LOCALIZED_ANIMAL_SCHEMA
+                system_prompt += (
+                    f" Write generic_description in {language} too. This short caption must only say "
+                    "whether an animal is visible. Never name a species, identity or count in it."
+                )
             if not summary_only:
                 system_prompt += (
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
@@ -847,7 +868,13 @@ class VisionClient:
             user_prompt += f"\n{focus_line}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
-        if language and not summary_only:
+        if schema is _LOCALIZED_ANIMAL_SCHEMA:
+            user_prompt += (
+                f"\nWrite both generic_description and description in {language}. First give a short "
+                f"species-free caption in {language} in generic_description. Use description for the "
+                "full caption. All other fields, including animals and tags, must be lowercase English."
+            )
+        elif language and not summary_only:
             user_prompt += (
                 f"\nFirst describe the scene in one natural sentence in {language} for the viewer. "
                 'Put that sentence in "description". Then switch to lowercase English '

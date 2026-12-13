@@ -2150,6 +2150,19 @@ async def test_playback_fallback_uses_original_export_clock(worker, seeks, monke
     assert seeks == ["7.000"]
 
 
+async def _run_small_animal_event(worker, clip_species):
+    worker.wildlife.classify = AsyncMock(return_value=(
+        WildlifeResult(clip_species, 0.33, False, (clip_species,)) if clip_species else None
+    ))
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result",
+        "camera": "cam", "event": "test", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [500, 200, 70, 80], "objectType": "animal",
+        }}],
+    })
+
+
 @pytest.mark.parametrize(
     "evidence,clip_species,accepted",
     [
@@ -2165,16 +2178,7 @@ async def test_animal_detail_reconciled_before_indexing(worker, evidence, clip_s
         description="Squirrel on path.", tags=["squirrel"], subjects=["animal"],
         animals=["squirrel"], animal_evidence=evidence,
     ))
-    worker.wildlife.classify = AsyncMock(return_value=(
-        WildlifeResult(clip_species, 0.33, False, (clip_species,)) if clip_species else None
-    ))
-    await execute(worker, "recognizeKeyFrames", {
-        "ramType": "video", "reqUrl": "/export", "resUrl": "/result",
-        "camera": "cam", "event": "test", "start": 1000, "end": 5000, "keyMoments": [3000],
-        "thumbnailMeta": [{"ts": 3000, "roi": {
-            "trackerId": 1, "coord": [500, 200, 70, 80], "objectType": "animal",
-        }}],
-    })
+    await _run_small_animal_event(worker, clip_species)
     worker.vision.describe.assert_awaited_once()
     args = worker.vision.describe.await_args.kwargs
     assert "suggests" not in args["hint"]
@@ -2200,3 +2204,23 @@ def test_animal_detail_uses_only_matching_frames_and_one_track():
     assert set(animal_caption_regions(body, [1000])) == {1000}
     body["thumbnailMeta"] = [roi(2, 1000, [10, 10, 30, 60])]
     assert animal_caption_regions(body, [1000]) == {}
+
+
+@pytest.mark.parametrize(("evidence", "caption"), [
+    ("absent", "Aucun animal visible."),
+    ("uncertain", "Un animal est visible."),
+    ("clear", "Un animal est visible."),  # Independent classifier disagrees.
+])
+async def test_localized_animal_fallback_reaches_activity_and_callback(worker, evidence, caption):
+    worker.config.vision.language = "French"
+    animals = [] if evidence == "absent" else ["dog"]
+    worker.vision.describe.return_value = VisionResult(
+        description="Un chien." if animals else caption, generic_description=caption,
+        tags=animals, subjects=["animal"] if animals else [], animals=animals, animal_evidence=evidence,
+    )
+    await _run_small_animal_event(worker, "fox" if evidence == "clear" else None)
+    payload = worker._post_ram_callback.await_args.args[1]
+    assert payload["description"] == worker.recent_activity[0]["description"] == caption
+    assert worker.notifier.notify.await_args.kwargs["description"] == caption
+    assert not worker.recent_activity[0].get("wildlife")
+    assert not {"dog", "fox", "chien"} & set(worker.recent_activity[0]["tags"])

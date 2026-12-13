@@ -1347,3 +1347,31 @@ async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
     })
     assert result.animal_evidence == "clear"
     assert parse_vision_output('{"description":"A fox","animal_evidence":"clear"}').animal_evidence == "uncertain"
+
+
+async def test_animal_zoom_translates_generic_caption_in_same_request(monkeypatch):
+    client = VisionClient(VisionConfig(language="  Japanese "))
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert "generic_description in Japanese" in system
+        assert "generic_description" in schema["required"]
+        assert "lowercase English" in prompt
+        return json.dumps({
+            "description": "犬が見えます。", "generic_description": " 動物が見えます。 ",
+            "subjects": ["animal"], "animals": ["dog"], "tags": ["dog"], "animal_evidence": "uncertain",
+        })
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([_jpeg((64, 64), (0, 0, 0))], animal_regions={0: (0.1, 0.1, 0.2, 0.2)})
+    generic = result.without_species(absent=False, localized=True)
+    assert generic.description == "動物が見えます。"
+    assert generic.tags == generic.subjects == ["animal"]
+    assert generic.animals == []
+
+
+@pytest.mark.parametrize("generic", [None, 42, "Un chien."])
+def test_malformed_localized_fallback_does_not_republish_a_species(generic):
+    result = parse_vision_output(json.dumps({
+        "description": "Un chien.", "generic_description": generic, "animals": ["dog"],
+    }), description_is_english=False)
+    assert result.without_species(absent=False, localized=True).description == ""

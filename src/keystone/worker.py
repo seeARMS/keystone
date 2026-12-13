@@ -4674,7 +4674,11 @@ class WorkerService:
                         wildlife_by_crop.clear()
                         extra_wildlife_species.clear()
                         extra_wildlife_by_crop.clear()
-                        vlm_result = vlm_result.without_species(absent=outcome == "absent")
+                        vlm_result = vlm_result.without_species(
+                            absent=outcome == "absent", localized=not description_is_english,
+                        )
+                        if not description_is_english:
+                            vlm_result.description = self._redact_names(vlm_result.description)
 
                 reconciled_wildlife = reconcile_wildlife_with_vlm(
                     clip_species=clip_wildlife,
