@@ -71,6 +71,18 @@ web:
 
 See [`web`](/docs/reference/configuration/core/#web) in the configuration reference.
 
+### Editing configuration from the dashboard [#editing-configuration]
+
+The **Settings** section at the bottom of the dashboard edits `config.yaml` in the browser. The forms are generated from the settings schema the running build derives from its configuration dataclasses, so every settable field appears with its description, allowed values and limits — including fields added by newer builds, with no dashboard update needed. Each section saves on its own.
+
+- **Restart required.** Keystone loads the file once at startup, so changes take effect only after a restart, exactly as if you had edited the file by hand. See [Applying changes](/docs/reference/configuration/#applying-changes).
+- **Secrets are masked.** Saved secrets (API keys, passwords) are never sent back to the browser. Leaving a secret field empty keeps the saved value; typing a new value replaces it. There is no way to clear a saved secret from the dashboard — edit the file directly for that.
+- **Environment variables win.** `KEYSTONE_*` variables override the file at startup and are not shown in the forms; a value you save in the dashboard can be overridden by one. Only `vision.api_key` accepts a `"${VAR}"` reference.
+- **Read-only installs.** When the config file is not writable — the Docker Compose mount is read-only inside the container — the forms are shown read-only. Edit the file on the host instead.
+- **Safety.** Saving writes a timestamped backup (`config.yaml.<timestamp>.bak`) next to the file, writes atomically, and re-validates the result with the same checks startup runs; an invalid save is rejected and the file is left untouched. Keys the schema does not know are kept verbatim, but comments and formatting in the file are not preserved. Saves are rejected if the file changed since it was loaded.
+- **Trust.** Anyone who can open the dashboard can change these settings — there is no separate login. Restrict it with `web.allowed_clients` (see [Security](#security)) before exposing the dashboard beyond localhost.
+- **Not in the demo.** The Settings section is disabled in the [live demo](https://keystone.armstr.ng/demo/) and in saved snapshots; it only works on the served dashboard.
+
 ### Security [#security]
 
 - The dashboard binds to `127.0.0.1:8088` by default so captions and metadata are not exposed unauthenticated on the LAN. Set `web.bind_host: 0.0.0.0` (or `KEYSTONE_WEB_BIND_HOST`) only on a trusted management network or behind an authenticating reverse proxy.
@@ -91,6 +103,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `GET /api/events/{event_id}/frames` | Up to eight recent keyframes with epoch timestamps, offsets from the first frame (both in milliseconds), and JPEG data URLs |
 | `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
+| `GET /api/settings`, `PUT /api/settings` | The settings schema plus current values (secrets masked), and saving edited values with a revision check. See [Editing configuration](#editing-configuration) |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |

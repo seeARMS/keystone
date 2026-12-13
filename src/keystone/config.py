@@ -145,6 +145,304 @@ class DeviceConfig:
     postgres_admin_url: str = ""  # Optional libpq DSN for psql sync (e.g. Docker Compose pgvector)
 
 
+def _resolve_api_key_reference(key: str, setting: str) -> str:
+    """Resolve a vision API key, expanding a whole-value ${VAR} reference."""
+    if not key.startswith("${"):
+        return key
+    ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
+    if not ref:
+        raise ValueError(f"{setting} requires a reference in the form ${{VAR}}")
+    name = ref.group(1)
+    value = os.environ.get(name, "")
+    if not value.strip():
+        raise ValueError(f"{setting} references unset or empty environment variable {name}")
+    return value
+
+
+# Providers a saved vision config or a summary backend may select. The built-in
+# openvino model and "disabled" cannot serve as a separate backend: openvino is
+# a single local model owned by the main provider, and disabled means no vision.
+VISION_REMOTE_PROVIDERS: frozenset[str] = frozenset(
+    {"ollama", "openai", "openai-compatible", "anthropic"}
+)
+
+# Saved-config ids are slugs: the future settings UI offers them in a dropdown
+# and per-camera overrides reference them by id.
+_SAVED_CONFIG_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+# Request params a saved config or a per-camera override may set. These mirror
+# the params VisionConfig itself carries; keep_alive/num_ctx stay main-only.
+_VISION_PARAM_FIELDS = ("reasoning_first", "reasoning_max_tokens", "max_tokens", "timeout_seconds")
+
+
+def _check_api_key_reference_form(key: str, setting: str) -> None:
+    """Reject a malformed ${VAR} reference without resolving it (no env lookup)."""
+    if key.startswith("$") and not re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key):
+        raise ValueError(f"{setting} requires a reference in the form ${{VAR}}")
+
+
+def _coerce_vision_param(name: str, value: Any, *, setting: str) -> Any:
+    """Coerce one overridable vision param, or raise on a wrong type/range."""
+    if name == "reasoning_first":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"1", "true", "yes", "on"}:
+                return True
+            if lowered in {"0", "false", "no", "off"}:
+                return False
+        raise ValueError(f"{setting}.{name} must be a boolean (got {value!r})")
+    if name in {"reasoning_max_tokens", "max_tokens"}:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{setting}.{name} must be an integer (got {value!r})")
+        if name == "reasoning_max_tokens" and value < 0:
+            raise ValueError(f"{setting}.{name} must be at least 0 (got {value})")
+        if name == "max_tokens" and value <= 0:
+            raise ValueError(f"{setting}.{name} must be positive (got {value})")
+        return value
+    if name == "timeout_seconds":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{setting}.{name} must be a number (got {value!r})")
+        if value <= 0:
+            raise ValueError(f"{setting}.{name} must be positive (got {value})")
+        return float(value)
+    raise AssertionError(name)  # pragma: no cover - _VISION_PARAM_FIELDS is exhaustive
+
+
+@dataclass
+class SavedVisionConfig:
+    """One saved model/provider config, selected by per-camera overrides by id.
+
+    Empty provider/base_url/model/api_key fields mean "inherit from the
+    workload route" (summary_* for summaries, main settings for captions).
+    Param fields use None for "inherit". extra_body merges over the workload
+    route's extra_body, key by key. api_key accepts the same ${VAR} reference
+    form as vision.api_key; it is resolved when the config is used, never
+    logged or printed (see __repr__).
+    """
+
+    id: str = ""
+    provider: str = ""
+    base_url: str = ""
+    model: str = ""
+    api_key: str = ""
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    reasoning_first: bool | None = None
+    reasoning_max_tokens: int | None = None
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
+
+    def __repr__(self) -> str:
+        key = "***" if self.api_key else ""
+        return (
+            f"SavedVisionConfig(id={self.id!r}, provider={self.provider!r}, "
+            f"base_url={self.base_url!r}, model={self.model!r}, api_key={key!r}, "
+            f"extra_body={self.extra_body!r}, reasoning_first={self.reasoning_first!r}, "
+            f"reasoning_max_tokens={self.reasoning_max_tokens!r}, "
+            f"max_tokens={self.max_tokens!r}, timeout_seconds={self.timeout_seconds!r})"
+        )
+
+
+def _parse_saved_vision_configs(raw: Any) -> list[SavedVisionConfig]:
+    """Parse vision.saved_configs (YAML list, or already-parsed instances)."""
+    if raw is None:
+        return []
+    if isinstance(raw, SavedVisionConfig):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError(f"vision.saved_configs must be a list (got {raw!r})")
+    parsed: list[SavedVisionConfig] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, SavedVisionConfig):
+            values: dict[str, Any] = {
+                item.name: getattr(entry, item.name) for item in fields(SavedVisionConfig)
+            }
+        elif isinstance(entry, dict):
+            unknown = sorted(set(entry) - {item.name for item in fields(SavedVisionConfig)})
+            if unknown:
+                raise ValueError(
+                    "vision.saved_configs entry has unknown key(s) "
+                    f"{unknown}; valid keys: "
+                    f"{sorted(item.name for item in fields(SavedVisionConfig))}"
+                )
+            values = dict(entry)
+        else:
+            raise ValueError(f"vision.saved_configs entries must be mappings (got {entry!r})")
+        config_id = values.get("id", "")
+        if config_id is None:
+            config_id = ""
+        if not isinstance(config_id, str) or not _SAVED_CONFIG_ID_RE.fullmatch(config_id.strip()):
+            raise ValueError(
+                "vision.saved_configs entry id must be a slug such as 'local-fast' "
+                f"(got {config_id!r})"
+            )
+        setting = f"vision.saved_configs.{config_id.strip()}"
+        saved = SavedVisionConfig(id=config_id.strip())
+        for name in ("provider", "base_url", "model", "api_key"):
+            value = values.get(name, "")
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                raise ValueError(f"{setting}.{name} must be text (got {value!r})")
+            setattr(saved, name, value.strip())
+        saved.provider = saved.provider.lower()
+        extra_body = values.get("extra_body", {})
+        if extra_body is None:
+            extra_body = {}
+        if not isinstance(extra_body, dict):
+            raise ValueError(f"{setting}.extra_body must be a mapping")
+        saved.extra_body = dict(extra_body)
+        for name in _VISION_PARAM_FIELDS:
+            if name in values and values[name] is not None:
+                setattr(saved, name, _coerce_vision_param(name, values[name], setting=setting))
+        if saved.id in seen:
+            raise ValueError(f"vision.saved_configs has duplicate id {saved.id!r}")
+        seen.add(saved.id)
+        parsed.append(saved)
+    return parsed
+
+
+@dataclass
+class CameraVisionOverride:
+    """Per-camera routing: a saved config id plus optional param overrides.
+
+    ``config`` may be empty for a params-only override that keeps the workload
+    backend (summary_* for summaries, main settings for captions) but changes
+    its budgets. Param fields use None for "inherit from the saved config (or
+    the workload route)". extra_body merges over the saved config's extra_body.
+    """
+
+    config: str = ""
+    reasoning_first: bool | None = None
+    reasoning_max_tokens: int | None = None
+    max_tokens: int | None = None
+    timeout_seconds: float | None = None
+    extra_body: dict[str, Any] = field(default_factory=dict)
+
+
+def _parse_camera_vision_overrides(raw: Any) -> dict[str, CameraVisionOverride]:
+    """Parse vision.camera_overrides (YAML mapping, or already-parsed values)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"vision.camera_overrides must be a mapping (got {raw!r})")
+    parsed: dict[str, CameraVisionOverride] = {}
+    seen_normalized: dict[str, str] = {}
+    for camera_id, entry in raw.items():
+        key = str(camera_id).strip()
+        if not key:
+            continue
+        setting = f"vision.camera_overrides.{key}"
+        if isinstance(entry, CameraVisionOverride):
+            values = {
+                item.name: getattr(entry, item.name) for item in fields(CameraVisionOverride)
+            }
+        elif isinstance(entry, str):
+            values = {"config": entry}
+        elif isinstance(entry, dict):
+            unknown = sorted(
+                set(entry) - {item.name for item in fields(CameraVisionOverride)}
+            )
+            if unknown:
+                raise ValueError(
+                    f"{setting} has unknown key(s) {unknown}; valid keys: "
+                    f"{sorted(item.name for item in fields(CameraVisionOverride))}"
+                )
+            values = dict(entry)
+        else:
+            raise ValueError(
+                f"{setting} must be a saved config id or a mapping (got {entry!r})"
+            )
+        config_id = values.get("config", "")
+        if config_id is None:
+            config_id = ""
+        if not isinstance(config_id, str):
+            raise ValueError(f"{setting}.config must be a saved config id (got {config_id!r})")
+        override = CameraVisionOverride(config=config_id.strip())
+        extra_body = values.get("extra_body", {})
+        if extra_body is None:
+            extra_body = {}
+        if not isinstance(extra_body, dict):
+            raise ValueError(f"{setting}.extra_body must be a mapping")
+        override.extra_body = dict(extra_body)
+        for name in _VISION_PARAM_FIELDS:
+            if name in values and values[name] is not None:
+                setattr(
+                    override,
+                    name,
+                    _coerce_vision_param(name, values[name], setting=setting),
+                )
+        normalized = normalize_camera_id(key)
+        if normalized in seen_normalized:
+            raise ValueError(
+                f"vision.camera_overrides has duplicate camera id {key!r} "
+                f"(also {seen_normalized[normalized]!r})"
+            )
+        seen_normalized[normalized] = key
+        parsed[key] = override
+    return parsed
+
+
+@dataclass(frozen=True)
+class VisionEndpoint:
+    """One resolved vision backend: provider, base URL, model, and request extras."""
+
+    provider: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    summary: bool = False
+    # Effective request budgets for this route. Defaults match VisionConfig's
+    # defaults so endpoints built without them behave exactly as before.
+    reasoning_first: bool = False
+    reasoning_max_tokens: int = 2048
+    max_tokens: int = 220
+    timeout_seconds: float = 75.0
+    # Per-camera routing provenance: the saved config id applied, and whether
+    # any per-camera override (saved config or params-only) shaped this route.
+    # api_key is resolved (never a raw ${VAR} reference) when an override
+    # applied; otherwise it keeps the historical main/summary behaviour.
+    camera_config_id: str | None = None
+    camera_override: bool = False
+
+    def requests_reasoning(self) -> bool:
+        """Whether this resolved route asks its backend to reason.
+
+        reasoning_first always counts: the client starts with the reasoning
+        budget. extra_body only counts for backends that receive it (openai,
+        openai-compatible, anthropic); Ollama always gets think: false, so its
+        extra_body cannot enable reasoning. A reasoning_max_tokens budget alone
+        is only a retry budget and does not count.
+        """
+        if self.reasoning_first:
+            return True
+        if self.provider.lower() not in {"openai", "openai-compatible", "anthropic"}:
+            return False
+        extra = self.extra_body or {}
+        effort = extra.get("reasoning_effort")
+        if isinstance(effort, str) and effort.strip().lower() not in {"", "none"}:
+            return True
+        kwargs = extra.get("chat_template_kwargs")
+        if isinstance(kwargs, dict) and kwargs.get("enable_thinking") is True:
+            return True
+        return extra.get("enable_thinking") is True
+
+    def __repr__(self) -> str:
+        key = "***" if self.api_key else ""
+        return (
+            f"VisionEndpoint(provider={self.provider!r}, base_url={self.base_url!r}, "
+            f"model={self.model!r}, api_key={key!r}, extra_body={self.extra_body!r}, "
+            f"summary={self.summary!r}, reasoning_first={self.reasoning_first!r}, "
+            f"reasoning_max_tokens={self.reasoning_max_tokens!r}, "
+            f"max_tokens={self.max_tokens!r}, timeout_seconds={self.timeout_seconds!r}, "
+            f"camera_config_id={self.camera_config_id!r}, "
+            f"camera_override={self.camera_override!r})"
+        )
+
+
 @dataclass
 class VisionConfig:
     # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
@@ -152,6 +450,15 @@ class VisionConfig:
     base_url: str = "http://127.0.0.1:11434"
     model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
     api_key: str = ""
+    # Optional separate backend for on-demand AI Summaries (Protect RequestAI).
+    # When every summary_* setting is empty, summaries use the main provider
+    # above, exactly as before. A summary_* value overrides only its own field;
+    # the rest fall back to the main provider's settings.
+    summary_provider: str = ""
+    summary_base_url: str = ""
+    summary_model: str = ""
+    summary_api_key: str = ""
+    summary_extra_body: dict[str, Any] = field(default_factory=dict)
     keep_alive: str = "30m"
     timeout_seconds: float = 75.0
     max_tokens: int = 220
@@ -179,6 +486,18 @@ class VisionConfig:
     device: str = ""
     model_dir: str = ""
     auto_download: bool = True
+    # Saved model/provider configs (vision.saved_configs) and per-camera
+    # overrides (vision.camera_overrides). See endpoint() for resolution.
+    # Appended last so positional construction of earlier fields is unaffected.
+    saved_configs: list[SavedVisionConfig] = field(default_factory=list)
+    camera_overrides: dict[str, CameraVisionOverride] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # Canonicalise YAML/raw forms (lists of mappings, id strings) into
+        # dataclasses on every construction path; semantic validation
+        # (provider enum, unknown config ids, ranges) lives in validate_vision.
+        self.saved_configs = _parse_saved_vision_configs(self.saved_configs)
+        self.camera_overrides = _parse_camera_vision_overrides(self.camera_overrides)
 
     def allows_camera(self, camera_id: str | None) -> bool:
         if not self.allowed_cameras:
@@ -193,23 +512,159 @@ class VisionConfig:
         return self.provider.lower() != "disabled" and bool(self.model)
 
     @property
+    def summary_configured(self) -> bool:
+        """Whether any summary_* override is set (summaries then use a separate backend)."""
+        return bool(
+            (self.summary_provider or "").strip()
+            or (self.summary_base_url or "").strip()
+            or (self.summary_model or "").strip()
+            or (self.summary_api_key or "").strip()
+            or self.summary_extra_body
+        )
+
+    def resolved_summary_api_key(self) -> str:
+        """Resolve the summary API key, falling back to the main key (${VAR} refs supported)."""
+        return _resolve_api_key_reference(
+            str(self.summary_api_key or self.api_key), "vision.summary_api_key"
+        )
+
+    def saved_config(self, config_id: str) -> SavedVisionConfig | None:
+        """Return the saved config with this id, or None."""
+        for saved in self.saved_configs:
+            if saved.id == config_id:
+                return saved
+        return None
+
+    def override_for_camera(self, camera_id: str | None) -> CameraVisionOverride | None:
+        """Return the per-camera override for this Protect camera id, if any.
+
+        Matches like allowed_cameras: case, colons and hyphens are ignored.
+        """
+        if not camera_id:
+            return None
+        normalized = normalize_camera_id(camera_id)
+        if not normalized:
+            return None
+        for key, override in self.camera_overrides.items():
+            if normalize_camera_id(key) == normalized:
+                return override
+        return None
+
+    def endpoint(
+        self, *, summary_only: bool, camera_id: str | None = None
+    ) -> VisionEndpoint:
+        """Resolve the backend for a caption (main) or an on-demand summary.
+
+        Resolution order, strongest first:
+
+        1. Per-camera param overrides (vision.camera_overrides.<camera>)
+        2. The saved config the override selects (vision.saved_configs)
+        3. The workload route: summary_* settings for summaries, main
+           settings for captions
+        4. The main vision settings
+
+        Without any summary_* setting, summaries resolve to the main provider,
+        exactly as before. Without a per-camera override for the camera,
+        resolution stops at the workload route, exactly as before. A field a
+        stronger layer leaves empty/None falls through to the next layer;
+        extra_body merges, with stronger layers winning per key.
+        """
+        if not summary_only or not self.summary_configured:
+            endpoint = VisionEndpoint(
+                provider=self.provider,
+                base_url=self.base_url,
+                model=self.model,
+                api_key=self.api_key,
+                extra_body=self.extra_body,
+                reasoning_first=self.reasoning_first,
+                reasoning_max_tokens=self.reasoning_max_tokens,
+                max_tokens=self.max_tokens,
+                timeout_seconds=self.timeout_seconds,
+            )
+        else:
+            provider = (self.summary_provider or "").strip().lower() or self.provider
+            endpoint = VisionEndpoint(
+                provider=provider,
+                base_url=(self.summary_base_url or "").strip() or self.base_url,
+                model=(self.summary_model or "").strip() or self.model,
+                api_key=self.summary_api_key or self.api_key,
+                extra_body=self.summary_extra_body,
+                summary=True,
+                reasoning_first=self.reasoning_first,
+                reasoning_max_tokens=self.reasoning_max_tokens,
+                max_tokens=self.max_tokens,
+                timeout_seconds=self.timeout_seconds,
+            )
+        override = self.override_for_camera(camera_id)
+        if override is None:
+            return endpoint
+        saved = self.saved_config(override.config) if override.config else None
+        if override.config and saved is None:
+            raise ValueError(
+                f"vision.camera_overrides for camera {camera_id!r} references unknown "
+                f"saved config id {override.config!r}"
+            )
+        provider = endpoint.provider
+        base_url = endpoint.base_url
+        model = endpoint.model
+        extra_body = dict(endpoint.extra_body)
+        reasoning_first = endpoint.reasoning_first
+        reasoning_max_tokens = endpoint.reasoning_max_tokens
+        max_tokens = endpoint.max_tokens
+        timeout_seconds = endpoint.timeout_seconds
+        if saved is not None:
+            provider = (saved.provider or "").strip().lower() or provider
+            base_url = (saved.base_url or "").strip() or base_url
+            model = (saved.model or "").strip() or model
+            extra_body.update(saved.extra_body)
+            if saved.reasoning_first is not None:
+                reasoning_first = saved.reasoning_first
+            if saved.reasoning_max_tokens is not None:
+                reasoning_max_tokens = saved.reasoning_max_tokens
+            if saved.max_tokens is not None:
+                max_tokens = saved.max_tokens
+            if saved.timeout_seconds is not None:
+                timeout_seconds = saved.timeout_seconds
+        if override.reasoning_first is not None:
+            reasoning_first = override.reasoning_first
+        if override.reasoning_max_tokens is not None:
+            reasoning_max_tokens = override.reasoning_max_tokens
+        if override.max_tokens is not None:
+            max_tokens = override.max_tokens
+        if override.timeout_seconds is not None:
+            timeout_seconds = override.timeout_seconds
+        extra_body.update(override.extra_body)
+        if saved is not None and saved.api_key:
+            api_key = _resolve_api_key_reference(
+                str(saved.api_key), f"vision.saved_configs.{saved.id}.api_key"
+            )
+        elif summary_only and self.summary_configured:
+            api_key = self.resolved_summary_api_key()
+        else:
+            api_key = _resolve_api_key_reference(str(self.api_key), "vision.api_key")
+        return VisionEndpoint(
+            provider=provider,
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            extra_body=extra_body,
+            summary=endpoint.summary,
+            reasoning_first=reasoning_first,
+            reasoning_max_tokens=reasoning_max_tokens,
+            max_tokens=max_tokens,
+            timeout_seconds=timeout_seconds,
+            camera_config_id=saved.id if saved is not None else None,
+            camera_override=True,
+        )
+
+    @property
     def localized_description_language(self) -> str:
         """Return the configured language, or an empty string for default English behavior."""
         language = (self.language or "").strip()
         return "" if language.casefold() in {"english", "en"} else language
 
     def resolved_api_key(self) -> str:
-        key = str(self.api_key)
-        if not key.startswith("${"):
-            return key
-        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
-        if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
-        name = ref.group(1)
-        value = os.environ.get(name, "")
-        if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
-        return value
+        return _resolve_api_key_reference(str(self.api_key), "vision.api_key")
 
 
 @dataclass
@@ -1193,6 +1648,124 @@ class Config:
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
         self.vision.provider = self.vision.provider.strip().lower()
+        # Summary backend overrides: fail loudly on a half-configured split
+        # instead of silently routing summaries to the wrong backend.
+        summary_provider = (self.vision.summary_provider or "").strip().lower()
+        self.vision.summary_provider = summary_provider
+        if summary_provider and summary_provider not in VISION_REMOTE_PROVIDERS:
+            raise ValueError(
+                "vision.summary_provider must be one of ollama, openai, openai-compatible, "
+                f"anthropic (got {self.vision.summary_provider!r}); the built-in openvino "
+                "model cannot serve as a separate summary backend"
+            )
+        if not isinstance(self.vision.summary_extra_body, dict):
+            raise ValueError("vision.summary_extra_body must be a mapping")
+        if self.vision.summary_configured and self.vision.provider == "disabled":
+            raise ValueError(
+                "vision.summary_* settings have no effect when vision.provider is disabled"
+            )
+        if self.vision.summary_configured and self.vision.provider == "openvino":
+            if not summary_provider or summary_provider == "openvino":
+                raise ValueError(
+                    "vision.summary_* settings cannot override the built-in openvino model; "
+                    "set vision.summary_provider and vision.summary_base_url to a remote backend"
+                )
+        if (
+            summary_provider
+            and summary_provider != self.vision.provider
+            and not (self.vision.summary_base_url or "").strip()
+        ):
+            raise ValueError(
+                "vision.summary_base_url is required when vision.summary_provider differs "
+                "from vision.provider"
+            )
+        self.validate_per_camera_vision()
+
+
+    def validate_per_camera_vision(self) -> None:
+        """Validate saved vision configs and per-camera overrides (fail loudly)."""
+        vision = self.vision
+        # Re-parse: YAML/raw forms land via _merge_dict after construction.
+        vision.saved_configs = _parse_saved_vision_configs(vision.saved_configs)
+        vision.camera_overrides = _parse_camera_vision_overrides(vision.camera_overrides)
+        for saved in vision.saved_configs:
+            setting = f"vision.saved_configs.{saved.id}"
+            provider = (saved.provider or "").strip().lower()
+            saved.provider = provider
+            if provider and provider not in VISION_REMOTE_PROVIDERS:
+                raise ValueError(
+                    f"{setting}.provider must be one of "
+                    f"{sorted(VISION_REMOTE_PROVIDERS)} (got {saved.provider!r}); "
+                    "the built-in openvino model cannot serve as a per-camera backend"
+                )
+            if not isinstance(saved.extra_body, dict):
+                raise ValueError(f"{setting}.extra_body must be a mapping")
+            _check_api_key_reference_form(str(saved.api_key or ""), f"{setting}.api_key")
+            if (
+                provider
+                and provider != vision.provider.strip().lower()
+                and not (saved.base_url or "").strip()
+            ):
+                raise ValueError(
+                    f"{setting}.base_url is required when provider differs "
+                    "from vision.provider"
+                )
+            if saved.reasoning_max_tokens is not None and saved.reasoning_max_tokens < 0:
+                raise ValueError(f"{setting}.reasoning_max_tokens must be at least 0")
+            if saved.max_tokens is not None and saved.max_tokens <= 0:
+                raise ValueError(f"{setting}.max_tokens must be positive")
+            if saved.timeout_seconds is not None and saved.timeout_seconds <= 0:
+                raise ValueError(f"{setting}.timeout_seconds must be positive")
+        for camera_id, override in vision.camera_overrides.items():
+            setting = f"vision.camera_overrides.{camera_id}"
+            if override.config and vision.saved_config(override.config) is None:
+                raise ValueError(
+                    f"{setting} references unknown saved config id "
+                    f"{override.config!r}; add it to vision.saved_configs"
+                )
+            if not isinstance(override.extra_body, dict):
+                raise ValueError(f"{setting}.extra_body must be a mapping")
+            if override.reasoning_max_tokens is not None and override.reasoning_max_tokens < 0:
+                raise ValueError(f"{setting}.reasoning_max_tokens must be at least 0")
+            if override.max_tokens is not None and override.max_tokens <= 0:
+                raise ValueError(f"{setting}.max_tokens must be positive")
+            if override.timeout_seconds is not None and override.timeout_seconds <= 0:
+                raise ValueError(f"{setting}.timeout_seconds must be positive")
+        if vision.camera_overrides and vision.provider.strip().lower() == "disabled":
+            raise ValueError(
+                "vision.camera_overrides have no effect when vision.provider is disabled"
+            )
+        self._warn_summary_reasoning_routes()
+
+    def _warn_summary_reasoning_routes(self) -> None:
+        """Warn loudly when a summary route could reason past the 15 s deadline.
+
+        Reasoning burns the token budget before the answer starts (some
+        servers' reasoning switches do not disable it), so a reasoning-on
+        summary route risks Protect's 15-second on-demand summary deadline.
+        This warns at validation; it does not break summaries.
+        """
+        routes: list[tuple[str, VisionEndpoint]] = [
+            ("summary route", self.vision.endpoint(summary_only=True))
+        ]
+        for camera_id in self.vision.camera_overrides:
+            routes.append(
+                (
+                    f"summary route for camera {camera_id!r}",
+                    self.vision.endpoint(summary_only=True, camera_id=camera_id),
+                )
+            )
+        for label, endpoint in routes:
+            if endpoint.requests_reasoning():
+                LOG.warning(
+                    "Vision %s resolves to %s/%s with reasoning enabled "
+                    "(reasoning_first or a reasoning extra_body); reasoning can blow "
+                    "Protect's 15-second AI Summary deadline - set reasoning_first: false "
+                    "and a reasoning-off extra_body for this route, or accept slow summaries",
+                    label,
+                    endpoint.provider,
+                    endpoint.model,
+                )
 
 
 def _as_bool(val: str) -> bool:
@@ -1348,6 +1921,10 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
+        if isinstance(vision, dict) and not isinstance(
+            vision.get("summary_extra_body", {}), dict
+        ):
+            raise ValueError("vision.summary_extra_body must be a mapping")
         unknown_keys: list[str] = []
         _merge_dict(cfg, raw, unknown_keys)
         for key in unknown_keys:
@@ -1457,6 +2034,10 @@ def load_config(
         ("VISION_AUTO_DOWNLOAD", cfg.vision, "auto_download", _as_bool),
         ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
+        ("VISION_SUMMARY_PROVIDER", cfg.vision, "summary_provider", str),
+        ("VISION_SUMMARY_BASE_URL", cfg.vision, "summary_base_url", str),
+        ("VISION_SUMMARY_MODEL", cfg.vision, "summary_model", str),
+        ("VISION_SUMMARY_API_KEY", cfg.vision, "summary_api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),

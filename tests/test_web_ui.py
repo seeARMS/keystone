@@ -89,8 +89,11 @@ def test_dashboard_bundle_is_packaged() -> None:
     assert not re.search(r"<link[^>]*rel=\"stylesheet\"", template)
     assert "fonts.googleapis" not in template and "cdn." not in template
     # The bundled app polls the JSON API and honours reduced motion.
-    for path in ("api/status", "api/events", "api/activity"):
+    for path in ("api/status", "api/events", "api/activity", "api/settings"):
         assert path in template
+    # The settings UI renders its forms from the schema (section heading
+    # and restart notice are part of the bundled app).
+    assert "Settings" in template
     assert "prefers-reduced-motion" in template
 
 

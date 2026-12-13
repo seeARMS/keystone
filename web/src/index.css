@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@source "../node_modules/@rjsf/shadcn";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
