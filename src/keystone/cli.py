@@ -61,8 +61,8 @@ def _load_cli_config(
     return cfg
 
 
-async def _run_daemon(config: Config) -> None:
-    runtime = KeystoneRuntime(config)
+async def _run_daemon(config: Config, config_path: str | Path | None = None) -> None:
+    runtime = KeystoneRuntime(config, config_path=config_path)
     # Only the daemon exits on GPU loss (its supervisor restarts it); tools and tests don't.
     GPU_WATCHDOG.handler = exit_for_restart
     stop_event = asyncio.Event()
@@ -739,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_faces(args)
     if args.subcommand == "run":
         cfg = _load_cli_config(args.config, report_env=True)
-        asyncio.run(_run_daemon(cfg))
+        asyncio.run(_run_daemon(cfg, args.config))
         return 0
     return 1
 

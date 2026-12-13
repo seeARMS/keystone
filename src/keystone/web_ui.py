@@ -35,6 +35,7 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+from .settings_store import SettingsError, SettingsStore
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -247,6 +248,7 @@ def create_status_app(
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
     allowed_clients: Iterable[str] = (),
+    settings: SettingsStore | None = None,
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -364,6 +366,65 @@ def create_status_app(
             raise web.HTTPServiceUnavailable(text="Activity history is unavailable") from exc
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
+
+    def _settings_payload(snapshot: Any) -> dict[str, Any]:
+        return {
+            "schema": snapshot.schema,
+            "values": snapshot.values,
+            "masked": snapshot.masked,
+            "configPath": snapshot.config_path,
+            "writable": snapshot.writable,
+            "revision": snapshot.revision,
+            "restartRequired": True,
+            "warnings": snapshot.warnings,
+        }
+
+    async def api_settings_get(_request: web.Request) -> web.Response:
+        assert settings is not None
+        try:
+            snapshot = await asyncio.to_thread(settings.read)
+        except SettingsError as exc:
+            return web.json_response(
+                {"error": exc.message}, status=exc.status, headers={"Cache-Control": "no-store"}
+            )
+        return web.json_response(_settings_payload(snapshot), headers={"Cache-Control": "no-store"})
+
+    async def api_settings_put(request: web.Request) -> web.Response:
+        assert settings is not None
+        try:
+            body = await request.text()
+        except (OSError, ValueError) as exc:
+            return web.json_response({"error": f"Could not read request body: {exc}"}, status=400)
+        if len(body) > 1_000_000:
+            return web.json_response({"error": "Settings payload is too large"}, status=413)
+        try:
+            payload = json.loads(body) if body.strip() else {}
+        except json.JSONDecodeError as exc:
+            return web.json_response({"error": f"Invalid JSON: {exc}"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "Settings payload must be a JSON object"}, status=400)
+        values = payload.get("values")
+        revision = payload.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            return web.json_response({"error": "revision must be a string"}, status=400)
+        try:
+            await asyncio.to_thread(settings.write, values, revision)
+        except SettingsError as exc:
+            return web.json_response(
+                {"error": exc.message}, status=exc.status, headers={"Cache-Control": "no-store"}
+            )
+        try:
+            snapshot = await asyncio.to_thread(settings.read)
+        except SettingsError as exc:
+            # The file was written and validated, so re-reading should not
+            # fail; if it does, report it rather than a stale snapshot.
+            return web.json_response(
+                {"error": f"Settings saved but could not be re-read: {exc.message}"},
+                status=500,
+                headers={"Cache-Control": "no-store"},
+            )
+        return web.json_response(_settings_payload(snapshot), headers={"Cache-Control": "no-store"})
+
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
@@ -382,6 +443,9 @@ def create_status_app(
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)
+    if settings is not None:
+        app.router.add_get("/api/settings", api_settings_get)
+        app.router.add_put("/api/settings", api_settings_put)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
     return app

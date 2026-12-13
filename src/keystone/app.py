@@ -6,6 +6,7 @@ import asyncio
 import errno
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
@@ -35,6 +36,7 @@ from .ort_runtime import (
 from .ram_tags import RamTagVocabulary
 from .search import SearchService
 from .search_db import SearchDbMonitor
+from .settings_store import SettingsStore, resolve_settings_path
 from .stt import Transcriber, create_transcriber
 from .tls import (
     PeerCertificateError,
@@ -62,8 +64,13 @@ class KeystoneRuntime:
         vision: VisionClient | None = None,
         stt: Transcriber | None = None,
         lpr: LicensePlateRecognizer | None = None,
+        config_path: str | Path | None = None,
     ) -> None:
         self.config = config.resolve_defaults()
+        # The -c path (or KEYSTONE_CONFIG) the config was loaded from, so
+        # the settings UI knows which file to edit. None means no file was
+        # loaded and the UI is read-only.
+        self.config_path = resolve_settings_path(config_path)
         ai_key = self.config.device.enabled
         self.store: DeviceStateStore | None = (
             DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
@@ -562,6 +569,7 @@ class KeystoneRuntime:
                 allowed_clients=self.config.web.allowed_clients,
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
+                settings=SettingsStore(self.config_path),
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()

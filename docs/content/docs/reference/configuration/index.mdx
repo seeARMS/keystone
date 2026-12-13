@@ -32,6 +32,8 @@ The Home Assistant app and the `keystone-aio` image write the full sample config
 
 After editing `config.yaml`, restart Keystone. Protect picks up newly enabled features automatically, with no re-adoption. See [feature defaults](/docs/after-adoption/#feature-defaults) for what is on by default and what to turn on in Protect.
 
+You can also edit the file from the dashboard's **Settings** section, which renders a form for every setting, masks saved secrets, backs the file up before writing and validates the result with the same checks startup runs — then restart Keystone the same way. See [Editing configuration from the dashboard](/docs/features/dashboard-and-integrations/#editing-configuration). In the Docker Compose setup the mounted file is read-only inside the container, so the dashboard forms are read-only there; edit the file on the host instead.
+
 <Tabs items={['Docker Compose', 'Linux / Proxmox LXC', 'macOS', 'Unraid', 'Home Assistant OS']}>
 <Tab value="Docker Compose">
 

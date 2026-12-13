@@ -104,7 +104,7 @@ def test_cli_reports_yaml_warning_at_configured_log_level(tmp_path, command, log
 import sys
 from keystone import cli
 
-async def stop_after_config(config):
+async def stop_after_config(config, config_path=None):
     pass
 
 cli._run_daemon = stop_after_config
@@ -171,7 +171,7 @@ notifier:
 
     caplog.set_level(logging.INFO)
 
-    async def check_startup(cfg):
+    async def check_startup(cfg, config_path=None):
         assert cfg.faces.enabled is False
         assert cfg.notifier.mqtt_password == "hidden-new|still-applied"
         assert cfg.vision.model == "local|model"

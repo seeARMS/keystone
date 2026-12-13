@@ -5,6 +5,7 @@ import { Cameras } from "@/components/cameras"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
+import { Settings } from "@/components/settings"
 import { SiteFooter } from "@/components/site-footer"
 import { SiteHeader } from "@/components/site-header"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -61,6 +62,7 @@ export default function App() {
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
             { id: "cameras", label: "Cameras" },
             { id: "activity", label: "Activity", count: history.counts?.all },
+            { id: "settings", label: "Settings" },
           ]}
         />
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
@@ -89,6 +91,7 @@ export default function App() {
             now={now}
             onOpen={setOpenEvent}
           />
+          <Settings />
         </main>
         <SiteFooter
           appName={appName}
