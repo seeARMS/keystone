@@ -442,6 +442,29 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
     )
 
 
+def assess_animal_detail(
+    evidence: str | None,
+    animals: Sequence[str] | None,
+    subjects: Sequence[str] | None,
+    description: str,
+    tags: Sequence[str],
+    clip_species: set[str],
+) -> str:
+    """Decide whether the independent close-up supports publishing a species."""
+    named = _extract_structured_animals(animals or (), subjects)
+    prose = extract_vlm_animals(description, tags)
+    labels = set(named.canonical + named.other)
+    if evidence == "absent" and not labels and not prose.has_specific_animal:
+        return "absent"
+    if len(labels) != 1 or (subjects is not None and "animal" not in subjects):
+        return "uncertain"
+    if prose.denies_animals or set(prose.canonical + prose.other) - labels:
+        return "conflict"
+    if clip_species:
+        return "agreement" if labels == clip_species and evidence != "absent" else "conflict"
+    return "clear" if evidence == "clear" else "uncertain"
+
+
 def consolidate_wildlife_crops(
     by_crop: dict[tuple[int, int], WildlifeResult],
     scene_wildlife: WildlifeResult | None = None,

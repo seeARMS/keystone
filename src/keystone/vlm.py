@@ -119,6 +119,16 @@ _JSON_SCHEMA: dict[str, Any] = {
     "required": ["description", "tags"],
 }
 
+_ANIMAL_SCHEMA = {
+    **_JSON_SCHEMA,
+    "properties": {
+        "visible_features": {"type": "string"},
+        "animal_evidence": {"type": "string", "enum": ["clear", "uncertain", "absent"]},
+        **_JSON_SCHEMA["properties"],
+    },
+    "required": ["visible_features", "animal_evidence", "animals", *_JSON_SCHEMA["required"]],
+}
+
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
@@ -149,6 +159,14 @@ class VisionResult:
     subjects: list[str] | None = None
     animals: list[str] | None = None
     vehicle_interaction: str | None = None
+    animal_evidence: str | None = None
+
+    def without_species(self, *, absent: bool) -> VisionResult:
+        subjects = [s for s in self.subjects or () if s != "animal"]
+        if not absent:
+            subjects.append("animal")
+        description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
+        return VisionResult(description=description, subjects=subjects, animals=[], tags=subjects)
 
 
 def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
@@ -210,6 +228,21 @@ def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 8
             rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         out = BytesIO()
         rgb.save(out, format="JPEG", quality=quality)
+        return out.getvalue()
+
+
+def _animal_detail(raw: bytes, box: tuple[float, float, float, float], max_side: int) -> bytes:
+    """Leave space for tails and motion at the edge of a detector box."""
+    with Image.open(BytesIO(raw)) as image:
+        left, top, right, bottom = box
+        w, h = image.size
+        side = min(w, h, max(64, round(3 * max((right - left) * w, (bottom - top) * h))))
+        x = max(0, min(w - side, round(((left + right) * w - side) / 2)))
+        y = max(0, min(h - side, round(((top + bottom) * h - side) / 2)))
+        detail = image.crop((x, y, x + side, y + side)).convert("RGB")
+        size = min(384, max_side)
+        out = BytesIO()
+        detail.resize((size, size), Image.Resampling.LANCZOS).save(out, format="JPEG", quality=90)
         return out.getvalue()
 
 
@@ -453,6 +486,10 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
+    evidence = parsed.get("animal_evidence")
+    features = parsed.get("visible_features")
+    if evidence == "clear" and not (isinstance(features, str) and features.strip()):
+        evidence = "uncertain"
     return VisionResult(
         description=desc,
         tags=tags,
@@ -460,6 +497,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         subjects=subjects,
         animals=animals,
         vehicle_interaction=vehicle_interaction,
+        animal_evidence=evidence if evidence in ("clear", "uncertain", "absent") else None,
     )
 
 
@@ -669,6 +707,7 @@ class VisionClient:
         people: list[str] | None = None,
         vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
+        animal_regions: dict[int, tuple[float, float, float, float]] | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
@@ -711,7 +750,36 @@ class VisionClient:
                     for idx, offset in enumerate(frame_offsets_s[:n_frames])
                 )
 
-            if n_frames >= 2 and layout == "strip":
+            indices = [i for i in range(n_frames) if animal_regions and i in animal_regions]
+            if indices and animal_regions:
+                schema = _ANIMAL_SCHEMA
+                # One context view plus at most two close-ups, all in the same inference.
+                chosen = sorted({indices[0], indices[-1]})[:max(1, max_frames - 1)]
+                details = [_animal_detail(selected[i], animal_regions[i], max_side) for i in chosen]
+                labels = [f"F{i + 1}" for i in range(n_frames)]
+                zooms = [f"Zoom F{i + 1}" for i in chosen]
+                width = min(448, max_side)
+                if layout == "strip" or max_frames == 1:
+                    prepared = [make_frame_strip(selected + details, tile_width=width, labels=labels + zooms)]
+                elif layout == "hybrid":
+                    prepared = [
+                        make_frame_strip(selected, tile_width=width),
+                        make_frame_strip(details, tile_width=width, labels=zooms),
+                    ]
+                else:
+                    prepared = [make_frame_strip(selected, tile_width=width), *details]
+                timing = _offset_labels("F") if has_offsets else ", ".join(labels)
+                user_prompt = (
+                    f"Chronological wide views ({timing}), then close-ups in order: {', '.join(zooms)}. "
+                    "Each zoom repeats its matching frame. Follow ONE tracked animal across views. "
+                    "Use the wide views for scale and movement and the zooms for anatomy. "
+                    "First list directly visible anatomy (tail shape, ears, body proportions, markings) "
+                    "in visible_features, or an empty string if indistinct. Set animal_evidence to clear "
+                    "when these features identify a species, uncertain for an indistinct animal, or absent "
+                    "if no animal is visible. Size and color alone are insufficient. When uncertain, "
+                    "leave animals empty and avoid species guesses in description and tags."
+                )
+            elif n_frames >= 2 and layout == "strip":
                 prepared = [make_frame_strip(selected, tile_width=min(512, max_side))]
                 if has_offsets:
                     user_prompt = (

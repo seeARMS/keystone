@@ -293,6 +293,12 @@ For three landscape frames of the same size at the default limits, a strip has a
 
 Prefer `separate` for motion-sensitive captions when your model accepts multiple images. The smaller panels in `hybrid` can make motion hard to see, especially for distant subjects. Some models give more weight to the large keyframe and describe a moving vehicle as stationary.
 
+### Small animals
+
+With the built-in caption prompt, Keystone can include up to two close-ups alongside a wide view when Protect supplies a box for one small animal in a selected frame. The close-ups use the original frames at the matching times. They share one model request with the wide view and do not count as additional animals. Mixed detections and separate tracks keep their usual layout.
+
+Keystone compares the visual answer with any independent CLIP match. A clear view can identify a species even when CLIP has no match. If the evidence is too weak or the identifications conflict, the caption and search tags stay general.
+
 ## Camera layout hints [#camera-hints]
 
 You can add optional per-camera layout hints under `cameras:` in `config.yaml` so descriptions know which way is entering vs. exiting, toward vs. away from the house, or which road is the public street. Key each entry by its Protect camera ID, which you can find in the Keystone dashboard or in Protect URLs. See the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml) and [`cameras`](/docs/reference/configuration/core/#cameras).

@@ -22,6 +22,7 @@ from keystone.worker import (
     MediaClip,
     MediaFetchError,
     WorkerService,
+    animal_caption_regions,
     count_person_trackers,
     event_detection_types,
     export_lead_seconds,
@@ -2147,3 +2148,55 @@ async def test_playback_fallback_uses_original_export_clock(worker, seeks, monke
     worker._post_ram_callback.assert_awaited_once()
     worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
     assert seeks == ["7.000"]
+
+
+@pytest.mark.parametrize(
+    "evidence,clip_species,accepted",
+    [
+        ("clear", None, True),
+        ("uncertain", None, False),
+        ("clear", "dog", False),
+        ("uncertain", "squirrel", True),
+        (None, None, False),
+    ],
+)
+async def test_animal_detail_reconciled_before_indexing(worker, evidence, clip_species, accepted):
+    worker.vision.describe = AsyncMock(return_value=VisionResult(
+        description="Squirrel on path.", tags=["squirrel"], subjects=["animal"],
+        animals=["squirrel"], animal_evidence=evidence,
+    ))
+    worker.wildlife.classify = AsyncMock(return_value=(
+        WildlifeResult(clip_species, 0.33, False, (clip_species,)) if clip_species else None
+    ))
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result",
+        "camera": "cam", "event": "test", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [500, 200, 70, 80], "objectType": "animal",
+        }}],
+    })
+    worker.vision.describe.assert_awaited_once()
+    args = worker.vision.describe.await_args.kwargs
+    assert "suggests" not in args["hint"]
+    assert args["animal_regions"][0] == pytest.approx((0.50, 0.20, 0.57, 0.28))
+    worker._extract_frame.assert_awaited_once_with(b"media", 2.0, max_side=4096)
+    payload = worker._post_ram_callback.await_args.args[1]
+    activity = worker.recent_activity[0]
+    assert payload["description"] == activity["description"] == worker.notifier.notify.await_args.kwargs["description"]
+    assert activity.get("wildlife", []) == ([{"species": "squirrel", "isPredator": False}] if accepted else [])
+    assert payload["description"] == ("Squirrel on path." if accepted else "Animal in view.")
+    for item in [*payload["keyMomentsTags"], *payload["thumbnailTags"]]:
+        names = {t["tag"] for t in item["tags"]}
+        assert ("squirrel" in names) is accepted
+        assert "dog" not in names
+
+
+def test_animal_detail_uses_only_matching_frames_and_one_track():
+    def roi(tracker, ts, coord):
+        return {"ts": ts, "roi": {"trackerId": tracker, "coord": coord, "objectType": "animal"}}
+
+    body = {"roiMeta": [roi(1, 1000, [900, 0, 60, 80]), roi(1, 2000, [0, 0, 500, 500])]}
+    assert animal_caption_regions(body, [1001, 2000]) == {}
+    assert set(animal_caption_regions(body, [1000])) == {1000}
+    body["thumbnailMeta"] = [roi(2, 1000, [10, 10, 30, 60])]
+    assert animal_caption_regions(body, [1000]) == {}

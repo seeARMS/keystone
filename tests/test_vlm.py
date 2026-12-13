@@ -1316,3 +1316,34 @@ async def test_reasoning_cut_off_retries_on_every_provider(vision_server, reply)
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
     assert [_budget(p) for p in payloads] == [220, 2048, 2048]
+
+
+@pytest.mark.parametrize(("layout", "limit", "expected"), [
+    ("strip", 3, 1), ("hybrid", 3, 2), ("separate", 3, 3), ("separate", 1, 1),
+])
+async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
+    image = Image.new("RGB", (1600, 900), "black")
+    image.paste("red", (1520, 820, 1600, 900))
+    raw = BytesIO()
+    image.save(raw, format="JPEG")
+    client = VisionClient(VisionConfig(frame_layout=layout, max_frames=limit))
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert len(images) == expected
+        assert "Zoom F1" in prompt and "repeats" in prompt
+        assert ("Zoom F2" in prompt) is (limit > 1)
+        assert "animal_evidence" in schema["required"]
+        if expected == 3:
+            detail = _decode_b64_image(images[1])
+            assert detail.size == (384, 384)
+            assert detail.getpixel((360, 360))[0] > 220
+            assert detail.getpixel((15, 15))[0] < 20
+        return json.dumps({"description": "A fox", "animals": ["fox"], "tags": [],
+                           "animal_evidence": "clear", "visible_features": "pointed ears and tail"})
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([raw.getvalue()] * 2, animal_regions={
+        0: (0.95, 0.91, 1.0, 1.0), 1: (0.9, 0.9, 0.98, 0.99)
+    })
+    assert result.animal_evidence == "clear"
+    assert parse_vision_output('{"description":"A fox","animal_evidence":"clear"}').animal_evidence == "uncertain"
