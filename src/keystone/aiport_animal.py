@@ -11,7 +11,15 @@ from io import BytesIO
 import numpy as np
 from PIL import Image, ImageFilter
 
-from .aiport_detector import Detection, _iou_norm, _roi_bounds, box_norm_to_1000, center_crop_box
+from .aiport_detector import (
+    MOTION_GRID_SHAPE,
+    Detection,
+    _exposure_gain,
+    _iou_norm,
+    _roi_bounds,
+    box_norm_to_1000,
+    center_crop_box,
+)
 from .aiport_motion import Box
 from .aiport_package import pad_box_norm
 from .config import AiPortConfig
@@ -79,12 +87,14 @@ _REFLECTION_MIN_TEXTURE_STD = 2.5
 _REFLECTION_MIN_CORRELATION = 0.60
 
 
-def _is_reflection(current: Image.Image, reference: Image.Image) -> bool:
+def _is_reflection(
+    current: Image.Image, reference: Image.Image, gain: float = 1.0, shift: float = 0.0,
+) -> bool:
     """An IR reflection brightens the ground while leaving its fine detail visible."""
     blur = ImageFilter.GaussianBlur(2.6)
     now = np.asarray(current.filter(blur), dtype=np.float32)
     before = np.asarray(reference.filter(blur), dtype=np.float32)
-    delta = now - before
+    delta = now - (gain * before + shift)
     # A moving reflection can also darken its previous position. Require more
     # brightened pixels and measure texture only where the reflection arrived. Including
     # the unchanged surroundings would make small opaque animals look transparent.
@@ -102,18 +112,34 @@ def _is_reflection(current: Image.Image, reference: Image.Image) -> bool:
     return bool(np.corrcoef(texture, background)[0, 1] >= _REFLECTION_MIN_CORRELATION)
 
 
+def _reflection_luma(frame: Image.Image, size: tuple[int, int]) -> Image.Image:
+    # JPEG can decode luma and downsample directly at power-of-two scales.
+    frame.draft("L", size)
+    gray = frame if frame.mode == "L" else frame.convert("L")
+    return gray if gray.size == size else gray.resize(size)
+
+
 def _reflection_indices(image: bytes, reference: bytes, boxes: list[Box]) -> set[int]:
     try:
         with Image.open(BytesIO(image)) as current, Image.open(BytesIO(reference)) as quiet:
-            if current.size != quiet.size:
+            # An idle detector frame and an active snapshot can have different widths.
+            # Compare on the smaller grid, allowing for FFmpeg's even-height rounding.
+            size = min(current.size, quiet.size)
+            if abs(current.height / current.width - quiet.height / quiet.width) * size[0] > 2:
                 return set()
-            # JPEG can decode luma directly. Keep the original grid for alignment.
-            current.draft("L", current.size)
-            quiet.draft("L", quiet.size)
-            bounds = [_roi_bounds((current.height, current.width), box) for box in boxes]
+            now = _reflection_luma(current, size)
+            before = _reflection_luma(quiet, size)
+            # Estimate exposure once over the whole scene. A small animal can fill its
+            # motion box, but cannot dominate the global median.
+            grid = MOTION_GRID_SHAPE[::-1]
+            curr_grid = np.asarray(now.resize(grid, Image.Resampling.BILINEAR), dtype=np.float32)
+            ref_grid = np.asarray(before.resize(grid, Image.Resampling.BILINEAR), dtype=np.float32)
+            gain = _exposure_gain(ref_grid, curr_grid)
+            shift = float(np.median(curr_grid - gain * ref_grid))
+            bounds = [_roi_bounds(size[::-1], box) for box in boxes]
             return {
                 i for i, rect in enumerate(bounds)
-                if _is_reflection(current.crop(rect).convert("L"), quiet.crop(rect).convert("L"))
+                if _is_reflection(now.crop(rect), before.crop(rect), gain, shift)
             }
     except OSError:
         # A missing pixel comparison should not disable the model or start its retry timer.
