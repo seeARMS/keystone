@@ -76,11 +76,10 @@ _OCCUPANCY_RULE = (
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
     "Compare chronological frames. If a vehicle changes position, describe its motion "
-    "(driving past, turning, entering, exiting). Say parked only if stationary across all frames.\n"
+    "from visible displacement. Say parked only if stationary across all frames.\n"
     f"{_OCCUPANCY_RULE}\n"
-    "Use layout hints for direction and related sightings for details "
-    "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "Describe visible actions and details: color, badged make, body type, carrier, clothing, accessories, species.\n"
+    "Verify layout and sighting hints (vehicle make/model, carrier, clothing, species) visually. "
+    "Count distinct subjects visible together. Omit guesses, night vision colors and unmarked brands.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
@@ -244,16 +243,20 @@ def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 8
         return out.getvalue()
 
 
-def _animal_detail(raw: bytes, box: tuple[float, float, float, float], max_side: int) -> bytes:
-    """Leave space for tails and motion at the edge of a detector box."""
+DETAIL_SIZE = 384
+DETAIL_PADDING = 3
+
+
+def _detail_crop(raw: bytes, box: tuple[float, float, float, float], max_side: int) -> bytes:
+    """Leave context around a moving subject, even at the frame edge."""
     with Image.open(BytesIO(raw)) as image:
         left, top, right, bottom = box
         w, h = image.size
-        side = min(w, h, max(64, round(3 * max((right - left) * w, (bottom - top) * h))))
+        side = min(w, h, max(64, round(DETAIL_PADDING * max((right - left) * w, (bottom - top) * h))))
         x = max(0, min(w - side, round(((left + right) * w - side) / 2)))
         y = max(0, min(h - side, round(((top + bottom) * h - side) / 2)))
         detail = image.crop((x, y, x + side, y + side)).convert("RGB")
-        size = min(384, max_side)
+        size = min(DETAIL_SIZE, max_side)
         out = BytesIO()
         detail.resize((size, size), Image.Resampling.LANCZOS).save(out, format="JPEG", quality=90)
         return out.getvalue()
@@ -722,7 +725,8 @@ class VisionClient:
         people: list[str] | None = None,
         vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
-        animal_regions: dict[int, tuple[float, float, float, float]] | None = None,
+        detail_regions: dict[int, tuple[float, float, float, float]] | None = None,
+        single_animal: bool = False,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
@@ -765,12 +769,11 @@ class VisionClient:
                     for idx, offset in enumerate(frame_offsets_s[:n_frames])
                 )
 
-            indices = [i for i in range(n_frames) if animal_regions and i in animal_regions]
-            if indices and animal_regions:
-                schema = _ANIMAL_SCHEMA
+            indices = [i for i in range(n_frames) if detail_regions and i in detail_regions]
+            if indices and detail_regions:
                 # One context view plus at most two close-ups, all in the same inference.
                 chosen = sorted({indices[0], indices[-1]})[:max(1, max_frames - 1)]
-                details = [_animal_detail(selected[i], animal_regions[i], max_side) for i in chosen]
+                details = [_detail_crop(selected[i], detail_regions[i], max_side) for i in chosen]
                 labels = [f"F{i + 1}" for i in range(n_frames)]
                 zooms = [f"Zoom F{i + 1}" for i in chosen]
                 width = min(448, max_side)
@@ -786,14 +789,18 @@ class VisionClient:
                 timing = _offset_labels("F") if has_offsets else ", ".join(labels)
                 user_prompt = (
                     f"Chronological wide views ({timing}), then close-ups in order: {', '.join(zooms)}. "
-                    "Each zoom repeats its matching frame. Follow ONE tracked animal across views. "
-                    "Use the wide views for scale and movement and the zooms for anatomy. "
-                    "First list directly visible anatomy (tail shape, ears, body proportions, markings) "
-                    "in visible_features, or an empty string if indistinct. Set animal_evidence to clear "
-                    "when these features identify a species, uncertain for an indistinct animal, or absent "
-                    "if no animal is visible. Size and color alone are insufficient. When uncertain, "
-                    "leave animals empty and avoid species guesses in description and tags."
+                    "Each zoom repeats part of its matching frame. Count subjects in the wide views only. "
+                    "Use close-ups for distinguishing features."
                 )
+                if single_animal:
+                    schema = _ANIMAL_SCHEMA
+                    user_prompt += (
+                        " Follow one tracked animal. First list visible anatomy (tail shape, ears, proportions, "
+                        "markings) in visible_features, or an empty string if indistinct. Set animal_evidence to "
+                        "clear when these features identify a species, uncertain for an indistinct animal, or "
+                        "absent if no animal is visible. Size and color alone are insufficient. When uncertain, "
+                        "leave animals empty and avoid species guesses in description and tags."
+                    )
             elif n_frames >= 2 and layout == "strip":
                 prepared = [make_frame_strip(selected, tile_width=min(512, max_side))]
                 if has_offsets:

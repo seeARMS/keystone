@@ -1342,7 +1342,7 @@ async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
                            "animal_evidence": "clear", "visible_features": "pointed ears and tail"})
 
     monkeypatch.setattr(client, "_call_ollama", answer)
-    result = await client.describe([raw.getvalue()] * 2, animal_regions={
+    result = await client.describe([raw.getvalue()] * 2, single_animal=True, detail_regions={
         0: (0.95, 0.91, 1.0, 1.0), 1: (0.9, 0.9, 0.98, 0.99)
     })
     assert result.animal_evidence == "clear"
@@ -1362,7 +1362,7 @@ async def test_animal_zoom_translates_generic_caption_in_same_request(monkeypatc
         })
 
     monkeypatch.setattr(client, "_call_ollama", answer)
-    result = await client.describe([_jpeg((64, 64), (0, 0, 0))], animal_regions={0: (0.1, 0.1, 0.2, 0.2)})
+    result = await client.describe([_jpeg((64, 64), (0, 0, 0))], single_animal=True, detail_regions={0: (0.1, 0.1, 0.2, 0.2)})
     generic = result.without_species(absent=False, localized=True)
     assert generic.description == "動物が見えます。"
     assert generic.tags == generic.subjects == ["animal"]
@@ -1375,3 +1375,21 @@ def test_malformed_localized_fallback_does_not_republish_a_species(generic):
         "description": "Un chien.", "generic_description": generic, "animals": ["dog"],
     }), description_is_english=False)
     assert result.without_species(absent=False, localized=True).description == ""
+
+
+@pytest.mark.parametrize("focus", [["person"], ["vehicle"], ["package"], ["animal", "person"]])
+async def test_zoom_preserves_scene_context_and_normal_metadata(monkeypatch, focus):
+    client = VisionClient(VisionConfig())
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert len(images) == 2
+        assert "F1 at t=0.0s" in prompt and "F2 at t=+1.5s" in prompt
+        assert "Zoom F2" in prompt and "Count subjects in the wide views only" in prompt
+        assert "animal_evidence" not in schema["properties"]
+        assert "one tracked animal" not in prompt
+        return json.dumps({"description": "Motion in view.", "subjects": focus, "tags": focus})
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([_jpeg((200, 100), (0, 0, 0))] * 2, focus_objects=focus,
+                                   frame_offsets_s=[4.0, 5.5], detail_regions={1: (0.1, 0.1, 0.2, 0.2)})
+    assert set(result.subjects) == set(focus)

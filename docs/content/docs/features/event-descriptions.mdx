@@ -293,11 +293,11 @@ For three landscape frames of the same size at the default limits, a strip has a
 
 Prefer `separate` for motion-sensitive captions when your model accepts multiple images. The smaller panels in `hybrid` can make motion hard to see, especially for distant subjects. Some models give more weight to the large keyframe and describe a moving vehicle as stationary.
 
-### Small animals
+### Close-ups for distant subjects
 
-With the built-in caption prompt, Keystone can include up to two close-ups alongside a wide view when Protect supplies a box for one small animal in a selected frame. The close-ups use the original frames at the matching times. They share one model request with the wide view and do not count as additional animals. Mixed detections and separate tracks keep their usual layout.
+With the built-in prompt, Keystone can add up to two close-ups of people, vehicles, packages or animals to the same model request. A close-up needs a Protect box at the exact frame time and must add detail at the configured image size. Wide views stay in chronological order so the model can follow movement and count subjects even with multiple tracks. Each close-up repeats part of a labeled frame. When a single track moves consistently across the image, Keystone gives the model its on-screen direction to check against the frames.
 
-Keystone compares the visual answer with any independent CLIP match. A clear view can identify a species even when CLIP has no match. If the evidence is too weak or the identifications conflict, the caption and search tags stay general. With a custom caption language, Keystone requests a generic translation in the same call. If the model omits it, Keystone keeps the tags and leaves the caption blank.
+For a single tracked animal, Keystone compares the visual answer with any independent CLIP match. A clear view can identify a species even when CLIP has no match. If the evidence is too weak or the identifications conflict, the caption and search tags stay general. With a custom caption language, Keystone requests a generic translation in the same call. If the model omits it, Keystone keeps the tags and leaves the caption blank.
 
 ## Camera layout hints [#camera-hints]
 

@@ -22,7 +22,7 @@ from keystone.worker import (
     MediaClip,
     MediaFetchError,
     WorkerService,
-    animal_caption_regions,
+    caption_evidence,
     count_person_trackers,
     event_detection_types,
     export_lead_seconds,
@@ -2150,7 +2150,7 @@ async def test_playback_fallback_uses_original_export_clock(worker, seeks, monke
     assert seeks == ["7.000"]
 
 
-async def _run_small_animal_event(worker, clip_species):
+async def _run_detail_event(worker, clip_species=None, kind="animal"):
     worker.wildlife.classify = AsyncMock(return_value=(
         WildlifeResult(clip_species, 0.33, False, (clip_species,)) if clip_species else None
     ))
@@ -2158,7 +2158,7 @@ async def _run_small_animal_event(worker, clip_species):
         "ramType": "video", "reqUrl": "/export", "resUrl": "/result",
         "camera": "cam", "event": "test", "start": 1000, "end": 5000, "keyMoments": [3000],
         "thumbnailMeta": [{"ts": 3000, "roi": {
-            "trackerId": 1, "coord": [500, 200, 70, 80], "objectType": "animal",
+            "trackerId": 1, "coord": [500, 200, 70, 80], "objectType": kind,
         }}],
     })
 
@@ -2178,11 +2178,11 @@ async def test_animal_detail_reconciled_before_indexing(worker, evidence, clip_s
         description="Squirrel on path.", tags=["squirrel"], subjects=["animal"],
         animals=["squirrel"], animal_evidence=evidence,
     ))
-    await _run_small_animal_event(worker, clip_species)
+    await _run_detail_event(worker, clip_species)
     worker.vision.describe.assert_awaited_once()
     args = worker.vision.describe.await_args.kwargs
     assert "suggests" not in args["hint"]
-    assert args["animal_regions"][0] == pytest.approx((0.50, 0.20, 0.57, 0.28))
+    assert args["detail_regions"][0] == pytest.approx((0.50, 0.20, 0.57, 0.28))
     worker._extract_frame.assert_awaited_once_with(b"media", 2.0, max_side=4096)
     payload = worker._post_ram_callback.await_args.args[1]
     activity = worker.recent_activity[0]
@@ -2195,15 +2195,44 @@ async def test_animal_detail_reconciled_before_indexing(worker, evidence, clip_s
         assert "dog" not in names
 
 
-def test_animal_detail_uses_only_matching_frames_and_one_track():
-    def roi(tracker, ts, coord):
-        return {"ts": ts, "roi": {"trackerId": tracker, "coord": coord, "objectType": "animal"}}
+def test_detail_selection_requires_exact_frames_and_accounts_for_other_tracks():
+    def roi(tracker, ts, coord, kind="animal"):
+        return {"ts": ts, "roi": {"trackerId": tracker, "coord": coord, "objectType": kind}}
 
     body = {"roiMeta": [roi(1, 1000, [900, 0, 60, 80]), roi(1, 2000, [0, 0, 500, 500])]}
-    assert animal_caption_regions(body, [1001, 2000]) == {}
-    assert set(animal_caption_regions(body, [1000])) == {1000}
+    assert not caption_evidence(body, [1001, 2000], 960).details
+    evidence = caption_evidence(body, [1000], 960)
+    assert set(evidence.details) == {1000} and evidence.single_subject == "animal"
+    assert not caption_evidence(body, [1000], 1920).details
     body["thumbnailMeta"] = [roi(2, 1000, [10, 10, 30, 60])]
-    assert animal_caption_regions(body, [1000]) == {}
+    assert caption_evidence(body, [1000], 960).single_subject is None
+    body["thumbnailMeta"] = [roi(2, 1500, [10, 10, 30, 60], "person"), roi(1, 1600, [10, 10, 30, 60])]
+    evidence = caption_evidence(body, [1000, 1500, 1600], 960)
+    assert set(evidence.details) == {1000, 1500} and not evidence.position_hint([1000, 1500, 1600])
+
+
+def test_position_hint_requires_consistent_motion_on_one_track():
+    body = {"vehicleMeta": [{"ts": ts, "roi": {"trackerId": 1, "coord": [x, 0, 200, 200]}}
+                            for ts, x in enumerate([50, 60, 600, 300])]}
+    evidence = caption_evidence(body, [0, 1, 2, 3], 960)
+    assert not evidence.details
+    assert "left to right" in evidence.position_hint([0, 1, 2])
+    assert "right to left" in evidence.position_hint([2, 3])
+    assert "moves" not in evidence.position_hint([0, 1, 2, 3])
+    assert "moves" not in evidence.position_hint([0, 1])
+    assert not evidence.position_hint([0, 4])
+
+
+@pytest.mark.parametrize("kind", ["person", "vehicle", "package"])
+async def test_small_subject_detail_keeps_normal_caption_and_tags(worker, kind):
+    worker.vision.describe.return_value = VisionResult(
+        description="Object on path.", tags=[kind], subjects=[kind],
+    )
+    await _run_detail_event(worker, kind=kind)
+    args = worker.vision.describe.await_args.kwargs
+    assert args["detail_regions"][0] == pytest.approx((0.5, 0.2, 0.57, 0.28))
+    assert not args["single_animal"]
+    assert worker._post_ram_callback.await_args.args[1]["description"] == "Object on path."
 
 
 @pytest.mark.parametrize(("evidence", "caption"), [
@@ -2218,7 +2247,7 @@ async def test_localized_animal_fallback_reaches_activity_and_callback(worker, e
         description="Un chien." if animals else caption, generic_description=caption,
         tags=animals, subjects=["animal"] if animals else [], animals=animals, animal_evidence=evidence,
     )
-    await _run_small_animal_event(worker, "fox" if evidence == "clear" else None)
+    await _run_detail_event(worker, "fox" if evidence == "clear" else None)
     payload = worker._post_ram_callback.await_args.args[1]
     assert payload["description"] == worker.recent_activity[0]["description"] == caption
     assert worker.notifier.notify.await_args.kwargs["description"] == caption

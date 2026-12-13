@@ -87,7 +87,7 @@ from .text_utils import (
     tokenize_words,
 )
 from .tls import PinnedTCPConnector
-from .vlm import SUBJECT_TYPES, VisionClient, VisionResult
+from .vlm import DETAIL_PADDING, DETAIL_SIZE, SUBJECT_TYPES, VisionClient, VisionResult
 from .wildlife import (
     EMPTY_SCENE_PHRASES,
     WildlifeClassifier,
@@ -124,9 +124,7 @@ _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
 }
 _MIN_CONTEXT_CROP_SIDE = 0.035
 _MIN_CONTEXT_CROP_AREA = 0.003
-# Above one percent of the scene, prefer the full views for context and movement.
-_MAX_ANIMAL_DETAIL_AREA = 0.01
-_ANIMAL_DETAIL_MAX_SIDE = 4096
+_DETAIL_MAX_SIDE = 4096
 _MAX_SIGHTING_EMBEDDINGS = 4
 _PASSING_VERBS = frozenset(
     {
@@ -1000,30 +998,53 @@ def _meta_object_kind(source: str, kind: str | None) -> str:
     return (kind or "").strip().lower() or _DEFAULT_META_KINDS.get(source, "")
 
 
-def animal_caption_regions(
-    body: dict[str, Any], timestamps: Sequence[int]
-) -> dict[int, tuple[float, float, float, float]]:
-    """Index one small track by timestamp. A nearby box may miss fast motion."""
-    best: dict[int, tuple[float, float, tuple[float, float, float, float]]] = {}
-    trackers: set[int] = set()
-    for source in ("thumbnailMeta", "roiMeta"):
+@dataclass(slots=True)
+class CaptionEvidence:
+    details: dict[int, tuple[float, float, float, float]] = field(default_factory=dict)
+    single_subject: str | None = None
+    centers: dict[int, float] = field(default_factory=dict)
+
+    def position_hint(self, timestamps: Sequence[int]) -> str:
+        xs = [self.centers[ts] for ts in timestamps if ts in self.centers]
+        if len(xs) < 2:
+            return ""
+        # A single track supplies image coordinates, never an inferred arrival or departure.
+        hint = "These observations track one subject. Count others only if clearly visible together."
+        if max(xs) - min(xs) < 0.1:
+            return hint
+        if xs == sorted(xs) or xs == sorted(xs, reverse=True):
+            direction = "left to right" if xs[-1] > xs[0] else "right to left"
+            return f"{hint} The track moves {direction} on screen. Verify visually."
+        return hint
+
+
+def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
+    """Pick up to two exact-time crops that add resolution. Never borrow a box from a nearby frame."""
+    best: dict[int, tuple[float, float, tuple[str, int], tuple[float, float, float, float]]] = {}
+    tracks: set[tuple[str, int]] = set()
+    for source in _INDEX_META_SOURCES:
         for tracker, ts, coord, kind, confidence in extract_meta_regions(body.get(source)):
-            if _meta_object_kind(source, kind) != "animal":
+            subject = _meta_object_kind(source, kind)
+            if subject not in _SNAPSHOT_TYPES:
                 continue
-            trackers.add(tracker)
-            if len(trackers) > 1:
-                return {}  # Preserve the scene layout for distinct animals.
+            tracks.add((subject, tracker))
             if ts not in timestamps:
                 continue
-            area = coord[2] * coord[3] / 1_000_000
-            if area > _MAX_ANIMAL_DETAIL_AREA:
-                continue
-            box = _pad_xywh_1000(coord, margin=0)
+            area = coord[2] * coord[3]
             if ts not in best or (confidence, area) > best[ts][:2]:
-                best[ts] = (confidence, area, box)
-    if not best:
-        return {}
-    return {ts: best[ts][2] for ts in (min(best), max(best))}
+                best[ts] = (confidence, area, (subject, tracker), _pad_xywh_1000(coord, margin=0))
+    evidence = CaptionEvidence()
+    if best and len(tracks) == 1:
+        evidence.single_subject = next(iter(tracks))[0]
+        evidence.centers = {ts: (box[0] + box[2]) / 2 for ts, (_, _, _, box) in best.items()}
+    # Skip boxes whose padded extent already has at least as many pixels in the overview.
+    limit = min(DETAIL_SIZE, max_side) / (max(1, max_side) * DETAIL_PADDING)
+    small = [ts for ts, (_, _, _, (x, y, right, bottom)) in best.items() if max(right - x, bottom - y) < limit]
+    if small:
+        first = min(small)
+        last = max(small, key=lambda ts: (best[ts][2] != best[first][2], ts))
+        evidence.details = {ts: best[ts][3] for ts in (first, last)}
+    return evidence
 
 
 def _log_index_metadata(
@@ -3603,7 +3624,7 @@ class WorkerService:
     async def _caption_frame(self, clip: bytes, offset_s: float, detail: bool) -> bytes:
         if detail and not self.faces_active:
             # The face path already decodes at the configured native frame limit.
-            return await self._extract_frame(clip, offset_s, max_side=_ANIMAL_DETAIL_MAX_SIDE)
+            return await self._extract_frame(clip, offset_s, max_side=_DETAIL_MAX_SIDE)
         return await self._extract_frame(clip, offset_s)
 
     async def _fetch_extra_frames(
@@ -4162,8 +4183,11 @@ class WorkerService:
             detections=detections if sample_detections else (), window=window,
         )
 
-        focus_animal = sample_detections and protect_types == {"animal"} and not self.config.vision.custom_prompt
-        detail_boxes = animal_caption_regions(body, caption_ts) if focus_animal else {}
+        evidence = CaptionEvidence()
+        if sample_detections and not self.config.vision.custom_prompt.strip():
+            evidence = caption_evidence(body, caption_ts, self.config.vision.max_image_side)
+        detail_boxes = evidence.details
+        single_animal = evidence.single_subject == "animal" and protect_types == {"animal"}
         frame_cache: dict[int, bytes] = {}
         extra_frames: dict[int, bytes] = {}
 
@@ -4201,10 +4225,13 @@ class WorkerService:
         caption_frames = frame_cache | caption_extras
         caption_ts = [ts for ts in caption_ts if ts in caption_frames]
         # Extra exports can drop frames. A late clip start can also shift the image.
-        regions = {
-            i: detail_boxes[ts] for i, ts in enumerate(caption_ts)
-            if ts in detail_boxes and (ts in caption_extras or self._clip_frame_ts(mp4_bytes, clip_start, ts) == ts)
+        aligned = {
+            ts: i for i, ts in enumerate(caption_ts)
+            if (ts in caption_extras and ts in detail_boxes) or
+            (ts not in caption_extras and self._clip_frame_ts(mp4_bytes, clip_start, ts) == ts)
         }
+        regions = {i: detail_boxes[ts] for ts, i in aligned.items() if ts in detail_boxes}
+        position_hint = evidence.position_hint(list(aligned))
         vlm_frames = [caption_frames[ts] for ts in caption_ts]
         mid_frame = vlm_frames[len(vlm_frames) // 2]
         vlm_offsets = [(ts - clip_start) / 1000.0 for ts in caption_ts]
@@ -4474,7 +4501,7 @@ class WorkerService:
                     queries=query_embeddings,
                     trigger_objects=trigger_objects,
                 )
-                if regions:
+                if regions and single_animal:
                     # Assess the crop independently of prior captions and CLIP's guess.
                     hint = self._camera_hint(camera_id)
                 elif clip_wildlife:
@@ -4486,6 +4513,8 @@ class WorkerService:
                         f"{hint} Animal crop classifier suggests {', '.join(labels)} "
                         "(verify visually and ignore if a different species is visible)."
                     ).strip()
+                if position_hint:
+                    hint = f"{hint} {position_hint}".strip()
                 propagated_person: Identity | None = None
                 prop_person_origin: tuple[int, float] | None = None
                 propagated_vehicle: Identity | None = None
@@ -4566,7 +4595,7 @@ class WorkerService:
                         people=people_labels,
                         vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
-                        **({"animal_regions": regions} if regions else {}),
+                        **({"detail_regions": regions, "single_animal": single_animal} if regions else {}),
                     ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
@@ -4660,7 +4689,7 @@ class WorkerService:
                 ]
                 face_in_veh = _face_inside_vehicle_boxes(face_result, body, clip_start, clip_end)
 
-                if regions:
+                if regions and single_animal:
                     outcome = assess_animal_detail(
                         vlm_result.animal_evidence, vlm_result.animals, vlm_result.subjects,
                         vlm_result.description if description_is_english else "", vlm_result.tags,

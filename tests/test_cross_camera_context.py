@@ -125,6 +125,8 @@ class _ScriptedVision:
         people=None,
         vehicles=None,
         focus_objects=None,
+        detail_regions=None,
+        single_animal=False,
     ):
         self.calls.append(
             {
