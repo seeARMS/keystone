@@ -22,6 +22,8 @@ Event descriptions (captions) and on-demand AI Summaries. See [Event description
 | `summary_model` | empty (main `model`) | `KEYSTONE_VISION_SUMMARY_MODEL` | Model served by the summary backend. |
 | `summary_api_key` | empty (main `api_key`) | `KEYSTONE_VISION_SUMMARY_API_KEY` | Key for the summary backend. Accepts `"${VAR}"` like `api_key`. |
 | `summary_extra_body` | `{}` | — | Extra request fields for `openai` and `openai-compatible` summary backends. Must be a mapping. Does not inherit `extra_body`. YAML only. |
+| `saved_configs` | `[]` | — | Saved model/provider configs, each with a stable `id`, selected by `camera_overrides`. YAML only. See below. |
+| `camera_overrides` | `{}` | — | Per-camera routing: Protect camera ID → saved config `id`, plus optional per-camera param overrides. YAML only. See below. |
 | `language` | empty | `KEYSTONE_VISION_LANGUAGE` | Caption and AI Summary language, for example `French`. Empty, `English` or `en` uses the default. Structured fields stay English. Quote YAML values such as `"no"`. |
 | `device` | empty | `KEYSTONE_VISION_DEVICE` | `openvino` only: `GPU`, `CPU` or `AUTO:GPU,CPU`. Empty uses `acceleration.openvino_device`, falling back to CPU. `acceleration.enabled: false` or `cpu_models: [vlm:qwen3-vl-4b]` keeps it on CPU. |
 | `model_dir` | `<state_dir>/models/vision` | `KEYSTONE_VISION_MODEL_DIR` | `openvino` only: where models are kept |
@@ -43,7 +45,47 @@ vision:
   summary_model: gemma4:12b-mlx
 ```
 
-Startup validation fails loudly instead of silently misrouting summaries: a `summary_provider` that differs from `provider` requires `summary_base_url`; `summary_provider` must be `ollama`, `openai`, `openai-compatible` or `anthropic` (the built-in `openvino` model cannot serve as a separate summary backend, and `disabled` is not allowed); and `summary_*` settings have no effect when `provider` is `disabled`. The reasoning and token budgets (`reasoning_first`, `reasoning_max_tokens`, `max_tokens`, `timeout_seconds`) are shared between the two backends. For `ollama` backends, Keystone always sends `think: false`, so thinking models answer directly for both captions and summaries; for `openai` and `openai-compatible` backends, use `summary_extra_body` (`reasoning_effort`, `chat_template_kwargs`) — whether the server honours it is server-dependent.
+Startup validation fails loudly instead of silently misrouting summaries: a `summary_provider` that differs from `provider` requires `summary_base_url`; `summary_provider` must be `ollama`, `openai`, `openai-compatible` or `anthropic` (the built-in `openvino` model cannot serve as a separate summary backend, and `disabled` is not allowed); and `summary_*` settings have no effect when `provider` is `disabled`. The reasoning and token budgets (`reasoning_first`, `reasoning_max_tokens`, `max_tokens`, `timeout_seconds`) are shared between the two backends unless a saved config or a per-camera override sets them (see below). For `ollama` backends, Keystone always sends `think: false`, so thinking models answer directly for both captions and summaries; for `openai` and `openai-compatible` backends, use `summary_extra_body` (`reasoning_effort`, `chat_template_kwargs`) — whether the server honours it is server-dependent.
+
+### Per-camera provider overrides [#vision-per-camera-overrides]
+
+Give individual cameras their own vision backend — for example a stronger model for one camera, or a cloud model for outdoor cameras while indoor cameras stay local. Define saved configs once under `saved_configs`, then point cameras at them by `id` under `camera_overrides`. A camera override never re-keys provider details: keys live in the saved config, entered once. Camera IDs are the Protect camera IDs used by `cameras:` and `allowed_cameras`; matching ignores case, colons and hyphens.
+
+```yaml title="config.yaml"
+vision:
+  provider: ollama
+  base_url: http://192.0.2.20:11434
+  model: qwen3.5:9b
+  saved_configs:
+    - id: local-fast
+      provider: ollama
+      base_url: http://127.0.0.1:11434
+      model: gemma4:12b-mlx
+    - id: printer-detail
+      provider: openai-compatible
+      base_url: http://192.0.2.20:1234/v1
+      model: your-detail-model
+      # api_key: "${MY_VISION_KEY}"  # Same ${VAR} reference form as api_key
+      reasoning_first: true
+      reasoning_max_tokens: 4096
+      max_tokens: 320
+  camera_overrides:
+    # The 3D-printer-facing camera wants a closer look than other cameras:
+    # a different backend with reasoning on and a larger token budget.
+    cam-3d-printer:
+      config: printer-detail
+    cam-entrance:
+      config: local-fast
+      timeout_seconds: 30  # Per-camera override wins over the saved config
+```
+
+A saved config has `id` (a unique slug), `provider` (`ollama`, `openai`, `openai-compatible` or `anthropic` — the built-in `openvino` model cannot serve as a per-camera backend), `base_url`, `model`, `api_key` (same `${VAR}` reference form as `api_key`; never logged), `extra_body`, and the overridable params `reasoning_first`, `reasoning_max_tokens`, `max_tokens`, `timeout_seconds`. Any field left empty inherits from the route below it. A per-camera override has `config` (the saved config `id`; omit it for a params-only override that keeps the workload backend) plus the same overridable params and `extra_body`. A camera ID may also map to a bare config id (`cam-entrance: local-fast`) as shorthand for `{config: local-fast}`.
+
+Resolution order, strongest first: per-camera param override → saved config value → workload config (`summary_*` for summaries, main settings for captions) → main vision settings. With no override for a camera, resolution stops at the workload config, exactly as before. `extra_body` merges across layers, with stronger layers winning per key; without a camera override, `summary_extra_body` still replaces `extra_body` exactly as before. A saved config whose `provider` differs from `provider` must set `base_url`.
+
+Startup validation fails loudly instead of silently misrouting a camera: unknown saved config ids referenced by an override, duplicate config ids, invalid provider values, and malformed entries all raise at startup. Camera overrides have no effect when `provider` is `disabled` and are rejected. There are no environment-variable overrides for saved configs or per-camera overrides (YAML only, like `extra_body`); `api_key` values still come from the environment via `${VAR}` references.
+
+Summary guard: if a summary route (the plain summary backend, or any camera override applied to a summary) resolves to a reasoning-on configuration — `reasoning_first: true`, or an `extra_body` that asks for reasoning (`reasoning_effort` other than `none`, or `enable_thinking: true`) — Keystone logs a loud warning at validation, because reasoning can blow Protect's 15-second AI Summary deadline. It warns; it does not break summaries. For `ollama` backends Keystone always sends `think: false`, so their `extra_body` cannot enable reasoning and only `reasoning_first` triggers the warning.
 
 ### Requests and budgets [#vision-requests]
 

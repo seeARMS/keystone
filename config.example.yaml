@@ -162,6 +162,28 @@ vision:
   # summary_base_url: http://192.0.2.30:11434
   # summary_model: gemma4:12b-mlx
   # summary_extra_body: {}  # Extra request fields for openai/openai-compatible summary backends
+  #
+  # Per-camera provider overrides: saved configs selected by camera ID.
+  # YAML only (like extra_body). No override = the workload route above,
+  # exactly as before. Resolution: per-camera param > saved config >
+  # workload (summary_*/main) > main settings; extra_body merges per key.
+  # A saved config whose provider differs from provider: must set base_url.
+  # saved_configs:
+  #   - id: local-fast
+  #     provider: ollama
+  #     base_url: http://127.0.0.1:11434
+  #     model: gemma4:12b-mlx
+  #   - id: printer-detail  # 3D-printer camera: closer look, reasoning on
+  #     provider: openai-compatible
+  #     base_url: http://192.0.2.20:1234/v1
+  #     model: your-detail-model
+  #     reasoning_first: true
+  #     reasoning_max_tokens: 4096
+  #     max_tokens: 320
+  # camera_overrides:
+  #   cam-3d-printer:
+  #     config: printer-detail
+  #   cam-entrance: local-fast  # Shorthand for {config: local-fast}
   keep_alive: 30m
   timeout_seconds: 75
   max_tokens: 220
