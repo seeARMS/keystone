@@ -175,6 +175,95 @@ def test_spec_validates_defaults_and_rejects_bad_values() -> None:
     validate_against_spec(good, schema)
 
 
+def test_spec_nullable_pep604_params_allow_null_and_keep_types() -> None:
+    # Regression: the Track A param fields are declared ``X | None``
+    # (PEP 604), not ``Optional[X]``. The spec must recognise both union
+    # spellings, or every saved config / override with an unset param
+    # fails validation as "must be of type string (got NoneType)".
+    import typing
+
+    from keystone.settings_spec import _is_nullable, _strip_none
+
+    assert _is_nullable(bool | None) is True
+    assert _is_nullable(int | None) is True
+    assert _is_nullable(float | None) is True
+    assert _is_nullable(typing.Optional[bool]) is True  # noqa: UP045 - old spelling under test
+    assert _is_nullable(bool) is False
+    assert _strip_none(bool | None) is bool
+    assert _strip_none(int | None) is int
+    assert _strip_none(float | None) is float
+    assert _strip_none(typing.Optional[int]) is int  # noqa: UP045 - old spelling under test
+    assert _strip_none(int) is int
+
+    schema = build_settings_schema()
+    expected = {
+        "reasoning_first": ["boolean", "null"],
+        "reasoning_max_tokens": ["integer", "null"],
+        "max_tokens": ["integer", "null"],
+        "timeout_seconds": ["number", "null"],
+    }
+    vision_props = schema["properties"]["vision"]["properties"]
+    collections = {
+        "vision.saved_configs": vision_props["saved_configs"]["items"]["properties"],
+        "vision.camera_overrides": vision_props["camera_overrides"][
+            "additionalProperties"
+        ]["properties"],
+    }
+    for collection, props in collections.items():
+        for name, types in expected.items():
+            assert props[name]["type"] == types, f"{collection}.{name}"
+
+    # Unset (None) params validate; concrete values validate; wrong
+    # types are still rejected.
+    values = config_to_values(load_config(use_env=False))
+    values["vision"]["saved_configs"] = [
+        {
+            "id": "local-fast",
+            "provider": "ollama",
+            "base_url": "http://127.0.0.1:11434",
+            "model": "qwen3-vl-2b",
+            "api_key": "",
+            "extra_body": {},
+            "reasoning_first": None,
+            "reasoning_max_tokens": None,
+            "max_tokens": None,
+            "timeout_seconds": None,
+        }
+    ]
+    values["vision"]["camera_overrides"] = {
+        "cam-01": {
+            "config": "local-fast",
+            "extra_body": {},
+            "reasoning_first": None,
+            "reasoning_max_tokens": None,
+            "max_tokens": None,
+            "timeout_seconds": None,
+        }
+    }
+    validate_against_spec(values, schema)
+
+    values["vision"]["saved_configs"][0]["reasoning_first"] = True
+    values["vision"]["saved_configs"][0]["reasoning_max_tokens"] = 1024
+    values["vision"]["saved_configs"][0]["max_tokens"] = 100
+    values["vision"]["saved_configs"][0]["timeout_seconds"] = 30.5
+    values["vision"]["camera_overrides"]["cam-01"]["reasoning_first"] = False
+    validate_against_spec(values, schema)
+
+    bad = config_to_values(load_config(use_env=False))
+    bad["vision"]["saved_configs"] = [dict(values["vision"]["saved_configs"][0])]
+    bad["vision"]["saved_configs"][0]["reasoning_first"] = "yes"
+    with pytest.raises(SpecValidationError, match="reasoning_first"):
+        validate_against_spec(bad, schema)
+
+    bad = config_to_values(load_config(use_env=False))
+    bad["vision"]["camera_overrides"] = {
+        "cam-01": dict(values["vision"]["camera_overrides"]["cam-01"])
+    }
+    bad["vision"]["camera_overrides"]["cam-01"]["max_tokens"] = "220"
+    with pytest.raises(SpecValidationError, match="max_tokens"):
+        validate_against_spec(bad, schema)
+
+
 def test_absent_settings_mean_todays_behaviour() -> None:
     # A file with no vision section at all loads with exactly the
     # dataclass defaults -- the UI never invents settings.
@@ -247,6 +336,85 @@ def test_write_round_trip_preserves_secrets_and_unknown_keys(tmp_path: Path) -> 
     assert snap2.values["vision"]["max_tokens"] == 512
     assert snap2.values["controller"]["api_key"] == ""
     assert snap2.revision == new_revision
+
+
+_TRACK_A_CONFIG = """\
+controller:
+  host: 192.168.1.50
+vision:
+  provider: ollama
+  model: qwen3-vl-2b
+  saved_configs:
+    - id: local-fast
+      provider: ollama
+      base_url: http://127.0.0.1:11434
+      model: qwen3-vl-2b
+      reasoning_first: true
+      reasoning_max_tokens: 1024
+      max_tokens: 100
+      timeout_seconds: 30.5
+    - id: inherit-all
+      provider: ollama
+      base_url: http://127.0.0.1:11434
+      model: qwen3-vl-2b
+  camera_overrides:
+    cam-01:
+      config: local-fast
+      reasoning_first:
+      reasoning_max_tokens:
+      max_tokens:
+      timeout_seconds:
+    cam-02:
+      config: local-fast
+      reasoning_first: false
+      max_tokens: 100
+"""
+
+
+def test_saved_configs_and_overrides_store_round_trip(tmp_path: Path) -> None:
+    # A config with saved configs + camera overrides -- including
+    # omitted and explicitly-null params -- must pass spec validation,
+    # survive a store write, and re-read identically.
+    path = _write_config(tmp_path / "config.yaml", _TRACK_A_CONFIG)
+    store = SettingsStore(path)
+    snap = store.read()
+    validate_against_spec(snap.values)
+
+    saved = snap.values["vision"]["saved_configs"]
+    assert saved[0]["id"] == "local-fast"
+    assert saved[0]["reasoning_first"] is True
+    assert saved[0]["reasoning_max_tokens"] == 1024
+    assert saved[0]["max_tokens"] == 100
+    assert saved[0]["timeout_seconds"] == 30.5
+    assert saved[1]["id"] == "inherit-all"
+    assert saved[1]["reasoning_first"] is None
+    assert saved[1]["reasoning_max_tokens"] is None
+    assert saved[1]["max_tokens"] is None
+    assert saved[1]["timeout_seconds"] is None
+
+    overrides = snap.values["vision"]["camera_overrides"]
+    assert overrides["cam-01"]["config"] == "local-fast"
+    assert overrides["cam-01"]["reasoning_first"] is None
+    assert overrides["cam-01"]["reasoning_max_tokens"] is None
+    assert overrides["cam-01"]["max_tokens"] is None
+    assert overrides["cam-01"]["timeout_seconds"] is None
+    assert overrides["cam-02"]["reasoning_first"] is False
+    assert overrides["cam-02"]["max_tokens"] == 100
+    assert overrides["cam-02"]["reasoning_max_tokens"] is None
+
+    new_revision = store.write(snap.values, snap.revision)
+    snap2 = store.read()
+    assert snap2.revision == new_revision
+    assert snap2.values["vision"]["saved_configs"] == saved
+    assert snap2.values["vision"]["camera_overrides"] == overrides
+
+    cfg = load_config(path, use_env=False)
+    assert cfg.vision.saved_config("local-fast").reasoning_first is True
+    assert cfg.vision.saved_config("inherit-all").reasoning_first is None
+    assert cfg.vision.saved_config("inherit-all").max_tokens is None
+    assert cfg.vision.override_for_camera("cam-01").max_tokens is None
+    assert cfg.vision.override_for_camera("cam-02").max_tokens == 100
+    assert cfg.vision.override_for_camera("cam-02").reasoning_first is False
 
 
 def test_write_replaces_a_secret_when_given(tmp_path: Path) -> None:
@@ -411,6 +579,40 @@ async def test_settings_api_get_put_round_trip(tmp_path: Path) -> None:
         # Malformed JSON is a 400, not a crash.
         resp = await client.put("/api/settings", data="{not json")
         assert resp.status == 400
+
+
+@pytest.mark.asyncio
+async def test_settings_api_full_draft_put_with_saved_configs_and_overrides(
+    tmp_path: Path,
+) -> None:
+    # A full-draft PUT using the server's own GET values -- including the
+    # None params -- must return 200, not the 400 the PEP 604 defect
+    # produced for every saved config / override with an unset param.
+    path = _write_config(tmp_path / "config.yaml", _TRACK_A_CONFIG)
+    store = SettingsStore(path)
+    app = create_status_app(
+        lambda: {"app": "Keystone"},
+        lambda: [],
+        settings=store,
+    )
+    async with TestClient(TestServer(app)) as client:
+        resp = await client.get("/api/settings")
+        assert resp.status == 200
+        payload = await resp.json()
+        resp = await client.put(
+            "/api/settings",
+            json={"values": payload["values"], "revision": payload["revision"]},
+        )
+        assert resp.status == 200, await resp.text()
+        saved = await resp.json()
+        assert (
+            saved["values"]["vision"]["saved_configs"]
+            == payload["values"]["vision"]["saved_configs"]
+        )
+        assert (
+            saved["values"]["vision"]["camera_overrides"]
+            == payload["values"]["vision"]["camera_overrides"]
+        )
 
 
 @pytest.mark.asyncio

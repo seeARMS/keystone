@@ -40,20 +40,20 @@ by the client before the schema reaches AJV:
 - ``x-advanced``: a field that can break adoption or connectivity if changed
   carelessly; the UI surfaces its description prominently.
 
-Overlay entries for fields that do not exist on this branch yet (the
-per-camera / saved-config contract from the ``feature/per-camera-provider-
-overrides`` track, and the ``summary_*`` fields from the
-``feature/split-vision-providers`` track) are allowed only if listed in
-``_KNOWN_FUTURE_PATHS``. The drift test enforces both directions: every
-dataclass field present on the branch must have an overlay entry, and every
-overlay entry must either resolve to a dataclass field or be a known-future
-path. When this branch is rebased onto those tracks, their fields are
-rendered automatically.
+Overlay entries for fields from the per-camera / saved-config contract
+(the ``feature/per-camera-provider-overrides`` track) and the
+``summary_*`` fields (the ``feature/split-vision-providers`` track) are
+listed in ``_KNOWN_FUTURE_PATHS``. The drift test enforces both
+directions: every dataclass field present on the branch must have an
+overlay entry, and every overlay entry must either resolve to a dataclass
+field or be a known-future path. Those fields exist on this branch and
+render from their overlay entries.
 """
 
 from __future__ import annotations
 
 import re
+import types
 import typing
 from dataclasses import fields, is_dataclass
 from pathlib import Path
@@ -65,8 +65,7 @@ _SCHEMA_DRAFT = "http://json-schema.org/draft-07/schema#"
 
 # Dotted paths (``[]`` = the items of an array / the values of a map) whose
 # overlay entries describe fields from the split-provider and per-camera
-# override tracks. They do not exist on fork main yet; the spec builder
-# ignores them until the dataclasses gain the fields.
+# override tracks, now present on this branch.
 _KNOWN_FUTURE_PATHS: frozenset[str] = frozenset(
     {
         "vision.summary_provider",
@@ -1209,15 +1208,23 @@ def _humanize(name: str) -> str:
     return name.replace("_", " ").strip().capitalize()
 
 
+def _is_union(tp: Any) -> bool:
+    """Whether ``tp`` is a union type, in either spelling.
+
+    ``typing.Union`` (``Optional[X]`` / ``Union[X, Y]``) and PEP 604
+    ``types.UnionType`` (``X | Y``) report different origins from
+    :func:`typing.get_origin`; both must be recognised, or ``X | None``
+    fields are misread as plain ``X`` (see :func:`_strip_none`).
+    """
+    return get_origin(tp) in (typing.Union, types.UnionType)
+
+
 def _is_nullable(tp: Any) -> bool:
-    origin = get_origin(tp)
-    if origin is typing.Union:
-        return type(None) in get_args(tp)
-    return False
+    return _is_union(tp) and type(None) in get_args(tp)
 
 
 def _strip_none(tp: Any) -> Any:
-    if get_origin(tp) is typing.Union:
+    if _is_union(tp):
         args = [a for a in get_args(tp) if a is not type(None)]
         if len(args) == 1:
             return args[0]
@@ -1225,13 +1232,16 @@ def _strip_none(tp: Any) -> Any:
 
 
 def _type_name(tp: Any) -> str:
-    if tp is bool:
+    base = _strip_none(tp)
+    if base is not tp:
+        return _type_name(base)
+    if base is bool:
         return "boolean"
-    if tp is int:
+    if base is int:
         return "integer"
-    if tp is float:
+    if base is float:
         return "number"
-    if tp is str or tp is Path:
+    if base is str or base is Path:
         return "string"
     return "string"
 
