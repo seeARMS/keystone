@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import yaml
 from keystone_perception.config import (
     DEFAULT_VISION_MODEL,
+    VisionEndpoint,  # noqa: F401 - re-exported for keystone.vlm callers
     camera_allowed,
     normalize_camera_id,
 )
@@ -1362,6 +1363,42 @@ class Config:
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
         self.vision.provider = self.vision.provider.strip().lower()
+        # Summary backend overrides: fail loudly on a half-configured split
+        # instead of silently routing summaries to the wrong backend.
+        summary_provider = (self.vision.summary_provider or "").strip().lower()
+        self.vision.summary_provider = summary_provider
+        if summary_provider and summary_provider not in {
+            "ollama",
+            "openai",
+            "openai-compatible",
+            "anthropic",
+        }:
+            raise ValueError(
+                "vision.summary_provider must be one of ollama, openai, openai-compatible, "
+                f"anthropic (got {self.vision.summary_provider!r}); the built-in openvino "
+                "model cannot serve as a separate summary backend"
+            )
+        if not isinstance(self.vision.summary_extra_body, dict):
+            raise ValueError("vision.summary_extra_body must be a mapping")
+        if self.vision.summary_configured and self.vision.provider == "disabled":
+            raise ValueError(
+                "vision.summary_* settings have no effect when vision.provider is disabled"
+            )
+        if self.vision.summary_configured and self.vision.provider == "openvino":
+            if not summary_provider or summary_provider == "openvino":
+                raise ValueError(
+                    "vision.summary_* settings cannot override the built-in openvino model; "
+                    "set vision.summary_provider and vision.summary_base_url to a remote backend"
+                )
+        if (
+            summary_provider
+            and summary_provider != self.vision.provider
+            and not (self.vision.summary_base_url or "").strip()
+        ):
+            raise ValueError(
+                "vision.summary_base_url is required when vision.summary_provider differs "
+                "from vision.provider"
+            )
 
 
 _BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
@@ -1545,6 +1582,10 @@ def load_config(
         vision = raw.get("vision")
         if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
             raise ValueError("vision.extra_body must be a mapping")
+        if isinstance(vision, dict) and not isinstance(
+            vision.get("summary_extra_body", {}), dict
+        ):
+            raise ValueError("vision.summary_extra_body must be a mapping")
         unknown_keys: list[str] = []
         _merge_dict(cfg, raw, unknown_keys)
         for key in unknown_keys:
@@ -1657,6 +1698,10 @@ def load_config(
         ("VISION_AUTO_DOWNLOAD", cfg.vision, "auto_download", _as_bool),
         ("VISION_LANGUAGE", cfg.vision, "language", str),
         ("VISION_API_KEY", cfg.vision, "api_key", str),
+        ("VISION_SUMMARY_PROVIDER", cfg.vision, "summary_provider", str),
+        ("VISION_SUMMARY_BASE_URL", cfg.vision, "summary_base_url", str),
+        ("VISION_SUMMARY_MODEL", cfg.vision, "summary_model", str),
+        ("VISION_SUMMARY_API_KEY", cfg.vision, "summary_api_key", str),
         ("VISION_KEEP_ALIVE", cfg.vision, "keep_alive", str),
         ("VISION_TIMEOUT", cfg.vision, "timeout_seconds", float),
         ("VISION_PROCESS_PAST_DEADLINE", cfg.vision, "process_past_deadline", _as_bool),

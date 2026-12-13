@@ -25,6 +25,30 @@ def camera_allowed(allowed_cameras: Sequence[str], camera_id: str | None) -> boo
     return bool(normalized) and any(
         normalize_camera_id(allowed) == normalized for allowed in allowed_cameras
     )
+def _resolve_api_key_reference(key: str, setting: str) -> str:
+    """Resolve a vision API key, expanding a whole-value ${VAR} reference."""
+    if not key.startswith("${"):
+        return key
+    ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
+    if not ref:
+        raise ValueError(f"{setting} requires a reference in the form ${{VAR}}")
+    name = ref.group(1)
+    value = os.environ.get(name, "")
+    if not value.strip():
+        raise ValueError(f"{setting} references unset or empty environment variable {name}")
+    return value
+
+
+@dataclass(frozen=True)
+class VisionEndpoint:
+    """One resolved vision backend: provider, base URL, model, and request extras."""
+
+    provider: str
+    base_url: str
+    model: str
+    api_key: str = ""
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    summary: bool = False
 
 
 @dataclass
@@ -48,6 +72,15 @@ class VisionConfig:
     frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
     custom_prompt: str = ""
     extra_body: dict[str, Any] = field(default_factory=dict)
+    # Optional separate backend for on-demand AI Summaries (Protect RequestAI).
+    # When every summary_* setting is empty, summaries use the main provider
+    # above, exactly as before. A summary_* value overrides only its own field;
+    # the rest fall back to the main provider's settings.
+    summary_provider: str = ""
+    summary_base_url: str = ""
+    summary_model: str = ""
+    summary_api_key: str = ""
+    summary_extra_body: dict[str, Any] = field(default_factory=dict)
     reasoning_first: bool = False
     language: str = ""
     multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
@@ -69,17 +102,49 @@ class VisionConfig:
 
 
     def resolved_api_key(self) -> str:
-        key = str(self.api_key)
-        if not key.startswith("${"):
-            return key
-        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
-        if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
-        name = ref.group(1)
-        value = os.environ.get(name, "")
-        if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
-        return value
+        return _resolve_api_key_reference(str(self.api_key), "vision.api_key")
+
+    @property
+    def summary_configured(self) -> bool:
+        """Whether any summary_* override is set (summaries then use a separate backend)."""
+        return bool(
+            (self.summary_provider or "").strip()
+            or (self.summary_base_url or "").strip()
+            or (self.summary_model or "").strip()
+            or (self.summary_api_key or "").strip()
+            or self.summary_extra_body
+        )
+
+    def resolved_summary_api_key(self) -> str:
+        """Resolve the summary API key, falling back to the main key (${VAR} refs supported)."""
+        return _resolve_api_key_reference(
+            str(self.summary_api_key or self.api_key), "vision.summary_api_key"
+        )
+
+    def endpoint(self, *, summary_only: bool) -> VisionEndpoint:
+        """Resolve the backend for a caption (main) or an on-demand summary.
+
+        Without any summary_* setting this is the main provider, exactly as
+        before. With summary settings, summaries resolve to the summary
+        backend; captions always use the main backend.
+        """
+        if not summary_only or not self.summary_configured:
+            return VisionEndpoint(
+                provider=self.provider,
+                base_url=self.base_url,
+                model=self.model,
+                api_key=str(self.api_key),
+                extra_body=self.extra_body,
+            )
+        provider = (self.summary_provider or "").strip().lower() or self.provider
+        return VisionEndpoint(
+            provider=provider,
+            base_url=(self.summary_base_url or "").strip() or self.base_url,
+            model=(self.summary_model or "").strip() or self.model,
+            api_key=str(self.summary_api_key or self.api_key),
+            extra_body=self.summary_extra_body,
+            summary=True,
+        )
 
 
 @dataclass

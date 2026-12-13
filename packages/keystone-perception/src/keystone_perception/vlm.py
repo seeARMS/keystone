@@ -20,7 +20,13 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 
 from .adapters import VisionTransport
-from .config import DEFAULT_OLLAMA_URL, LANGUAGE_NAMES, VisionConfig, caption_language
+from .config import (
+    DEFAULT_OLLAMA_URL,
+    LANGUAGE_NAMES,
+    VisionConfig,
+    VisionEndpoint,
+    caption_language,
+)
 from .crops import (  # noqa: F401 - DETAIL_* are re-exported for vlm callers
     DETAIL_PADDING,
     DETAIL_SIZE,
@@ -945,13 +951,17 @@ class VisionClient:
         self._api_key = ""
         if self.enabled and config.provider.lower() in _API_KEY_PROVIDERS:
             self._api_key = config.resolved_api_key()
+        self._summary_api_key = ""
+        if self.config.summary_configured:
+            if self.config.endpoint(summary_only=True).provider in _API_KEY_PROVIDERS:
+                self._summary_api_key = self.config.resolved_summary_api_key()
         self._session: aiohttp.ClientSession | None = None
         # Request changes each model's OpenAI-compatible server asked for, per response_format
         # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
         self._openai_fixes: dict[tuple[str, str], set[str]] = {}
         self._openai_last_url: str | None = None
         # A retry that reached the backend confirms it accepts the larger budget.
-        self._reasoning_model: str | None = None
+        self._reasoning_models: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -1191,7 +1201,10 @@ class VisionClient:
                 'for the search metadata, including "tags".'
             )
 
-        raw_text = await self._generate(system_prompt, user_prompt, prepared, schema, max_tokens)
+        endpoint = self.config.endpoint(summary_only=summary_only)
+        raw_text = await self._generate(
+            system_prompt, user_prompt, prepared, schema, max_tokens, endpoint=endpoint
+        )
         result = parse_vision_output(
             raw_text, description_is_english=not language
         )
@@ -1232,9 +1245,11 @@ class VisionClient:
     async def _generate(
         self, system_prompt: str, user_prompt: str, prepared: list[bytes],
         schema: dict[str, Any] | None, max_tokens: int, request: _JsonRequest | None = None,
+        *, endpoint: VisionEndpoint | None = None,
     ) -> str:
-        provider = self.config.provider.lower()
-        if self.local is not None and provider not in {"ollama", "openai", "openai-compatible", "anthropic"}:
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        provider = endpoint.provider.lower()
+        if self.local is not None and not endpoint.summary and provider not in {"ollama", "openai", "openai-compatible", "anthropic"}:
             return await self.local.generate(
                 system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
             )
@@ -1248,8 +1263,8 @@ class VisionClient:
             "workers-ai": self._call_workers_ai,
         }
         if provider not in providers:
-            raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
-        options: dict[str, Any] = {"max_tokens": max_tokens}
+            raise ValueError(f"Unsupported vision provider: {endpoint.provider!r}")
+        options: dict[str, Any] = {"max_tokens": max_tokens, "endpoint": endpoint}
         if provider != "anthropic":
             options["schema"] = schema
         if request:
@@ -1265,12 +1280,14 @@ class VisionClient:
         *,
         schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        base = endpoint.base_url.rstrip("/")
         url = f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
         payload: dict[str, Any] = {
-            "model": self.config.model,
+            "model": endpoint.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt, "images": b64_images},
@@ -1288,7 +1305,7 @@ class VisionClient:
             payload["options"]["num_predict"] = budget
             return await self._post_json("Ollama", url, payload)
 
-        return await self._complete(send, _ollama_answer, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _ollama_answer, max_tokens or self.config.max_tokens, endpoint=endpoint, request=request)
 
     async def _call_openai(
         self,
@@ -1298,9 +1315,14 @@ class VisionClient:
         *,
         schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        url, fallback_url = _openai_chat_urls(self.config.base_url)
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._summary_api_key if endpoint.summary else self._api_key
+        url, fallback_url = _openai_chat_urls(endpoint.base_url)
         text: list[dict[str, Any]] = [{"type": "text", "text": user_prompt}]
         images: list[dict[str, Any]] = [
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -1318,14 +1340,14 @@ class VisionClient:
             }
 
         headers: dict[str, str] = {}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         payload: dict[str, Any] = {
             "temperature": 0,
             "response_format": response_format,
-            **self.config.extra_body,
+            **endpoint.extra_body,
             **({"temperature": request.temperature, "response_format": response_format} if request else {}),
-            "model": self.config.model,
+            "model": endpoint.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -1334,7 +1356,7 @@ class VisionClient:
         payload.pop("stream", None)
         if payload["response_format"] is None:
             payload.pop("response_format")
-        fix_key = None if request else (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
+        fix_key = None if request else (endpoint.model, json.dumps(payload.get("response_format"), sort_keys=True))
 
         async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
@@ -1342,17 +1364,20 @@ class VisionClient:
                 _OPENAI_FIXES[fix][1](payload)
             return await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
 
-        return await self._complete(send, _openai_answer, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _openai_answer, max_tokens or self.config.max_tokens, endpoint=endpoint, request=request)
 
     async def _complete(
         self,
         send: Callable[[int], Awaitable[dict[str, Any]]],
         decode: Callable[[dict[str, Any]], tuple[str, str | None]],
         max_tokens: int,
+        endpoint: VisionEndpoint | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
         """Send with ``max_tokens`` and return the answer, retrying once with
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        model = endpoint.model
         if request:
             # The caller's explicit budget takes precedence over caption retries.
             data = await send(max_tokens)
@@ -1360,28 +1385,28 @@ class VisionClient:
             text, _ = decode(data)
             return text
         reasoning_budget = self.config.reasoning_max_tokens
-        if self.config.reasoning_first or self._reasoning_model == self.config.model:
+        if self.config.reasoning_first or model in self._reasoning_models:
             max_tokens = max(max_tokens, reasoning_budget)
         text, cut_off = decode(await send(max_tokens))
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
             LOG.warning(
                 "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
-                self.config.model,
+                model,
                 max_tokens,
                 reasoning_budget,
             )
             max_tokens = reasoning_budget
             text, cut_off = decode(await send(max_tokens))
-            self._reasoning_model = self.config.model
+            self._reasoning_models.add(model)
         if cut_off == "reasoning":
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
+                f"Vision model {model} spent its max_tokens={max_tokens} budget on "
                 "reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
                 "turn reasoning off for the model, or use a non-reasoning model"
             )
         if cut_off:
             raise RuntimeError(
-                f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
+                f"Vision model {model} spent its max_tokens={max_tokens} budget "
                 "before finishing its answer; raise vision.max_tokens"
             )
         return text
@@ -1461,13 +1486,16 @@ class VisionClient:
                 fixes.append(fix)
                 LOG.warning("OpenAI-compatible HTTP %d; retrying %s", resp.status, log_text)
 
-    def _provider_base_url(self, default: str | None) -> str:
+    def _provider_base_url(
+        self, default: str | None, *, endpoint: VisionEndpoint | None = None
+    ) -> str:
         """vision.base_url, or ``default`` when it still holds the Ollama default."""
-        base = self.config.base_url.rstrip("/")
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        base = endpoint.base_url.rstrip("/")
         if base in {"", DEFAULT_OLLAMA_URL}:
             if default is None:
                 raise ValueError(
-                    f"vision.base_url must be set for provider {self.config.provider!r}"
+                    f"vision.base_url must be set for provider {endpoint.provider!r}"
                 )
             return default
         return base
@@ -1480,17 +1508,22 @@ class VisionClient:
         *,
         schema: dict[str, Any] | None,
         max_tokens: int,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        base = self._provider_base_url(GEMINI_BASE_URL)
-        url = f"{base}/models/{quote(self.config.model, safe='')}:generateContent"
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._summary_api_key if endpoint.summary else self._api_key
+        base = self._provider_base_url(GEMINI_BASE_URL, endpoint=endpoint)
+        url = f"{base}/models/{quote(endpoint.model, safe='')}:generateContent"
         generation: dict[str, Any] = {"temperature": request.temperature if request else 0}
         if request or self.config.structured_output != "none":
             generation["responseMimeType"] = "application/json"
             if schema is not None:
                 generation["responseJsonSchema"] = schema
         payload: dict[str, Any] = {
-            **self.config.extra_body,
+            **endpoint.extra_body,
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{
                 "role": "user",
@@ -1501,7 +1534,7 @@ class VisionClient:
             }],
             "generationConfig": generation,
         }
-        headers = {"x-goog-api-key": self._api_key}
+        headers = {"x-goog-api-key": api_key}
 
         async def send(budget: int) -> dict[str, Any]:
             generation["maxOutputTokens"] = budget
@@ -1509,7 +1542,7 @@ class VisionClient:
                 "Gemini", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
 
-        return await self._complete(send, _gemini_answer, max_tokens, request)
+        return await self._complete(send, _gemini_answer, max_tokens, endpoint=endpoint, request=request)
 
     async def _call_workers_ai(
         self,
@@ -1519,14 +1552,19 @@ class VisionClient:
         *,
         schema: dict[str, Any] | None,
         max_tokens: int,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._summary_api_key if endpoint.summary else self._api_key
         """Cloudflare Workers AI chat over REST (or a proxy), as one user message like the binding."""
-        url = f"{self._provider_base_url(None)}/{self.config.model}"
-        gemma = "gemma" in self.config.model.lower()
+        url = f"{self._provider_base_url(None, endpoint=endpoint)}/{endpoint.model}"
+        gemma = "gemma" in endpoint.model.lower()
         payload: dict[str, Any] = {
             "temperature": 0,
-            **self.config.extra_body,
+            **endpoint.extra_body,
             **({"temperature": request.temperature} if request else {}),
             "messages": [{
                 "role": "user",
@@ -1546,7 +1584,7 @@ class VisionClient:
             )
         if gemma:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
 
         async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
@@ -1554,7 +1592,7 @@ class VisionClient:
                 "Workers AI", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
 
-        return await self._complete(send, _workers_ai_answer, max_tokens, request)
+        return await self._complete(send, _workers_ai_answer, max_tokens, endpoint=endpoint, request=request)
 
     async def _call_anthropic(
         self,
@@ -1563,9 +1601,14 @@ class VisionClient:
         b64_images: list[str],
         *,
         max_tokens: int | None = None,
+        endpoint: VisionEndpoint | None = None,
+        api_key: str | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
+        endpoint = endpoint or self.config.endpoint(summary_only=False)
+        if api_key is None:
+            api_key = self._summary_api_key if endpoint.summary else self._api_key
+        base = endpoint.base_url.rstrip("/")
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         content: list[dict[str, Any]] = []
         for b64 in b64_images:
@@ -1577,11 +1620,11 @@ class VisionClient:
             )
         content.append({"type": "text", "text": user_prompt})
         headers = {
-            "x-api-key": self._api_key,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         }
         payload = {
-            "model": self.config.model,
+            "model": endpoint.model,
             "system": system_prompt,
             "messages": [{"role": "user", "content": content}],
         }
@@ -1593,4 +1636,4 @@ class VisionClient:
             payload["max_tokens"] = budget
             return await self._post_json("Anthropic", url, payload, headers)
 
-        return await self._complete(send, _anthropic_answer, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _anthropic_answer, max_tokens or self.config.max_tokens, endpoint=endpoint, request=request)
