@@ -237,6 +237,17 @@ async def test_redact_pii_guards_the_prompt_and_scrubs_the_answer():
     assert IDENTIFIER_GUARD not in transport.calls[0]["system"] and "ABC 1234" in result.caption
 
 
+    # Lowercase plate text after "plate ..." is also scrubbed in captions and headlines.
+    lower = VisionResult(
+        headline="Car with plate abc123",
+        description="A car whose plate reads abc123 passes.",
+        tags=["abc123", "car"],
+    ).redacted()
+    assert lower.headline == "Car with plate [redacted]"
+    assert lower.description == "A car whose plate reads [redacted] passes."
+    assert lower.tags == ["car"]
+
+
 @pytest.mark.parametrize("text", ["A Ford F-150 passes.", "A G4 camera sees a 4K TV.", "A plate of food."])
 def test_redaction_leaves_ordinary_text(text):
     assert redact_identifiers(text) == text

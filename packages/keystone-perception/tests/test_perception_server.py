@@ -166,6 +166,24 @@ async def test_non_json_body_gets_400(served):
     assert resp.status == 400
 
 
+async def test_invalid_image_bytes_get_400():
+    class Transport:
+        async def generate(self, system_prompt, user_prompt, images, *, schema, max_tokens):
+            return '{"description":"ok"}'
+
+    from keystone_perception.config import VisionConfig
+    from keystone_perception.vlm import VisionClient
+
+    service = PerceptionService(VisionClient(VisionConfig(provider="workers-ai", model="m"), transport=Transport()))
+    bad_b64 = base64.b64encode(b"not a jpeg image").decode("ascii")
+    async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
+        resp = await client.post("/v1/analyze", json=_request(
+            frames=[{"id": "f1", "timestamp_ms": 0, "image_base64": bad_b64}],
+            options={"detector": "none"},
+        ))
+        assert resp.status == 400
+
+
 async def test_model_failures_get_502():
     service = PerceptionService(FakeVision(RuntimeError("Workers AI HTTP 500: boom")))
     async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:

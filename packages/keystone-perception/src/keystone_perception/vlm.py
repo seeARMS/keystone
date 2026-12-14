@@ -273,7 +273,7 @@ _IDENTIFIER_RES = (
     (
         re.compile(
             r"((?i:\bplates?(?:\s+(?:number|reads|reading|of|is))*:?)\s+)[\"']?"
-            r"(?=[A-Z0-9 -]{0,10}\d)[A-Z0-9]{1,4}[ -]?[A-Z0-9]{1,5}\b[\"']?"
+            r"(?=[A-Za-z0-9 -]{0,10}\d)[A-Za-z0-9]{1,4}[ -]?[A-Za-z0-9]{1,5}\b[\"']?"
         ),
         rf"\1{REDACTED}",
     ),
@@ -858,6 +858,8 @@ class VisionClient:
         vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
         detail_regions: dict[int, tuple[float, float, float, float]] | None = None,
+        detail_size: int = DETAIL_SIZE,
+        detail_padding: float = DETAIL_PADDING,
         single_animal: bool = False,
         mode: str | None = None,
         redact_pii: bool = False,
@@ -929,7 +931,10 @@ class VisionClient:
             elif indices and detail_regions:
                 # One context view plus at most two close-ups, all in the same inference.
                 chosen = sorted({indices[0], indices[-1]})[:max(1, max_frames - 1)]
-                details = [_detail_crop(selected[i], detail_regions[i], max_side) for i in chosen]
+                details = [
+                    _detail_crop(selected[i], detail_regions[i], max_side, size=detail_size, padding=detail_padding)
+                    for i in chosen
+                ]
                 labels = [f"F{i + 1}" for i in range(n_frames)]
                 zooms = [f"Zoom F{i + 1}" for i in chosen]
                 width = min(448, max_side)

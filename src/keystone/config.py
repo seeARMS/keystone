@@ -18,10 +18,6 @@ from urllib.parse import urlsplit
 import yaml
 from keystone_perception.config import (
     DEFAULT_VISION_MODEL,
-    CropConfig,
-    DetectorConfig,
-    EngineConfig,
-    WildlifeConfig,
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
@@ -1228,21 +1224,6 @@ class Config:
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
         self.vision.provider = self.vision.provider.strip().lower()
-
-
-def perception_config(cfg: Config) -> EngineConfig:
-    """Map Keystone's settings onto keystone_perception's engine settings.
-
-    ``vision`` is shared, not copied, so settings changed at runtime apply to both.
-    """
-    return EngineConfig(
-        vision=cfg.vision,
-        # A custom prompt owns the whole request, so it gets no generated close-ups.
-        crops=CropConfig(enabled=not cfg.vision.custom_prompt.strip()),
-        wildlife=WildlifeConfig(enabled=cfg.embeddings.enabled and cfg.embeddings.backend == "clip"),
-        # Protect sends its own detector boxes with each event.
-        detector=DetectorConfig(kind="none"),
-    )
 
 
 def _as_bool(val: str) -> bool:

@@ -32,6 +32,7 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
+from PIL import UnidentifiedImageError
 
 from .cloud_adapters import WorkersAiDetrDetector, WorkersAiEmbedder, workers_ai_base_url
 from .config import DEFAULT_OLLAMA_URL, DEFAULT_VISION_MODEL, EngineConfig, VisionConfig
@@ -185,7 +186,7 @@ async def analyze(request: web.Request) -> web.Response:
         return _error(400, f"Unsupported schema_version {req.schema_version!r}; expected {SCHEMA_VERSION!r}")
     try:
         result = await request.app[SERVICE].analyze(req)
-    except ValueError as exc:  # bad frames, mode, adapter or oversized media
+    except (ValueError, UnidentifiedImageError) as exc:  # bad frames, mode, adapter or oversized media
         return _error(400, str(exc))
     except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
         LOG.warning("Perception request failed: %s", exc)

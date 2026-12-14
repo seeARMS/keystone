@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any, Protocol
 
 from .adapters import Region, l2_normalize
+from .motion_detector import link_tracks
 from .types import BoundingBox
 
 
@@ -57,7 +58,7 @@ class YoloxOnnxDetector:
                 for d in await self.detector.detect(frame)
                 if d.confidence >= self.min_confidence
             ])
-        return out
+        return link_tracks(out)
 
 
 class ClipOnnxEmbedder:

@@ -24,6 +24,10 @@ async def test_yolox_adapter_converts_detections():
     assert isinstance(adapter, ObjectDetector)
     [[box]] = await adapter.detect([b"jpeg"])
     assert (box.label, box.xyxy, box.confidence) == ("person", (0.1, 0.2, 0.3, 0.4), 0.9)
+    assert box.track_id is not None
+
+    [f1, f2] = await adapter.detect([b"jpeg1", b"jpeg2"])
+    assert f1[0].track_id == f2[0].track_id
 
 
 async def test_clip_adapter_normalizes_and_checks_dimensions():

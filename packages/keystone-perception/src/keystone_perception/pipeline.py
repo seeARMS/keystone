@@ -7,6 +7,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from itertools import count
 from typing import Any, Protocol
 
 import aiohttp
@@ -70,11 +71,14 @@ def _primary_subject(
     attributes: Mapping[str, Any],
     animal: AnimalAssessment | None,
     detections: Sequence[BoundingBox],
+    frame_detections: Sequence[Sequence[BoundingBox]] | None = None,
 ) -> PrimarySubject | None:
     kind = next((s for s in _SUBJECT_PRIORITY if s in subjects), None)
     if kind is None:
         return None
-    count = len({d.track_id for d in detections if d.label == kind and d.track_id is not None})
+    tracked = len({d.track_id for d in detections if d.label == kind and d.track_id is not None})
+    simultaneous = max((sum(1 for d in fb if d.label == kind) for fb in frame_detections or ()), default=0)
+    subject_count = max(tracked, simultaneous)
     entity = kind
     if kind == "animal" and animal is not None and animal.species:
         entity = animal.species
@@ -83,7 +87,7 @@ def _primary_subject(
     attrs = tuple(str(attributes[k]) for k in _ATTRIBUTE_KEYS.get(kind, ()) if attributes.get(k))
     low = kind == "animal" and (animal is None or animal.evidence != "clear")
     return PrimarySubject(
-        kind=kind, entity=entity, attributes=attrs, count="several" if count > 1 else "one",
+        kind=kind, entity=entity, attributes=attrs, count="several" if subject_count > 1 else "one",
         confidence="low" if low else "high",
     )
 
@@ -95,6 +99,7 @@ def result_from_vision(
     wildlife: Mapping[str, WildlifeResult] | None = None,
     clip_species: Collection[str] = (),
     detections: Sequence[BoundingBox] = (),
+    frame_detections: Sequence[Sequence[BoundingBox]] | None = None,
     evidence_frame_id: str | None = None,
     direction: str | None = None,
     single_subject: str | None = None,
@@ -120,6 +125,7 @@ def result_from_vision(
         animal = AnimalAssessment(
             species=species,
             evidence=evidence,
+            basis=vision.evidence_basis,
             clip_species=next(iter(clip_species), None),
             is_predator=bool(species and species in PREDATORS),
         )
@@ -141,7 +147,7 @@ def result_from_vision(
         headline=headline_from(vision.headline or vision.description),
         caption=vision.description,
         subjects=subjects,
-        primary_subject=_primary_subject(subjects, attributes, animal, detections),
+        primary_subject=_primary_subject(subjects, attributes, animal, detections, frame_detections),
         animal=animal,
         vehicle=vehicle,
         tags=tuple(vision.tags if tags is None else tags),
@@ -164,8 +170,10 @@ async def _fetch(session: aiohttp.ClientSession, url: str) -> bytes:
 async def _load_images(
     req: PerceptionRequest, session: aiohttp.ClientSession | None
 ) -> tuple[list[bytes], bytes | None]:
-    urls = [f.media_url for f in req.frames if f.inline_bytes() is None and f.media_url]
-    if req.idle_reference() is None and req.idle_reference_url:
+    inline_frames = [f.inline_bytes() for f in req.frames]
+    reference = req.idle_reference()
+    urls = [f.media_url for f, data in zip(req.frames, inline_frames, strict=True) if data is None and f.media_url]
+    if reference is None and req.idle_reference_url:
         urls.append(req.idle_reference_url)
     fetched: dict[str, bytes] = {}
     if urls:
@@ -177,14 +185,12 @@ async def _load_images(
             if own:
                 await session.close()
     images = []
-    for frame in req.frames:
-        data = frame.inline_bytes()
+    for frame, data in zip(req.frames, inline_frames, strict=True):
         if data is None:
             if not frame.media_url:
                 raise ValueError(f"Frame {frame.id!r} has no image_bytes, image_base64 or media_url")
             data = fetched[frame.media_url]
         images.append(data)
-    reference = req.idle_reference()
     if reference is None and req.idle_reference_url:
         reference = fetched[req.idle_reference_url]
     return images, reference
@@ -281,32 +287,36 @@ async def analyze_event(
     boxes = [boxes[i] for i in keep]
 
     timestamps = [f.timestamp_ms for f in frames]
+    frame_keys = list(range(len(frames)))
     evidence = CaptionEvidence()
     if cfg.crops.enabled and req.mode == "full":
+        untracked_obs = count(-1, -1)
         observations = [
-            TrackObservation(subject, b.track_id if b.track_id is not None else -1 - i, f.timestamp_ms, b.xyxy, b.confidence)
-            for f, frame_boxes in zip(frames, boxes, strict=True)
-            for i, b in enumerate(frame_boxes)
+            TrackObservation(
+                subject, b.track_id if b.track_id is not None else next(untracked_obs), frame_idx, b.xyxy, b.confidence
+            )
+            for frame_idx, frame_boxes in enumerate(boxes)
+            for b in frame_boxes
             if (subject := _subject_of(b.label, req.trigger_labels)) is not None
         ]
         evidence = select_caption_evidence(
-            observations, timestamps, cfg.vision.max_image_side,
+            observations, frame_keys, cfg.vision.max_image_side,
             detail_size=cfg.crops.detail_size, detail_padding=cfg.crops.detail_padding,
         )
-    index_of = {ts: i for i, ts in enumerate(timestamps)}
-    regions = {index_of[ts]: box for ts, box in evidence.details.items()}
+    regions = dict(evidence.details)
     triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
     # An animal track with no other trigger class (or no trigger labels at all).
     single_animal = evidence.single_subject == "animal" and triggers <= {"animal"}
 
     hint = " ".join(filter(None, (req.camera_hint or "", *req.cross_camera_hints)))
-    if position := evidence.position_hint(timestamps):
+    if position := evidence.position_hint(frame_keys):
         hint = f"{hint} {position}".strip()
 
     # Optional species cross-check on each animal box, independent of the VLM.
     clip_by_crop: dict[tuple[int, int], WildlifeResult] = {}
     if embedder is not None and cfg.wildlife.enabled:
         classifier = classifier or WildlifeClassifier(embedder, config=cfg.wildlife)
+        untracked_clip = count(-1, -1)
         for i, (image, frame_boxes) in enumerate(zip(images, boxes, strict=True)):
             animals = [b for b in frame_boxes if _subject_of(b.label, req.trigger_labels) == "animal"]
             if not animals:
@@ -314,7 +324,7 @@ async def analyze_event(
             vectors = await embedder.embed_image_crops(image, [b.xyxy for b in animals])
             for box, vector in zip(animals, vectors, strict=True):
                 if (match := await classifier.classify(vector)) is not None:
-                    clip_by_crop[box.track_id if box.track_id is not None else i, i] = match
+                    clip_by_crop[box.track_id if box.track_id is not None else next(untracked_clip), i] = match
         mark = lap("embed", mark)
     clip_by_crop, clip_species = consolidate_wildlife_crops(clip_by_crop)
     if clip_species and not (regions and single_animal):
@@ -341,7 +351,16 @@ async def analyze_event(
             frame_offsets_s=[(ts - timestamps[0]) / 1000.0 for ts in timestamps],
             focus_objects=list(req.trigger_labels),
             **common,
-            **({"detail_regions": regions, "single_animal": single_animal} if regions else {}),
+            **(
+                {
+                    "detail_regions": regions,
+                    "detail_size": cfg.crops.detail_size,
+                    "detail_padding": cfg.crops.detail_padding,
+                    "single_animal": single_animal,
+                }
+                if regions
+                else {}
+            ),
         )
     mark = lap("vision", mark)
     if req.options.redact_pii:
@@ -384,11 +403,11 @@ async def analyze_event(
     )
     vision.description = with_detected_animals(vision.description, reconciled.append_species)
 
-    detail_ts = min(evidence.details, default=None)
+    detail_idx = min(evidence.details, default=None)
     if vision.evidence_frame and vision.evidence_frame <= len(frames):
         evidence_index = vision.evidence_frame - 1
-    elif detail_ts is not None:
-        evidence_index = index_of[detail_ts]
+    elif detail_idx is not None:
+        evidence_index = detail_idx
     else:
         evidence_index = len(frames) // 2
     lap("total", started)
@@ -397,8 +416,9 @@ async def analyze_event(
         wildlife=reconciled.species,
         clip_species=clip_species,
         detections=detections,
+        frame_detections=boxes,
         evidence_frame_id=frames[evidence_index].id,
-        direction=evidence.direction(timestamps),
+        direction=evidence.direction(frame_keys),
         single_subject=evidence.single_subject,
         timings_ms=timings,
     )
