@@ -1316,3 +1316,82 @@ async def test_reasoning_cut_off_retries_on_every_provider(vision_server, reply)
     assert (await client.describe(images)).description == "Dog crosses the driveway."
 
     assert [_budget(p) for p in payloads] == [220, 2048, 2048]
+
+
+@pytest.mark.parametrize(("layout", "limit", "expected"), [
+    ("strip", 3, 1), ("hybrid", 3, 2), ("separate", 3, 3), ("separate", 1, 1),
+])
+async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
+    image = Image.new("RGB", (1600, 900), "black")
+    image.paste("red", (1520, 820, 1600, 900))
+    raw = BytesIO()
+    image.save(raw, format="JPEG")
+    client = VisionClient(VisionConfig(frame_layout=layout, max_frames=limit))
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert len(images) == expected
+        assert "Zoom F1" in prompt and "repeats" in prompt
+        assert ("Zoom F2" in prompt) is (limit > 1)
+        assert "animal_evidence" in schema["required"]
+        if expected == 3:
+            detail = _decode_b64_image(images[1])
+            assert detail.size == (384, 384)
+            assert detail.getpixel((360, 360))[0] > 220
+            assert detail.getpixel((15, 15))[0] < 20
+        return json.dumps({"description": "A fox", "animals": ["fox"], "tags": [],
+                           "animal_evidence": "clear", "visible_features": "pointed ears and tail"})
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([raw.getvalue()] * 2, single_animal=True, detail_regions={
+        0: (0.95, 0.91, 1.0, 1.0), 1: (0.9, 0.9, 0.98, 0.99)
+    })
+    assert result.animal_evidence == "clear"
+    assert parse_vision_output('{"description":"A fox","animal_evidence":"clear"}').animal_evidence == "uncertain"
+
+
+async def test_animal_zoom_uses_trusted_localized_fallback(monkeypatch):
+    client = VisionClient(VisionConfig(language="  Japanese "))
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert "description value in Japanese" in system
+        assert "generic_description" not in schema["properties"]
+        assert "lowercase English" in prompt
+        return json.dumps({
+            "description": "犬が見えます。", "generic_description": "犬がいます。",
+            "subjects": ["animal"], "animals": ["dog"], "tags": ["dog"], "animal_evidence": "uncertain",
+        })
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([_jpeg((64, 64), (0, 0, 0))], single_animal=True, detail_regions={0: (0.1, 0.1, 0.2, 0.2)})
+    generic = result.without_species(absent=False, language=client.config.localized_description_language)
+    assert generic.description == "動物が見えます。"
+    assert generic.tags == generic.subjects == ["animal"]
+    assert generic.animals == []
+
+
+@pytest.mark.parametrize("generic", [None, 42, "Un chien.", "Un chien est visible."])
+@pytest.mark.parametrize("animals", [[], ["dog"]])
+def test_malformed_localized_fallback_does_not_republish_a_species(generic, animals):
+    result = parse_vision_output(json.dumps({
+        "description": "Un chien.", "generic_description": generic, "animals": animals,
+    }), description_is_english=False)
+    assert result.without_species(absent=False, language="fr-CA").description == "Un animal est visible."
+    assert result.without_species(absent=False, language="unlisted").description == ""
+
+
+@pytest.mark.parametrize("focus", [["person"], ["vehicle"], ["package"], ["animal", "person"]])
+async def test_zoom_preserves_scene_context_and_normal_metadata(monkeypatch, focus):
+    client = VisionClient(VisionConfig())
+
+    async def answer(system, prompt, images, *, schema, max_tokens):
+        assert len(images) == 2
+        assert "F1 at t=0.0s" in prompt and "F2 at t=+1.5s" in prompt
+        assert "Zoom F2" in prompt and "Count subjects in the wide views only" in prompt
+        assert "animal_evidence" not in schema["properties"]
+        assert "one tracked animal" not in prompt
+        return json.dumps({"description": "Motion in view.", "subjects": focus, "tags": focus})
+
+    monkeypatch.setattr(client, "_call_ollama", answer)
+    result = await client.describe([_jpeg((200, 100), (0, 0, 0))] * 2, focus_objects=focus,
+                                   frame_offsets_s=[4.0, 5.5], detail_regions={1: (0.1, 0.1, 0.2, 0.2)})
+    assert set(result.subjects) == set(focus)

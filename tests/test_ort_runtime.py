@@ -663,6 +663,190 @@ def test_openvino_device_resolution(monkeypatch, caplog, spec, devices, target, 
             assert "load_config" not in options and "precision" not in options
 
 
+class _FakeOpenVino:
+    """Fake ``openvino`` package: ``Core().compile_model`` records its calls and returns a model
+    whose infer requests reuse one output buffer, as OpenVINO's do."""
+
+    def __init__(self, *, fail: bool = False, reject_large_allocations: bool = False) -> None:
+        self.compiles: list[tuple[str, str, dict[str, str]]] = []
+        self.requests: list[Any] = []
+        env = self
+
+        class Dim:
+            def __init__(self, length: int | None) -> None:
+                self.is_static = length is not None
+                self._length = length
+
+            def get_length(self) -> int:
+                assert self._length is not None
+                return self._length
+
+        class Port:
+            def __init__(self, name: str, shape: list[int | None], element: str) -> None:
+                self._name, self._shape, self._element = name, shape, element
+
+            def get_any_name(self) -> str:
+                return self._name
+
+            def get_names(self) -> set[str]:
+                return {self._name}
+
+            def get_partial_shape(self) -> list[Dim]:
+                return [Dim(length) for length in self._shape]
+
+            def get_element_type(self) -> Any:
+                return types.SimpleNamespace(get_type_name=lambda: self._element)
+
+        class InferRequest:
+            def __init__(self, compiled: Any) -> None:
+                self._compiled = compiled
+                self._buffers = {port: np.zeros((1, 2), np.float32) for port in compiled.outputs}
+                env.requests.append(self)
+
+            def infer(self, feeds: dict[str, Any]) -> dict[Any, Any]:
+                total = float(sum(np.asarray(value).sum() for value in feeds.values()))
+                for index, buffer in enumerate(self._buffers.values()):
+                    buffer[...] = total + index
+                return self._buffers
+
+        class CompiledModel:
+            def __init__(self) -> None:
+                self.inputs = [Port("images", [None, 3, 640, 640], "f32")]
+                self.outputs = [Port("boxes", [1, None], "f32"), Port("scores", [1, 2], "u8")]
+
+            def create_infer_request(self) -> InferRequest:
+                return InferRequest(self)
+
+        class Core:
+            def compile_model(self, path: str, device: str, config: dict[str, str]) -> CompiledModel:
+                env.compiles.append((path, device, dict(config)))
+                if reject_large_allocations and "GPU_ENABLE_LARGE_ALLOCATIONS" in config:
+                    raise RuntimeError("Unsupported property GPU_ENABLE_LARGE_ALLOCATIONS by CPU plugin")
+                if fail:
+                    raise RuntimeError("GPU compile failed")
+                return CompiledModel()
+
+        self.module = types.SimpleNamespace(Core=Core, __version__="test")
+
+
+def _gpu_session(
+    monkeypatch, tmp_path: Path, *, backend: str, device: str = "GPU", fail: bool = False,
+    reject_large_allocations: bool = False,
+):
+    env = _install_fake_ort(monkeypatch)
+    openvino = _FakeOpenVino(fail=fail, reject_large_allocations=reject_large_allocations)
+    monkeypatch.setitem(sys.modules, "openvino", openvino.module)
+    probe = ort_runtime.OpenVinoProbeResult((("CPU", "CPU"), ("GPU", "Intel(R) Graphics (iGPU)")))
+    monkeypatch.setattr(ort_runtime, "probe_openvino_status", lambda: probe)
+    accel = AccelerationConfig(
+        provider="openvino", openvino_device=device, openvino_cache_dir=str(tmp_path / "ov_cache"),
+        openvino_precision="FP16", openvino_onnx_backend=backend,
+    )
+    session, provider = create_onnx_session(tmp_path / "yolox.onnx", acceleration=accel, label="aiport:yolox_m")
+    return env, openvino, session, provider
+
+
+def test_openvino_package_compiles_gpu_models_instead_of_onnxruntime(monkeypatch, tmp_path):
+    env, openvino, session, provider = _gpu_session(monkeypatch, tmp_path, backend="openvino")
+
+    assert env.calls == []  # no onnxruntime-openvino session, so no second GPU plugin
+    assert openvino.compiles == [(
+        str(tmp_path / "yolox.onnx"), "GPU",
+        {"CACHE_DIR": str(tmp_path / "ov_cache"), "INFERENCE_PRECISION_HINT": "f16",
+         "GPU_ENABLE_LARGE_ALLOCATIONS": "YES"},
+    )]
+    assert provider == f"{OPENVINO_EP}(GPU)"
+    assert session.provider == provider and not session.fell_back
+    assert session.get_providers() == [OPENVINO_EP]
+    [image] = session.get_inputs()
+    assert (image.name, image.shape, image.type) == ("images", [None, 3, 640, 640], "tensor(float)")
+    assert [(o.name, o.type) for o in session.get_outputs()] == [("boxes", "tensor(float)"), ("scores", "tensor(uint8)")]
+
+    first = session.run(None, {"images": np.ones((1, 3, 2, 2), np.float32)})
+    second = session.run(["scores"], {"images": np.zeros((1, 3, 2, 2), np.float32)})
+    # The caller owns the arrays: the next run must not overwrite the first result.
+    assert [float(out[0, 0]) for out in first] == [12.0, 13.0]
+    assert [float(out[0, 0]) for out in second] == [1.0]
+
+
+def test_openvino_package_session_has_one_infer_request_per_thread(monkeypatch, tmp_path):
+    _, openvino, session, _ = _gpu_session(monkeypatch, tmp_path, backend="openvino")
+    feeds = {"images": np.ones((1, 3, 2, 2), np.float32)}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        barrier = threading.Barrier(3)
+
+        def run() -> None:
+            barrier.wait()
+            session.run(None, feeds)
+            session.run(None, feeds)
+
+        for future in [pool.submit(run) for _ in range(3)]:
+            future.result()
+    assert len(openvino.requests) == 3
+
+
+def test_openvino_package_compile_failure_uses_cpu_not_onnxruntime_openvino(monkeypatch, tmp_path, caplog):
+    with caplog.at_level("WARNING", logger="keystone.ort_runtime"):
+        env, openvino, session, provider = _gpu_session(monkeypatch, tmp_path, backend="openvino", fail=True)
+    assert len(openvino.compiles) == 1
+    # ONNX Runtime's OpenVINO provider would load the second GPU plugin next to the caption model.
+    assert [call["providers"] for call in env.calls] == [[CPU_EP]]
+    assert provider == CPU_EP
+    assert session.fell_back and "could not compile" in session.fallback_reason
+    assert any("aiport:yolox_m" in r.getMessage() and "Using CPU" in r.getMessage() for r in caplog.records)
+
+
+def test_openvino_package_retries_without_large_allocations(monkeypatch, tmp_path):
+    env, openvino, session, provider = _gpu_session(
+        monkeypatch, tmp_path, backend="openvino", reject_large_allocations=True
+    )
+    assert ["GPU_ENABLE_LARGE_ALLOCATIONS" in config for _, _, config in openvino.compiles] == [True, False]
+    assert env.calls == []
+    assert provider == f"{OPENVINO_EP}(GPU)" and not session.fell_back
+
+
+@pytest.mark.parametrize(("backend", "device"), [("onnxruntime", "GPU"), ("openvino", "CPU")])
+def test_onnxruntime_openvino_provider_when_not_a_gpu_or_not_selected(monkeypatch, tmp_path, backend, device):
+    env, openvino, _, provider = _gpu_session(monkeypatch, tmp_path, backend=backend, device=device)
+    assert openvino.compiles == []
+    assert [call["providers"] for call in env.calls] == [[OPENVINO_EP, CPU_EP]]
+    assert provider == f"{OPENVINO_EP}({device})"
+
+
+@pytest.mark.parametrize(
+    ("ai_key", "vision_provider", "backend", "resolved"),
+    [
+        (True, "openvino", None, "openvino"),
+        (True, "ollama", None, "onnxruntime"),
+        (True, "openvino", "onnxruntime", "onnxruntime"),
+        (True, "ollama", "OpenVINO", "openvino"),
+        # An AI-Port-only instance starts no caption client, so auto keeps ONNX Runtime...
+        (False, "openvino", None, "onnxruntime"),
+        # ...and an explicit choice still wins.
+        (False, "openvino", "openvino", "openvino"),
+        (False, "ollama", "openvino", "openvino"),
+    ],
+)
+def test_openvino_onnx_backend_follows_the_caption_provider(tmp_path, ai_key, vision_provider, backend, resolved):
+    acceleration = "" if backend is None else f"acceleration:\n  openvino_onnx_backend: {backend}\n"
+    device = "" if ai_key else "device:\n  enabled: false\naiport:\n  enabled: true\n"
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"controller:\n  host: 192.0.2.10\n{device}vision:\n  provider: {vision_provider}\n{acceleration}",
+        encoding="utf-8",
+    )
+    assert load_config(path, use_env=False).acceleration.openvino_onnx_backend == resolved
+
+
+def test_openvino_onnx_backend_rejects_unknown_values(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "controller:\n  host: 192.0.2.10\nacceleration:\n  openvino_onnx_backend: tensorrt\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="openvino_onnx_backend"):
+        load_config(path, use_env=False)
+
+
 @pytest.mark.parametrize("device", ["AUTO:GPU,CPU", "CPU"])
 def test_create_onnx_session_avoids_openvino_after_probe_crash(monkeypatch, device):
     env = _install_fake_ort(monkeypatch)

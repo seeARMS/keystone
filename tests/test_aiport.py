@@ -2103,6 +2103,14 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
     # The red box appears for half a second and has already vanished when the alarm arrives.
     clip = await _motion_clip(svc.config.ffmpeg_path, 8, 1.25, 1.70)
     video = cam.motion_video = MotionVideoBuffer()
+    waiting_for_packets = asyncio.Event()
+    wait_for_packets = video._arrived.wait
+
+    async def wait_for_more_video():
+        waiting_for_packets.set()
+        await wait_for_packets()
+
+    monkeypatch.setattr(video._arrived, "wait", wait_for_more_video)
     cam.camera_motion_selected = cam.motion_uses_relay_clock = True
     cam.motion_listener = asyncio.create_task(asyncio.Event().wait())
     svc._motion_policies[cam.device_id] = BasicMotionPolicy((1,))
@@ -2183,12 +2191,14 @@ async def test_sleeping_camera_replays_a_short_alarm(tmp_path, monkeypatch, clas
             cam.relay.running = True
             for packet in frames[:24]:
                 video.append(*packet)
+        waiting_for_packets.clear()
         cam.motion_edges.extend([(True, start + 1250), (False, start + 2000)])
         video.motion_changed.set()
-        await asyncio.sleep(.02)
-        for packet in frames[24:]:
-            video.append(*packet)
         async with asyncio.timeout(6):
+            # Advancing the recording can evict its first GOP before FFmpeg receives it.
+            await waiting_for_packets.wait()
+            for packet in frames[24:]:
+                video.append(*packet)
             while not any(p.get("edgeType") in {"leave", "stop"} for _, p in sent):
                 await asyncio.sleep(.02)
             if stop:
@@ -4810,12 +4820,25 @@ def _analyzer_stream_process():
     )
 
 
-async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("release_at", "processed_indices", "invalid_pts", "cached_seconds", "relay_jump", "expected_lag"),
+    [
+        pytest.param(102.5, [0, 1, 2, 3, 4], None, 0, False, 1250, id="short-burst"),
+        pytest.param(102.5, [0, 1, 3, 4], 11_000, 0, False, 750, id="calibration-gap"),
+        pytest.param(104.25, [0, 1, 4], 12_000, 0, False, 2250, id="newest-frame-fallback"),
+        pytest.param(104.25, [0, 1, 4], None, 0, False, 2250, id="stale-backlog"),
+        pytest.param(102.5, [0, 1, 2, 3, 4], None, 5, False, 2500, id="cached-gop"),
+        pytest.param(103.0, [0, 1, 2, 3, 4], None, 0, True, 1750, id="relay-jump"),
+    ],
+)
+async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
+    tmp_path, monkeypatch, release_at, processed_indices, invalid_pts, cached_seconds, relay_jump, expected_lag,
+):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.enabled = False
     svc.config.aiport.camera_clock = "ALL"
     svc.config.aiport.detect_fps = 2
-    now = 100.0
+    now = 100.0 + cached_seconds
     clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
     monkeypatch.setattr(aiport, "time", clock)
     monkeypatch.setattr(aiport_flv, "time", clock)
@@ -4823,17 +4846,24 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
     monkeypatch.setattr(relay, "start", lambda: None)
     local = relay.subscribe_local()
     local.first_ts_ms = 10_000
-    local.mark_live(10_000)
+    local.record_wall_anchor(10_000, 100_000)
+    local.late_until_ms = 10_000 + cached_seconds * 1000
+    local.mark_live(local.late_until_ms, wall_ms=100_000 + cached_seconds * 1000)
     timing = Mock(wraps=local.frame_timing)
     monkeypatch.setattr(local, "frame_timing", timing)
     monkeypatch.setattr(relay, "subscribe_local", lambda: local)
 
     pts_clock = aiport.CameraClock()
+    media_clock = local.camera_clock = aiport.CameraClock()
     for pts in (9_000, 9_500, 10_000):
         prft = struct.pack(">IIQQ", 1 << 24, 1, ((2_208_988_800 + 100) << 32) + (pts << 32) // 1000, pts * 90)
-        pts_clock.observe(prft, 90_000 + pts)
-    lookup = Mock(wraps=pts_clock._calibration_for_pts)
-    monkeypatch.setattr(pts_clock, "_calibration_for_pts", lookup)
+        media_clock.observe(prft, 90_000 + pts)
+    if invalid_pts is not None:
+        # Split a calibrated PTS interval around a gap, with a new epoch after it.
+        origin_ms, epoch = media_clock._calibration_for_pts(invalid_pts)
+        media_clock.calibration_history.append((9_000, invalid_pts, origin_ms, epoch))
+        media_clock.calibration_pts_ms = invalid_pts + 500
+        media_clock.epoch = object()
     monkeypatch.setattr(aiport, "CameraClock", lambda: pts_clock)
 
     proc = _analyzer_stream_process()
@@ -4844,7 +4874,6 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
     baseline = asyncio.Event()
     busy = asyncio.Event()
     release = asyncio.Event()
-    dropped = asyncio.Event()
     visited = []
     small = [_make_jpeg((x * 50, 0, 0)) for x in range(5)]
     large = [_encode_jpeg(Image.new("RGB", (1280, 720), (x * 50, 0, 0))) for x in range(5)]
@@ -4866,13 +4895,6 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             await release.wait()
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
-    record_drop = cam.record_analyzer_drop
-
-    def on_drop(at):
-        record_drop(at)
-        if cam.frames_dropped == 2:
-            dropped.set()
-
     update = Mock(wraps=cam.tracker.update)
     monkeypatch.setattr(
         aiport, "MotionGate",
@@ -4881,10 +4903,10 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             scene_transition=False,
         ),
     )
-    monkeypatch.setattr(cam, "record_analyzer_drop", on_drop)
     monkeypatch.setattr(cam.tracker, "update", update)
     monkeypatch.setattr(svc.detector, "detect", detect)
-    monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
     task = asyncio.create_task(svc._analyze_camera_loop(cam))
     try:
@@ -4895,25 +4917,30 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
             proc.stdout.feed_data(small[0])
             await baseline.wait()
 
-            now = 100.5
+            now = 100.5 + cached_seconds
             proc.stderr.feed_data(b"keystone_frame 21 1/2\n")
             proc.stdout.feed_data(small[1])
             await busy.wait()
-            # Inference is still on frame 2. Its snapshot may arrive even after
-            # the analyzer has discarded frames 3 and 4 from the mailbox.
-            now = 102.0
+            # Inference is still on frame 2 when three frames arrive together.
+            if relay_jump:
+                now = 101.0
+                local.mark_live(11_000, wall_ms=101_000)
+                now = 102.0
+                local.mark_live(12_000, wall_ms=102_000)
+            now = 102.0 + cached_seconds
             proc.stdout.feed_data(small[2][:2])
             await asyncio.sleep(0)
             proc.stdout.feed_data(small[2][2:] + small[3] + small[4])
-            await dropped.wait()
             snapshots = cam.snapshot_frames
             for image in large[1:]:
                 await asyncio.to_thread(os.write, writer, image)
             assert await snapshots.frame(5) == large[4]
-            assert snapshots._frames == {2: large[1], 5: large[4]}
-            assert svc.status()["pairedCameras"][0]["analyzerDroppedRecent"] == 2
+            assert snapshots._frames == dict(enumerate(large[1:], start=2))
+            assert cam.frames_dropped == 0
 
-            now = 104.0
+            now = release_at + cached_seconds
+            if relay_jump:
+                local.mark_live(18_300, wall_ms=103_000)
             release.set()
             # Deliberately let the JPEG consumer reach the PTS queue before
             # the corresponding lines become available on stderr.
@@ -4928,17 +4955,86 @@ async def test_live_analyzer_skips_frames_and_keeps_snapshot_and_pts_alignment(t
         if writer is not None:
             os.close(writer)
 
-    assert visited == [small[0], small[1], small[4]]
-    assert [call.args for call in timing.call_args_list] == [(250, 100.0), (750, 100.5), (2250, 102.0)]
-    assert [call.args[0] for call in lookup.call_args_list] == [10_000, 10_500, 12_000]
+    assert visited == [small[i] for i in processed_indices]
+    assert [call.args for call in timing.call_args_list] == [
+        (250 + 500 * i, arrived_at + cached_seconds)
+        for i, arrived_at in enumerate((100.0, 100.5, 102.0, 102.0, 102.0))
+    ]
     assert pts_clock.frame_times.empty() and not pts_clock.failed
-    assert [call.args[1] for call in update.call_args_list] == [large[1], large[4]]
-    assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [100_500, 102_000]
+    assert [call.args[1] for call in update.call_args_list] == [large[i] for i in processed_indices[1:]]
+    assert [call.kwargs["wall_ms"] for call in update.call_args_list] == [
+        100_000 + 500 * i for i in processed_indices[1:]
+    ]
+    edges = [
+        call.args[1]["edgeType"] for call in send.await_args_list
+        if call.args[0] == "EventSmartDetect" and call.args[1]["edgeType"] != "moving"
+    ]
+    assert edges == (["enter", "leave", "enter"] if invalid_pts is not None else ["enter"])
+    drops = len(small) - len(processed_indices)
     svc._cameras[cam.device_id] = cam
-    assert svc.status()["pairedCameras"][0]["framesDropped"] == 2
-    now = 402.0
     status = svc.status()["pairedCameras"][0]
-    assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (3, 2, 0)
+    assert status["analyzerDroppedRecent"] == drops
+    assert status["analyzerLagMs"] == expected_lag
+    now += 300.0
+    status = svc.status()["pairedCameras"][0]
+    assert (status["framesAnalyzed"], status["framesDropped"], status["analyzerDroppedRecent"]) == (
+        len(processed_indices), drops, 0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("detect_fps", "chunk_sizes"), [(2, [5]), (2, [8]), (2, [5, 3]), (24, [35])],
+    ids=["sample-limit", "large-single-read", "split-reads", "absolute-frame-limit"],
+)
+async def test_live_analyzer_skips_to_newest_after_an_oversized_burst(detect_fps, chunk_sizes):
+    stream = asyncio.StreamReader()
+    dropped = Mock()
+    camera_clock = SimpleNamespace(calibrated=True, failed=False)
+    reader = aiport._AnalyzerFrameReader(
+        stream, lambda _: (0, 0, 0), dropped, camera_clock=camera_clock, detect_fps=detect_fps,
+    )
+    try:
+        jpeg = _make_jpeg()
+        for chunk_size in chunk_sizes:
+            stream.feed_data(jpeg * chunk_size)
+            await asyncio.sleep(0)
+        newest = sum(chunk_sizes)
+        assert (await reader.next_frame()).frame_index == newest
+        assert [call.args[0] for call in dropped.call_args_list] == list(range(2, newest + 1))
+
+        stream.feed_data(jpeg * 2)
+        stream.feed_eof()
+        assert (await reader.next_frame()).frame_index == newest + 1
+        assert (await reader.next_frame()).frame_index == newest + 2
+        assert await reader.next_frame() is None
+    finally:
+        await reader.close()
+
+
+@pytest.mark.parametrize("clock_fails", ["pts", "media"])
+async def test_live_analyzer_skips_to_newest_when_camera_clock_stops_working(clock_fails):
+    stream = asyncio.StreamReader()
+    dropped = Mock()
+    pts_clock = SimpleNamespace(calibrated=False, failed=False)
+    media_clock = SimpleNamespace(calibrated=True)
+    local = SimpleNamespace(camera_clock=media_clock, overflowed=False, frame_timing=lambda *_: None)
+    reader = aiport._AnalyzerFrameReader(
+        stream, lambda _: (0, 0, 0), dropped, local=local, camera_clock=pts_clock, detect_fps=2,
+    )
+    try:
+        stream.feed_data(_make_jpeg() * 3)
+        await asyncio.sleep(0)
+        dropped.assert_not_called()
+        if clock_fails == "pts":
+            pts_clock.failed = True
+        else:
+            media_clock.calibrated = False
+        stream.feed_eof()
+        assert (await reader.next_frame()).frame_index == 3
+        assert await reader.next_frame() is None
+        assert [call.args[0] for call in dropped.call_args_list] == [2, 3]
+    finally:
+        await reader.close()
 
 
 @pytest.mark.parametrize("while_busy", [False, True])

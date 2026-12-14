@@ -6,10 +6,20 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Sequence
+from io import BytesIO
 
 import numpy as np
+from PIL import Image, ImageFilter
 
-from .aiport_detector import Detection, _iou_norm, box_norm_to_1000, center_crop_box
+from .aiport_detector import (
+    MOTION_GRID_SHAPE,
+    Detection,
+    _exposure_gain,
+    _iou_norm,
+    _roi_bounds,
+    box_norm_to_1000,
+    center_crop_box,
+)
 from .aiport_motion import Box
 from .aiport_package import pad_box_norm
 from .config import AiPortConfig
@@ -67,6 +77,73 @@ _SPOTTER_PAD_SCALE = 1.5
 # Cap below SmartDetectTracker.instant_confirm_conf (0.80) so CLIP-only finds always need 2 frames.
 _SPOTTER_CONF_FLOOR = 0.58
 _SPOTTER_CONF_CEIL = 0.75
+
+# Reflection checks use 8-bit luma. Require enough changed pixels for a meaningful
+# comparison and avoid interpreting low-contrast sensor noise as background detail.
+_REFLECTION_DELTA = 15
+_REFLECTION_MIN_PIXELS = 64
+_REFLECTION_MIN_GAIN = 20
+_REFLECTION_MIN_TEXTURE_STD = 2.5
+_REFLECTION_MIN_CORRELATION = 0.60
+
+
+def _is_reflection(
+    current: Image.Image, reference: Image.Image, gain: float = 1.0, shift: float = 0.0,
+) -> bool:
+    """An IR reflection brightens the ground while leaving its fine detail visible."""
+    blur = ImageFilter.GaussianBlur(2.6)
+    now = np.asarray(current.filter(blur), dtype=np.float32)
+    before = np.asarray(reference.filter(blur), dtype=np.float32)
+    delta = now - (gain * before + shift)
+    # A moving reflection can also darken its previous position. Require more
+    # brightened pixels and measure texture only where the reflection arrived. Including
+    # the unchanged surroundings would make small opaque animals look transparent.
+    bright = delta > _REFLECTION_DELTA
+    count = np.count_nonzero(bright)
+    if count < _REFLECTION_MIN_PIXELS or count <= np.count_nonzero(delta < -_REFLECTION_DELTA):
+        return False
+    if delta[bright].mean() < _REFLECTION_MIN_GAIN:
+        return False
+    texture = (np.asarray(current) - now)[bright]
+    background = (np.asarray(reference) - before)[bright]
+    # Flat or saturated areas cannot establish that the same texture survived.
+    if min(texture.std(), background.std()) < _REFLECTION_MIN_TEXTURE_STD:
+        return False
+    return bool(np.corrcoef(texture, background)[0, 1] >= _REFLECTION_MIN_CORRELATION)
+
+
+def _reflection_luma(frame: Image.Image, size: tuple[int, int]) -> Image.Image:
+    # JPEG can decode luma and downsample directly at power-of-two scales.
+    frame.draft("L", size)
+    gray = frame if frame.mode == "L" else frame.convert("L")
+    return gray if gray.size == size else gray.resize(size)
+
+
+def _reflection_indices(image: bytes, reference: bytes, boxes: list[Box]) -> set[int]:
+    try:
+        with Image.open(BytesIO(image)) as current, Image.open(BytesIO(reference)) as quiet:
+            # An idle detector frame and an active snapshot can have different widths.
+            # Compare on the smaller grid, allowing for FFmpeg's even-height rounding.
+            size = min(current.size, quiet.size)
+            if abs(current.height / current.width - quiet.height / quiet.width) * size[0] > 2:
+                return set()
+            now = _reflection_luma(current, size)
+            before = _reflection_luma(quiet, size)
+            # Estimate exposure once over the whole scene. A small animal can fill its
+            # motion box, but cannot dominate the global median.
+            grid = MOTION_GRID_SHAPE[::-1]
+            curr_grid = np.asarray(now.resize(grid, Image.Resampling.BILINEAR), dtype=np.float32)
+            ref_grid = np.asarray(before.resize(grid, Image.Resampling.BILINEAR), dtype=np.float32)
+            gain = _exposure_gain(ref_grid, curr_grid)
+            shift = float(np.median(curr_grid - gain * ref_grid))
+            bounds = [_roi_bounds(size[::-1], box) for box in boxes]
+            return {
+                i for i, rect in enumerate(bounds)
+                if _is_reflection(now.crop(rect), before.crop(rect), gain, shift)
+            }
+    except OSError:
+        # A missing pixel comparison should not disable the model or start its retry timer.
+        return set()
 
 
 def _square_context_crop(
@@ -190,6 +267,7 @@ class ClipAnimalSpotter:
         self._pending: asyncio.Task[list[Detection] | None] | None = None
         self._retry_after = 0.0
         self.checked = self.matched = self.rejected = self.skipped = 0
+        self.reflections = 0
 
     @property
     def enabled(self) -> bool:
@@ -208,6 +286,7 @@ class ClipAnimalSpotter:
             "checked": self.checked,
             "matched": self.matched,
             "rejected": self.rejected,
+            "reflections": self.reflections,
             "skipped": self.skipped,
         }
 
@@ -273,6 +352,16 @@ class ClipAnimalSpotter:
                     max(_SPOTTER_CONF_FLOOR, _SPOTTER_CONF_FLOOR + (margin - _SPOTTER_MIN_MARGIN) * 3.0),
                 )
                 candidates.append((conf, idx, box))
+            # Only decode the frames again for likely animals. Check the original motion
+            # boxes before deduplication so glare cannot displace a nearby real animal.
+            if candidates and ref_image and ref_vecs is not None:
+                glare = await asyncio.to_thread(
+                    _reflection_indices, image, ref_image, [box for _, _, box in candidates],
+                )
+                self.rejected += len(glare)
+                self.reflections += len(glare)
+                candidates = [item for i, item in enumerate(candidates) if i not in glare]
+
             # Two nearby blobs on one animal can share overlapping padded CLIP crops; keep only
             # the strongest detection per overlapping context crop so one animal gets one track.
             candidates.sort(key=lambda item: item[0], reverse=True)

@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from keystone.aiport import AiPortService, MotionCrops, PairedCameraState
-from keystone.aiport_animal import _WILDLIFE_POSITIVE_PROMPTS, ClipAnimalSpotter
+from keystone.aiport_animal import _WILDLIFE_POSITIVE_PROMPTS, ClipAnimalSpotter, _is_reflection
 from keystone.aiport_detector import (
     MOTION_GRID_SHAPE,
     Detection,
@@ -27,6 +27,12 @@ SIZE = (640 / 1920, 640 / 1080)  # a model-input crop of a 1920 x 1080 snapshot 
 SQUIRREL = (0.685, 0.375, 0.715, 0.425)  # box around a 30-pixel blob at (0.7, 0.4)
 
 
+def _jpeg(pixels: np.ndarray) -> bytes:
+    buf = BytesIO()
+    Image.fromarray(pixels.astype(np.uint8)).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
 def _scene(*blobs: tuple[float, float, int], size: tuple[int, int] = (960, 540)) -> bytes:
     """Static textured frame with bright squares of ``blob_size`` pixels (at 960w scale) at normalized centers."""
     w, h = size
@@ -37,9 +43,7 @@ def _scene(*blobs: tuple[float, float, int], size: tuple[int, int] = (960, 540))
         cx, cy = round(bx * w), round(by * h)
         hx, hy = max(1, round(blob_size * sx / 2)), max(1, round(blob_size * sy / 2))
         pixels[max(0, cy - hy):min(h, cy + hy), max(0, cx - hx):min(w, cx + hx)] = 200
-    buf = BytesIO()
-    Image.fromarray(pixels.astype(np.uint8)).save(buf, format="JPEG", quality=90)
-    return buf.getvalue()
+    return _jpeg(pixels)
 
 
 def _gate(*frames: bytes) -> MotionGate:
@@ -465,6 +469,78 @@ async def test_clip_animal_spotter_rejects_shadow_shifts_and_strictly_gates_miss
     assert await spotter.spot(b"ambiguous_unref", None, [SQUIRREL], img_size=(1920, 1080)) == []
     assert len(await spotter.spot(b"clear_unref", None, [SQUIRREL], img_size=(1920, 1080))) == 1
     assert len(await spotter.spot(b"real_curr", b"real_ref", [SQUIRREL], img_size=(1920, 1080))) == 1
+
+
+@pytest.mark.parametrize(("current_scale", "ref_scale"), [(1, 1), (2, 1), (1, 2)])
+async def test_clip_spotter_rejects_translucent_glare_but_keeps_opaque_animal_in_same_frame(current_scale, ref_scale):
+    # Both patches brighten by the same amount and pass the CLIP checks. Only the
+    # reflection preserves the texture of the ground in the changed pixels.
+    rng = np.random.default_rng(23)
+    ground = rng.integers(25, 85, size=(360, 640))
+    frame = ground.copy()
+    # At the original resolution the overlapping context crops would keep only the first match.
+    frame[100:130, 100:130] += 55
+    frame[100:130, 145:175] = rng.integers(80, 140, size=(30, 30))
+    # An ONVIF idle reference can be a detector frame paired with a larger snapshot.
+    ref = _jpeg(ground.repeat(ref_scale, axis=0).repeat(ref_scale, axis=1))
+    image = _jpeg(frame.repeat(current_scale, axis=0).repeat(current_scale, axis=1))
+    glare = (95 / 640, 95 / 360, 135 / 640, 135 / 360)
+    animal = (140 / 640, 95 / 360, 180 / 640, 135 / 360)
+    embedder = _FakeClipEmbedder({ref: _unit_vec(1), image: _unit_vec(0)})
+    spotter = ClipAnimalSpotter(AiPortConfig(motion_crops=2), embedder)
+
+    found = await spotter.spot(image, ref, [glare, animal], img_size=(640 * current_scale, 360 * current_scale))
+    assert [d.box_norm for d in found] == [animal]
+    assert (spotter.checked, spotter.rejected, spotter.matched, spotter.skipped) == (2, 1, 1, 0)
+    assert spotter.status()["reflections"] == 1
+    assert embedder.calls == 2
+
+
+@pytest.mark.parametrize(("gain", "shift"), [(1, 45), (1.5, 0)])
+async def test_clip_spotter_keeps_dark_animal_during_exposure_increase(gain, shift):
+    ground = np.random.default_rng(17).integers(25, 85, size=(360, 640))
+    ground[:180, :240] += 70  # Brighter than the scene median, so a gain needs more than a fixed offset.
+    frame = ground * gain + shift
+    # Brightened ground around a small opaque animal still has the reference texture.
+    frame[110:130, 110:130] = 20
+    ref, image = _jpeg(ground), _jpeg(frame)
+    animal = (100 / 640, 100 / 360, 140 / 640, 140 / 360)
+    embedder = _FakeClipEmbedder({ref: _unit_vec(1), image: _unit_vec(0)})
+    spotter = ClipAnimalSpotter(AiPortConfig(motion_crops=1), embedder)
+    found = await spotter.spot(image, ref, [animal], img_size=(640, 360))
+    assert [d.box_norm for d in found] == [animal]
+    assert spotter.status()["reflections"] == 0
+
+
+def test_reflection_requires_brightening_and_resolved_texture_in_the_changed_pixels():
+    pixels = np.random.default_rng(5).integers(60, 140, size=(80, 80), dtype=np.uint8)
+    reference = Image.fromarray(pixels)
+    frame = pixels.copy()
+    frame[26:54, 26:54] = 230  # Opaque white animal against otherwise identical ground.
+    assert not _is_reflection(Image.fromarray(frame), reference)
+    assert not _is_reflection(Image.fromarray(pixels - 40), reference)
+    assert not _is_reflection(Image.fromarray(pixels + 8), reference)
+    assert not _is_reflection(Image.new("L", (80, 80), 130), Image.new("L", (80, 80), 50))
+    assert not _is_reflection(Image.fromarray(pixels[:6, :6] + 60), reference.crop((0, 0, 6, 6)))
+
+
+def test_reflection_moves_across_a_reference_already_containing_glare():
+    ground = np.random.default_rng(8).integers(30, 95, size=(64, 64), dtype=np.uint8)
+    previous = ground.copy()
+    previous[:, :24] += 60
+    current = ground.copy()
+    current[:, 28:] += 50
+    assert _is_reflection(Image.fromarray(current), Image.fromarray(previous))
+
+
+async def test_spotter_keeps_matches_without_comparable_reference_pixels():
+    image = _scene((0.7, 0.4, 30))
+    different_aspect = _scene(size=(640, 480))
+    embedder = _FakeClipEmbedder({image: _unit_vec(0), different_aspect: _unit_vec(1), b"invalid": _unit_vec(1)})
+    spotter = ClipAnimalSpotter(AiPortConfig(motion_crops=1), embedder)
+    for ref in (None, different_aspect, b"invalid"):
+        assert len(await spotter.spot(image, ref, [SQUIRREL], img_size=(960, 540))) == 1
+    assert spotter.status()["reflections"] == 0
 
 
 async def test_baseline_seeds_quiet_ref_for_windy_rtsp_camera(tmp_path, monkeypatch):

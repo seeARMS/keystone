@@ -76,11 +76,10 @@ _OCCUPANCY_RULE = (
 DEFAULT_SYSTEM_PROMPT = (
     "Analyze security camera frames. Return ONLY compact single-line JSON (no markdown).\n"
     "Compare chronological frames. If a vehicle changes position, describe its motion "
-    "(driving past, turning, entering, exiting). Say parked only if stationary across all frames.\n"
+    "from visible displacement. Say parked only if stationary across all frames.\n"
     f"{_OCCUPANCY_RULE}\n"
-    "Use layout hints for direction and related sightings for details "
-    "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
-    "Describe visible actions and details: color, badged make, body type, carrier, clothing, accessories, species.\n"
+    "Verify layout and sighting hints (vehicle make/model, carrier, clothing, species) visually. "
+    "Count distinct subjects visible together. Omit guesses, night vision colors and unmarked brands.\n"
     f"{NAME_RULES}"
     'Schema: {"description":"<=22 word sentence","tags":["lowercase"],'
     '"subjects":["person"|"vehicle"|"animal"|"package"],'
@@ -119,6 +118,35 @@ _JSON_SCHEMA: dict[str, Any] = {
     "required": ["description", "tags"],
 }
 
+_ANIMAL_SCHEMA = {
+    **_JSON_SCHEMA,
+    "properties": {
+        "visible_features": {"type": "string"},
+        "animal_evidence": {"type": "string", "enum": ["clear", "uncertain", "absent"]},
+        **_JSON_SCHEMA["properties"],
+    },
+    "required": ["visible_features", "animal_evidence", "animals", *_JSON_SCHEMA["required"]],
+}
+
+# Never let a second free-form model field repeat a rejected identification.
+# Render only the verified presence/absence, or keep metadata alone for other locales.
+_ANIMAL_CAPTIONS = {
+    "de": ("Ein Tier ist zu sehen.", "Kein Tier zu sehen."),
+    "es": ("Se ve un animal.", "No se ve ningún animal."),
+    "fr": ("Un animal est visible.", "Aucun animal visible."),
+    "it": ("È visibile un animale.", "Nessun animale visibile."),
+    "ja": ("動物が見えます。", "動物は見えません。"),
+    "ko": ("동물이 보입니다.", "동물이 보이지 않습니다."),
+    "nl": ("Een dier is zichtbaar.", "Geen dier zichtbaar."),
+    "pt": ("Um animal está visível.", "Nenhum animal visível."),
+    "ru": ("Видно животное.", "Животных не видно."),
+    "zh": ("可以看到动物。", "未看到动物。"),
+}
+_LANGUAGE_CODES = {
+    "german": "de", "spanish": "es", "french": "fr", "italian": "it", "japanese": "ja",
+    "korean": "ko", "dutch": "nl", "portuguese": "pt", "russian": "ru", "chinese": "zh",
+}
+
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
@@ -149,6 +177,19 @@ class VisionResult:
     subjects: list[str] | None = None
     animals: list[str] | None = None
     vehicle_interaction: str | None = None
+    animal_evidence: str | None = None
+
+    def without_species(self, *, absent: bool, language: str) -> VisionResult:
+        subjects = [s for s in self.subjects or () if s != "animal"]
+        if not absent:
+            subjects.append("animal")
+        if language:
+            key = language.strip().casefold().replace("_", "-").split("-")[0]
+            captions = _ANIMAL_CAPTIONS.get(_LANGUAGE_CODES.get(key, key))
+            description = captions[int(absent)] if captions else ""
+        else:
+            description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
+        return VisionResult(description=description, subjects=subjects, animals=[], tags=subjects)
 
 
 def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
@@ -210,6 +251,25 @@ def prepare_image_jpeg(image_bytes: bytes, max_side: int = 960, quality: int = 8
             rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
         out = BytesIO()
         rgb.save(out, format="JPEG", quality=quality)
+        return out.getvalue()
+
+
+DETAIL_SIZE = 384
+DETAIL_PADDING = 3
+
+
+def _detail_crop(raw: bytes, box: tuple[float, float, float, float], max_side: int) -> bytes:
+    """Leave context around a moving subject, even at the frame edge."""
+    with Image.open(BytesIO(raw)) as image:
+        left, top, right, bottom = box
+        w, h = image.size
+        side = min(w, h, max(64, round(DETAIL_PADDING * max((right - left) * w, (bottom - top) * h))))
+        x = max(0, min(w - side, round(((left + right) * w - side) / 2)))
+        y = max(0, min(h - side, round(((top + bottom) * h - side) / 2)))
+        detail = image.crop((x, y, x + side, y + side)).convert("RGB")
+        size = min(DETAIL_SIZE, max_side)
+        out = BytesIO()
+        detail.resize((size, size), Image.Resampling.LANCZOS).save(out, format="JPEG", quality=90)
         return out.getvalue()
 
 
@@ -453,6 +513,10 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
+    evidence = parsed.get("animal_evidence")
+    features = parsed.get("visible_features")
+    if evidence == "clear" and not (isinstance(features, str) and features.strip()):
+        evidence = "uncertain"
     return VisionResult(
         description=desc,
         tags=tags,
@@ -460,6 +524,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         subjects=subjects,
         animals=animals,
         vehicle_interaction=vehicle_interaction,
+        animal_evidence=evidence if evidence in ("clear", "uncertain", "absent") else None,
     )
 
 
@@ -669,6 +734,8 @@ class VisionClient:
         people: list[str] | None = None,
         vehicles: list[str] | None = None,
         focus_objects: list[str] | None = None,
+        detail_regions: dict[int, tuple[float, float, float, float]] | None = None,
+        single_animal: bool = False,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
@@ -711,7 +778,39 @@ class VisionClient:
                     for idx, offset in enumerate(frame_offsets_s[:n_frames])
                 )
 
-            if n_frames >= 2 and layout == "strip":
+            indices = [i for i in range(n_frames) if detail_regions and i in detail_regions]
+            if indices and detail_regions:
+                # One context view plus at most two close-ups, all in the same inference.
+                chosen = sorted({indices[0], indices[-1]})[:max(1, max_frames - 1)]
+                details = [_detail_crop(selected[i], detail_regions[i], max_side) for i in chosen]
+                labels = [f"F{i + 1}" for i in range(n_frames)]
+                zooms = [f"Zoom F{i + 1}" for i in chosen]
+                width = min(448, max_side)
+                if layout == "strip" or max_frames == 1:
+                    prepared = [make_frame_strip(selected + details, tile_width=width, labels=labels + zooms)]
+                elif layout == "hybrid":
+                    prepared = [
+                        make_frame_strip(selected, tile_width=width),
+                        make_frame_strip(details, tile_width=width, labels=zooms),
+                    ]
+                else:
+                    prepared = [make_frame_strip(selected, tile_width=width), *details]
+                timing = _offset_labels("F") if has_offsets else ", ".join(labels)
+                user_prompt = (
+                    f"Chronological wide views ({timing}), then close-ups in order: {', '.join(zooms)}. "
+                    "Each zoom repeats part of its matching frame. Count subjects in the wide views only. "
+                    "Use close-ups for distinguishing features."
+                )
+                if single_animal:
+                    schema = _ANIMAL_SCHEMA
+                    user_prompt += (
+                        " Follow one tracked animal. First list visible anatomy (tail shape, ears, proportions, "
+                        "markings) in visible_features, or an empty string if indistinct. Set animal_evidence to "
+                        "clear when these features identify a species, uncertain for an indistinct animal, or "
+                        "absent if no animal is visible. Size and color alone are insufficient. When uncertain, "
+                        "leave animals empty and avoid species guesses in description and tags."
+                    )
+            elif n_frames >= 2 and layout == "strip":
                 prepared = [make_frame_strip(selected, tile_width=min(512, max_side))]
                 if has_offsets:
                     user_prompt = (

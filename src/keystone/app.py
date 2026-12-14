@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 from typing import Any
 
 from aiohttp import web
@@ -17,6 +18,7 @@ from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
 from .enhancer import FaceEnhancer
+from .event_clips import EventClips
 from .face import FaceRecognizer
 from .frame_cache import EventFrameCache
 from .history import HistoryStore
@@ -67,6 +69,8 @@ class KeystoneRuntime:
             DeviceStateStore(self.config.state_dir, self.config.device.mac) if ai_key else None
         )
         self.history = HistoryStore(self.config.state_dir / "activity.sqlite3")
+        token = os.environ.get("KEYSTONE_EVENT_CLIP_TOKEN", "").strip()
+        self.event_clips = EventClips(token, self.config.ffmpeg_path) if self.config.web.enabled else None
         self.frame_cache = EventFrameCache() if self.config.web.enabled else None
         self.vocab = RamTagVocabulary()
         self.vision: VisionClient | None = (
@@ -471,6 +475,7 @@ class KeystoneRuntime:
                 lpr=self.lpr,
                 history=self.history,
                 frame_cache=self.frame_cache,
+                event_clips=self.event_clips,
                 on_indexed_delivery=(
                     self.search_db.record_indexed_delivery if self.search_db.monitored else None
                 ),
@@ -556,6 +561,7 @@ class KeystoneRuntime:
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
                 frame_cache=self.frame_cache,
+                event_clips=self.event_clips,
             )
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()

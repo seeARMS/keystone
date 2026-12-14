@@ -93,10 +93,11 @@ def _make_sample_mp4(tmp_path: Path) -> bytes:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("ffmpeg is required for e2e MP4 test")
+    # The event export includes three seconds of pre-roll before the two-second event.
     out = tmp_path / "sample.mp4"
     subprocess.run(
         [
-            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=2",
+            ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x180:d=5",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
         ],
         check=True,
