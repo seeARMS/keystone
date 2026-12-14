@@ -6,6 +6,9 @@ so species lists, carrier tokens, and fallback class vocabularies stay in sync.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from itertools import pairwise
+
 # ---------------------------------------------------------------------------
 # Plural / singular normalization
 # ---------------------------------------------------------------------------
@@ -234,6 +237,9 @@ CARRIER_BRAND_ONLY_TOKENS: frozenset[str] = frozenset(
 DELIVERY_TOKENS: frozenset[str] = EXTENDED_CARRIER_BRANDS | frozenset(
     {"delivery", "courier", "postal", "postman", "mailman"}
 )
+PARCEL_WORDS: frozenset[str] = frozenset(
+    {"package", "packages", "parcel", "parcels", "box", "boxes", "envelope", "envelopes", "mailer"}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -382,3 +388,13 @@ PROTECT_VEHICLE_MAKES: frozenset[str] = VEHICLE_MAKES | VEHICLE_MAKE_ALIASES | f
 AMBIGUOUS_VEHICLE_MAKES: frozenset[str] = frozenset(
     {"dodge", "genesis", "jaguar", "karma", "lincoln", "lotus", "lucid", "mini", "morgan", "ram", "smart"}
 )
+
+
+def parcel_carrier(words: Sequence[str]) -> str | None:
+    """The carrier printed on a parcel ("a UPS package"): it describes the parcel, not a vehicle.
+
+    ``words`` are lowercase tokens. Any vehicle word means the carrier may be the vehicle's.
+    """
+    if not VEHICLE_TYPE_WORDS.isdisjoint(words):
+        return None
+    return next((a for a, b in pairwise(words) if a in EXTENDED_CARRIER_BRANDS and b in PARCEL_WORDS), None)

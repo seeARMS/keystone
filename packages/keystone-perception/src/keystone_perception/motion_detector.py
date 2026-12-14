@@ -63,8 +63,8 @@ def _components(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
     return found
 
 
-def _link_tracks(per_frame: list[list[BoundingBox]]) -> list[list[BoundingBox]]:
-    """Give each box the track of the nearest box in the previous frame, or a new track."""
+def link_tracks(per_frame: list[list[BoundingBox]]) -> list[list[BoundingBox]]:
+    """Give each box the track of the nearest same-label box in the previous frame, or a new track."""
     linked: list[list[BoundingBox]] = []
     previous: list[BoundingBox] = []
     next_id = 1
@@ -74,7 +74,7 @@ def _link_tracks(per_frame: list[list[BoundingBox]]) -> list[list[BoundingBox]]:
         for box in sorted(boxes, key=lambda b: -(b.x2 - b.x1) * (b.y2 - b.y1)):
             cy = (box.y1 + box.y2) / 2
             nearest = min(
-                free,
+                (p for p in free if p.label == box.label),
                 key=lambda p: (p.center_x - box.center_x) ** 2 + ((p.y1 + p.y2) / 2 - cy) ** 2,
                 default=None,
             )
@@ -150,4 +150,4 @@ class MotionDiffDetector:
                     continue
                 boxes.append(BoundingBox(MOTION_LABEL, x1 / cols, y1 / rows, x2 / cols, y2 / rows, confidence))
             per_frame.append(boxes)
-        return _link_tracks(per_frame)
+        return link_tracks(per_frame)

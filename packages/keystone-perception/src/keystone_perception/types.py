@@ -134,7 +134,7 @@ class PerceptionOptions:
 @dataclass(frozen=True)
 class PerceptionRequest:
     schema_version: str = SCHEMA_VERSION
-    mode: str = "full"  # "live_fast" | "full"
+    mode: str = "full"  # "live_fast" | "full" | "vehicle_delta"
     frames: tuple[FrameInput, ...] = ()
     idle_reference_bytes: bytes | None = None
     idle_reference_url: str | None = None

@@ -9,15 +9,15 @@ import logging
 import os
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import aiohttp
 
 from .adapters import VisionTransport
-from .config import VisionConfig
+from .config import DEFAULT_OLLAMA_URL, VisionConfig
 from .crops import (  # noqa: F401 - DETAIL_* are re-exported for vlm callers
     DETAIL_PADDING,
     DETAIL_SIZE,
@@ -122,15 +122,68 @@ _JSON_SCHEMA: dict[str, Any] = {
     "required": ["description", "tags"],
 }
 
+EVIDENCE_BASES = ("anatomy", "structure", "markings", "indistinct")
+
 _ANIMAL_SCHEMA = {
     **_JSON_SCHEMA,
     "properties": {
         "visible_features": {"type": "string"},
+        "evidence_basis": {"type": "string", "enum": list(EVIDENCE_BASES)},
+        "supporting_frames": {"type": "array", "items": {"type": "integer"}},
         "animal_evidence": {"type": "string", "enum": ["clear", "uncertain", "absent"]},
         **_JSON_SCHEMA["properties"],
     },
     "required": ["visible_features", "animal_evidence", "animals", *_JSON_SCHEMA["required"]],
 }
+
+# Request modes (PerceptionRequest.mode). Describe calls without a mode keep the prompts above.
+PERCEPTION_MODES = ("live_fast", "full", "vehicle_delta")
+
+CARRIER_RULE = (
+    "Name a carrier (USPS, UPS, FedEx, Amazon, DHL) only from a legible logo or lettering, never from "
+    "color or vehicle shape alone. A passing branded vehicle does not establish a delivery."
+)
+IDENTIFIER_GUARD = "Do not transcribe license plates, phone numbers or other private identifiers."
+
+_SCENE_RULES = (
+    "Find the moving subject by comparing frames against the background. A parked vehicle or static "
+    "object exposed by lighting, headlights or shadows is not activity. Set evidence_frame to the 1-based "
+    "number of the clearest frame showing the moving subject, or 0 if nothing moves. Set scene_empty true "
+    "only if no frame shows a person, vehicle, animal or package.\n"
+    f"{CARRIER_RULE}\n"
+    'Also return "headline": <=8 words naming the subject and action.'
+)
+
+_GROUNDED_FIELDS: dict[str, Any] = {
+    "headline": {"type": "string"},
+    "scene_empty": {"type": "boolean"},
+    "evidence_frame": {"type": "integer"},
+}
+
+
+def _with_fields(schema: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    return {**schema, "properties": {**schema["properties"], **extra}}
+
+
+_EVENT_SCHEMA = _with_fields(_JSON_SCHEMA, _GROUNDED_FIELDS)
+_EVENT_ANIMAL_SCHEMA = _with_fields(_ANIMAL_SCHEMA, _GROUNDED_FIELDS)
+
+_ANIMAL_PROMPT = (
+    " Follow one tracked animal. First list visible anatomy (tail shape, ears, proportions, "
+    "markings) in visible_features without naming the species, or an empty string if indistinct. Set "
+    "evidence_basis to anatomy, structure, markings or indistinct, and supporting_frames to the two F "
+    "numbers where those features are clearest. Set animal_evidence to "
+    "clear when these features identify a species, uncertain for an indistinct animal, or "
+    "absent if no animal is visible. Size and color alone are insufficient. When uncertain, "
+    "leave animals empty and avoid species guesses in description and tags."
+)
+
+_VEHICLE_DELTA_PROMPT = (
+    "Refine one vehicle alert from these {n} chronological frames of the same scene, earliest first. "
+    "Compare the vehicle's position in the earlier and later frames and describe only movement those "
+    "changes support. Never claim parking, stopping, arrival or departure without clear evidence. "
+    "Read logos and lettering to name a carrier, and give the most specific vehicle type visible."
+)
 
 # Never let a second free-form model field repeat a rejected identification.
 # Render only the verified presence/absence, or keep metadata alone for other locales.
@@ -169,6 +222,82 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
     "required": ["description"],
 }
 
+# live_fast: one still, so no motion, direction or parking claims.
+_LIVE_SYSTEM_PROMPT = (
+    "Analyze one security camera still. Return ONLY compact single-line JSON (no markdown).\n"
+    "Write a headline (<= 8 words) naming the subject and its location, and one concrete sentence "
+    "(<= 22 words) with clearly visible details: vehicle color and type, person clothing and action, "
+    "or animal species. Omit guesses about motion, direction or parking. "
+    f"{_OCCUPANCY_RULE}\n{CARRIER_RULE}\n"
+    "Use related-camera hints only when visually consistent.\n"
+    f"{NAME_RULES}"
+    'Schema: {"headline":"...","description":"...","subjects":["person"|"vehicle"|"animal"|"package"]}'
+)
+
+_LIVE_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "headline": {"type": "string"},
+        "description": {"type": "string"},
+        "subjects": _JSON_SCHEMA["properties"]["subjects"],
+    },
+    "required": ["description"],
+}
+
+# Workers AI decodes with xgrammar, which rejects string nodes that combine format, pattern or
+# length limits. The answer is parsed (and checked) afterwards anyway.
+_STANDARD_STRING_FORMATS = frozenset({
+    "date-time", "date", "time", "duration", "email", "hostname", "ipv4", "ipv6", "uuid", "uri",
+    "uri-reference",
+})
+
+
+def sanitize_json_schema(schema: Any) -> Any:
+    """Copy a JSON schema into the subset Workers AI's xgrammar decoder accepts."""
+    if isinstance(schema, list):
+        return [sanitize_json_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    node = {key: sanitize_json_schema(value) for key, value in schema.items() if key != "$schema"}
+    if node.get("type") == "string":
+        standard = node.get("format") in _STANDARD_STRING_FORMATS
+        node.pop("pattern" if standard else "format", None)
+        if standard or "pattern" in node:
+            node.pop("minLength", None)
+            node.pop("maxLength", None)
+    return node
+
+
+REDACTED = "[redacted]"
+# Phone numbers; plates named as such ("plate reads ABC 123"); and bare 5-9 character runs of
+# capitals and digits with at least two of each ("7XYZ123").
+_IDENTIFIER_RES = (
+    (re.compile(r"(?<![\w+])(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}(?!\w)"), REDACTED),
+    (
+        re.compile(
+            r"((?i:\bplates?(?:\s+(?:number|reads|reading|of|is))*:?)\s+)[\"']?"
+            r"(?=[A-Z0-9 -]{0,10}\d)[A-Z0-9]{1,4}[ -]?[A-Z0-9]{1,5}\b[\"']?"
+        ),
+        rf"\1{REDACTED}",
+    ),
+    (
+        re.compile(r"\b(?=[A-Z0-9-]{5,9}\b)(?=(?:[A-Z-]*\d){2})(?=(?:[0-9-]*[A-Z]){2})[A-Z0-9]+(?:-[A-Z0-9]+)?\b"),
+        REDACTED,
+    ),
+)
+
+
+def redact_identifiers(text: str) -> str:
+    """Replace phone numbers and plate-like strings in model text with ``[redacted]``."""
+    for pattern, replacement in _IDENTIFIER_RES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _has_identifier(text: str) -> bool:
+    # Tags and attributes are lowercase, so check them as uppercase plates too.
+    return redact_identifiers(text.upper()) != text.upper()
+
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.IGNORECASE | re.DOTALL)
 
@@ -182,6 +311,23 @@ class VisionResult:
     animals: list[str] | None = None
     vehicle_interaction: str | None = None
     animal_evidence: str | None = None
+    # Optional grounding fields. Models (and tests) that omit them leave them None.
+    visible_features: str | None = None
+    evidence_basis: str | None = None  # one of EVIDENCE_BASES
+    supporting_frames: list[int] | None = None  # 1-based frame numbers
+    headline: str | None = None
+    scene_empty: bool | None = None
+    evidence_frame: int | None = None  # 1-based, or 0 for no moving subject
+
+    def redacted(self) -> VisionResult:
+        """This result without phone numbers or plate-like strings in its text."""
+        return replace(
+            self,
+            description=redact_identifiers(self.description),
+            headline=redact_identifiers(self.headline) if self.headline else self.headline,
+            tags=[tag for tag in self.tags if not _has_identifier(tag)],
+            attributes={k: v for k, v in self.attributes.items() if not _has_identifier(str(v))},
+        )
 
     def without_species(self, *, absent: bool, language: str) -> VisionResult:
         subjects = [s for s in self.subjects or () if s != "animal"]
@@ -422,9 +568,14 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
     if not desc:
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     evidence = parsed.get("animal_evidence")
-    features = parsed.get("visible_features")
-    if evidence == "clear" and not (isinstance(features, str) and features.strip()):
+    raw_features = parsed.get("visible_features")
+    features = " ".join(raw_features.split()) if isinstance(raw_features, str) else ""
+    if evidence == "clear" and not features:
         evidence = "uncertain"
+    basis = parsed.get("evidence_basis")
+    raw_frames = parsed.get("supporting_frames")
+    scene_empty = parsed.get("scene_empty")
+    headline = " ".join(str(parsed.get("headline") or "").split())[:120]
     return VisionResult(
         description=desc,
         tags=tags,
@@ -433,7 +584,34 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         animals=animals,
         vehicle_interaction=vehicle_interaction,
         animal_evidence=evidence if evidence in ("clear", "uncertain", "absent") else None,
+        visible_features=features or None,
+        evidence_basis=basis if basis in EVIDENCE_BASES else None,
+        supporting_frames=(
+            [n for item in raw_frames if (n := _frame_number(item)) is not None]
+            if isinstance(raw_frames, list) else None
+        ),
+        headline=headline or None,
+        scene_empty=scene_empty if isinstance(scene_empty, bool) else None,
+        evidence_frame=_frame_number(parsed.get("evidence_frame")),
     )
+
+
+def _frame_number(value: Any) -> int | None:
+    """A non-negative frame number from an int or digit string, else None."""
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _bound_frame_refs(result: VisionResult, n_frames: int) -> VisionResult:
+    """Drop frame numbers outside the ``n_frames`` sent; one frame can't corroborate across frames."""
+    if result.evidence_frame is not None and result.evidence_frame > n_frames:
+        result.evidence_frame = None
+    if result.supporting_frames is not None:
+        result.supporting_frames = (
+            [n for n in result.supporting_frames if 1 <= n <= n_frames] if n_frames >= 2 else None
+        )
+    return result
 
 
 def _answer_cut_off(text: str) -> bool:
@@ -550,6 +728,40 @@ def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
     return url, base._replace(path=f"{path}/v1{chat_path}").geturl()
 
 
+_API_KEY_PROVIDERS = frozenset({"openai", "openai-compatible", "anthropic", "gemini", "workers-ai"})
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+
+def _gemini_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return a Gemini generateContent answer, without thought parts, and its cut-off kind."""
+    candidates = data.get("candidates") or []
+    if not candidates:
+        reason = (data.get("promptFeedback") or {}).get("blockReason")
+        raise RuntimeError(f"Gemini returned no candidates{f' ({reason})' if reason else ''}")
+    candidate = candidates[0]
+    parts = [p for p in (candidate.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
+    text = "".join(str(part.get("text") or "") for part in parts if not part.get("thought"))
+    reasoned = any(part.get("thought") for part in parts) or bool(
+        (data.get("usageMetadata") or {}).get("thoughtsTokenCount")
+    )
+    return text, _cut_off_kind(text, candidate.get("finishReason") == "MAX_TOKENS", reasoned)
+
+
+def _workers_ai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
+    """Return a Workers AI answer (REST ``result`` envelope or a direct binding reply)."""
+    result = data["result"] if isinstance(data.get("result"), dict) else data
+    if "choices" in result:
+        for choice in result.get("choices") or []:
+            message = choice.get("message") or {}
+            # JSON-schema output can arrive already parsed.
+            if isinstance(message.get("content"), dict):
+                message["content"] = json.dumps(message["content"])
+        return _openai_answer(result)
+    response = result.get("response")
+    text = json.dumps(response) if isinstance(response, dict) else str(response or "")
+    return text, _cut_off_kind(text, False, False)
+
+
 class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
@@ -589,7 +801,7 @@ class VisionClient:
         self.user_agent = user_agent
         self.auth_error: str | None = None
         self._api_key = ""
-        if self.enabled and config.provider.lower() in {"openai", "openai-compatible", "anthropic"}:
+        if self.enabled and config.provider.lower() in _API_KEY_PROVIDERS:
             self._api_key = config.resolved_api_key()
         self._session: aiohttp.ClientSession | None = None
         # Request changes each model's OpenAI-compatible server asked for, per response_format
@@ -650,12 +862,22 @@ class VisionClient:
         focus_objects: list[str] | None = None,
         detail_regions: dict[int, tuple[float, float, float, float]] | None = None,
         single_animal: bool = False,
+        mode: str | None = None,
+        redact_pii: bool = False,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
         ``people`` lists verified person identities. ``vehicles`` lists vehicle labels,
         including plate reads. The prompt permits personal names only from ``people``.
+
+        ``mode`` (one of PERCEPTION_MODES) adds the grounding rules and fields: a headline, empty and
+        static scene checks and carrier precision. ``live_fast`` also needs ``summary_only``;
+        ``vehicle_delta`` compares the given frames for vehicle movement, carrier and type. Without
+        a mode the prompts stay as they were. ``redact_pii`` asks the model not to transcribe
+        plates, phone numbers or other private identifiers.
         """
+        if mode is not None and mode not in PERCEPTION_MODES:
+            raise ValueError(f"mode must be one of {PERCEPTION_MODES} (got {mode!r})")
         if not self.enabled:
             raise RuntimeError("Vision provider is disabled")
         if not images:
@@ -665,7 +887,9 @@ class VisionClient:
 
         max_side = min(640, self.config.max_image_side) if summary_only else self.config.max_image_side
         max_frames = 1 if summary_only else self.config.max_frames
-        max_tokens = min(100, self.config.max_tokens) if summary_only else self.config.max_tokens
+        # live_fast adds a headline and subjects to the summary answer.
+        summary_tokens = 140 if mode == "live_fast" else 100
+        max_tokens = min(summary_tokens, self.config.max_tokens) if summary_only else self.config.max_tokens
         selected = images[:max_frames]
         layout = (
             "separate"
@@ -673,15 +897,19 @@ class VisionClient:
             else normalize_frame_layout(getattr(self.config, "frame_layout", "separate"))
         )
 
+        n_frames = len(selected)
         if summary_only:
             prepared = [prepare_image_jpeg(selected[0], max_side=max_side)]
-            system_prompt = _SUMMARY_SYSTEM_PROMPT
+            if mode == "live_fast":
+                system_prompt, schema = _LIVE_SYSTEM_PROMPT, _LIVE_JSON_SCHEMA
+            else:
+                system_prompt, schema = _SUMMARY_SYSTEM_PROMPT, _SUMMARY_JSON_SCHEMA
             user_prompt = "Describe this security camera frame in one concise sentence."
-            schema = _SUMMARY_JSON_SCHEMA
         else:
             system_prompt = self.config.custom_prompt.strip() or DEFAULT_SYSTEM_PROMPT
-            schema = _JSON_SCHEMA
-            n_frames = len(selected)
+            if mode is not None:
+                system_prompt += f"\n{_SCENE_RULES}"
+            schema = _EVENT_SCHEMA if mode is not None else _JSON_SCHEMA
             has_offsets = bool(frame_offsets_s and len(frame_offsets_s) >= n_frames)
 
             def _offset_labels(prefix: str) -> str:
@@ -693,7 +921,12 @@ class VisionClient:
                 )
 
             indices = [i for i in range(n_frames) if detail_regions and i in detail_regions]
-            if indices and detail_regions:
+            if mode == "vehicle_delta":
+                prepared = [prepare_image_jpeg(img, max_side=max_side) for img in selected]
+                user_prompt = _VEHICLE_DELTA_PROMPT.format(n=n_frames)
+                if has_offsets:
+                    user_prompt += f" Frames: {_offset_labels('F')}."
+            elif indices and detail_regions:
                 # One context view plus at most two close-ups, all in the same inference.
                 chosen = sorted({indices[0], indices[-1]})[:max(1, max_frames - 1)]
                 details = [_detail_crop(selected[i], detail_regions[i], max_side) for i in chosen]
@@ -716,14 +949,8 @@ class VisionClient:
                     "Use close-ups for distinguishing features."
                 )
                 if single_animal:
-                    schema = _ANIMAL_SCHEMA
-                    user_prompt += (
-                        " Follow one tracked animal. First list visible anatomy (tail shape, ears, proportions, "
-                        "markings) in visible_features, or an empty string if indistinct. Set animal_evidence to "
-                        "clear when these features identify a species, uncertain for an indistinct animal, or "
-                        "absent if no animal is visible. Size and color alone are insufficient. When uncertain, "
-                        "leave animals empty and avoid species guesses in description and tags."
-                    )
+                    schema = _EVENT_ANIMAL_SCHEMA if mode is not None else _ANIMAL_SCHEMA
+                    user_prompt += _ANIMAL_PROMPT
             elif n_frames >= 2 and layout == "strip":
                 prepared = [make_frame_strip(selected, tile_width=min(512, max_side))]
                 if has_offsets:
@@ -774,8 +1001,11 @@ class VisionClient:
                         )
                 else:
                     user_prompt = "Analyze this security camera event and return the JSON object."
+        if redact_pii:
+            system_prompt += f"\n{IDENTIFIER_GUARD}"
         if language := self.config.localized_description_language:
-            system_prompt += f"\nWrite the description value in {language}."
+            values = "description and headline values" if mode is not None else "description value"
+            system_prompt += f"\nWrite the {values} in {language}."
             if not summary_only:
                 system_prompt += (
                     " Keep JSON keys, tags, subjects, animals, vehicle_interaction, "
@@ -814,15 +1044,25 @@ class VisionClient:
                 system_prompt, user_prompt, b64_images, max_tokens=max_tokens
             )
         elif self.local is not None:
+            # A host transport serves any other provider name, including gemini and workers-ai.
             raw_text = await self.local.generate(
                 system_prompt, user_prompt, prepared, schema=schema, max_tokens=max_tokens
+            )
+        elif provider == "gemini":
+            raw_text = await self._call_gemini(
+                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
+            )
+        elif provider == "workers-ai":
+            raw_text = await self._call_workers_ai(
+                system_prompt, user_prompt, b64_images, schema=schema, max_tokens=max_tokens
             )
         else:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
 
-        return parse_vision_output(
+        result = parse_vision_output(
             raw_text, description_is_english=not self.config.localized_description_language
         )
+        return _bound_frame_refs(result, n_frames)
 
     async def _call_ollama(
         self,
@@ -1000,6 +1240,92 @@ class VisionClient:
                 apply_fix(payload)
                 fixes.append(fix)
                 LOG.warning("OpenAI-compatible HTTP %d; retrying %s", resp.status, log_text)
+
+    def _provider_base_url(self, default: str | None) -> str:
+        """vision.base_url, or ``default`` when it still holds the Ollama default."""
+        base = self.config.base_url.rstrip("/")
+        if base in {"", DEFAULT_OLLAMA_URL}:
+            if default is None:
+                raise ValueError(
+                    f"vision.base_url must be set for provider {self.config.provider!r}"
+                )
+            return default
+        return base
+
+    async def _call_gemini(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        b64_images: list[str],
+        *,
+        schema: dict[str, Any],
+        max_tokens: int,
+    ) -> str:
+        base = self._provider_base_url(GEMINI_BASE_URL)
+        url = f"{base}/models/{quote(self.config.model, safe='')}:generateContent"
+        generation: dict[str, Any] = {"temperature": 0}
+        if self.config.structured_output != "none":
+            generation.update(responseMimeType="application/json", responseJsonSchema=schema)
+        payload: dict[str, Any] = {
+            **self.config.extra_body,
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": user_prompt},
+                    *({"inlineData": {"mimeType": "image/jpeg", "data": b64}} for b64 in b64_images),
+                ],
+            }],
+            "generationConfig": generation,
+        }
+        headers = {"x-goog-api-key": self._api_key}
+
+        async def send(budget: int) -> tuple[str, str | None]:
+            generation["maxOutputTokens"] = budget
+            return _gemini_answer(await self._post_json("Gemini", url, payload, headers))
+
+        return await self._complete(send, max_tokens)
+
+    async def _call_workers_ai(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        b64_images: list[str],
+        *,
+        schema: dict[str, Any],
+        max_tokens: int,
+    ) -> str:
+        """Cloudflare Workers AI chat over REST (or a proxy), as one user message like the binding."""
+        url = f"{self._provider_base_url(None)}/{self.config.model}"
+        gemma = "gemma" in self.config.model.lower()
+        payload: dict[str, Any] = {
+            "temperature": 0,
+            **self.config.extra_body,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"{system_prompt}\n{user_prompt}"},
+                    *(
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
+                        for b64 in b64_images
+                    ),
+                ],
+            }],
+        }
+        if self.config.structured_output != "none":
+            payload["response_format"] = (
+                {"type": "json_schema", "json_schema": sanitize_json_schema(schema)}
+                if gemma else {"type": "json_object"}
+            )
+        if gemma:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+
+        async def send(budget: int) -> tuple[str, str | None]:
+            payload["max_tokens"] = budget
+            return _workers_ai_answer(await self._post_json("Workers AI", url, payload, headers))
+
+        return await self._complete(send, max_tokens)
 
     async def _call_anthropic(
         self,

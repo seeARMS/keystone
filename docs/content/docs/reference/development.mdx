@@ -41,6 +41,31 @@ ruff check .
 pytest -q
 ```
 
+### Perception server [#perception-server]
+
+The package also runs as a stateless HTTP server for hosts that call it over the network. `POST /v1/analyze` takes a perception request (frames as `image_base64` or `media_url`) and returns the same JSON as the webhook [`perception` field](/docs/features/dashboard-and-integrations/). `GET /healthz` reports the engine version, the vision model and the detectors and embedders the server can use.
+
+```sh
+# No ONNX: frame differencing or Workers AI DETR, with a hosted vision model
+PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
+  python -m keystone_perception.server --host 127.0.0.1 --port 8799
+
+# Also local YOLOX and CLIP: run it from a Keystone install, which provides the model loaders
+PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port 8799
+```
+
+| Variable | Purpose |
+| --- | --- |
+| `PERCEPTION_VLM_PROVIDER` | `workers-ai`, `gemini`, `openai`, `openai-compatible`, `ollama` (default) or `anthropic` |
+| `PERCEPTION_VLM_MODEL` | The vision model. Defaults to Gemma 4 on Workers AI, Gemini 2.5 Flash-Lite and `qwen3.5:9b` on Ollama |
+| `PERCEPTION_VLM_BASE_URL`, `PERCEPTION_VLM_API_KEY` | Endpoint and key. The key falls back to `OPENAI_API_KEY`, `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` |
+| `PERCEPTION_CF_ACCOUNT_ID`, `PERCEPTION_CF_API_TOKEN` | Workers AI credentials (or `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`) |
+| `PERCEPTION_DETR_BASE_URL`, `PERCEPTION_EMBED_BASE_URL` | Optional proxies for Workers AI detection and embedding calls |
+| `PERCEPTION_EMBED_MODEL` | A Workers AI multimodal embedding model, for the `workers_ai` embedder |
+| `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
+
+Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to include it with the YOLOX and CLIP loaders.
+
 To run Keystone against your own Protect controller, follow the [manual Python install](/docs/install/manual-python/) to create a local configuration, pin the controller certificate and start the service.
 
 ## Status dashboard [#dashboard]

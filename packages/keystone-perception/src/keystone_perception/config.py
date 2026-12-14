@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 
 
 def normalize_camera_id(camera_id: str) -> str:
@@ -19,9 +20,11 @@ def normalize_camera_id(camera_id: str) -> str:
 class VisionConfig:
     """Vision-language model settings. Hosts may subclass it to add their own fields."""
 
-    # "ollama", "openai", "openai-compatible", "anthropic", a host-provided local provider, "disabled"
+    # "ollama", "openai", "openai-compatible", "anthropic", "gemini", "workers-ai",
+    # a host-provided local provider, "disabled"
     provider: str = "ollama"
-    base_url: str = "http://127.0.0.1:11434"
+    # Workers AI: the account's .../ai/run URL or a proxy; the model name is appended.
+    base_url: str = DEFAULT_OLLAMA_URL
     model: str = DEFAULT_VISION_MODEL
     api_key: str = ""
     keep_alive: str = "30m"

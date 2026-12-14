@@ -271,7 +271,7 @@ Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face
 }
 ```
 
-`caption` and `tags` match `description` and `tags`. `headline` is the caption's first eight words. `evidence_frame_id` is the timestamp (Unix epoch milliseconds) of the frame Keystone zoomed into, or of the middle captioned frame. `detections` are Protect's boxes at the captioned frames, in 0–1 image coordinates. `animal` and `vehicle` are `null` when the event has no animal or vehicle; `vehicle.direction` is set only when a single tracked vehicle moved steadily across the screen.
+`caption` and `tags` match `description` and `tags`. `headline` is the caption when it has eight words or fewer, otherwise its first short clause or first eight words. `evidence_frame_id` is the timestamp (Unix epoch milliseconds) of the frame Keystone zoomed into, or of the middle captioned frame. `detections` are Protect's boxes at the captioned frames, in 0–1 image coordinates. `animal` and `vehicle` are `null` when the event has no animal or vehicle; `vehicle.direction` is set only when a single tracked vehicle moved steadily across the screen.
 
 ### Webhook [#webhook]
 

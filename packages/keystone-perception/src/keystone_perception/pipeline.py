@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Protocol
 
@@ -13,7 +14,10 @@ import aiohttp
 from .adapters import MultimodalEmbedder, ObjectDetector
 from .config import EngineConfig
 from .crops import CaptionEvidence, TrackObservation, select_caption_evidence
+from .motion_detector import MotionDiffDetector
 from .reflection import _reflection_indices
+from .taxonomy import parcel_carrier
+from .text_utils import tokenize_words
 from .types import (
     AnimalAssessment,
     BoundingBox,
@@ -22,7 +26,7 @@ from .types import (
     PrimarySubject,
     VehicleAssessment,
 )
-from .vlm import SUBJECT_TYPES, VisionResult
+from .vlm import PERCEPTION_MODES, SUBJECT_TYPES, VisionResult
 from .wildlife import (
     PREDATORS,
     WildlifeClassifier,
@@ -34,11 +38,15 @@ from .wildlife import (
 )
 
 HEADLINE_MAX_WORDS = 8
+# Media fetched for one frame (media_url) may not exceed this many bytes.
+MAX_MEDIA_BYTES = 16 * 1024 * 1024
 _SUBJECT_PRIORITY = ("person", "vehicle", "animal", "package")
 _ATTRIBUTE_KEYS = {
     "person": ("clothing", "accessories", "carrier"),
     "vehicle": ("vehicle_color", "vehicle_make", "vehicle_type", "carrier"),
+    "package": ("carrier",),
 }
+_CLAUSE_BREAK_RE = re.compile(r"[,;:]\s|\s[-\u2013\u2014]\s")
 
 
 class VisionDescriber(Protocol):
@@ -48,9 +56,13 @@ class VisionDescriber(Protocol):
 
 
 def headline_from(description: str, max_words: int = HEADLINE_MAX_WORDS) -> str:
+    """A short caption as is; else its first clause when that is short, else its first words."""
     words = description.split()
-    head = " ".join(words[:max_words])
-    return head.rstrip(".,;:!") if len(words) > max_words else head
+    if len(words) <= max_words:
+        return " ".join(words)
+    clause = _CLAUSE_BREAK_RE.split(description, maxsplit=1)[0].split()
+    head = clause if 2 <= len(clause) <= max_words else words[:max_words]
+    return " ".join(head).rstrip(".,;:!")
 
 
 def _primary_subject(
@@ -97,6 +109,10 @@ def result_from_vision(
     """
     subjects = tuple(vision.subjects or ())
     attributes = vision.attributes or {}
+    if carrier := parcel_carrier(tokenize_words(vision.description)):
+        # "A UPS package on the porch" is a parcel; the carrier doesn't make it a vehicle.
+        subjects = tuple(dict.fromkeys("package" if s == "vehicle" else s for s in subjects))
+        attributes = {"carrier": carrier, **attributes}
     species = next(iter(wildlife or {}), None) or next(iter(vision.animals or ()), None)
     animal = None
     if "animal" in subjects or species:
@@ -122,7 +138,7 @@ def result_from_vision(
         scene_empty=empty or rejection_reason is not None,
         rejection_reason=rejection_reason or ("empty" if empty else None),
         evidence_frame_id=evidence_frame_id,
-        headline=headline_from(vision.description),
+        headline=headline_from(vision.headline or vision.description),
         caption=vision.description,
         subjects=subjects,
         primary_subject=_primary_subject(subjects, attributes, animal, detections),
@@ -137,7 +153,12 @@ def result_from_vision(
 async def _fetch(session: aiohttp.ClientSession, url: str) -> bytes:
     async with session.get(url) as resp:
         resp.raise_for_status()
-        return await resp.read()
+        data = bytearray()
+        async for chunk in resp.content.iter_chunked(1 << 16):
+            data += chunk
+            if len(data) > MAX_MEDIA_BYTES:
+                raise ValueError(f"Media at {url} exceeds {MAX_MEDIA_BYTES} bytes")
+        return bytes(data)
 
 
 async def _load_images(
@@ -206,6 +227,8 @@ async def analyze_event(
     """
     if not req.frames:
         raise ValueError("A perception request needs at least one frame")
+    if req.mode not in PERCEPTION_MODES:
+        raise ValueError(f"mode must be one of {PERCEPTION_MODES} (got {req.mode!r})")
     cfg = config or EngineConfig()
     timings: dict[str, float] = {}
     started = time.monotonic()
@@ -221,6 +244,8 @@ async def analyze_event(
     mark = lap("fetch", started)
 
     boxes = [list(f.boxes) for f in frames]
+    if detector is None and req.options.detector == "motion_diff":
+        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
     if detector is not None and not any(boxes):
         boxes = [list(b) for b in await detector.detect(images)]
         mark = lap("detect", mark)
@@ -234,7 +259,7 @@ async def analyze_event(
 
     timestamps = [f.timestamp_ms for f in frames]
     evidence = CaptionEvidence()
-    if cfg.crops.enabled and req.mode != "live_fast":
+    if cfg.crops.enabled and req.mode == "full":
         observations = [
             TrackObservation(subject, b.track_id if b.track_id is not None else -1 - i, f.timestamp_ms, b.xyxy, b.confidence)
             for f, frame_boxes in zip(frames, boxes, strict=True)
@@ -275,27 +300,49 @@ async def analyze_event(
             "(verify visually and ignore if a different species is visible)."
         ).strip()
 
-    people = [i.name for i in req.known_identities if i.kind == "person"]
-    vehicles = [i.name for i in req.known_identities if i.kind == "vehicle"]
+    common: dict[str, Any] = {
+        "hint": hint,
+        "people": [i.name for i in req.known_identities if i.kind == "person"],
+        "vehicles": [i.name for i in req.known_identities if i.kind == "vehicle"],
+        "mode": req.mode,
+        "redact_pii": req.options.redact_pii,
+    }
+    # Indices of the frames the model sees, so its 1-based frame numbers map back to frames.
     if req.mode == "live_fast":
-        vision = await vision_client.describe(images[:1], summary_only=True, hint=hint, people=people, vehicles=vehicles)
+        sent = [0]
+        vision = await vision_client.describe(images[:1], summary_only=True, **common)
     else:
+        sent = sorted({0, len(frames) - 1}) if req.mode == "vehicle_delta" else list(range(len(frames)))
         vision = await vision_client.describe(
-            images,
-            frame_offsets_s=[(ts - timestamps[0]) / 1000.0 for ts in timestamps],
-            hint=hint,
-            people=people,
-            vehicles=vehicles,
+            [images[i] for i in sent],
+            frame_offsets_s=[(timestamps[i] - timestamps[0]) / 1000.0 for i in sent],
             focus_objects=list(req.trigger_labels),
+            **common,
             **({"detail_regions": regions, "single_animal": single_animal} if regions else {}),
         )
     mark = lap("vision", mark)
+    if req.options.redact_pii:
+        vision = vision.redacted()
+    detections = [b for frame_boxes in boxes for b in frame_boxes]
+    if vision.scene_empty or vision.evidence_frame == 0:
+        # Only static objects, lighting changes or shadows: nothing to report.
+        lap("total", started)
+        return PerceptionResult(
+            scene_empty=True,
+            rejection_reason="empty" if vision.scene_empty else "static_scene",
+            headline=headline_from(vision.headline or vision.description),
+            caption=vision.description,
+            detections=tuple(detections),
+            timings_ms=timings,
+        )
 
     english = req.options.language.strip().casefold() in {"", "en", "english"}
     if regions and single_animal:
         outcome = assess_animal_detail(
             vision.animal_evidence, vision.animals, vision.subjects,
             vision.description if english else "", vision.tags, set(clip_species),
+            features=vision.visible_features, basis=vision.evidence_basis,
+            supporting_frames=vision.supporting_frames,
         )
         if outcome in ("uncertain", "conflict", "absent"):
             clip_by_crop.clear()
@@ -316,15 +363,86 @@ async def analyze_event(
     vision.description = with_detected_animals(vision.description, reconciled.append_species)
 
     detail_ts = min(evidence.details, default=None)
-    evidence_frame = frames[index_of[detail_ts]] if detail_ts is not None else frames[len(frames) // 2]
+    if vision.evidence_frame and vision.evidence_frame <= len(sent):
+        evidence_index = sent[vision.evidence_frame - 1]
+    elif detail_ts is not None:
+        evidence_index = index_of[detail_ts]
+    else:
+        evidence_index = sent[len(sent) // 2]
     lap("total", started)
     return result_from_vision(
         vision,
         wildlife=reconciled.species,
         clip_species=clip_species,
-        detections=[b for frame_boxes in boxes for b in frame_boxes],
-        evidence_frame_id=evidence_frame.id,
+        detections=detections,
+        evidence_frame_id=frames[evidence_index].id,
         direction=evidence.direction(timestamps),
         single_subject=evidence.single_subject,
         timings_ms=timings,
     )
+
+
+class UnsupportedAdapterError(ValueError):
+    """A request named a detector or embedder this service does not offer."""
+
+
+class PerceptionService:
+    """Run :func:`analyze_event` with the detector and embedder each request's options name.
+
+    ``motion_diff`` and ``none`` are built in. ``detectors`` and ``embedders`` map further names
+    (``workers_ai_detr``, ``yolox``, ``clip``, ``workers_ai``) to factories, called once on
+    first use so heavy local models load lazily.
+    """
+
+    def __init__(
+        self,
+        vision_client: VisionDescriber,
+        *,
+        config: EngineConfig | None = None,
+        detectors: Mapping[str, Callable[[], ObjectDetector]] | None = None,
+        embedders: Mapping[str, Callable[[], MultimodalEmbedder]] | None = None,
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.vision_client = vision_client
+        self.config = config
+        self.session = session
+        self._factories: dict[str, Mapping[str, Callable[[], Any]]] = {
+            "detector": dict(detectors or {}), "embedder": dict(embedders or {}),
+        }
+        self._built: dict[tuple[str, str], Any] = {}
+
+    @property
+    def available_detectors(self) -> list[str]:
+        return ["none", "motion_diff", *self._factories["detector"]]
+
+    @property
+    def available_embedders(self) -> list[str]:
+        return ["none", *self._factories["embedder"]]
+
+    def _adapter(self, kind: str, name: str) -> Any:
+        if name == "none" or (kind == "detector" and name == "motion_diff"):
+            return None  # analyze_event builds motion_diff itself, with the request's idle frame
+        factories = self._factories[kind]
+        if name not in factories:
+            available = self.available_detectors if kind == "detector" else self.available_embedders
+            raise UnsupportedAdapterError(f"{kind} {name!r} is not available (available: {available})")
+        if (kind, name) not in self._built:
+            self._built[kind, name] = factories[name]()
+        return self._built[kind, name]
+
+    async def analyze(self, req: PerceptionRequest) -> PerceptionResult:
+        return await analyze_event(
+            req,
+            vision_client=self.vision_client,
+            detector=self._adapter("detector", req.options.detector),
+            embedder=self._adapter("embedder", req.options.embedder),
+            config=self.config,
+            session=self.session,
+        )
+
+    async def close(self) -> None:
+        """Close the adapters this service built (those with an async ``close()``)."""
+        for adapter in self._built.values():
+            if (close := getattr(adapter, "close", None)) is not None:
+                await close()
+        self._built.clear()

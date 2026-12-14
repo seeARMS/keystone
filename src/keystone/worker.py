@@ -4685,6 +4685,8 @@ class WorkerService:
                         vlm_result.animal_evidence, vlm_result.animals, vlm_result.subjects,
                         vlm_result.description if description_is_english else "", vlm_result.tags,
                         clip_wildlife.keys() | extra_wildlife_species.keys(),
+                        features=vlm_result.visible_features, basis=vlm_result.evidence_basis,
+                        supporting_frames=vlm_result.supporting_frames,
                     )
                     LOG.info("Animal detail review crops=%d outcome=%s", len(regions), outcome)
                     if outcome in ("uncertain", "conflict", "absent"):

@@ -55,6 +55,10 @@ openvino = [
 [project.scripts]
 keystone = "keystone.cli:main"
 
+# python -m keystone_perception.server offers Keystone's local YOLOX and CLIP models.
+[project.entry-points."keystone_perception.local_models"]
+keystone = "keystone.perception_models:local_models"
+
 [project.urls]
 Homepage = "https://keystone.armstr.ng"
 Repository = "https://github.com/seeARMS/keystone"

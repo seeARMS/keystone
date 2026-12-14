@@ -22,3 +22,16 @@ result = await analyze_event(
 )
 print(result.to_dict())
 ```
+
+Hosted VLMs include Gemini (`provider="gemini"`) and Cloudflare Workers AI
+(`provider="workers-ai"`); `keystone_perception.cloud_adapters` adds Workers AI DETR
+detection and embeddings. To serve the engine over HTTP:
+
+```sh
+PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
+  python -m keystone_perception.server --host 127.0.0.1 --port 8799
+```
+
+`POST /v1/analyze` takes a `PerceptionRequest` as JSON and returns a `PerceptionResult`;
+`GET /healthz` lists the available detectors and embedders. See
+`docker/Dockerfile.perception` for a container image.

@@ -25,7 +25,7 @@ from .taxonomy import (
     WILDLIFE_SPECIES,
     singular_candidates,
 )
-from .text_utils import contains_token_sequence, tokenize_words
+from .text_utils import contains_token_sequence, fold_accents, tokenize_words
 
 SPECIES = WILDLIFE_SPECIES
 PREDATORS = WILDLIFE_PREDATORS
@@ -455,8 +455,18 @@ def assess_animal_detail(
     description: str,
     tags: Sequence[str],
     clip_species: set[str],
+    *,
+    features: str | None = None,
+    basis: str | None = None,
+    supporting_frames: Sequence[int] | None = None,
 ) -> str:
-    """Decide whether the independent close-up supports publishing a species."""
+    """Decide whether the independent close-up supports publishing a species.
+
+    The optional grounding fields come from models that report them; older answers omit them
+    and keep the earlier behavior. A species needs anatomy (``basis``) seen in two distinct
+    frames (``supporting_frames``, already limited to frames that were sent). Features that
+    only repeat the species name are circular, unless the embedder independently agrees.
+    """
     named = _extract_structured_animals(animals or (), subjects)
     prose = extract_vlm_animals(description, tags)
     labels = set(named.canonical + named.other)
@@ -466,9 +476,24 @@ def assess_animal_detail(
         return "uncertain"
     if prose.denies_animals or set(prose.canonical + prose.other) - labels:
         return "conflict"
+    if (basis is not None and basis != "anatomy") or (
+        supporting_frames is not None and len(set(supporting_frames)) < 2
+    ):
+        return "uncertain"
     if clip_species:
         return "agreement" if labels == clip_species and evidence != "absent" else "conflict"
+    if features and _names_species(features, next(iter(labels))):
+        return "uncertain"
     return "clear" if evidence == "clear" else "uncertain"
+
+
+def _names_species(features: str, species: str) -> bool:
+    """Whether ``features`` names ``species`` (or its plural) instead of only describing anatomy."""
+    words = [
+        species if species in singular_candidates(word) else word
+        for word in tokenize_words(fold_accents(features))
+    ]
+    return contains_token_sequence(words, species.split())
 
 
 def with_detected_animals(description: str, species: Sequence[str]) -> str:

@@ -170,3 +170,23 @@ def appearance_similarity(a: np.ndarray, b: np.ndarray) -> float:
     """Histogram intersection averaged over bands: 1.0 for identical color shares, 0.0 for disjoint."""
     bands = len(a) // len(_NAMES)
     return float(np.minimum(a, b).sum() / bands)
+
+
+# Broad color words a model uses when it can't see the exact paint, and the colors each covers.
+_COLOR_FAMILIES: dict[str, frozenset[str]] = {
+    "light colored": frozenset({"white", "silver", "tan", "beige"}),
+    "dark colored": frozenset({"black", "brown"}),
+    "gray": frozenset({"silver"}),
+}
+
+
+def normalize_color(value: str) -> str:
+    """Lowercase a color name, spell "grey" as "gray" and "light-colored" as "light colored"."""
+    color = " ".join(value.lower().replace("-", " ").replace("_", " ").split())
+    return "gray" if color == "grey" else color
+
+
+def compatible_colors(a: str, b: str) -> bool:
+    """Whether two color names can describe the same subject ("light colored" and "white")."""
+    a, b = normalize_color(a), normalize_color(b)
+    return a == b or b in _COLOR_FAMILIES.get(a, ()) or a in _COLOR_FAMILIES.get(b, ())
