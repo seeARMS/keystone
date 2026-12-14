@@ -16,6 +16,15 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
+from keystone_perception.config import (
+    DEFAULT_VISION_MODEL,
+    CropConfig,
+    DetectorConfig,
+    EngineConfig,
+    WildlifeConfig,
+    normalize_camera_id,
+)
+from keystone_perception.config import VisionConfig as PerceptionVisionConfig
 
 from .brand import DEFAULT_HOSTNAME, env_var
 from .homebrew import resolve_tool
@@ -94,16 +103,10 @@ def normalize_mac(mac: str) -> str:
     return cleaned
 
 
-def normalize_camera_id(camera_id: str) -> str:
-    """Normalize a Protect camera ID for comparison."""
-    return camera_id.replace(":", "").replace("-", "").strip().upper()
-
-
 CONTROL_PROFILES = ("device-service", "ucp4")
 PROTECT_API_PORT = 443
 AIPORT_OBJECT_TYPES = ("person", "animal", "package", "vehicle", "licensePlate")
 DEFAULT_THUMBNAIL_PRIORITY = ("person", "animal", "package", "vehicle")
-DEFAULT_VISION_MODEL = "qwen3.5:9b"
 # Protect 7.3.74+ runRetroactiveProcessing dispatches min(remaining, 50 * aiprocessors -
 # UI_TASK_NUM) multipleImages jobs per batch and waits 10s whenever that budget is <= 0.
 PROTECT_RETRO_BUDGET_PER_PROCESSOR = 50
@@ -147,70 +150,23 @@ class DeviceConfig:
 
 
 @dataclass
-class VisionConfig:
-    # "ollama", "openai", "openai-compatible", "anthropic", "openvino" (built-in local model), "disabled"
-    provider: str = "ollama"
-    base_url: str = "http://127.0.0.1:11434"
-    model: str = DEFAULT_VISION_MODEL  # openvino: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder
-    api_key: str = ""
-    keep_alive: str = "30m"
-    timeout_seconds: float = 75.0
-    max_tokens: int = 220
-    reasoning_max_tokens: int = 2048  # Retry budget when reasoning uses up max_tokens (0 disables)
-    num_ctx: int = 4096
-    max_image_side: int = 960
-    max_frames: int = 3
-    frame_layout: str = "separate"  # "separate" | "strip" | "hybrid"
+class VisionConfig(PerceptionVisionConfig):
+    """``vision:`` settings: the shared caption settings plus Keystone's scheduling options."""
+
+    # Providers: those of keystone_perception plus "openvino" (built-in local model).
+    # openvino models: qwen3-vl-2b | qwen3-vl-4b | qwen3-vl-8b, or a model folder.
     max_concurrency: int = 1
     process_past_deadline: bool = True
-    custom_prompt: str = ""
     cross_camera_context_seconds: int = 90  # 0 disables cross-camera context sharing
     cross_camera_min_similarity: float = 0.62
     cross_camera_relaxed_similarity: float = 0.35  # Cross-view / lighting-shift floor for VLM-verified context
     cross_camera_max_sightings: int = 3  # Max chronological cross-camera sightings injected into the prompt
-    extra_body: dict[str, Any] = field(default_factory=dict)
-    reasoning_first: bool = False
-    language: str = ""
-    multimodal_content_order: str = "text-first"  # "text-first" | "image-first"
-    structured_output: str = "json_object"  # "json_object" | "json_schema" | "none"
     caption_object_types: list[str] = field(default_factory=list)
-    allowed_cameras: list[str] = field(default_factory=list)
     # provider openvino only: device ("" = acceleration.openvino_device), where models are kept
     # (default <state_dir>/models/vision) and whether a missing model is downloaded on first use.
     device: str = ""
     model_dir: str = ""
     auto_download: bool = True
-
-    def allows_camera(self, camera_id: str | None) -> bool:
-        if not self.allowed_cameras:
-            return True
-        normalized = normalize_camera_id(camera_id or "")
-        return bool(normalized) and any(
-            normalize_camera_id(allowed) == normalized for allowed in self.allowed_cameras
-        )
-
-    @property
-    def captions_enabled(self) -> bool:
-        return self.provider.lower() != "disabled" and bool(self.model)
-
-    @property
-    def localized_description_language(self) -> str:
-        """Return the configured language, or an empty string for default English behavior."""
-        language = (self.language or "").strip()
-        return "" if language.casefold() in {"english", "en"} else language
-
-    def resolved_api_key(self) -> str:
-        key = str(self.api_key)
-        if not key.startswith("${"):
-            return key
-        ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
-        if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
-        name = ref.group(1)
-        value = os.environ.get(name, "")
-        if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
-        return value
 
 
 @dataclass
@@ -1181,7 +1137,7 @@ class Config:
 
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
-        from .vlm import (
+        from keystone_perception.vlm import (
             SUBJECT_TYPES,
             VISION_MULTIMODAL_CONTENT_ORDERS,
             VISION_STRUCTURED_OUTPUTS,
@@ -1272,6 +1228,21 @@ class Config:
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
         self.vision.provider = self.vision.provider.strip().lower()
+
+
+def perception_config(cfg: Config) -> EngineConfig:
+    """Map Keystone's settings onto keystone_perception's engine settings.
+
+    ``vision`` is shared, not copied, so settings changed at runtime apply to both.
+    """
+    return EngineConfig(
+        vision=cfg.vision,
+        # A custom prompt owns the whole request, so it gets no generated close-ups.
+        crops=CropConfig(enabled=not cfg.vision.custom_prompt.strip()),
+        wildlife=WildlifeConfig(enabled=cfg.embeddings.enabled and cfg.embeddings.backend == "clip"),
+        # Protect sends its own detector boxes with each event.
+        detector=DetectorConfig(kind="none"),
+    )
 
 
 def _as_bool(val: str) -> bool:

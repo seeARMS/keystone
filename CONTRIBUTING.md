@@ -24,7 +24,7 @@ Fork the repository, clone your fork, and create a branch from the current `main
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests packages/keystone-perception
 pytest -q
 ```
 

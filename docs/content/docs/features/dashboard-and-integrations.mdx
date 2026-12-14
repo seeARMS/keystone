@@ -243,9 +243,35 @@ Webhooks and MQTT messages share these JSON fields. Webhooks can also include a 
 | `attributes` | Details the vision model reported, when present: `vehicle_color`, `vehicle_make`, `vehicle_type`, `clothing`, `accessories`, `carrier`. Empty keys are omitted. |
 | `identities` | Verified identities (see below); empty when nobody was recognized |
 | `people` | Just the names from `identities`, as a list of strings |
+| `perception` | The structured perception result for a captioned event (see below). Omitted when the caption was skipped. |
 | `thumbnail` | Optional JPEG data URL (`data:image/jpeg;base64,...`) from the middle of the selected event frames. Only webhooks include it. Keystone omits the image if it cannot encode it within 32 KiB or if adding it would make the JSON body exceed 56 KiB. |
 
 Each entry in `identities` has a `name` and a `source`: `face` (Keystone's [face recognition](/docs/features/face-recognition/)), `protect` (a name Protect supplied), `lpr` (a vehicle matched by [license plate](/docs/features/license-plates/)) or `propagated` (carried over from a recent sighting on another camera). Depending on the source, it can also include `kind` (`vehicle` for plate matches), `plate`, `similarity`, `margin` and `faces` (face matches), `fromCamera` and `secondsAgo` (propagated names), and `viaClass` (the companion object that linked a propagated identity, such as `vehicle`).
+
+#### Structured perception [#perception]
+
+`perception` describes the event in a fixed schema, so consumers don't have to parse the caption. It is a `keystone-perception` `PerceptionResult` with `schema_version` `"1"`, and the same object is saved with the event in the Activity history:
+
+```json
+"perception": {
+  "schema_version": "1",
+  "engine_version": "keystone-perception/0.1.0",
+  "scene_empty": false,
+  "rejection_reason": null,
+  "evidence_frame_id": "1765199941200",
+  "headline": "A fox crosses the driveway",
+  "caption": "A fox crosses the driveway from left to right.",
+  "subjects": ["animal"],
+  "primary_subject": {"kind": "animal", "entity": "fox", "attributes": [], "count": "one", "confidence": "high"},
+  "animal": {"species": "fox", "evidence": "clear", "basis": null, "clip_species": "fox", "is_predator": true},
+  "vehicle": null,
+  "tags": ["fox", "animal"],
+  "detections": [{"label": "animal", "x1": 0.12, "y1": 0.55, "x2": 0.18, "y2": 0.61, "confidence": 0.82, "track_id": 4}],
+  "timings_ms": {"vision": 2140, "total": 5310}
+}
+```
+
+`caption` and `tags` match `description` and `tags`. `headline` is the caption's first eight words. `evidence_frame_id` is the timestamp (Unix epoch milliseconds) of the frame Keystone zoomed into, or of the middle captioned frame. `detections` are Protect's boxes at the captioned frames, in 0–1 image coordinates. `animal` and `vehicle` are `null` when the event has no animal or vehicle; `vehicle.direction` is set only when a single tracked vehicle moved steadily across the screen.
 
 ### Webhook [#webhook]
 

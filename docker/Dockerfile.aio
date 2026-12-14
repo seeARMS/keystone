@@ -22,6 +22,8 @@ RUN mkdir -p /etc/postgresql-common/createcluster.d \
 WORKDIR /app
 COPY pyproject.toml LICENSE NOTICE README.md config.example.yaml ./
 COPY src/ ./src/
+COPY packages/keystone-perception/NOTICE ./packages/keystone-perception/
+COPY packages/keystone-perception/src/ ./packages/keystone-perception/src/
 COPY docker/init-protect-db.sql docker/aio-entrypoint.sh ./docker/
 
 RUN pip install --no-cache-dir ".[mqtt]"

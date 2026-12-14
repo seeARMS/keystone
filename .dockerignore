@@ -17,5 +17,10 @@
 !NOTICE
 !src/
 !src/**
+!packages/
+!packages/keystone-perception/
+!packages/keystone-perception/src/
+!packages/keystone-perception/src/**
+!packages/keystone-perception/NOTICE
 **/__pycache__/
 **/*.pyc

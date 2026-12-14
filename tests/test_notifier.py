@@ -66,6 +66,18 @@ async def test_payload_preserves_notification_time_and_includes_event_time(notif
     mqtt.assert_awaited_once_with("cam1", payload)
 
 
+async def test_payload_carries_structured_perception_only_when_given(notifications):
+    notifier, bodies, _ = notifications
+    perception = {"schema_version": "1", "caption": "A fox crosses.", "subjects": ["animal"]}
+    common = {"camera_id": "cam1", "camera_name": "Yard", "event_id": "evt1", "description": "A fox crosses.",
+              "tags": ["fox"], "attributes": {}}
+    await notifier.notify(**common, perception=perception)
+    await notifier.notify(**common)
+    first, second = (json.loads(body) for body in bodies)
+    assert first["perception"] == perception
+    assert "perception" not in second
+
+
 @pytest.mark.parametrize("large_metadata", [False, True])
 async def test_webhook_thumbnail_resizing_and_wire_size_guard(notifications, large_metadata):
     notifier, bodies, mqtt = notifications

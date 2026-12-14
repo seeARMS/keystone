@@ -10,10 +10,10 @@ import time
 from typing import Any
 
 import aiohttp
+from keystone_perception.crops import prepare_image_jpeg
 
 from .brand import APP_SLUG, USER_AGENT
 from .config import NotifierConfig
-from .vlm import prepare_image_jpeg
 
 LOG = logging.getLogger(__name__)
 
@@ -60,6 +60,7 @@ class EventNotifier:
         identities: list[dict[str, Any]] | None = None,
         event_timestamp_ms: int | None = None,
         thumbnail_jpeg: bytes | None = None,
+        perception: dict[str, Any] | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -78,6 +79,9 @@ class EventNotifier:
             "identities": identities or [],
             "people": [str(i.get("name")) for i in identities or [] if i.get("name")],
         }
+        if perception is not None:
+            # Structured keystone_perception PerceptionResult (schema_version "1").
+            payload["perception"] = perception
         if self.config.webhook_url:
             await self._send_webhook(payload, thumbnail_jpeg=thumbnail_jpeg)
         if self.config.mqtt_host:

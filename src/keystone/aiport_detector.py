@@ -16,17 +16,20 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
-from PIL import Image
-
-from .aiport_camera_clock import frame_clock_changed
-from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
-from .brand import USER_AGENT
-from .color import (
+from keystone_perception.color import (
     appearance_signature,
     appearance_similarity,
     classify_person_color,
     classify_vehicle_color,
 )
+from keystone_perception.reflection import EXPOSURE_GRID_SHAPE
+from keystone_perception.reflection import exposure_gain as _exposure_gain
+from keystone_perception.reflection import roi_bounds as _roi_bounds
+from PIL import Image
+
+from .aiport_camera_clock import frame_clock_changed
+from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
+from .brand import USER_AGENT
 from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
@@ -463,18 +466,6 @@ class YoloxDetector:
         return out
 
 
-def _roi_bounds(
-    shape: tuple[int, int], box_norm: tuple[float, float, float, float]
-) -> tuple[int, int, int, int]:
-    """Clamp normalized [x1, y1, x2, y2] box to non-empty pixel indices on a (h, w) map."""
-    h, w = shape
-    x1 = max(0, min(w - 1, int(box_norm[0] * w)))
-    y1 = max(0, min(h - 1, int(box_norm[1] * h)))
-    x2 = max(x1 + 1, min(w, int(math.ceil(box_norm[2] * w))))
-    y2 = max(y1 + 1, min(h, int(math.ceil(box_norm[3] * h))))
-    return x1, y1, x2, y2
-
-
 def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]) -> float:
     x1, y1, x2, y2 = bounds
     if delta.size - (y2 - y1) * (x2 - x1) >= delta.size * 0.05:
@@ -486,38 +477,8 @@ def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]
     return shift if np.mean(np.abs(delta - shift) <= 5.0) >= 0.90 else 0.0
 
 
-def _exposure_gain(previous: np.ndarray, current: np.ndarray) -> float:
-    """Fit a global luma gain only when the corresponding pixels support it."""
-    x = previous[::3, ::3]
-    y = current[::3, ::3]
-    fit_x, fit_y = x, y
-    for refit in (False, True):
-        centered = fit_x - fit_x.mean()
-        variance = np.mean(centered ** 2)
-        if variance < 25.0:
-            return 1.0
-        gain = float(np.mean(centered * (fit_y - fit_y.mean())) / variance)
-        residual = y - gain * x
-        error = np.abs(residual - np.median(residual))
-        support = np.mean(error <= 5.0)
-        if refit or support >= 0.95:
-            break
-        # Refit once without local outliers, such as an object arriving during the ramp.
-        inliers = error <= max(5.0, 3.0 * np.median(error))
-        fit_x, fit_y = x[inliers], y[inliers]
-
-    if support < 0.80 or gain <= 0 or abs(gain - 1.0) * math.sqrt(variance) < 0.5:
-        return 1.0
-    delta = y - x
-    # Cap outlier influence when comparing the affine and additive models.
-    additive_error = np.abs(delta - np.median(delta))
-    if np.minimum(error, 5.0).mean() < 0.95 * np.minimum(additive_error, 5.0).mean():
-        return gain
-    return 1.0
-
-
 _MAX_BLACKOUT_FRAMES = 3
-MOTION_GRID_SHAPE = (90, 160)
+MOTION_GRID_SHAPE = EXPOSURE_GRID_SHAPE
 # Apply the compactness fill check only once a component's bounding box reaches this many cells,
 # so tiny distant wildlife blobs (e.g. an 8-cell L-shape) are not penalized.
 _MIN_BLOB_FILL_BBOX_CELLS = 20

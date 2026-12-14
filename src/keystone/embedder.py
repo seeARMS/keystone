@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import math
 import time
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -15,6 +14,7 @@ from typing import Any, Protocol
 
 import aiohttp
 import numpy as np
+from keystone_perception.adapters import l2_normalize as _l2_normalize
 from PIL import Image
 
 from .brand import USER_AGENT
@@ -175,15 +175,7 @@ class BatchTextEmbedder(Protocol):
 
 
 def l2_normalize(values: Any, expected_dim: int = CLIP_DIM) -> list[float]:
-    arr = [float(v) for v in values]
-    if len(arr) != expected_dim:
-        raise ValueError(f"Expected {expected_dim}-dim vector, got {len(arr)}")
-    if any(not math.isfinite(v) for v in arr):
-        raise ValueError("Embedding contains non-finite values")
-    norm = math.sqrt(math.fsum(v * v for v in arr))
-    if not math.isfinite(norm) or norm <= 0.0:
-        raise ValueError("Embedding has zero norm")
-    return [v / norm for v in arr]
+    return _l2_normalize(values, expected_dim)
 
 
 def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -> np.ndarray:

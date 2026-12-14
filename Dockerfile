@@ -14,6 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 COPY pyproject.toml LICENSE NOTICE README.md ./
 COPY src/ ./src/
+COPY packages/keystone-perception/NOTICE ./packages/keystone-perception/
+COPY packages/keystone-perception/src/ ./packages/keystone-perception/src/
 
 RUN pip install --no-cache-dir ".[mqtt]" \
     && mkdir -p /state \

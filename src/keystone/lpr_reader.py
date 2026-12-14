@@ -13,17 +13,17 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-from PIL import Image
-
-from .enhancer import enhance_plate_crop
-from .lpr import LPR_TOP_K, PlateDetection, is_small_plate_crop, normalize_plate_text
-from .vlm import (
+from keystone_perception.vlm import (
     _OPENAI_FIXES,
     _openai_answer,
     _openai_chat_urls,
     _openai_fix,
     _strip_think_and_fences,
 )
+from PIL import Image
+
+from .enhancer import enhance_plate_crop
+from .lpr import LPR_TOP_K, PlateDetection, is_small_plate_crop, normalize_plate_text
 
 if TYPE_CHECKING:
     from .config import LprConfig

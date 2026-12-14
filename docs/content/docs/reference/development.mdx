@@ -24,7 +24,20 @@ Fork the repository, clone your fork, and create a branch from the current `main
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ".[dev]"
-ruff check src tests
+ruff check src tests packages/keystone-perception
+pytest -q
+```
+
+### Perception package [#perception-package]
+
+Single-event perception (frame preparation, detail close-ups, reflection rejection, vision model prompts and grounding, wildlife and vehicle taxonomies) lives in `packages/keystone-perception/`, a separate Apache-2.0 Python package named `keystone-perception`. It contains no UniFi Protect code: Keystone's Protect handling, face recognition and ONNX models stay in `src/keystone/` and plug in through the package's adapters. Keystone's own install bundles the package, so `pip install -e ".[dev]"` covers both and `pytest -q` runs both test suites.
+
+To work on the package alone, without ONNX Runtime (its core needs only Pillow, NumPy and aiohttp):
+
+```sh
+cd packages/keystone-perception
+python -m pip install -e ".[dev]"   # add the onnx extra for the ONNX adapters: ".[dev,onnx]"
+ruff check .
 pytest -q
 ```
 

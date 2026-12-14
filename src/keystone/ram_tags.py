@@ -5,10 +5,13 @@ from __future__ import annotations
 from importlib import resources
 from typing import Any
 
+from keystone_perception.taxonomy import (
+    CARRIER_SEARCH_WORDS,
+    OBJECT_FILTER_WORDS,
+    singular_candidates,
+)
+from keystone_perception.text_utils import tokenize_words
 from PIL import ImageColor
-
-from .taxonomy import CARRIER_SEARCH_WORDS, OBJECT_FILTER_WORDS, singular_candidates
-from .text_utils import tokenize_words
 
 # These attributes hold one label each. Mining them word by word turns a value
 # like "not a Ford" or "kein Ford" into a confident ford tag.

@@ -37,6 +37,36 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import aiohttp
+from keystone_perception.crops import CaptionEvidence, TrackObservation, select_caption_evidence
+from keystone_perception.pipeline import result_from_vision
+from keystone_perception.taxonomy import (
+    DELIVERY_TOKENS,
+    EXTENDED_CARRIER_BRANDS,
+    OBJECT_FILTER_WORDS,
+    VEHICLE_MAKE_ALIASES,
+    VEHICLE_TYPE_WORDS,
+    WILDLIFE_SPECIES,
+    singular_candidates,
+)
+from keystone_perception.text_utils import (
+    compile_names_pattern,
+    contains_token_sequence,
+    fold_accents,
+    name_mentioned,
+    redact_names,
+    tokenize_words,
+)
+from keystone_perception.types import BoundingBox
+from keystone_perception.vlm import SUBJECT_TYPES, VisionResult
+from keystone_perception.wildlife import (
+    EMPTY_SCENE_PHRASES,
+    WildlifeClassifier,
+    WildlifeResult,
+    assess_animal_detail,
+    consolidate_wildlife_crops,
+    reconcile_wildlife_with_vlm,
+    with_detected_animals,
+)
 from PIL import Image, ImageColor
 
 from .config import (
@@ -74,33 +104,8 @@ from .stt import (
     export_start_ms,
     extract_audio,
 )
-from .taxonomy import (
-    DELIVERY_TOKENS,
-    EXTENDED_CARRIER_BRANDS,
-    OBJECT_FILTER_WORDS,
-    VEHICLE_MAKE_ALIASES,
-    VEHICLE_TYPE_WORDS,
-    WILDLIFE_SPECIES,
-    singular_candidates,
-)
-from .text_utils import (
-    compile_names_pattern,
-    contains_token_sequence,
-    fold_accents,
-    name_mentioned,
-    redact_names,
-    tokenize_words,
-)
 from .tls import PinnedTCPConnector
-from .vlm import DETAIL_PADDING, DETAIL_SIZE, SUBJECT_TYPES, VisionClient, VisionResult
-from .wildlife import (
-    EMPTY_SCENE_PHRASES,
-    WildlifeClassifier,
-    WildlifeResult,
-    assess_animal_detail,
-    consolidate_wildlife_crops,
-    reconcile_wildlife_with_vlm,
-)
+from .vlm import VisionClient
 
 if TYPE_CHECKING:
     from .aiport_detector import YoloxDetector
@@ -1003,53 +1008,19 @@ def _meta_object_kind(source: str, kind: str | None) -> str:
     return (kind or "").strip().lower() or _DEFAULT_META_KINDS.get(source, "")
 
 
-@dataclass(slots=True)
-class CaptionEvidence:
-    details: dict[int, tuple[float, float, float, float]] = field(default_factory=dict)
-    single_subject: str | None = None
-    centers: dict[int, float] = field(default_factory=dict)
-
-    def position_hint(self, timestamps: Sequence[int]) -> str:
-        xs = [self.centers[ts] for ts in timestamps if ts in self.centers]
-        if len(xs) < 2:
-            return ""
-        # A single track supplies image coordinates, never an inferred arrival or departure.
-        hint = "These observations track one subject. Count others only if clearly visible together."
-        if max(xs) - min(xs) < 0.1:
-            return hint
-        if xs == sorted(xs) or xs == sorted(xs, reverse=True):
-            direction = "left to right" if xs[-1] > xs[0] else "right to left"
-            return f"{hint} The track moves {direction} on screen. Verify visually."
-        return hint
+def _meta_observations(body: dict[str, Any]) -> list[TrackObservation]:
+    """Protect's detector boxes for the snapshot object types, as perception track observations."""
+    return [
+        TrackObservation(subject, tracker, ts, _pad_xywh_1000(coord, margin=0), confidence, coord[2] * coord[3])
+        for source in _INDEX_META_SOURCES
+        for tracker, ts, coord, kind, confidence in extract_meta_regions(body.get(source))
+        if (subject := _meta_object_kind(source, kind)) in _SNAPSHOT_TYPES
+    ]
 
 
 def caption_evidence(body: dict[str, Any], timestamps: Sequence[int], max_side: int) -> CaptionEvidence:
-    """Pick up to two exact-time crops that add resolution. Never borrow a box from a nearby frame."""
-    best: dict[int, tuple[float, float, tuple[str, int], tuple[float, float, float, float]]] = {}
-    tracks: set[tuple[str, int]] = set()
-    for source in _INDEX_META_SOURCES:
-        for tracker, ts, coord, kind, confidence in extract_meta_regions(body.get(source)):
-            subject = _meta_object_kind(source, kind)
-            if subject not in _SNAPSHOT_TYPES:
-                continue
-            tracks.add((subject, tracker))
-            if ts not in timestamps:
-                continue
-            area = coord[2] * coord[3]
-            if ts not in best or (confidence, area) > best[ts][:2]:
-                best[ts] = (confidence, area, (subject, tracker), _pad_xywh_1000(coord, margin=0))
-    evidence = CaptionEvidence()
-    if best and len(tracks) == 1:
-        evidence.single_subject = next(iter(tracks))[0]
-        evidence.centers = {ts: (box[0] + box[2]) / 2 for ts, (_, _, _, box) in best.items()}
-    # Skip boxes whose padded extent already has at least as many pixels in the overview.
-    limit = min(DETAIL_SIZE, max_side) / (max(1, max_side) * DETAIL_PADDING)
-    small = [ts for ts, (_, _, _, (x, y, right, bottom)) in best.items() if max(right - x, bottom - y) < limit]
-    if small:
-        first = min(small)
-        last = max(small, key=lambda ts: (best[ts][2] != best[first][2], ts))
-        evidence.details = {ts: best[ts][3] for ts in (first, last)}
-    return evidence
+    """Pick up to two exact-time crops from Protect's detector metadata."""
+    return select_caption_evidence(_meta_observations(body), timestamps, max_side)
 
 
 def _log_index_metadata(
@@ -4739,10 +4710,9 @@ class WorkerService:
                     vlm_subjects=vlm_result.subjects,
                     description_is_english=description_is_english,
                 )
-                for species in reconciled_wildlife.append_species:
-                    vlm_result.description = (
-                        f"{vlm_result.description} Detected animal: {species}."
-                    ).strip()
+                vlm_result.description = with_detected_animals(
+                    vlm_result.description, reconciled_wildlife.append_species
+                )
 
                 self._record_sightings(
                     camera_id=camera_id,
@@ -4777,10 +4747,9 @@ class WorkerService:
                 has_animal_detection=has_animal_detection,
                 vocab=self.vocab,
             )
-            for species in reconciled_wildlife.append_species:
-                vlm_result.description = (
-                    f"{vlm_result.description} Detected animal: {species}."
-                ).strip()
+            vlm_result.description = with_detected_animals(
+                vlm_result.description, reconciled_wildlife.append_species
+            )
         self._remember_event_identities(event_id, identities)
         infer_txt_ms = round((time.monotonic() - t_vlm_start) * 1000)
 
@@ -5056,7 +5025,25 @@ class WorkerService:
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
-        if skip_reason is not None:
+        perception: dict[str, Any] | None = None
+        if skip_reason is None:
+            detail_ts = min(evidence.details.keys() & aligned.keys(), default=None)
+            perception = result_from_vision(
+                vlm_result,
+                tags=tag_names,
+                wildlife=wildlife_species,
+                clip_species=clip_wildlife.keys(),
+                detections=[
+                    BoundingBox(o.subject, *o.box, confidence=o.confidence, track_id=o.track_id)
+                    for o in _meta_observations(body) if o.timestamp_ms in aligned
+                ],
+                evidence_frame_id=str(detail_ts if detail_ts is not None else caption_ts[len(caption_ts) // 2]),
+                direction=evidence.direction(list(aligned)),
+                single_subject=evidence.single_subject,
+                timings_ms={"vision": infer_txt_ms, "total": total_ms},
+            ).to_dict()
+            event_record["perception"] = perception
+        else:
             event_record["captionSkipped"] = skip_reason
         await self._await_frame_write(job)
         self.recent_events.appendleft(event_record)
@@ -5079,6 +5066,7 @@ class WorkerService:
             identities=identity_dicts,
             event_timestamp_ms=event_start_ms or None,
             thumbnail_jpeg=mid_frame,
+            perception=perception,
         )
 
     async def _run_describe_image(self, job: _QueuedJob) -> None:
@@ -5217,10 +5205,9 @@ class WorkerService:
                     else None
                 )
                 if describe_wildlife is not None:
-                    for species in describe_wildlife.append_species:
-                        vlm_result.description = (
-                            f"{vlm_result.description} Detected animal: {species}."
-                        ).strip()
+                    vlm_result.description = with_detected_animals(
+                        vlm_result.description, describe_wildlife.append_species
+                    )
                 self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,

@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from keystone_perception.taxonomy import CARRIER_BRAND_ONLY_TOKENS
+from keystone_perception.text_utils import tokenize_words
 
 from .embedder import Embedder, l2_normalize
 from .ram_tags import RamTagVocabulary
-from .taxonomy import CARRIER_BRAND_ONLY_TOKENS
-from .text_utils import tokenize_words
 
 LOG = logging.getLogger(__name__)
 

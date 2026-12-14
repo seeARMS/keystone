@@ -1014,6 +1014,11 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     assert vision.calls[-1]["vehicles"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"
     assert worker.recent_events[0]["description"] == "Alice's Car pulls into the driveway."
+    perception = worker.recent_events[0]["perception"]
+    assert perception["schema_version"] == "1"
+    assert perception["caption"] == "Alice's Car pulls into the driveway."
+    assert perception["tags"] == worker.recent_events[0]["tags"]
+    assert notifier.calls[-1]["perception"] == perception
     assert all(s.identities == () for s in worker._recent_sightings)
     vision.reply = "A person walks to the door."
     embedder.current = "kitchen"

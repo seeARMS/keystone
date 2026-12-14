@@ -11,10 +11,10 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 import aiohttp
+from keystone_perception.taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
 
 from .config import SearchTranslationConfig
 from .languages import SearchLanguage, protected_spans
-from .taxonomy import VEHICLE_MAKE_ALIASES, VEHICLE_MAKES
 
 LOG = logging.getLogger(__name__)
 _MAX_QUERY_CHARS = 512

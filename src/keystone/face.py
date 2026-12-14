@@ -37,12 +37,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from keystone_perception.text_utils import compile_names_pattern, find_mentioned_names, redact_names
 from PIL import Image, ImageOps
 
 from .brand import USER_AGENT
 from .config import AccelerationConfig, FacesConfig
 from .ort_runtime import create_onnx_session, session_provider_label
-from .text_utils import compile_names_pattern, find_mentioned_names, redact_names
 
 LOG = logging.getLogger(__name__)
 
