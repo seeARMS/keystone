@@ -9,10 +9,11 @@ from keystone_perception import (
     FrameInput,
     PerceptionOptions,
     PerceptionRequest,
+    PerceptionService,
     analyze_event,
 )
 from keystone_perception.color import compatible_colors
-from keystone_perception.config import VisionConfig
+from keystone_perception.config import EngineConfig, VisionConfig
 from keystone_perception.pipeline import headline_from, result_from_vision
 from keystone_perception.vlm import (
     _JSON_SCHEMA,
@@ -276,3 +277,59 @@ def test_headline_falls_back_to_the_first_short_clause():
 )
 def test_color_compatibility_groups(a, b, expected):
     assert compatible_colors(a, b) is expected
+
+
+# --- Review follow-ups ----------------------------------------------------------------------
+
+async def test_full_mode_sends_frames_spread_within_the_frame_limit():
+    client, transport = _client({"description": "A person walks up.", "subjects": ["person"], "evidence_frame": 3})
+    req = PerceptionRequest(frames=_frames(7))
+    result = await analyze_event(req, vision_client=client, config=EngineConfig(vision=VisionConfig(max_frames=3)))
+    call = transport.calls[0]
+    assert len(call["images"]) == 3
+    assert "Frame 2 at t=+1.5s" in call["user"] and "Frame 3 at t=+3.0s" in call["user"]
+    assert result.evidence_frame_id == "f6"
+
+
+async def test_request_language_and_layout_reach_the_model():
+    client, transport = _client({"description": "Une personne marche.", "subjects": ["person"]})
+    req = PerceptionRequest(
+        frames=_frames(2), options=PerceptionOptions(language="fr", frame_layout="strip"),
+    )
+    await analyze_event(req, vision_client=client)
+    call = transport.calls[0]
+    assert "in French" in call["system"] and len(call["images"]) == 1  # one strip
+    assert client.config.language == "" and client.config.frame_layout == "separate"
+
+
+async def test_animal_boxes_without_trigger_labels_get_animal_grounding():
+    client, transport = _client({
+        "description": "A fox crosses the lawn.", "subjects": ["animal"], "animals": ["fox"],
+        "animal_evidence": "clear", "visible_features": "a fox", "evidence_basis": "anatomy",
+        "supporting_frames": [1, 2],
+    })
+    box = BoundingBox("animal", 0.4, 0.5, 0.45, 0.55, 0.8, track_id=1)
+    result = await analyze_event(PerceptionRequest(frames=_frames(2, box=box)), vision_client=client)
+    assert "animal_evidence" in transport.calls[0]["schema"]["required"]
+    assert result.animal.species is None  # circular features no longer slip through
+
+
+async def test_service_keeps_species_prompt_embeddings_between_events():
+    class Embedder:
+        texts = 0
+
+        async def embed_text(self, text):
+            Embedder.texts += 1
+            return [1.0, 0.0]
+
+        async def embed_image_crops(self, image, regions):
+            return [[0.0, 1.0] for _ in regions]
+
+    client, _ = _client({"description": "An animal.", "subjects": ["animal"]})
+    service = PerceptionService(client, embedders={"test": Embedder})
+    box = BoundingBox("animal", 0.1, 0.1, 0.9, 0.9, 0.9, track_id=1)
+    req = PerceptionRequest(frames=_frames(1, box=box), options=PerceptionOptions(embedder="test"))
+    await service.analyze(req)
+    prompts = Embedder.texts
+    await service.analyze(req)
+    assert prompts > 0 and Embedder.texts == prompts

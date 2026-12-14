@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 
 from .adapters import VisionTransport
-from .config import DEFAULT_OLLAMA_URL, VisionConfig
+from .config import DEFAULT_OLLAMA_URL, LANGUAGE_NAMES, VisionConfig, caption_language
 from .crops import (  # noqa: F401 - DETAIL_* are re-exported for vlm callers
     DETAIL_PADDING,
     DETAIL_SIZE,
@@ -199,10 +199,7 @@ _ANIMAL_CAPTIONS = {
     "ru": ("Видно животное.", "Животных не видно."),
     "zh": ("可以看到动物。", "未看到动物。"),
 }
-_LANGUAGE_CODES = {
-    "german": "de", "spanish": "es", "french": "fr", "italian": "it", "japanese": "ja",
-    "korean": "ko", "dutch": "nl", "portuguese": "pt", "russian": "ru", "chinese": "zh",
-}
+_LANGUAGE_CODES = {name.lower(): code for code, name in LANGUAGE_NAMES.items()}
 
 _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
@@ -864,6 +861,8 @@ class VisionClient:
         single_animal: bool = False,
         mode: str | None = None,
         redact_pii: bool = False,
+        language: str | None = None,
+        frame_layout: str | None = None,
     ) -> VisionResult:
         """Send 1..N JPEG frames to the configured VLM and return structured VisionResult.
 
@@ -874,7 +873,8 @@ class VisionClient:
         static scene checks and carrier precision. ``live_fast`` also needs ``summary_only``;
         ``vehicle_delta`` compares the given frames for vehicle movement, carrier and type. Without
         a mode the prompts stay as they were. ``redact_pii`` asks the model not to transcribe
-        plates, phone numbers or other private identifiers.
+        plates, phone numbers or other private identifiers. ``language`` and ``frame_layout``
+        override vision.language and vision.frame_layout for this call.
         """
         if mode is not None and mode not in PERCEPTION_MODES:
             raise ValueError(f"mode must be one of {PERCEPTION_MODES} (got {mode!r})")
@@ -894,7 +894,7 @@ class VisionClient:
         layout = (
             "separate"
             if summary_only
-            else normalize_frame_layout(getattr(self.config, "frame_layout", "separate"))
+            else normalize_frame_layout(frame_layout or getattr(self.config, "frame_layout", "separate"))
         )
 
         n_frames = len(selected)
@@ -1003,7 +1003,11 @@ class VisionClient:
                     user_prompt = "Analyze this security camera event and return the JSON object."
         if redact_pii:
             system_prompt += f"\n{IDENTIFIER_GUARD}"
-        if language := self.config.localized_description_language:
+        if language is None:
+            language = self.config.localized_description_language
+        else:
+            language = caption_language(language)
+        if language:
             values = "description and headline values" if mode is not None else "description value"
             system_prompt += f"\nWrite the {values} in {language}."
             if not summary_only:
@@ -1060,7 +1064,7 @@ class VisionClient:
             raise ValueError(f"Unsupported vision provider: {self.config.provider!r}")
 
         result = parse_vision_output(
-            raw_text, description_is_english=not self.config.localized_description_language
+            raw_text, description_is_english=not language
         )
         return _bound_frame_refs(result, n_frames)
 

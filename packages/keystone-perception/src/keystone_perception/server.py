@@ -34,7 +34,7 @@ import aiohttp
 from aiohttp import web
 
 from .cloud_adapters import WorkersAiDetrDetector, WorkersAiEmbedder, workers_ai_base_url
-from .config import DEFAULT_OLLAMA_URL, DEFAULT_VISION_MODEL, VisionConfig
+from .config import DEFAULT_OLLAMA_URL, DEFAULT_VISION_MODEL, EngineConfig, VisionConfig
 from .onnx_adapters import onnx_available
 from .pipeline import PerceptionService
 from .types import ENGINE_VERSION, SCHEMA_VERSION, PerceptionRequest
@@ -141,8 +141,12 @@ def build_service(
             models = provide(Path(settings.model_dir))
             detectors.update(models.get("detectors", {}))
             embedders.update(models.get("embedders", {}))
-    client = vision_client or VisionClient(settings.vision_config())
-    return PerceptionService(client, detectors=detectors, embedders=embedders)
+    vision = settings.vision_config()
+    client = vision_client or VisionClient(vision)
+    # The engine picks frames by the same vision limits the client applies.
+    return PerceptionService(
+        client, config=EngineConfig(vision=vision), detectors=detectors, embedders=embedders
+    )
 
 
 SERVICE = web.AppKey("service", PerceptionService)

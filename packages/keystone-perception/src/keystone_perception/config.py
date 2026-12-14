@@ -61,6 +61,7 @@ class VisionConfig:
         language = (self.language or "").strip()
         return "" if language.casefold() in {"english", "en"} else language
 
+
     def resolved_api_key(self) -> str:
         key = str(self.api_key)
         if not key.startswith("${"):
@@ -113,3 +114,17 @@ class EngineConfig:
     crops: CropConfig = field(default_factory=CropConfig)
     wildlife: WildlifeConfig = field(default_factory=WildlifeConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
+
+
+LANGUAGE_NAMES = {
+    "de": "German", "es": "Spanish", "fr": "French", "it": "Italian", "ja": "Japanese",
+    "ko": "Korean", "nl": "Dutch", "pt": "Portuguese", "ru": "Russian", "zh": "Chinese",
+}
+
+
+def caption_language(language: str) -> str:
+    """A request language ("fr", "pt-BR", "French") as a prompt language name, or "" for English."""
+    value = language.strip()
+    if value.casefold() in {"", "en", "english"} or value.casefold().startswith("en-"):
+        return ""
+    return LANGUAGE_NAMES.get(value.casefold().replace("_", "-").split("-")[0], value)

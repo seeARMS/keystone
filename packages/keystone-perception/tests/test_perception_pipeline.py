@@ -94,8 +94,10 @@ async def test_custom_crops_off_and_live_fast_send_one_summary_frame():
 
 
 async def test_empty_scene_and_reflection_rejection():
-    vision = FakeVision(VisionResult(description="No subjects visible.", subjects=[]))
+    # The animal box gets the close-up schema, whose answer says whether an animal is there.
+    vision = FakeVision(VisionResult(description="No subjects visible.", subjects=[], animal_evidence="absent"))
     result = await analyze_event(PerceptionRequest(frames=_animal_frames([0.2])), vision_client=vision)
+    assert vision.calls[0][1]["single_animal"] is True
     assert result.scene_empty and result.rejection_reason == "empty"
 
     rng = np.random.default_rng(1)

@@ -198,6 +198,15 @@ def _subject_of(label: str, trigger_labels: Collection[str]) -> str | None:
     return triggers[0] if len(triggers) == 1 else None
 
 
+def _spread(count: int, limit: int) -> list[int]:
+    """Up to ``limit`` indices of ``count`` frames, spread from the first to the last."""
+    if count <= limit:
+        return list(range(count))
+    if limit <= 1:
+        return [0]
+    return sorted({round(i * (count - 1) / (limit - 1)) for i in range(limit)})
+
+
 def _drop_reflections(
     images: Sequence[bytes], reference: bytes, boxes: list[list[BoundingBox]]
 ) -> tuple[list[list[BoundingBox]], int]:
@@ -218,6 +227,7 @@ async def analyze_event(
     embedder: MultimodalEmbedder | None = None,
     config: EngineConfig | None = None,
     session: aiohttp.ClientSession | None = None,
+    classifier: WildlifeClassifier | None = None,
 ) -> PerceptionResult:
     """Perceive one event: align frames, ground the VLM in close-ups, reconcile wildlife.
 
@@ -257,6 +267,19 @@ async def analyze_event(
             lap("total", started)
             return PerceptionResult(scene_empty=True, rejection_reason="reflection", timings_ms=timings)
 
+    detections = [b for frame_boxes in boxes for b in frame_boxes]
+    # From here on, keep only the frames the model will see, so close-ups, offsets and its
+    # 1-based frame numbers all refer to them.
+    if req.mode == "live_fast":
+        keep = [0]
+    elif req.mode == "vehicle_delta":
+        keep = sorted({0, len(frames) - 1})
+    else:
+        keep = _spread(len(frames), cfg.vision.max_frames)
+    frames = tuple(frames[i] for i in keep)
+    images = [images[i] for i in keep]
+    boxes = [boxes[i] for i in keep]
+
     timestamps = [f.timestamp_ms for f in frames]
     evidence = CaptionEvidence()
     if cfg.crops.enabled and req.mode == "full":
@@ -273,7 +296,8 @@ async def analyze_event(
     index_of = {ts: i for i, ts in enumerate(timestamps)}
     regions = {index_of[ts]: box for ts, box in evidence.details.items()}
     triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
-    single_animal = evidence.single_subject == "animal" and triggers == {"animal"}
+    # An animal track with no other trigger class (or no trigger labels at all).
+    single_animal = evidence.single_subject == "animal" and triggers <= {"animal"}
 
     hint = " ".join(filter(None, (req.camera_hint or "", *req.cross_camera_hints)))
     if position := evidence.position_hint(timestamps):
@@ -282,7 +306,7 @@ async def analyze_event(
     # Optional species cross-check on each animal box, independent of the VLM.
     clip_by_crop: dict[tuple[int, int], WildlifeResult] = {}
     if embedder is not None and cfg.wildlife.enabled:
-        classifier = WildlifeClassifier(embedder, config=cfg.wildlife)
+        classifier = classifier or WildlifeClassifier(embedder, config=cfg.wildlife)
         for i, (image, frame_boxes) in enumerate(zip(images, boxes, strict=True)):
             animals = [b for b in frame_boxes if _subject_of(b.label, req.trigger_labels) == "animal"]
             if not animals:
@@ -306,16 +330,15 @@ async def analyze_event(
         "vehicles": [i.name for i in req.known_identities if i.kind == "vehicle"],
         "mode": req.mode,
         "redact_pii": req.options.redact_pii,
+        "language": req.options.language,
+        "frame_layout": req.options.frame_layout,
     }
-    # Indices of the frames the model sees, so its 1-based frame numbers map back to frames.
     if req.mode == "live_fast":
-        sent = [0]
-        vision = await vision_client.describe(images[:1], summary_only=True, **common)
+        vision = await vision_client.describe(images, summary_only=True, **common)
     else:
-        sent = sorted({0, len(frames) - 1}) if req.mode == "vehicle_delta" else list(range(len(frames)))
         vision = await vision_client.describe(
-            [images[i] for i in sent],
-            frame_offsets_s=[(timestamps[i] - timestamps[0]) / 1000.0 for i in sent],
+            images,
+            frame_offsets_s=[(ts - timestamps[0]) / 1000.0 for ts in timestamps],
             focus_objects=list(req.trigger_labels),
             **common,
             **({"detail_regions": regions, "single_animal": single_animal} if regions else {}),
@@ -323,7 +346,6 @@ async def analyze_event(
     mark = lap("vision", mark)
     if req.options.redact_pii:
         vision = vision.redacted()
-    detections = [b for frame_boxes in boxes for b in frame_boxes]
     if vision.scene_empty or vision.evidence_frame == 0:
         # Only static objects, lighting changes or shadows: nothing to report.
         lap("total", started)
@@ -354,7 +376,7 @@ async def analyze_event(
         description=vision.description,
         vlm_tags=vision.tags,
         vision_enabled=True,
-        has_animal_detection="animal" in triggers or any(b.label == "animal" for fb in boxes for b in fb),
+        has_animal_detection="animal" in triggers or any(b.label == "animal" for b in detections),
         vocab=None,
         vlm_animals=vision.animals,
         vlm_subjects=vision.subjects,
@@ -363,12 +385,12 @@ async def analyze_event(
     vision.description = with_detected_animals(vision.description, reconciled.append_species)
 
     detail_ts = min(evidence.details, default=None)
-    if vision.evidence_frame and vision.evidence_frame <= len(sent):
-        evidence_index = sent[vision.evidence_frame - 1]
+    if vision.evidence_frame and vision.evidence_frame <= len(frames):
+        evidence_index = vision.evidence_frame - 1
     elif detail_ts is not None:
         evidence_index = index_of[detail_ts]
     else:
-        evidence_index = sent[len(sent) // 2]
+        evidence_index = len(frames) // 2
     lap("total", started)
     return result_from_vision(
         vision,
@@ -410,6 +432,8 @@ class PerceptionService:
             "detector": dict(detectors or {}), "embedder": dict(embedders or {}),
         }
         self._built: dict[tuple[str, str], Any] = {}
+        # Species prompt embeddings, kept per embedder so each event doesn't re-embed them.
+        self._classifiers: dict[str, WildlifeClassifier] = {}
 
     @property
     def available_detectors(self) -> list[str]:
@@ -431,13 +455,19 @@ class PerceptionService:
         return self._built[kind, name]
 
     async def analyze(self, req: PerceptionRequest) -> PerceptionResult:
+        name = req.options.embedder
+        embedder = self._adapter("embedder", name)
+        if embedder is not None and name not in self._classifiers:
+            wildlife = (self.config or EngineConfig()).wildlife
+            self._classifiers[name] = WildlifeClassifier(embedder, config=wildlife)
         return await analyze_event(
             req,
             vision_client=self.vision_client,
             detector=self._adapter("detector", req.options.detector),
-            embedder=self._adapter("embedder", req.options.embedder),
+            embedder=embedder,
             config=self.config,
             session=self.session,
+            classifier=self._classifiers.get(name),
         )
 
     async def close(self) -> None:
@@ -446,3 +476,4 @@ class PerceptionService:
             if (close := getattr(adapter, "close", None)) is not None:
                 await close()
         self._built.clear()
+        self._classifiers.clear()
