@@ -104,6 +104,11 @@ class DetectorConfig:
     # motion_diff: per-pixel luma change and the smallest moving area (fraction of the frame)
     diff_threshold: int = 25
     min_area: float = 0.0005
+    # An animal-triggered event whose detector finds no animal gets a second pass over 2x2
+    # overlapping tiles of each frame at least this many pixels on its long side (0 turns it off),
+    # so a small animal in a 4K frame is not lost to the detector's downscaling.
+    tile_min_side: int = 1280
+    tile_overlap: float = 0.15
 
 
 @dataclass

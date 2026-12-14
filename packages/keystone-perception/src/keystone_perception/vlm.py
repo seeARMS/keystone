@@ -145,19 +145,43 @@ CARRIER_RULE = (
 )
 IDENTIFIER_GUARD = "Do not transcribe license plates, phone numbers or other private identifiers."
 
-_SCENE_RULES = (
-    "Find the moving subject by comparing frames against the background. A parked vehicle or static "
-    "object exposed by lighting, headlights or shadows is not activity. Set evidence_frame to the 1-based "
-    "number of the clearest frame showing the moving subject, or 0 if nothing moves. Set scene_empty true "
-    "only if no frame shows a person, vehicle, animal or package.\n"
-    f"{CARRIER_RULE}\n"
-    'Also return "headline": <=8 words naming the subject and action.'
+_EMPTY_SCENE_RULE = (
+    "If no person, vehicle, animal or package is visible (only a driveway, yard, trees, foliage, leaves, "
+    "a walkway, furniture, shadows, glare or a lighting change), set scene_empty true, subjects [] and "
+    'description "". Never describe empty scenery as an event.'
+)
+_HEADLINE_RULE = 'Also return "headline": a complete, natural phrase of at most 8 words naming the subject and action.'
+# Added to the user prompt (any mode) when the event's trigger labels name no vehicle.
+STATIC_VEHICLE_RULE = (
+    "No vehicle triggered this event: a vehicle in a garage or carport, a stored bicycle or bin, with no "
+    "person or animal, is background, not activity (set scene_empty true and subjects []). A delivery or "
+    "service vehicle at a gate, curb or driveway is still activity."
+)
+_SPECIES_RULE = (
+    "Name an animal species only when visible anatomy (tail shape, ears, proportions) identifies it: then "
+    "list that anatomy in visible_features without the species name, set evidence_basis to anatomy and "
+    "animal_evidence to clear. Otherwise call it an animal."
 )
 
+_SCENE_RULES = (
+    "Find the moving subject by comparing frames against the background. A parked vehicle, bicycle, bin or "
+    "other static object that does not move across frames, with no person or animal interacting with it, is "
+    "not activity, nor is one exposed by lighting, headlights or shadows. Set evidence_frame to the 1-based "
+    "number of the clearest frame showing the moving subject, or 0 if nothing moves; when nothing moves, "
+    "also set scene_empty true and subjects [].\n"
+    f"{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_HEADLINE_RULE}"
+)
+
+_ANIMAL_EVIDENCE_FIELDS: dict[str, Any] = {
+    "visible_features": {"type": "string"},
+    "evidence_basis": {"type": "string", "enum": list(EVIDENCE_BASES)},
+    "animal_evidence": {"type": "string", "enum": ["clear", "uncertain", "absent"]},
+}
 _GROUNDED_FIELDS: dict[str, Any] = {
     "headline": {"type": "string"},
     "scene_empty": {"type": "boolean"},
     "evidence_frame": {"type": "integer"},
+    **_ANIMAL_EVIDENCE_FIELDS,
 }
 
 
@@ -222,23 +246,26 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
 # live_fast: one still, so no motion, direction or parking claims.
 _LIVE_SYSTEM_PROMPT = (
     "Analyze one security camera still. Return ONLY compact single-line JSON (no markdown).\n"
-    "Write a headline (<= 8 words) naming the subject and its location, and one concrete sentence "
-    "(<= 22 words) with clearly visible details: vehicle color and type, person clothing and action, "
-    "or animal species. Omit guesses about motion, direction or parking. "
-    f"{_OCCUPANCY_RULE}\n{CARRIER_RULE}\n"
+    "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and its location, "
+    "and one concrete sentence (<= 22 words) with clearly visible details: vehicle color and type, person "
+    "clothing and action, or animal species. Omit guesses about motion, direction or parking. "
+    f"{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n"
     "Use related-camera hints only when visually consistent.\n"
     f"{NAME_RULES}"
-    'Schema: {"headline":"...","description":"...","subjects":["person"|"vehicle"|"animal"|"package"]}'
+    'Schema: {"scene_empty":false,"headline":"...","description":"...",'
+    '"subjects":["person"|"vehicle"|"animal"|"package"]}'
 )
 
 _LIVE_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "scene_empty": {"type": "boolean"},
         "headline": {"type": "string"},
         "description": {"type": "string"},
         "subjects": _JSON_SCHEMA["properties"]["subjects"],
+        **_ANIMAL_EVIDENCE_FIELDS,
     },
-    "required": ["description"],
+    "required": ["scene_empty", "description", "subjects"],
 }
 
 # Workers AI decodes with xgrammar, which rejects string nodes that combine format, pattern or
@@ -365,8 +392,11 @@ def build_vehicles_line(vehicles: list[str] | None) -> str:
     )
 
 
-def build_focus_line(focus_objects: list[str] | None) -> str:
-    """Guide the VLM toward non-vehicle trigger classes when no vehicle triggered the event."""
+def build_focus_line(focus_objects: list[str] | None, *, grounded: bool = False) -> str:
+    """Guide the VLM toward non-vehicle trigger classes when no vehicle triggered the event.
+
+    ``grounded`` (a request mode) reports an empty scene instead of describing it.
+    """
     kinds = {str(k).strip().lower() for k in (focus_objects or []) if str(k).strip()}
     if not kinds or "vehicle" in kinds:
         return ""
@@ -374,7 +404,8 @@ def build_focus_line(focus_objects: list[str] | None) -> str:
         return (
             "Check the frames for a possible person, including in the background. "
             "If a person is visible, describe them and any visible action. "
-            "If nobody is visible, describe the scene and omit person tags."
+            + ("If nobody is visible, omit person tags." if grounded
+               else "If nobody is visible, describe the scene and omit person tags.")
         )
     if "animal" in kinds:
         # Protect often flags only the animal when someone walks a dog; keep that person in the caption.
@@ -763,10 +794,10 @@ class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
 
-async def _post_with_retry(
+async def post_with_retry(
     session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
 ) -> aiohttp.ClientResponse:
-    """Send a vision POST, retrying once if the connection drops before response headers."""
+    """Send a JSON POST, retrying once if the connection drops before response headers."""
     try:
         return await session.post(url, json=payload, headers=headers)
     except aiohttp.ClientConnectorError:
@@ -776,7 +807,7 @@ async def _post_with_retry(
         error = type(exc).__name__
         if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
             error += f": {os.strerror(exc.errno)}"
-        LOG.warning("Transient vision POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
+        LOG.warning("Transient POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
     return await session.post(url, json=payload, headers=headers)
 
 
@@ -889,8 +920,8 @@ class VisionClient:
 
         max_side = min(640, self.config.max_image_side) if summary_only else self.config.max_image_side
         max_frames = 1 if summary_only else self.config.max_frames
-        # live_fast adds a headline and subjects to the summary answer.
-        summary_tokens = 140 if mode == "live_fast" else 100
+        # live_fast adds a headline, subjects and animal evidence to the summary answer.
+        summary_tokens = 200 if mode == "live_fast" else 100
         max_tokens = min(summary_tokens, self.config.max_tokens) if summary_only else self.config.max_tokens
         selected = images[:max_frames]
         layout = (
@@ -1026,9 +1057,11 @@ class VisionClient:
         vehicles_line = build_vehicles_line(vehicles)
         if vehicles_line:
             user_prompt += f"\n{vehicles_line}"
-        focus_line = build_focus_line(focus_objects)
+        focus_line = build_focus_line(focus_objects, grounded=mode is not None)
         if focus_line:
             user_prompt += f"\n{focus_line}"
+        if mode is not None and focus_objects and "vehicle" not in {str(k).strip().lower() for k in focus_objects}:
+            user_prompt += f"\n{STATIC_VEHICLE_RULE}"
         if hint.strip():
             user_prompt += f"\nContext: {hint.strip()}"
         if language and not summary_only:
@@ -1204,7 +1237,7 @@ class VisionClient:
         self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with await _post_with_retry(session, url, payload, headers) as resp:
+        async with await post_with_retry(session, url, payload, headers) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -1226,7 +1259,7 @@ class VisionClient:
         first_404: str | None = None
         fixes: list[str] = []
         while True:
-            async with await _post_with_retry(session, url, payload, headers) as resp:
+            async with await post_with_retry(session, url, payload, headers) as resp:
                 self._check_auth("OpenAI-compatible", resp.status)
                 if resp.status == 200:
                     data = await resp.json()

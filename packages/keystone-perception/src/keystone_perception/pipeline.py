@@ -5,19 +5,22 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from io import BytesIO
 from itertools import count
 from typing import Any, Protocol
 
 import aiohttp
+from PIL import Image
 
 from .adapters import MultimodalEmbedder, ObjectDetector
-from .config import EngineConfig
-from .crops import CaptionEvidence, TrackObservation, select_caption_evidence
-from .motion_detector import MotionDiffDetector
+from .config import DetectorConfig, EngineConfig
+from .crops import CaptionEvidence, TrackObservation, crop_jpegs, select_caption_evidence
+from .motion_detector import MotionDiffDetector, link_tracks
 from .reflection import _reflection_indices
-from .taxonomy import parcel_carrier
+from .taxonomy import DELIVERY_TOKENS, parcel_carrier
 from .text_utils import tokenize_words
 from .types import (
     AnimalAssessment,
@@ -34,6 +37,7 @@ from .wildlife import (
     WildlifeResult,
     assess_animal_detail,
     consolidate_wildlife_crops,
+    extract_vlm_animals,
     reconcile_wildlife_with_vlm,
     with_detected_animals,
 )
@@ -48,6 +52,23 @@ _ATTRIBUTE_KEYS = {
     "package": ("carrier",),
 }
 _CLAUSE_BREAK_RE = re.compile(r"[,;:]\s|\s[-\u2013\u2014]\s")
+_DANGLING_WORDS = frozenset(
+    "a an the and or for as of at by in on to into onto from with near over under through across toward "
+    "towards beside behind around along past".split()
+)
+# Words that place a vehicle at rest, and words for anything it might be doing instead.
+_PARKED_WORDS = frozenset({"parked", "stationary"})
+_MOVING_WORDS = frozenset(
+    "arrive arrives arriving depart departs departing leave leaves leaving drive drives driving pull pulls "
+    "pulling move moves moving enter enters entering exit exits exiting approach approaches approaching "
+    "stop stops stopping reverse reverses reversing turn turns turning deliver delivers delivering "
+    "unload unloads unloading".split()
+)
+# Greatest center move and box size change (fractions of the frame) of a parked vehicle's track.
+_STATIC_CENTER_MOVE = 0.02
+_STATIC_SIZE_CHANGE = 0.05
+# Tiles of a high-resolution frame are encoded no larger than this before detection.
+_TILE_MAX_SIDE = 1280
 
 
 class VisionDescriber(Protocol):
@@ -63,6 +84,9 @@ def headline_from(description: str, max_words: int = HEADLINE_MAX_WORDS) -> str:
         return " ".join(words)
     clause = _CLAUSE_BREAK_RE.split(description, maxsplit=1)[0].split()
     head = clause if 2 <= len(clause) <= max_words else words[:max_words]
+    # A cut must not end mid-phrase ("... across the mulch near").
+    while len(head) > 1 and head[-1].rstrip(".,;:!").casefold() in _DANGLING_WORDS:
+        head.pop()
     return " ".join(head).rstrip(".,;:!")
 
 
@@ -225,6 +249,102 @@ def _drop_reflections(
     return kept, rejected
 
 
+def _overlap(a: BoundingBox, b: BoundingBox) -> float:
+    """Intersection over the smaller box, so a tile's cut-off copy of a box also counts as one."""
+    w = min(a.x2, b.x2) - max(a.x1, b.x1)
+    h = min(a.y2, b.y2) - max(a.y1, b.y1)
+    smaller = min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1))
+    return w * h / smaller if w > 0 and h > 0 and smaller > 0 else 0.0
+
+
+async def _detect_tiled_animals(
+    detector: ObjectDetector,
+    images: Sequence[bytes],
+    boxes: list[list[BoundingBox]],
+    cfg: DetectorConfig,
+    indices: Collection[int],
+) -> list[list[BoundingBox]]:
+    """Add the animals a detector finds in 2x2 overlapping tiles of each high-resolution frame in ``indices``."""
+    span = (1 + cfg.tile_overlap) / 2
+    regions = [(x, y, x + span, y + span) for y in (0.0, 1 - span) for x in (0.0, 1 - span)]
+
+    def tile_frames() -> list[tuple[int, list[bytes]]]:
+        tiled = []
+        for i in sorted(indices):
+            with Image.open(BytesIO(images[i])) as frame:
+                large = max(frame.size) >= cfg.tile_min_side
+            if large:
+                tiled.append((i, crop_jpegs(images[i], regions, _TILE_MAX_SIDE)))
+        return tiled
+
+    tiled = await asyncio.to_thread(tile_frames)
+    if not tiled:
+        return boxes
+    found = await detector.detect([tile for _, tiles in tiled for tile in tiles])
+    merged = [list(frame_boxes) for frame_boxes in boxes]
+    for n, (i, _) in enumerate(tiled):
+        animals = [
+            BoundingBox(
+                "animal", x1 + b.x1 * (x2 - x1), y1 + b.y1 * (y2 - y1), x1 + b.x2 * (x2 - x1), y1 + b.y2 * (y2 - y1),
+                b.confidence,
+            )
+            for (x1, y1, x2, y2), tile_boxes in zip(regions, found[n * len(regions):(n + 1) * len(regions)], strict=True)
+            for b in tile_boxes
+            if b.label == "animal"
+        ]
+        kept: list[BoundingBox] = []
+        for box in sorted(animals, key=lambda b: -b.confidence):
+            if all(_overlap(box, other) < 0.5 for other in kept):
+                kept.append(box)
+        merged[i].extend(kept)
+    return link_tracks(merged)
+
+
+def _stationary(track: Sequence[BoundingBox]) -> bool:
+    first = track[0]
+    return all(
+        max(abs(b.center_x - first.center_x), abs(b.y1 + b.y2 - first.y1 - first.y2) / 2) < _STATIC_CENTER_MOVE
+        and max(abs((b.x2 - b.x1) - (first.x2 - first.x1)), abs((b.y2 - b.y1) - (first.y2 - first.y1)))
+        < _STATIC_SIZE_CHANGE
+        for b in track[1:]
+    )
+
+
+def _parked_vehicles_only(
+    vision: VisionResult, detections: Sequence[BoundingBox], trigger_labels: Collection[str]
+) -> bool:
+    """Whether the answer only describes parked vehicles, and every vehicle track stayed put.
+
+    A carrier's vehicle, any described movement, or any vehicle seen in only one frame keeps the event.
+    """
+    words = set(tokenize_words(vision.description))
+    if (
+        set(vision.subjects or ()) != {"vehicle"}
+        or vision.vehicle_interaction not in (None, "none")
+        or vision.attributes.get("carrier")
+        or words & DELIVERY_TOKENS
+        or not words & _PARKED_WORDS
+        or words & _MOVING_WORDS
+    ):
+        return False
+    tracks: dict[int | None, list[BoundingBox]] = defaultdict(list)
+    for box in detections:
+        if _subject_of(box.label, trigger_labels) == "vehicle":
+            tracks[box.track_id].append(box)
+    return bool(tracks) and None not in tracks and all(len(t) >= 2 and _stationary(t) for t in tracks.values())
+
+
+def _names_a_species(vision: VisionResult, english: bool) -> bool:
+    return bool(vision.animals) or (english and extract_vlm_animals(vision.description, vision.tags).has_specific_animal)
+
+
+def _rejected(reason: str, detections: Sequence[BoundingBox], timings: dict[str, float]) -> PerceptionResult:
+    """An empty or static event: no headline or caption, so hosts never publish scenery."""
+    return PerceptionResult(
+        scene_empty=True, rejection_reason=reason, detections=tuple(detections), timings_ms=timings
+    )
+
+
 async def analyze_event(
     req: PerceptionRequest,
     *,
@@ -259,29 +379,39 @@ async def analyze_event(
     images, reference = await _load_images(req, session)
     mark = lap("fetch", started)
 
-    boxes = [list(f.boxes) for f in frames]
-    if detector is None and req.options.detector == "motion_diff":
-        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
-    if detector is not None and not any(boxes):
-        boxes = [list(b) for b in await detector.detect(images)]
-        mark = lap("detect", mark)
-
-    if req.options.run_reflection_check and reference is not None and any(boxes):
-        boxes, rejected = _drop_reflections(images, reference, boxes)
-        mark = lap("reflection", mark)
-        if rejected and not any(boxes):
-            lap("total", started)
-            return PerceptionResult(scene_empty=True, rejection_reason="reflection", timings_ms=timings)
-
-    detections = [b for frame_boxes in boxes for b in frame_boxes]
-    # From here on, keep only the frames the model will see, so close-ups, offsets and its
-    # 1-based frame numbers all refer to them.
+    triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
+    # The frames the model will see.
     if req.mode == "live_fast":
         keep = [0]
     elif req.mode == "vehicle_delta":
         keep = sorted({0, len(frames) - 1})
     else:
         keep = _spread(len(frames), cfg.vision.max_frames)
+    boxes = [list(f.boxes) for f in frames]
+    if detector is None and req.options.detector == "motion_diff":
+        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
+    if detector is not None and not any(boxes):
+        boxes = [list(b) for b in await detector.detect(images)]
+        mark = lap("detect", mark)
+        if (
+            "animal" in triggers
+            and cfg.detector.tile_min_side
+            and not isinstance(detector, MotionDiffDetector)
+            and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
+        ):
+            boxes = await _detect_tiled_animals(detector, images, boxes, cfg.detector, keep)
+            mark = lap("detect_tiles", mark)
+
+    if req.options.run_reflection_check and reference is not None and any(boxes):
+        boxes, rejected = _drop_reflections(images, reference, boxes)
+        mark = lap("reflection", mark)
+        if rejected and not any(boxes):
+            lap("total", started)
+            return _rejected("reflection", (), timings)
+
+    detections = [b for frame_boxes in boxes for b in frame_boxes]
+    # From here on, keep only the frames the model will see, so close-ups, offsets and its
+    # 1-based frame numbers all refer to them.
     frames = tuple(frames[i] for i in keep)
     images = [images[i] for i in keep]
     boxes = [boxes[i] for i in keep]
@@ -304,7 +434,6 @@ async def analyze_event(
             detail_size=cfg.crops.detail_size, detail_padding=cfg.crops.detail_padding,
         )
     regions = dict(evidence.details)
-    triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
     # An animal track with no other trigger class (or no trigger labels at all).
     single_animal = evidence.single_subject == "animal" and triggers <= {"animal"}
 
@@ -342,6 +471,7 @@ async def analyze_event(
         "redact_pii": req.options.redact_pii,
         "language": req.options.language,
         "frame_layout": req.options.frame_layout,
+        "focus_objects": list(req.trigger_labels),
     }
     if req.mode == "live_fast":
         vision = await vision_client.describe(images, summary_only=True, **common)
@@ -349,7 +479,6 @@ async def analyze_event(
         vision = await vision_client.describe(
             images,
             frame_offsets_s=[(ts - timestamps[0]) / 1000.0 for ts in timestamps],
-            focus_objects=list(req.trigger_labels),
             **common,
             **(
                 {
@@ -365,19 +494,21 @@ async def analyze_event(
     mark = lap("vision", mark)
     if req.options.redact_pii:
         vision = vision.redacted()
-    if vision.scene_empty or vision.evidence_frame == 0:
-        # Only static objects, lighting changes or shadows: nothing to report.
+    # Nothing there, or only static objects, lighting changes or shadows: nothing to report.
+    if vision.scene_empty or (vision.subjects == [] and not vision.animals):
+        reason = "empty"
+    elif vision.evidence_frame == 0 or (
+        req.mode == "full" and _parked_vehicles_only(vision, detections, req.trigger_labels)
+    ):
+        reason = "static_scene"
+    else:
+        reason = None
+    if reason is not None:
         lap("total", started)
-        return PerceptionResult(
-            scene_empty=True,
-            rejection_reason="empty" if vision.scene_empty else "static_scene",
-            headline=headline_from(vision.headline or vision.description),
-            caption=vision.description,
-            detections=tuple(detections),
-            timings_ms=timings,
-        )
+        return _rejected(reason, detections, timings)
 
     english = req.options.language.strip().casefold() in {"", "en", "english"}
+    language = "" if english else req.options.language
     if regions and single_animal:
         outcome = assess_animal_detail(
             vision.animal_evidence, vision.animals, vision.subjects,
@@ -388,7 +519,16 @@ async def analyze_event(
         if outcome in ("uncertain", "conflict", "absent"):
             clip_by_crop.clear()
             clip_species.clear()
-            vision = vision.without_species(absent=outcome == "absent", language="" if english else req.options.language)
+            vision = vision.without_species(absent=outcome == "absent", language=language)
+    elif set(vision.subjects or ()) == {"animal"} and not clip_species and _names_a_species(vision, english):
+        # No close-up or embedder backs the species, so the model must name the anatomy it saw.
+        outcome = assess_animal_detail(
+            vision.animal_evidence, vision.animals, vision.subjects,
+            vision.description if english else "", vision.tags, set(),
+            features=vision.visible_features, basis=vision.evidence_basis,
+        )
+        if outcome != "clear" or vision.evidence_basis != "anatomy":
+            vision = vision.without_species(absent=False, language=language)
     reconciled = reconcile_wildlife_with_vlm(
         clip_species=clip_species,
         by_crop=clip_by_crop,
@@ -411,7 +551,7 @@ async def analyze_event(
     else:
         evidence_index = len(frames) // 2
     lap("total", started)
-    return result_from_vision(
+    result = result_from_vision(
         vision,
         wildlife=reconciled.species,
         clip_species=clip_species,
@@ -422,6 +562,7 @@ async def analyze_event(
         single_subject=evidence.single_subject,
         timings_ms=timings,
     )
+    return _rejected(result.rejection_reason or "empty", detections, timings) if result.scene_empty else result
 
 
 class UnsupportedAdapterError(ValueError):

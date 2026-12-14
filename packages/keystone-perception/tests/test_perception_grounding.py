@@ -183,7 +183,7 @@ async def test_live_fast_sends_one_still_without_motion_guesses():
     call = transport.calls[0]
     assert len(call["images"]) == 1 and call["schema"] == _LIVE_JSON_SCHEMA
     assert "Omit guesses about motion, direction or parking" in call["system"]
-    assert CARRIER_RULE in call["system"] and call["max_tokens"] == 140
+    assert CARRIER_RULE in call["system"] and call["max_tokens"] == 200
     assert result.headline == "White van at the curb" and result.evidence_frame_id == "f0"
     assert result.primary_subject.kind == "vehicle"
 

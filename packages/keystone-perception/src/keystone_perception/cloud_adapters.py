@@ -8,6 +8,7 @@ The model name is appended to the base URL either way. Only aiohttp and Pillow a
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from io import BytesIO
 from typing import Any
@@ -17,8 +18,12 @@ import aiohttp
 from PIL import Image
 
 from .adapters import Region, l2_normalize
+from .crops import crop_jpegs, encode_jpeg
 from .motion_detector import link_tracks
 from .types import BoundingBox
+from .vlm import post_with_retry
+
+LOG = logging.getLogger(__name__)
 
 WORKERS_AI_API = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run"
 DETR_MODEL = "@cf/facebook/detr-resnet-50"
@@ -63,7 +68,7 @@ class _WorkersAiModel:
     async def run(self, payload: dict[str, Any]) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(timeout=self._timeout)
-        async with self._session.post(self.url, json=payload, headers=self._headers) as resp:
+        async with await post_with_retry(self._session, self.url, payload, self._headers) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Workers AI HTTP {resp.status}: {(await resp.text())[:300]}")
             data = await resp.json()
@@ -72,15 +77,6 @@ class _WorkersAiModel:
     async def close(self) -> None:
         if self._own_session and self._session is not None and not self._session.closed:
             await self._session.close()
-
-
-def _jpeg(image: Image.Image, max_side: int) -> tuple[bytes, int, int]:
-    rgb = image.convert("RGB")
-    if max(rgb.size) > max_side:
-        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
-    out = BytesIO()
-    rgb.save(out, format="JPEG", quality=85)
-    return out.getvalue(), rgb.width, rgb.height
 
 
 def normalize_detr_boxes(
@@ -133,12 +129,19 @@ class WorkersAiDetrDetector:
 
     async def _detect_one(self, frame: bytes) -> list[BoundingBox]:
         with Image.open(BytesIO(frame)) as image:
-            jpeg, width, height = _jpeg(image, self.max_side)
+            jpeg, width, height = encode_jpeg(image, self.max_side)
         result = await self._model.run({"image": list(jpeg)})
         return normalize_detr_boxes(result, width, height, min_confidence=self.min_confidence)
 
     async def detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
-        return link_tracks(list(await asyncio.gather(*(self._detect_one(f) for f in frames))))
+        """Boxes per frame; a frame whose request fails gets none, unless every frame fails."""
+        results = await asyncio.gather(*(self._detect_one(f) for f in frames), return_exceptions=True)
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors and len(errors) == len(results):
+            raise errors[0]
+        for error in errors:
+            LOG.warning("DETR detection failed for one of %d frames: %s", len(results), type(error).__name__)
+        return link_tracks([[] if isinstance(r, BaseException) else r for r in results])
 
     async def close(self) -> None:
         await self._model.close()
@@ -152,16 +155,6 @@ def _vector(result: Any) -> list[float]:
     if not (isinstance(data, list) and data):
         raise RuntimeError("Workers AI returned no embedding")
     return data
-
-
-def _crop_jpegs(image: bytes, regions: Sequence[Region], max_side: int) -> list[bytes]:
-    with Image.open(BytesIO(image)) as frame:
-        rgb = frame.convert("RGB")
-    crops = []
-    for x1, y1, x2, y2 in regions:
-        box = (int(x1 * rgb.width), int(y1 * rgb.height), int(x2 * rgb.width), int(y2 * rgb.height))
-        crops.append(_jpeg(rgb.crop(box), max_side)[0])
-    return crops
 
 
 class WorkersAiEmbedder:
@@ -191,7 +184,7 @@ class WorkersAiEmbedder:
         return l2_normalize(_vector(await self._model.run({"text": [text]})), self.dimensions)
 
     async def embed_image_crops(self, image: bytes, regions: list[Region]) -> list[list[float]]:
-        crops = await asyncio.to_thread(_crop_jpegs, image, regions, self.max_side)
+        crops = await asyncio.to_thread(crop_jpegs, image, regions, self.max_side)
         results = await asyncio.gather(*(self._model.run({"image": list(crop)}) for crop in crops))
         return [l2_normalize(_vector(result), self.dimensions) for result in results]
 

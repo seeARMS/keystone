@@ -187,3 +187,24 @@ def select_caption_evidence(
         last = max(small, key=lambda ts: (best[ts][2] != best[first][2], ts))
         evidence.details = {ts: best[ts][3] for ts in (first, last)}
     return evidence
+
+
+def encode_jpeg(image: Image.Image, max_side: int) -> tuple[bytes, int, int]:
+    """``image`` as RGB JPEG bytes no larger than ``max_side``, with the encoded width and height."""
+    rgb = image.convert("RGB")
+    if max(rgb.size) > max_side:
+        rgb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    out = BytesIO()
+    rgb.save(out, format="JPEG", quality=85)
+    return out.getvalue(), rgb.width, rgb.height
+
+
+def crop_jpegs(image: bytes, regions: Sequence[Region], max_side: int) -> list[bytes]:
+    """JPEG crops of normalized ``regions`` of one encoded frame."""
+    with Image.open(BytesIO(image)) as frame:
+        rgb = frame.convert("RGB")
+    crops = []
+    for x1, y1, x2, y2 in regions:
+        box = (int(x1 * rgb.width), int(y1 * rgb.height), int(x2 * rgb.width), int(y2 * rgb.height))
+        crops.append(encode_jpeg(rgb.crop(box), max_side)[0])
+    return crops
