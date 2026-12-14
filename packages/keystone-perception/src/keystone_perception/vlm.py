@@ -3,12 +3,15 @@ host-provided :class:`~keystone_perception.adapters.VisionTransport`)."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
+import math
 import os
+import random
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from typing import Any
@@ -794,21 +797,72 @@ class CameraNotAllowedError(RuntimeError):
     """The vision allowlist excludes the requested camera."""
 
 
+TRANSIENT_HTTP_STATUSES = frozenset({429, 503})
+_HTTP_RETRY_ATTEMPTS = 2
+_HTTP_RETRY_BASE_S = 0.4
+_HTTP_RETRY_MAX_AFTER_S = 3.0
+
+
+def _retry_delay_s(
+    resp: aiohttp.ClientResponse, attempt: int, base_s: float, max_after_s: float
+) -> float:
+    headers = getattr(resp, "headers", None)
+    raw = headers.get("Retry-After") if headers else None
+    if raw is not None:
+        try:
+            parsed = float(str(raw).strip())
+        except ValueError:
+            parsed = math.nan
+        if math.isfinite(parsed) and parsed >= 0:
+            return min(parsed, max_after_s)
+    return base_s * (2**attempt) + random.uniform(0.0, base_s * 0.5)
+
+
 async def post_with_retry(
-    session: aiohttp.ClientSession, url: str, payload: dict[str, Any], headers: dict[str, str] | None
+    session: aiohttp.ClientSession,
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None,
+    *,
+    retry_statuses: Collection[int] = (),
+    max_status_retries: int = _HTTP_RETRY_ATTEMPTS,
+    backoff_base_s: float = _HTTP_RETRY_BASE_S,
+    max_retry_after_s: float = _HTTP_RETRY_MAX_AFTER_S,
 ) -> aiohttp.ClientResponse:
-    """Send a JSON POST, retrying once if the connection drops before response headers."""
-    try:
-        return await session.post(url, json=payload, headers=headers)
-    except aiohttp.ClientConnectorError:
-        raise
-    except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
-        # aiohttp error messages can include the full URL or partial response headers.
-        error = type(exc).__name__
-        if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
-            error += f": {os.strerror(exc.errno)}"
-        LOG.warning("Transient POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
-    return await session.post(url, json=payload, headers=headers)
+    """Send a JSON POST, retrying once on dropped connections and with backoff on transient statuses."""
+    retried_disconnect = False
+    status_attempt = 0
+    while True:
+        try:
+            resp = await session.post(url, json=payload, headers=headers)
+        except aiohttp.ClientConnectorError:
+            raise
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientOSError) as exc:
+            if retried_disconnect:
+                raise
+            retried_disconnect = True
+            # aiohttp error messages can include the full URL or partial response headers.
+            error = type(exc).__name__
+            if isinstance(exc, aiohttp.ClientOSError) and exc.errno is not None:
+                error += f": {os.strerror(exc.errno)}"
+            LOG.warning("Transient POST failure for %s (attempt 1/2): %s", urlsplit(url).path, error)
+            continue
+        if resp.status not in retry_statuses or status_attempt >= max_status_retries:
+            return resp
+        delay = _retry_delay_s(resp, status_attempt, backoff_base_s, max_retry_after_s)
+        release = getattr(resp, "release", None)
+        if release is not None:
+            release()
+        status_attempt += 1
+        LOG.warning(
+            "Transient HTTP %d for %s (attempt %d/%d); retrying in %.2fs",
+            resp.status,
+            urlsplit(url).path,
+            status_attempt,
+            max_status_retries + 1,
+            delay,
+        )
+        await asyncio.sleep(delay)
 
 
 class VisionClient:
@@ -1234,10 +1288,18 @@ class VisionClient:
             self.auth_error = None
 
     async def _post_json(
-        self, label: str, url: str, payload: dict[str, Any], headers: dict[str, str] | None = None
+        self,
+        label: str,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+        *,
+        retry_statuses: Collection[int] = (),
     ) -> dict[str, Any]:
         session = await self._get_session()
-        async with await post_with_retry(session, url, payload, headers) as resp:
+        async with await post_with_retry(
+            session, url, payload, headers, retry_statuses=retry_statuses
+        ) as resp:
             self._check_auth(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
@@ -1324,7 +1386,11 @@ class VisionClient:
 
         async def send(budget: int) -> tuple[str, str | None]:
             generation["maxOutputTokens"] = budget
-            return _gemini_answer(await self._post_json("Gemini", url, payload, headers))
+            return _gemini_answer(
+                await self._post_json(
+                    "Gemini", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
+                )
+            )
 
         return await self._complete(send, max_tokens)
 
@@ -1365,7 +1431,11 @@ class VisionClient:
 
         async def send(budget: int) -> tuple[str, str | None]:
             payload["max_tokens"] = budget
-            return _workers_ai_answer(await self._post_json("Workers AI", url, payload, headers))
+            return _workers_ai_answer(
+                await self._post_json(
+                    "Workers AI", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
+                )
+            )
 
         return await self._complete(send, max_tokens)
 

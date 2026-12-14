@@ -9,6 +9,7 @@ import pytest
 from PIL import Image
 
 from keystone_perception import BoundingBox, FrameInput, PerceptionRequest, analyze_event
+from keystone_perception import vlm as perception_vlm
 from keystone_perception.cloud_adapters import WorkersAiDetrDetector
 from keystone_perception.config import DetectorConfig, EngineConfig, VisionConfig
 from keystone_perception.pipeline import headline_from
@@ -280,7 +281,7 @@ def test_cut_headlines_never_end_on_a_dangling_word(caption, headline):
 # --- Workers AI resilience ------------------------------------------------------------------
 
 class FlakySession:
-    """Drops the first connection, then answers each POST from ``replies`` (status, body)."""
+    """Drops the first connection, then answers each POST from ``replies`` (status, body[, headers])."""
 
     closed = False
 
@@ -288,19 +289,28 @@ class FlakySession:
         self.replies = list(replies)
         self.drop_first = drop_first
         self.posts = 0
+        self.returned: list[Reply] = []
 
     async def post(self, url, json, headers):
         self.posts += 1
         if self.drop_first and self.posts == 1:
             raise aiohttp.ServerDisconnectedError()
-        status, body = self.replies.pop(0)
-        return Reply(status, body)
+        item = self.replies.pop(0)
+        status, body, *rest = item
+        reply = Reply(status, body, rest[0] if rest else None)
+        self.returned.append(reply)
+        return reply
 
 
 class Reply:
-    def __init__(self, status, body) -> None:
+    def __init__(self, status, body, headers=None) -> None:
         self.status = status
         self.body = body
+        self.headers = headers or {}
+        self.released = False
+
+    def release(self) -> None:
+        self.released = True
 
     async def __aenter__(self):
         return self
@@ -323,6 +333,61 @@ async def test_workers_ai_calls_retry_a_dropped_connection_once():
     detector = WorkersAiDetrDetector(base_url="http://ai.test/run", session=session)
     [[box]] = await detector.detect([_jpeg((400, 200))])
     assert session.posts == 2 and box.label == "animal"
+
+
+async def test_workers_ai_vlm_retries_429_and_503_with_backoff(monkeypatch):
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(perception_vlm.asyncio, "sleep", fake_sleep)
+    ok_body = {"result": {"choices": [{"message": {"content": json.dumps({
+        "description": "Black sedan passes the gate.",
+        "subjects": ["vehicle"],
+        "scene_empty": False,
+    })}}]}}
+    session = FlakySession(
+        (429, "Capacity temporarily exceeded"),
+        (503, "Service unavailable", {"Retry-After": "12"}),
+        (200, ok_body),
+        drop_first=False,
+    )
+    client = VisionClient(
+        VisionConfig(
+            provider="workers-ai",
+            model="@cf/google/gemma-4-26b-a4b-it",
+            base_url="http://ai.test/run",
+        )
+    )
+    client._session = session
+    result = await client.describe([_jpeg()], summary_only=True, mode="live_fast")
+    assert result.description == "Black sedan passes the gate."
+    assert session.posts == 3
+    assert [r.released for r in session.returned] == [True, True, False]
+    assert len(delays) == 2
+    assert 0.4 <= delays[0] <= 0.6
+    assert delays[1] == 3.0  # Retry-After=12 clamped to max_retry_after_s=3.0
+
+
+async def test_workers_ai_retries_exhaust_after_two_backoff_attempts(monkeypatch):
+    delays: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(perception_vlm.asyncio, "sleep", fake_sleep)
+    session = FlakySession(
+        (429, "Capacity temporarily exceeded"),
+        (429, "Capacity temporarily exceeded"),
+        (429, "Capacity temporarily exceeded"),
+        drop_first=False,
+    )
+    detector = WorkersAiDetrDetector(base_url="http://ai.test/run", session=session)
+    with pytest.raises(RuntimeError, match="Workers AI HTTP 429"):
+        await detector.detect([_jpeg((400, 200))])
+    assert session.posts == 3
+    assert len(delays) == 2 and 0.4 <= delays[0] <= 0.6 and 0.8 <= delays[1] <= 1.0
 
 
 async def test_detr_keeps_the_frames_that_succeed():

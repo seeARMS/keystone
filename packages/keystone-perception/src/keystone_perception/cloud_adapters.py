@@ -21,7 +21,7 @@ from .adapters import Region, l2_normalize
 from .crops import crop_jpegs, encode_jpeg
 from .motion_detector import link_tracks
 from .types import BoundingBox
-from .vlm import post_with_retry
+from .vlm import TRANSIENT_HTTP_STATUSES, post_with_retry
 
 LOG = logging.getLogger(__name__)
 
@@ -68,7 +68,13 @@ class _WorkersAiModel:
     async def run(self, payload: dict[str, Any]) -> Any:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(timeout=self._timeout)
-        async with await post_with_retry(self._session, self.url, payload, self._headers) as resp:
+        async with await post_with_retry(
+            self._session,
+            self.url,
+            payload,
+            self._headers,
+            retry_statuses=TRANSIENT_HTTP_STATUSES,
+        ) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Workers AI HTTP {resp.status}: {(await resp.text())[:300]}")
             data = await resp.json()
