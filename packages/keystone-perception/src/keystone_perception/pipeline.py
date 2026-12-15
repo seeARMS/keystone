@@ -580,8 +580,6 @@ async def analyze_event(
     mark = lap("vision", mark)
     if req.options.redact_pii:
         vision = vision.redacted()
-    if len(frames) == 1 and "vehicle" in (vision.subjects or ()):
-        vision = _without_parked_claims(vision)
     # Nothing there, or only static objects, lighting changes or shadows: nothing to report.
     if vision.scene_empty or (vision.subjects == [] and not vision.animals):
         reason = "empty"
@@ -594,6 +592,9 @@ async def analyze_event(
     if reason is not None:
         lap("total", started)
         return _rejected(reason, detections, timings)
+
+    if len(frames) == 1 and "vehicle" in (vision.subjects or ()):
+        vision = _without_parked_claims(vision)
 
     english = req.options.language.strip().casefold() in {"", "en", "english"}
     language = "" if english else req.options.language

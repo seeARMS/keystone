@@ -188,6 +188,14 @@ async def test_parked_wording_stays_when_frames_can_show_it_or_no_vehicle_is_the
     assert (await analyze_event(req, vision_client=client)).caption == caption
 
 
+async def test_full_mode_with_max_frames_1_still_rejects_stationary_parked_vehicles():
+    client, _ = _client(PARKED)
+    req = PerceptionRequest(frames=_frames(3), trigger_labels=("motion",))
+    cfg = EngineConfig(vision=VisionConfig(max_frames=1))
+    result = await analyze_event(req, vision_client=client, detector=Boxes(_vehicle_tracks(0.0, 0.0, 0.0)), config=cfg)
+    assert result.scene_empty and result.rejection_reason == "static_scene"
+
+
 def _car(x: float, track: int) -> BoundingBox:
     return BoundingBox("vehicle", x, 0.25, x + 0.2, 0.4, 0.9, track_id=track)
 
