@@ -106,6 +106,26 @@ async def test_openvino_reanchors_cues_after_30s_for_protect(fake_runtime, monke
         await transcriber.close()
 
 
+async def test_openvino_bounds_unfinished_cues_with_decode_offset(fake_runtime, monkeypatch):
+    def generate(audio, options):
+        return SimpleNamespace(chunks=[
+            SimpleNamespace(start_ts=1.0, end_ts=-1, text="Eerste zin."),
+            SimpleNamespace(start_ts=1.0, end_ts=1.1, text="***"),
+            SimpleNamespace(start_ts=1.75, end_ts=-1, text="Laatste zin."),
+        ])
+
+    fake_runtime.pipeline.generate = generate
+    # Speech at 4.00–4.80 s plus context gives a decode range of 2.75–6.05 s.
+    transcriber = make_backend(fake_runtime, slice(125, 150), monkeypatch)
+    try:
+        assert await transcriber.transcribe(np.zeros(8 * SAMPLE_RATE)) == [
+            SttSegment(3_750, 4_500, "Eerste zin."),
+            SttSegment(4_500, 6_050, "Laatste zin."),
+        ]
+    finally:
+        await transcriber.close()
+
+
 async def test_openvino_reports_gpu_unavailable_without_cpu_fallback(fake_runtime, monkeypatch):
     transcriber = make_backend(fake_runtime, [], monkeypatch)
     monkeypatch.setattr("keystone.stt_openvino.probe_openvino_status", lambda: SimpleNamespace(

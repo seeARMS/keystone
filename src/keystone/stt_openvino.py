@@ -136,15 +136,23 @@ class OpenVinoWhisperTranscriber:
                 break
             result = self._session.run(audio[start:end].tolist(), self._generation)
             # Use the same timestamp and text filters as the OpenAI-compatible Whisper backend.
-            if not result.chunks and any(text.strip() for text in result.texts):
+            chunks = result.chunks or ()
+            if not chunks and any(text.strip() for text in result.texts):
                 raise RuntimeError("OpenVINO Whisper returned text without segment timestamps")
-            segments = [
-                {"start": cue.start_ts, "end": cue.end_ts, "text": cue.text}
-                for cue in (result.chunks or ())
-            ]
+            duration_s = (end - start) / SAMPLE_RATE
+            segments = []
+            for i, cue in enumerate(chunks):
+                end_ts = cue.end_ts
+                if end_ts == -1:  # GenAI leaves a cue open when speech is cut off.
+                    end_ts = duration_s
+                    for following in chunks[i + 1:]:
+                        if cue.start_ts < following.start_ts < duration_s:
+                            end_ts = following.start_ts
+                            break
+                segments.append({"start": cue.start_ts, "end": end_ts, "text": cue.text})
             offset = round(1000 * start / SAMPLE_RATE)
             clip_end = round(1000 * end / SAMPLE_RATE)
-            for cue in parse_openai_segments({"segments": segments}, (end - start) / SAMPLE_RATE):
+            for cue in parse_openai_segments({"segments": segments}, duration_s):
                 begin, finish = offset + cue.start_ms, min(clip_end, offset + cue.end_ms)
                 if finish > begin and any(
                     finish * SAMPLE_RATE > left * 1000 and begin * SAMPLE_RATE < right * 1000
