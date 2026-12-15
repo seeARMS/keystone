@@ -53,6 +53,22 @@ def make_relay(**kwargs) -> aiport_flv.FlvStreamRelay:
     )
 
 
+@pytest.mark.parametrize(("enabled", "include_audio"), [(False, True), (True, True), (True, False)])
+async def test_repair_audio_timestamps_only_affects_enabled_audio(monkeypatch, enabled, include_audio):
+    relay = make_relay(repair_audio_timestamps=enabled, include_audio=include_audio)
+    stream_flv = AsyncMock()
+    monkeypatch.setattr(relay, "_stream_flv", stream_flv)
+
+    await relay._stream_once()
+
+    args = stream_flv.call_args.args[0]
+    assert args[args.index("-c:v") + 1] == "copy"
+    assert ("-af" in args) == (enabled and include_audio)
+    if enabled and include_audio:
+        assert args[args.index("-af") + 1] == "aresample=48000:async=1000:first_pts=0,asetpts=N/SR/TB"
+    assert ("-an" in args) == (not include_audio)
+
+
 async def test_video_clocks_fall_back_to_legacy_clock(monkeypatch):
     monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: 100.0))
     relay = make_relay(clock_offset_ms=lambda: 125)
