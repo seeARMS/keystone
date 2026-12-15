@@ -1749,7 +1749,8 @@ class FlvStreamRelay:
             build_flv_tag(_FLV_VIDEO, cached_avc_seq, bootstrap_ts),
         ]
         if cached_aac_seq is not None:
-            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window.
+            # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window,
+            # but never after the audio that follows it: Protect drops connections whose audio goes backward (#426).
             default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
             candidate_dts = next(
                 (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
@@ -1759,7 +1760,7 @@ class FlvStreamRelay:
             bootstrap_audio_dts = (
                 candidate_dts
                 if candidate_dts is not None
-                and abs(candidate_dts - default_audio_dts) <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                and candidate_dts - default_audio_dts <= 500 * _FLV_AUDIO_TICKS_PER_MS
                 else default_audio_dts
             )
             chunks.append(build_flv_tag(

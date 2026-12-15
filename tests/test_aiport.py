@@ -272,9 +272,16 @@ def test_bootstrap_sink_aac_sequence_header_dts():
     assert bootstrap_audio_dts(delayed_gop, ts_ms=1500, last_audio_dts=1479 * 48) == 0
     # At a fresh keyframe boundary (empty cached GOP), inherit recent last_audio_dts.
     assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=239488) == 239488
-    # Fall back to bootstrap_ts * 48 when last_audio_dts is missing or outside the 500 ms window.
+    # Fall back to bootstrap_ts * 48 when last_audio_dts is missing.
     assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=None) == 240000
-    assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=200000) == 240000
+    # Audio lagging video keeps the header at or before the next audio tag, which Protect requires (#426).
+    assert bootstrap_audio_dts([], ts_ms=5000, last_audio_dts=200000) == 200000
+    # #426: camera video clock one 90 kHz wrap ahead, audio ~10 s behind in ffmpeg's output order.
+    lagging_gop = [
+        (47_724_959, build_flv_tag(9, b"\x17\x01\x00\x00\x00\x00\x00\x00\x01\x65", 47_724_959)),
+        (13_122, build_flv_tag(8, b"\xaf\x01\xaa", 13_122, dts=13_122 * 48)),
+    ]
+    assert bootstrap_audio_dts(lagging_gop, ts_ms=47_724_999, last_audio_dts=13_122 * 48) == 13_122 * 48
 
 
 def _avcc_nalus(*nals: bytes, length_size: int = 4) -> bytes:
