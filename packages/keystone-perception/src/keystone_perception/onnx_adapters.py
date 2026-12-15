@@ -70,7 +70,7 @@ class ClipOnnxEmbedder:
     def __init__(self, model: _ClipModel, *, dimensions: int | None = None) -> None:
         _require_onnx()
         self.model = model
-        self.cache_id = getattr(model, "cache_id", type(model).__qualname__)
+        self.cache_id = getattr(model, "cache_id", None) or getattr(model, "model_name", None)
         self.dimensions = dimensions
 
     async def close(self) -> None:

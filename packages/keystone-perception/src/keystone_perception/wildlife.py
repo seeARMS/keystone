@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import tempfile
 import zipfile
 from collections import defaultdict
@@ -455,10 +456,16 @@ def extract_vlm_animals(description: str, tags: Sequence[str] = ()) -> VlmAnimal
 
 
 _BIRDS = BIRD_SPECIES | OTHER_BIRD_SINGULARS | {" ".join(pair) for pair in OTHER_BIRD_BIGRAMS} | {"bird"}
+_PET_TIE_RE = re.compile(r"\b(?:dog|cat)\s*(?:or|/)\s*(?:a\s+|an\s+|small\s+)?(?:dog|cat)\b", re.IGNORECASE)
 
 
 def corroborated_species(
-    subclasses: set[str], animals: Sequence[str], description: str, tags: Sequence[str],
+    subclasses: set[str],
+    animals: Sequence[str],
+    description: str,
+    tags: Sequence[str],
+    *,
+    animal_evidence: str | None = None,
 ) -> tuple[str | None, bool]:
     """Return a VLM name supported by COCO and whether it breaks a dog/cat tie.
 
@@ -474,8 +481,14 @@ def corroborated_species(
         if len(birds) == 1:
             return next(iter(birds)), False
     supported = labels & subclasses & {"dog", "cat", "horse", "cow", "sheep", "bear"}
-    if len(supported) == 1 and (len(labels) == 1 or labels == {"dog", "cat"}):
-        return next(iter(supported)), len(labels) == 2
+    if len(supported) == 1:
+        if len(labels) == 1:
+            return next(iter(supported)), False
+        prose_pets = set(prose.canonical) & {"dog", "cat"}
+        if labels == {"dog", "cat"} and (
+            _PET_TIE_RE.search(description) or (animal_evidence == "uncertain" and len(prose_pets) < 2)
+        ):
+            return next(iter(supported)), True
     return None, False
 
 
@@ -738,10 +751,10 @@ class WildlifeClassifier:
             if self._prompts is not None:
                 return self._prompts
             dimensions = getattr(self.embedder, "dimensions", None)
+            identity = getattr(self.embedder, "cache_id", None) or getattr(self.embedder, "model_name", None)
             path = None
-            if self.config.cache_dir:
+            if self.config.cache_dir and isinstance(identity, str) and identity.strip():
                 cls = type(self.embedder)
-                identity = getattr(self.embedder, "cache_id", None) or getattr(self.embedder, "model_name", None)
                 key = json.dumps([cls.__module__, cls.__qualname__, identity, dimensions, _PROMPT_HASH]).encode()
                 path = Path(self.config.cache_dir) / f"wildlife-{hashlib.sha256(key).hexdigest()}.npz"
                 self._prompts = await asyncio.to_thread(_read_prompts, path, dimensions)

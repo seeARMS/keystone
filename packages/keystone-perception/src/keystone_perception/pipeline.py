@@ -567,7 +567,11 @@ async def analyze_event(
         subclasses = {b.subclass for b in animals if b.subclass and b.confidence >= 0.45}
         if subclasses:
             confirmed, pet_tie = corroborated_species(
-                subclasses, vision.animals or (), vision.description if english else "", vision.tags,
+                subclasses,
+                vision.animals or (),
+                vision.description if english else "",
+                vision.tags,
+                animal_evidence=vision.animal_evidence,
             )
             # Only break a pet tie for a single track. Discard conflicting prose and tags together.
             if pet_tie:
@@ -589,6 +593,7 @@ async def analyze_event(
         if outcome in ("uncertain", "conflict", "absent"):
             clip_by_crop.clear()
             clip_species.clear()
+            confirmed = None
             vision = vision.without_species(absent=outcome == "absent", language=language)
     elif (
         set(vision.subjects or ()) == {"animal"} and not clip_species
@@ -614,6 +619,8 @@ async def analyze_event(
         vlm_subjects=vision.subjects,
         description_is_english=english,
     )
+    if confirmed and not reconciled.species and not vision.animals:
+        vision = replace(vision, animals=[confirmed])
     vision.description = with_detected_animals(vision.description, reconciled.append_species)
 
     detail_idx = min(evidence.details, default=None)
@@ -693,7 +700,6 @@ class PerceptionService:
         self._built: dict[tuple[str, str], Any] = {}
         # Species prompt embeddings, kept per embedder so each event doesn't re-embed them.
         self._classifiers: dict[str, WildlifeClassifier] = {}
-        self._detectors: dict[str, _ServiceDetector] = {}
         self.preloaded: dict[str, list[str]] = {"detectors": [], "embedders": []}
 
     @property
@@ -715,7 +721,7 @@ class PerceptionService:
             # Factories are synchronous. The detector and classifier lock their own lazy loads.
             adapter = factories[name]()
             if kind == "detector":
-                self._detectors[name] = _ServiceDetector(adapter)
+                adapter = _ServiceDetector(adapter)
             else:
                 wildlife = (self.config or EngineConfig()).wildlife
                 self._classifiers[name] = WildlifeClassifier(adapter, config=wildlife)
@@ -732,9 +738,9 @@ class PerceptionService:
         for kind, names in requested.items():
             for name in names:
                 start = time.monotonic()
-                self._adapter(kind, name)
+                adapter = self._adapter(kind, name)
                 if kind == "detector":
-                    await self._detectors[name].warm()
+                    await adapter.warm()
                 else:
                     await self._classifiers[name].warm()
                 warmed = self.preloaded[kind + "s"]
@@ -750,11 +756,11 @@ class PerceptionService:
     async def analyze(self, req: PerceptionRequest) -> PerceptionResult:
         name = req.options.embedder
         embedder = self._adapter("embedder", name)
-        self._adapter("detector", req.options.detector)
+        detector = self._adapter("detector", req.options.detector)
         return await analyze_event(
             req,
             vision_client=self.vision_client,
-            detector=self._detectors.get(req.options.detector),
+            detector=detector,
             embedder=embedder,
             config=self.config,
             session=self.session,
@@ -764,10 +770,10 @@ class PerceptionService:
     async def close(self) -> None:
         """Close the adapters this service built (those with an async ``close()``)."""
         for adapter in self._built.values():
-            if (close := getattr(adapter, "close", None)) is not None:
+            target = adapter.detector if isinstance(adapter, _ServiceDetector) else adapter
+            if (close := getattr(target, "close", None)) is not None:
                 await close()
         self._built.clear()
         self._classifiers.clear()
-        self._detectors.clear()
         for names in self.preloaded.values():
             names.clear()

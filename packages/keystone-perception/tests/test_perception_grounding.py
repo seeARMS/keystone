@@ -373,6 +373,31 @@ async def test_pet_tie_and_wild_canid_protection():
     pets, _ = _client({"description": "A cat or dog.", "animals": ["cat", "dog"], "subjects": ["animal"]})
     result = await analyze_event(req, vision_client=pets)
     assert result.animal.species == "dog" and "cat" not in result.caption
+    # Two distinct animals interacting must not trigger pet tie-breaking (unlike "dog or cat").
+    from keystone_perception.wildlife import corroborated_species
+
+    assert corroborated_species({"dog"}, ["dog", "cat"], "A dog chases a cat across the patio.", []) == (None, False)
+    assert corroborated_species(
+        {"dog"}, ["dog", "cat"], "A dog chases a cat.", [], animal_evidence="clear",
+    ) == (None, False)
+    assert corroborated_species(
+        {"dog"}, ["dog", "cat"], "A small pet crosses.", [], animal_evidence="uncertain",
+    ) == ("dog", True)
+    chase, _ = _client({
+        "description": "A dog chases a cat across the patio.",
+        "animals": ["dog", "cat"],
+        "subjects": ["animal"],
+        "animal_evidence": "clear",
+    })
+    chased = await analyze_event(req, vision_client=chase)
+    assert chased.caption != "Dog in view."
+    # Prose-only corroborated bird species must propagate to animal.species and primary_subject.entity.
+    bird_box = BoundingBox("animal", 0.1, 0.1, 0.5, 0.5, 0.9, track_id=1, subclass="bird")
+    sparrow, _ = _client({"description": "A sparrow lands on the rail.", "subjects": ["animal"]})
+    bird_req = PerceptionRequest(mode="live_fast", frames=_frames(1, box=bird_box), trigger_labels=("animal",))
+    bird_result = await analyze_event(bird_req, vision_client=sparrow)
+    assert bird_result.animal.species == "sparrow"
+    assert bird_result.primary_subject.entity == "sparrow"
     wildlife, _ = _client({"description": "A coyote.", "animals": ["coyote"], "subjects": ["animal"],
                            "animal_evidence": "clear", "evidence_basis": "anatomy", "visible_features": "long muzzle"})
     for embedder in (None, Embedder()):
@@ -420,3 +445,21 @@ async def test_prompt_cache_reuse_invalidation_and_repair(tmp_path):
     cfg.cache_dir = cache  # a file, not a directory
     await fresh().warm()
     assert embedder.batches == 5
+
+    # Embedders without cache_id or model_name must not share a disk cache entry.
+    class Anonymous:
+        def __init__(self, vec):
+            self.vec = vec
+            self.calls = 0
+
+        async def embed_texts(self, prompts):
+            self.calls += 1
+            return [self.vec for _ in prompts]
+
+    anon_cfg = WildlifeConfig(cache_dir=tmp_path / "anon")
+    first, second = Anonymous([1, 0]), Anonymous([0, 1])
+    m1 = await WildlifeClassifier(first, config=anon_cfg).warm()
+    m2 = await WildlifeClassifier(second, config=anon_cfg).warm()
+    assert first.calls == 1 and second.calls == 1
+    assert m1[0].tolist() == [1.0, 0.0] and m2[0].tolist() == [0.0, 1.0]
+    assert not list((tmp_path / "anon").glob("*.npz"))

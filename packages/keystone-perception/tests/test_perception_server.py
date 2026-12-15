@@ -319,18 +319,34 @@ async def test_cancel_preload_on_shutdown():
     assert cancelled.is_set()
 
 
-def test_embedding_proxy_and_threshold_overrides():
+def test_embedding_proxy_and_threshold_overrides(monkeypatch):
     env = {"PERCEPTION_VLM_PROVIDER": "workers-ai", "PERCEPTION_VLM_BASE_URL": "https://example.org/run",
            "PERCEPTION_EMBED_MODEL": "@cf/google/embeddinggemma-2", "PERCEPTION_WILDLIFE_MIN_SCORE": "0.1",
            "PERCEPTION_WILDLIFE_MIN_BG_MARGIN": "0", "PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN": "0.01"}
     settings = ServerSettings.from_env(env)
-    assert settings.embed_base_url == settings.base_url
+    assert settings.resolved_embed_base_url() == settings.base_url
     service = build_service(settings, vision_client=FakeVision(VisionResult("x")))
     assert "workers_ai" in service.available_embedders
     cfg = service.config.wildlife
     assert (cfg.min_score, cfg.min_background_margin, cfg.min_species_margin) == (0.1, 0, 0.01)
-    assert ServerSettings.from_env(dict(env, PERCEPTION_EMBED_BASE_URL="explicit")).embed_base_url == "explicit"
-    assert not ServerSettings.from_env(dict(env, PERCEPTION_VLM_PROVIDER="ollama")).embed_base_url
+    assert ServerSettings.from_env(dict(env, PERCEPTION_EMBED_BASE_URL="explicit")).resolved_embed_base_url() == "explicit"
+    assert not ServerSettings.from_env(dict(env, PERCEPTION_VLM_PROVIDER="ollama")).resolved_embed_base_url()
+
+    # CLI --provider and --base-url overrides must propagate to resolved_embed_base_url().
+    started = {}
+    monkeypatch.setenv("PERCEPTION_EMBED_MODEL", "@cf/google/embeddinggemma-2")
+    monkeypatch.delenv("PERCEPTION_EMBED_BASE_URL", raising=False)
+    monkeypatch.delenv("PERCEPTION_VLM_PROVIDER", raising=False)
+    monkeypatch.delenv("PERCEPTION_VLM_BASE_URL", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("PERCEPTION_CF_ACCOUNT_ID", raising=False)
+    monkeypatch.setattr(server_module.web, "run_app", lambda app, **kw: started.update(kw, app=app))
+    main(["--provider", "workers-ai", "--base-url", "http://proxy.local/ai/run"])
+    cli_service = started["app"][server_module.SERVICE]
+    assert "workers_ai" in cli_service.available_embedders
+    assert cli_service._adapter("embedder", "workers_ai")._model.url == (
+        "http://proxy.local/ai/run/@cf/google/embeddinggemma-2"
+    )
 
 
 async def test_explicit_embedder_warm_retries_failed_load(tmp_path):

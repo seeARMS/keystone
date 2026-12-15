@@ -219,12 +219,11 @@ async def test_detr_detector_calls_workers_ai_per_frame_and_links_tracks():
     assert first.track_id == second.track_id == 1
 
 
-async def test_workers_ai_embedder_returns_unit_vectors():
+async def test_workers_ai_legacy_embedder_keeps_text_and_image_contract():
     async with Upstream("/run/{model:.+}") as upstream:
         upstream.replies.append({"result": {"shape": [1, 2], "data": [[3.0, 4.0]]}})
-        upstream.replies.append({"result": {"data": [
-            {"index": 1, "embedding": [0, 4]}, {"index": 0, "embedding": [3, 4]},
-        ]}})
+        upstream.replies.append({"result": {"data": [[3, 4]]}})
+        upstream.replies.append({"result": {"data": [[0, 4]]}})
         embedder = WorkersAiEmbedder(model="@cf/some/embedder", base_url=upstream.url("/run"), dimensions=2)
         try:
             assert await embedder.embed_text("a fox") == pytest.approx([0.6, 0.8])
@@ -233,29 +232,43 @@ async def test_workers_ai_embedder_returns_unit_vectors():
         finally:
             await embedder.close()
     assert vectors == [[0.6, 0.8], [0, 1]]
-    text, images = upstream.requests
-    assert text[1] == {"input": ["a fox"]}
-    assert len(images[1]["input"]) == 2
-    for uri in images[1]["input"]:
-        prefix, data = uri.split(",")
-        assert prefix == "data:image/jpeg;base64"
-        crop = Image.open(BytesIO(base64.b64decode(data, validate=True)))
+    text, crop1, crop2 = upstream.requests
+    assert text[1] == {"text": ["a fox"]}
+    for _, payload in (crop1, crop2):
+        crop = Image.open(BytesIO(bytes(payload["image"])))
         assert crop.format == "JPEG" and crop.size == (200, 100)
 
 
-async def test_embedding_batches_and_bare_vector():
+async def test_embeddinggemma_uses_input_for_text_and_messages_for_images():
     async with Upstream("/run/{model:.+}") as upstream:
-        upstream.replies.extend([{"data": [{"embedding": [1, 0]}] * 32}, [0, 1],
-                                 {"data": [{"index": 0, "embedding": [1]}, {"index": 0, "embedding": [2]}]}])
+        upstream.replies.extend([
+            {"result": {"data": [{"embedding": [1, 0]}] * 32}},
+            {"result": {"data": [{"embedding": [0, 1]}]}},
+            {"result": {"data": [{"index": 1, "embedding": [0, 4]}, {"index": 0, "embedding": [3, 4]}]}},
+            {"data": [{"index": 0, "embedding": [1]}, {"index": 0, "embedding": [2]}]},
+        ])
         embedder = WorkersAiEmbedder(model="@cf/google/embeddinggemma-2", base_url=upstream.url("/run"))
         try:
             prompts = [str(i) for i in range(33)]
             assert await embedder.embed_texts(prompts) == [[1, 0]] * 32 + [[0, 1]]
-            assert [body["input"] for _, body in upstream.requests] == [prompts[:32], prompts[32:]]
+            vectors = await embedder.embed_image_crops(_jpeg(), [(0.0, 0.0, 0.5, 0.5), (0.5, 0.5, 1.0, 1.0)])
+            assert vectors == [[0.6, 0.8], [0, 1]]
             with pytest.raises(RuntimeError, match="index"):
                 await embedder.embed_texts(["a", "b"])
         finally:
             await embedder.close()
+    first, second, images, _ = upstream.requests
+    assert first[1] == {"input": prompts[:32]}
+    assert second[1] == {"input": prompts[32:]}
+    assert "input" not in images[1] and len(images[1]["messages"]) == 2
+    for conversation in images[1]["messages"]:
+        assert len(conversation) == 1 and conversation[0]["role"] == "user"
+        part = conversation[0]["content"][0]
+        assert part["type"] == "image_url"
+        prefix, data = part["image_url"]["url"].split(",")
+        assert prefix == "data:image/jpeg;base64"
+        crop = Image.open(BytesIO(base64.b64decode(data, validate=True)))
+        assert crop.format == "JPEG" and crop.size == (200, 100)
 
 
 def test_workers_ai_rest_url():

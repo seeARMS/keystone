@@ -155,8 +155,15 @@ class WorkersAiDetrDetector:
         await self._model.close()
 
 
+EMBEDDINGGEMMA_MODEL = "@cf/google/embeddinggemma-2"
+
+
 class WorkersAiEmbedder:
-    """Text and JPEG crops in a shared Workers AI embedding space."""
+    """Text and JPEG crops in a shared Workers AI embedding space.
+
+    Uses ``input`` for text and ``messages`` (``image_url`` data URIs) for EmbeddingGemma models,
+    and preserves the legacy ``{"text": [...]}`` / ``{"image": [bytes]}`` contract for other models.
+    """
 
     def __init__(
         self,
@@ -174,18 +181,18 @@ class WorkersAiEmbedder:
             model, base_url=base_url, account_id=account_id, api_token=api_token,
             timeout_s=timeout_s, session=session,
         )
+        self._multimodal_messages = "embeddinggemma" in model.lower()
         self.cache_id = f"workers-ai:{model}"
         self.dimensions = dimensions
         self.max_side = max_side
 
-    async def _embed(self, inputs: Sequence[str]) -> list[list[float]]:
-        result = await self._model.run({"input": list(inputs)})
+    def _parse_vectors(self, result: Any, expected: int) -> list[list[float]]:
         rows = result.get("data") if isinstance(result, dict) else result
         if not isinstance(rows, list) or not rows:
             raise RuntimeError("Workers AI returned no embedding")
         if isinstance(rows[0], (int, float)):
             rows = [rows]
-        if len(rows) != len(inputs):
+        if len(rows) != expected:
             raise RuntimeError("Workers AI returned the wrong embedding count")
         ordered: dict[int, list[float]] = {}
         for i, row in enumerate(rows):
@@ -198,20 +205,58 @@ class WorkersAiEmbedder:
             ordered[index] = l2_normalize(vector, self.dimensions)
         return [ordered[i] for i in range(len(rows))]
 
+    async def _embed_payload(self, payload: dict[str, Any], expected: int) -> list[list[float]]:
+        result = await self._model.run(payload)
+        return self._parse_vectors(result, expected)
+
     async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
-        vectors = []
+        if not texts:
+            return []
+        if not self._multimodal_messages:
+            return [await self.embed_text(text) for text in texts]
+        vectors: list[list[float]] = []
         for start in range(0, len(texts), 32):
-            vectors.extend(await self._embed(texts[start:start + 32]))
+            batch = list(texts[start:start + 32])
+            payload: dict[str, Any] = {"input": batch}
+            if self.dimensions in (128, 256, 512, 768):
+                payload["dimensions"] = self.dimensions
+            vectors.extend(await self._embed_payload(payload, len(batch)))
         return vectors
 
     async def embed_text(self, text: str) -> list[float]:
-        return (await self._embed([text]))[0]
+        if self._multimodal_messages:
+            return (await self.embed_texts([text]))[0]
+        return (await self._embed_payload({"text": [text]}, 1))[0]
 
     async def embed_image_crops(self, image: bytes, regions: list[Region]) -> list[list[float]]:
         if not regions:
             return []
         crops = await asyncio.to_thread(crop_jpegs, image, regions, self.max_side)
-        return await self._embed(["data:image/jpeg;base64," + base64.b64encode(c).decode("ascii") for c in crops])
+        if not self._multimodal_messages:
+            results = await asyncio.gather(*(self._model.run({"image": list(crop)}) for crop in crops))
+            return [self._parse_vectors(result, 1)[0] for result in results]
+        vectors: list[list[float]] = []
+        for start in range(0, len(crops), 16):
+            batch = crops[start:start + 16]
+            messages = [
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(crop).decode("ascii")},
+                            }
+                        ],
+                    }
+                ]
+                for crop in batch
+            ]
+            payload: dict[str, Any] = {"messages": messages}
+            if self.dimensions in (128, 256, 512, 768):
+                payload["dimensions"] = self.dimensions
+            vectors.extend(await self._embed_payload(payload, len(batch)))
+        return vectors
 
     async def close(self) -> None:
         await self._model.close()

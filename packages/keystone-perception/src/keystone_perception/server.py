@@ -95,8 +95,6 @@ class ServerSettings:
             return next((env[n].strip() for n in names if env.get(n, "").strip()), "")
 
         provider = get("PERCEPTION_VLM_PROVIDER").lower() or "ollama"
-        embed_model = get("PERCEPTION_EMBED_MODEL")
-        proxy = get("PERCEPTION_VLM_BASE_URL") if provider == "workers-ai" and embed_model else ""
         return cls(
             provider=provider,
             model=get("PERCEPTION_VLM_MODEL"),
@@ -105,8 +103,8 @@ class ServerSettings:
             cf_account_id=get("PERCEPTION_CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"),
             cf_api_token=get("PERCEPTION_CF_API_TOKEN", "CLOUDFLARE_API_TOKEN"),
             detr_base_url=get("PERCEPTION_DETR_BASE_URL"),
-            embed_base_url=get("PERCEPTION_EMBED_BASE_URL") or proxy,
-            embed_model=embed_model,
+            embed_base_url=get("PERCEPTION_EMBED_BASE_URL"),
+            embed_model=get("PERCEPTION_EMBED_MODEL"),
             cache_dir=get("PERCEPTION_CACHE_DIR"),
             preload=get("PERCEPTION_PRELOAD"),
             wildlife=WildlifeConfig(
@@ -116,6 +114,14 @@ class ServerSettings:
             ),
             model_dir=get("PERCEPTION_MODEL_DIR"),
         )
+
+    def resolved_embed_base_url(self) -> str:
+        """Explicit embedding proxy URL, or the Workers AI VLM proxy when using ``workers-ai``."""
+        if self.embed_base_url:
+            return self.embed_base_url
+        if self.provider == "workers-ai" and self.embed_model:
+            return self.base_url
+        return ""
 
     def vision_config(self) -> VisionConfig:
         model = self.model or _DEFAULT_MODELS.get(self.provider)
@@ -153,9 +159,10 @@ def build_service(
         detectors["workers_ai_detr"] = lambda: WorkersAiDetrDetector(
             base_url=settings.detr_base_url or None, **cloudflare
         )
-    if settings.embed_model and (settings.embed_base_url or settings.cf_account_id):
+    embed_base_url = settings.resolved_embed_base_url()
+    if settings.embed_model and (embed_base_url or settings.cf_account_id):
         embedders["workers_ai"] = lambda: WorkersAiEmbedder(
-            model=settings.embed_model, base_url=settings.embed_base_url or None,
+            model=settings.embed_model, base_url=embed_base_url or None,
             dimensions=768 if settings.embed_model == "@cf/google/embeddinggemma-2" else None, **cloudflare,
         )
     if settings.model_dir and onnx_available():
