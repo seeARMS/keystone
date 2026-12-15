@@ -45,6 +45,8 @@ class _ClipModel(Protocol):
 class YoloxOnnxDetector:
     """:class:`~keystone_perception.adapters.ObjectDetector` over a per-image YOLOX detector."""
 
+    relink_tracks = True
+
     def __init__(self, detector: _ImageDetector, *, min_confidence: float = 0.0) -> None:
         _require_onnx()
         self.detector = detector

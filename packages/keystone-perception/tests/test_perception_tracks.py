@@ -90,6 +90,8 @@ def _jpeg() -> bytes:
 class Detector:
     """Returns canned boxes, tracked the way the built-in adapters track (without timestamps)."""
 
+    relink_tracks = True
+
     def __init__(self, per_frame):
         self.per_frame = per_frame
 
@@ -132,3 +134,18 @@ async def test_far_apart_sightings_stay_separate_vehicles():
     assert len({b.track_id for b in result.detections}) == 2
     assert result.primary_subject.count == "several" and result.vehicle.direction is None
     assert "moves" not in vision.hints[0]
+
+
+async def test_custom_detector_track_ids_are_preserved():
+    class CustomTracker:
+        async def detect(self, frames):
+            return [
+                [BoundingBox("vehicle", 0.11, 0.20, 0.29, 0.33, 0.9, track_id=42)],
+                [BoundingBox("vehicle", 0.82, 0.20, 1.00, 0.33, 0.9, track_id=42)],
+            ]
+
+    vision = Vision()
+    result = await analyze_event(_request([0, 40_000]), vision_client=vision, detector=CustomTracker())
+    assert [b.track_id for b in result.detections] == [42, 42]
+    assert result.primary_subject.count == "one"
+    assert result.vehicle.direction == "left to right"

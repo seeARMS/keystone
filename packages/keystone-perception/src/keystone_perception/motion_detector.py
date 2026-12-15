@@ -153,6 +153,8 @@ class MotionDiffDetector:
     are compensated with the same global gain fit the reflection check uses.
     """
 
+    relink_tracks = True
+
     def __init__(
         self,
         config: DetectorConfig | None = None,

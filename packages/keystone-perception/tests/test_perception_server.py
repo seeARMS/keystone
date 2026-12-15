@@ -461,6 +461,81 @@ async def test_a_failed_call_frees_its_slot():
             await _analysis(service)
 
 
+async def test_motion_diff_shares_the_service_inference_slots(monkeypatch):
+    detector = ThreadedDetector()
+    motion_started = threading.Event()
+    real_detect_sync = pipeline_module.MotionDiffDetector.detect_sync
+
+    def tracked_motion_diff(self, frames):
+        motion_started.set()
+        return real_detect_sync(self, frames)
+
+    monkeypatch.setattr(pipeline_module.MotionDiffDetector, "detect_sync", tracked_motion_diff)
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": lambda: detector}, max_concurrent_analyses=1
+    )
+    service._adapter("detector", "yolox").ready = True
+    yolox_task = _analysis(service)
+    await _until(lambda: detector.started == 1)
+
+    motion_req = PerceptionRequest.from_dict({**_request(), "options": {"detector": "motion_diff"}})
+    motion_task = asyncio.create_task(service.analyze(motion_req))
+    await asyncio.sleep(0.05)
+    assert not motion_started.is_set()
+    detector.release.set()
+    await asyncio.gather(yolox_task, motion_task)
+    assert motion_started.is_set()
+
+
+async def test_close_drains_abandoned_inference_before_closing_adapter():
+    events: list[str] = []
+
+    class ClosingThreadedDetector(ThreadedDetector):
+        def _work(self, n: int) -> list[list[BoundingBox]]:
+            out = super()._work(n)
+            events.append("finished")
+            return out
+
+        async def close(self) -> None:
+            events.append("closed")
+
+    detector = ClosingThreadedDetector()
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": lambda: detector}, max_concurrent_analyses=1
+    )
+    first = _analysis(service)
+    await _until(lambda: detector.started == 1)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    closing = asyncio.create_task(service.close())
+    await asyncio.sleep(0.05)
+    assert events == []
+    detector.release.set()
+    await closing
+    assert events == ["finished", "closed"]
+
+
+async def test_cancelling_cold_load_still_serializes_follow_up_detect():
+    detector = ThreadedDetector()
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": lambda: detector}, max_concurrent_analyses=0
+    )
+    first = _analysis(service)
+    await _until(lambda: detector.started == 1)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    second = _analysis(service)
+    await asyncio.sleep(0.05)
+    assert detector.started == 1 and detector.running == 1
+    detector.release.set()
+    await second
+    assert detector.started == detector.finished == 2 and detector.peak == 1
+
+
 def test_concurrency_and_tiling_settings_from_environment():
     settings = ServerSettings.from_env({"PERCEPTION_MAX_CONCURRENT_ANALYSES": "2", "PERCEPTION_TILE_MAX_FRAMES": "0"})
     assert settings.max_concurrent_analyses == 2 and settings.tile_max_frames == 0

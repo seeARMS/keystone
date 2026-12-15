@@ -166,15 +166,32 @@ async def test_one_frame_vehicle_events_are_never_dropped_as_parked():
         ("A parked white car in the driveway.", "A white car in the driveway."),
         ("Parked car at the gate", "Car at the gate"),
         ("A car is parked.", "A car is in view."),
+        ("A car remains parked.", "A car is in view."),
+        ("Two cars remain stationary.", "Two cars are in view."),
         ("A silver SUV remains stationary near the gate.", "A silver SUV remains near the gate."),
+        ("A car is not parked.", "A car is not parked."),
+        ("A car isn't parked.", "A car isn't parked."),
     ],
 )
 async def test_one_still_never_claims_a_vehicle_is_parked(caption, expected):
-    client, _ = _client({"description": caption, "headline": caption, "subjects": ["vehicle"], "tags": ["car", "parked"]})
+    client, _ = _client({
+        "description": caption, "headline": caption, "subjects": ["vehicle"],
+        "tags": ["car", "parked", "parked car", "stationary vehicle"],
+    })
     req = PerceptionRequest(mode="live_fast", frames=_frames(2), trigger_labels=("vehicle",))
     result = await analyze_event(req, vision_client=client)
     assert result.caption == expected
-    assert "parked" not in result.headline.casefold() and "parked" not in result.tags
+    assert result.tags == ("car",)
+    if "not parked" not in caption and "isn't parked" not in caption:
+        assert "parked" not in result.headline.casefold()
+
+
+async def test_vehicle_delta_with_client_max_frames_1_strips_parked_claims():
+    transport = Transport({"description": "A white sedan is parked on the driveway.", "subjects": ["vehicle"]})
+    client = VisionClient(VisionConfig(provider="local", max_frames=1), transport=transport)
+    req = PerceptionRequest(mode="vehicle_delta", frames=_frames(3), trigger_labels=("vehicle",))
+    result = await analyze_event(req, vision_client=client)
+    assert result.caption == "A white sedan is on the driveway."
 
 
 async def test_parked_wording_stays_when_frames_can_show_it_or_no_vehicle_is_the_subject():
