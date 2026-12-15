@@ -65,6 +65,11 @@ PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port
 | `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
 | `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. |
 | `PERCEPTION_PRELOAD` | Comma-separated adapters to warm in the background at startup, for example `yolox,clip` or `yolox,workers_ai`. Empty by default. |
+| `PERCEPTION_YOLOX_VARIANT` | `yolox_tiny`, `yolox_s`, `yolox_m` (default) or `yolox_l`. `yolox_s` uses about half the CPU of `yolox_m`. |
+| `PERCEPTION_ORT_THREADS` | ONNX Runtime threads for each of the `yolox` and `clip` models (default `2`). Use `1` on a one-vCPU container. |
+| `PERCEPTION_ORT_SPINNING` | `0` stops idle ONNX Runtime threads from busy-waiting. Defaults to `0` with one thread and `1` otherwise. |
+| `PERCEPTION_MAX_CONCURRENT_ANALYSES` | How many requests can run detection or crop embedding at once (default `0`, no limit). Vision model calls are not limited. A request whose client disconnects keeps its slot until its inference finishes. |
+| `PERCEPTION_TILE_MAX_FRAMES` | How many frames of an animal event get the 2×2 tiled detector pass for small animals, nearest the middle of the event (default `2`, `0` turns it off). Each frame adds four detector passes. |
 | `PERCEPTION_WILDLIFE_MIN_SCORE` | Minimum cosine score (default `0.25`) |
 | `PERCEPTION_WILDLIFE_MIN_BG_MARGIN` | Minimum lead over background prompts (default `0.04`) |
 | `PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN` | Minimum lead over the next species (default `0.02`) |

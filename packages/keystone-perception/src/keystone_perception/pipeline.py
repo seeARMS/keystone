@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
 from itertools import count
@@ -15,7 +15,7 @@ from typing import Any, Protocol
 import aiohttp
 from PIL import Image
 
-from .adapters import MultimodalEmbedder, ObjectDetector
+from .adapters import MultimodalEmbedder, ObjectDetector, Region
 from .config import DetectorConfig, EngineConfig
 from .crops import (
     CaptionEvidence,
@@ -65,6 +65,8 @@ _DANGLING_WORDS = frozenset(
 )
 # Words that place a vehicle at rest, and words for anything it might be doing instead.
 _PARKED_WORDS = frozenset({"parked", "stationary"})
+_PARKED_CLAIM_RE = re.compile(rf"\s*\b(?:{'|'.join(_PARKED_WORDS)})\b", re.IGNORECASE)
+_BARE_VERB_RE = re.compile(r"\b(is|are)(?=\s*(?:[.,;!]|$))")
 _MOVING_WORDS = frozenset(
     "arrive arrives arriving depart departs departing leave leaves leaving drive drives driving pull pulls "
     "pulling move moves moving enter enters entering exit exits exiting approach approaches approaching "
@@ -283,6 +285,13 @@ def _overlap(a: BoundingBox, b: BoundingBox) -> float:
     return w * h / smaller if w > 0 and h > 0 and smaller > 0 else 0.0
 
 
+def _middle_out(indices: Sequence[int], limit: int) -> list[int]:
+    """Up to ``limit`` of ``indices``, nearest their middle first; ties go to the later frame."""
+    mid = (len(indices) - 1) / 2
+    order = sorted(range(len(indices)), key=lambda k: (abs(k - mid), -k))
+    return sorted(indices[k] for k in order[:limit])
+
+
 async def _detect_tiled_animals(
     detector: ObjectDetector,
     images: Sequence[bytes],
@@ -290,18 +299,20 @@ async def _detect_tiled_animals(
     cfg: DetectorConfig,
     indices: Collection[int],
 ) -> list[list[BoundingBox]]:
-    """Add the animals a detector finds in 2x2 overlapping tiles of each high-resolution frame in ``indices``."""
+    """Add the animals a detector finds in 2x2 overlapping tiles of high-resolution frames in ``indices``.
+
+    At most ``cfg.tile_max_frames`` frames are tiled, those nearest the middle. New boxes are untracked.
+    """
     span = (1 + cfg.tile_overlap) / 2
     regions = [(x, y, x + span, y + span) for y in (0.0, 1 - span) for x in (0.0, 1 - span)]
 
     def tile_frames() -> list[tuple[int, list[bytes]]]:
-        tiled = []
+        large = []
         for i in sorted(indices):
             with Image.open(BytesIO(images[i])) as frame:
-                large = max(frame.size) >= cfg.tile_min_side
-            if large:
-                tiled.append((i, crop_jpegs(images[i], regions, _TILE_MAX_SIDE)))
-        return tiled
+                if max(frame.size) >= cfg.tile_min_side:
+                    large.append(i)
+        return [(i, crop_jpegs(images[i], regions, _TILE_MAX_SIDE)) for i in _middle_out(large, cfg.tile_max_frames)]
 
     tiled = await asyncio.to_thread(tile_frames)
     if not tiled:
@@ -323,7 +334,7 @@ async def _detect_tiled_animals(
             if all(_overlap(box, other) < 0.5 for other in kept):
                 kept.append(box)
         merged[i].extend(kept)
-    return link_tracks(merged)
+    return merged
 
 
 def _stationary(track: Sequence[BoundingBox]) -> bool:
@@ -358,6 +369,24 @@ def _parked_vehicles_only(
         if _subject_of(box.label, trigger_labels) == "vehicle":
             tracks[box.track_id].append(box)
     return bool(tracks) and None not in tracks and all(len(t) >= 2 and _stationary(t) for t in tracks.values())
+
+
+def _without_parked_claims(vision: VisionResult) -> VisionResult:
+    """``vision`` without saying a vehicle is parked or stationary, which one still cannot show."""
+
+    def strip(text: str) -> str:
+        cleaned, n = _PARKED_CLAIM_RE.subn("", text)
+        if not n:
+            return text
+        cleaned = _BARE_VERB_RE.sub(r"\1 in view", cleaned).strip()  # "A car is parked." -> "A car is in view."
+        return cleaned[:1].upper() + cleaned[1:] if text[:1].isupper() else cleaned
+
+    return replace(
+        vision,
+        description=strip(vision.description),
+        headline=strip(vision.headline) if vision.headline else vision.headline,
+        tags=[tag for tag in vision.tags if tag.casefold() not in _PARKED_WORDS],
+    )
 
 
 def _tracked_through_view(
@@ -406,8 +435,9 @@ async def analyze_event(
     """Perceive one event: align frames, ground the VLM in close-ups, reconcile wildlife.
 
     ``vision_client`` is usually a :class:`~keystone_perception.vlm.VisionClient`. ``detector``
-    fills in boxes when no frame carries any. ``embedder`` enables the CLIP-style species
-    cross-check. ``session`` is reused to fetch ``media_url`` frames.
+    fills in boxes when no frame carries any; the engine links them into tracks.
+    ``embedder`` enables the CLIP-style species cross-check. ``session`` is reused to fetch
+    ``media_url`` frames.
     """
     if not req.frames:
         raise ValueError("A perception request needs at least one frame")
@@ -446,6 +476,7 @@ async def analyze_event(
         detect
         and "animal" in triggers
         and cfg.detector.tile_min_side
+        and cfg.detector.tile_max_frames > 0
         and not isinstance(detector, MotionDiffDetector)
         and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
     ):
@@ -458,6 +489,9 @@ async def analyze_event(
         if rejected and not any(boxes):
             lap("total", started)
             return _rejected("reflection", (), timings)
+    if detect:
+        # Detector boxes become tracks here, once glare is gone and with the frames' timestamps.
+        boxes = link_tracks(boxes, [f.timestamp_ms for f in frames])
 
     all_boxes = boxes
     detections = [b for frame_boxes in boxes for b in frame_boxes]
@@ -546,6 +580,8 @@ async def analyze_event(
     mark = lap("vision", mark)
     if req.options.redact_pii:
         vision = vision.redacted()
+    if len(frames) == 1 and "vehicle" in (vision.subjects or ()):
+        vision = _without_parked_claims(vision)
     # Nothing there, or only static objects, lighting changes or shadows: nothing to report.
     if vision.scene_empty or (vision.subjects == [] and not vision.animals):
         reason = "empty"
@@ -649,29 +685,80 @@ class UnsupportedAdapterError(ValueError):
     """A request named a detector or embedder this service does not offer."""
 
 
+class _InferenceSlots:
+    """Allow at most ``limit`` model calls at once (0: no limit).
+
+    A slot stays taken until the call's work finishes, even when the request awaiting it is
+    cancelled: ONNX Runtime cannot stop a thread mid-inference, so freeing the slot then would let
+    abandoned inference pile up behind it.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if limit < 0:
+            raise ValueError("The concurrency limit must be 0 (none) or positive")
+        self._semaphore = asyncio.Semaphore(limit) if limit else None
+
+    async def run(self, call: Callable[[], Awaitable[Any]]) -> Any:
+        semaphore = self._semaphore
+        if semaphore is None:
+            return await call()
+        await semaphore.acquire()
+        try:
+            task = asyncio.ensure_future(call())
+        except BaseException:
+            semaphore.release()
+            raise
+
+        def release(done: asyncio.Future[Any]) -> None:
+            semaphore.release()
+            if not done.cancelled():
+                done.exception()  # Retrieved here: the request that awaited it may be gone.
+
+        task.add_done_callback(release)
+        return await asyncio.shield(task)
+
+
 class _ServiceDetector:
     """Serialize only the first inference, whether from warm-up or an event."""
 
-    def __init__(self, detector: ObjectDetector) -> None:
+    def __init__(self, detector: ObjectDetector, slots: _InferenceSlots) -> None:
         self.detector = detector
+        self.slots = slots
         self.lock = asyncio.Lock()
         self.ready = False
+
+    async def _detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
+        return await self.slots.run(lambda: self.detector.detect(frames))
 
     async def detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
         if not self.ready:
             async with self.lock:
                 if not self.ready:
-                    boxes = await self.detector.detect(frames)
+                    boxes = await self._detect(frames)
                     self.ready = True
                     return boxes
-        return await self.detector.detect(frames)
+        return await self._detect(frames)
 
     async def warm(self) -> None:
         async with self.lock:
             if not self.ready:
                 jpeg, _, _ = encode_jpeg(Image.new("RGB", (64, 64)), 64)
-                await self.detector.detect([jpeg])
+                await self._detect([jpeg])
                 self.ready = True
+
+
+class _ServiceEmbedder:
+    """An embedder whose calls share the service's inference slots."""
+
+    def __init__(self, embedder: MultimodalEmbedder, slots: _InferenceSlots) -> None:
+        self.embedder = embedder
+        self.slots = slots
+
+    async def embed_text(self, text: str) -> list[float]:
+        return await self.slots.run(lambda: self.embedder.embed_text(text))
+
+    async def embed_image_crops(self, image: bytes, regions: list[Region]) -> list[list[float]]:
+        return await self.slots.run(lambda: self.embedder.embed_image_crops(image, regions))
 
 
 class PerceptionService:
@@ -679,7 +766,8 @@ class PerceptionService:
 
     ``motion_diff`` and ``none`` are built in. ``detectors`` and ``embedders`` map further names
     (``workers_ai_detr``, ``yolox``, ``clip``, ``workers_ai``) to factories, called once on
-    first use so heavy local models load lazily.
+    first use so heavy local models load lazily. ``max_concurrent_analyses`` (0: no limit) caps how
+    many requests run detection or crop embedding at once; vision model calls are not limited.
     """
 
     def __init__(
@@ -690,10 +778,13 @@ class PerceptionService:
         detectors: Mapping[str, Callable[[], ObjectDetector]] | None = None,
         embedders: Mapping[str, Callable[[], MultimodalEmbedder]] | None = None,
         session: aiohttp.ClientSession | None = None,
+        max_concurrent_analyses: int = 0,
     ) -> None:
         self.vision_client = vision_client
         self.config = config
         self.session = session
+        self.max_concurrent_analyses = max_concurrent_analyses
+        self._slots = _InferenceSlots(max_concurrent_analyses)
         self._factories: dict[str, Mapping[str, Callable[[], Any]]] = {
             "detector": dict(detectors or {}), "embedder": dict(embedders or {}),
         }
@@ -721,10 +812,12 @@ class PerceptionService:
             # Factories are synchronous. The detector and classifier lock their own lazy loads.
             adapter = factories[name]()
             if kind == "detector":
-                adapter = _ServiceDetector(adapter)
+                adapter = _ServiceDetector(adapter, self._slots)
             else:
                 wildlife = (self.config or EngineConfig()).wildlife
+                # Prompt embeddings are a one-off per process (or cached on disk), so they skip the slots.
                 self._classifiers[name] = WildlifeClassifier(adapter, config=wildlife)
+                adapter = _ServiceEmbedder(adapter, self._slots)
             self._built[kind, name] = adapter
         return self._built[kind, name]
 
@@ -770,7 +863,7 @@ class PerceptionService:
     async def close(self) -> None:
         """Close the adapters this service built (those with an async ``close()``)."""
         for adapter in self._built.values():
-            target = adapter.detector if isinstance(adapter, _ServiceDetector) else adapter
+            target = adapter.detector if isinstance(adapter, _ServiceDetector) else adapter.embedder
             if (close := getattr(target, "close", None)) is not None:
                 await close()
         self._built.clear()

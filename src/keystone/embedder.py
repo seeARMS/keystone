@@ -287,10 +287,12 @@ class ClipOnnxEmbedder:
         *,
         cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
+        allow_spinning: bool = True,
     ) -> None:
         self.config = config
         self.cache_dir = cache_dir
         self.acceleration = acceleration
+        self.allow_spinning = allow_spinning
         self.model_dir = Path(config.model_dir)
         self.clip_model = normalize_clip_model(config.model)
         default_repo = CLIP_MODEL_SOURCES[self.clip_model][0]
@@ -395,6 +397,7 @@ class ClipOnnxEmbedder:
         sess, provider = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
             graph_cache_dir=self.cache_dir,
             allow_cuda=True,
@@ -432,6 +435,7 @@ class ClipOnnxEmbedder:
         cpu, active = create_onnx_session(
             path,
             threads=self.config.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
             graph_cache_dir=self.cache_dir,
             allow_openvino=False,
@@ -459,7 +463,8 @@ class ClipOnnxEmbedder:
 
         def load_cpu() -> GuardedSession:
             return create_onnx_session(
-                self._vision_path, threads=self.config.threads, allow_openvino=False, label="clip:vision"
+                self._vision_path, threads=self.config.threads, allow_spinning=self.allow_spinning,
+                allow_openvino=False, label="clip:vision",
             )[0]
 
         try:

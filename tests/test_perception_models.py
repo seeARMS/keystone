@@ -1,5 +1,7 @@
 from importlib.metadata import entry_points
+from types import SimpleNamespace
 
+import pytest
 from keystone_perception.onnx_adapters import ClipOnnxEmbedder, YoloxOnnxDetector
 
 from keystone.aiport_detector import YoloxDetector
@@ -9,14 +11,77 @@ from keystone.perception_models import local_models
 
 
 def test_local_models_wrap_keystone_yolox_and_clip_without_loading_them(tmp_path):
-    models = local_models(tmp_path)
+    models = local_models(tmp_path, env={})
     detector = models["detectors"]["yolox"]()
     embedder = models["embedders"]["clip"]()
     assert isinstance(detector, YoloxOnnxDetector) and isinstance(detector.detector, YoloxDetector)
     assert detector.detector.model_path == tmp_path / "yolox" / "yolox_m.onnx"
     assert isinstance(embedder, ClipOnnxEmbedder) and isinstance(embedder.model, KeystoneClip)
     assert embedder.dimensions == CLIP_DIM and embedder.model.quantization == "int8"
+    assert detector.detector.threads == embedder.model.config.threads == 2
+    assert detector.detector.allow_spinning and embedder.model.allow_spinning
     assert not any(tmp_path.iterdir())  # weights download on first use, not here
+
+
+@pytest.mark.parametrize(
+    ("env", "variant", "threads", "spinning"),
+    [
+        ({"PERCEPTION_YOLOX_VARIANT": "yolox_s", "PERCEPTION_ORT_THREADS": "1"}, "yolox_s", 1, False),
+        ({"PERCEPTION_YOLOX_VARIANT": " yolox_tiny ", "PERCEPTION_ORT_THREADS": "4"}, "yolox_tiny", 4, True),
+        ({"PERCEPTION_ORT_SPINNING": "0"}, "yolox_m", 2, False),
+        ({"PERCEPTION_ORT_THREADS": "1", "PERCEPTION_ORT_SPINNING": "on"}, "yolox_m", 1, True),
+    ],
+)
+def test_environment_sizes_the_local_models(tmp_path, env, variant, threads, spinning):
+    models = local_models(tmp_path, env=env)
+    yolox = models["detectors"]["yolox"]().detector
+    clip = models["embedders"]["clip"]().model
+    assert yolox.variant == variant and yolox.model_path.name == f"{variant}.onnx"
+    assert yolox.threads == clip.config.threads == threads
+    assert yolox.allow_spinning is clip.allow_spinning is spinning
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("PERCEPTION_YOLOX_VARIANT", "yolox_x"),
+        ("PERCEPTION_ORT_THREADS", "0"),
+        ("PERCEPTION_ORT_THREADS", "two"),
+        ("PERCEPTION_ORT_SPINNING", "maybe"),
+    ],
+)
+def test_bad_environment_fails_at_startup(tmp_path, name, value):
+    with pytest.raises(ValueError, match=name):
+        local_models(tmp_path, env={name: value})
+
+
+def test_yolox_sessions_get_threads_and_spinning(tmp_path, monkeypatch):
+    seen = {}
+
+    class Session:
+        def get_inputs(self):
+            return [SimpleNamespace(name="images")]
+
+    def create(path, **kwargs):
+        seen.update(kwargs)
+        return Session(), "CPUExecutionProvider"
+
+    monkeypatch.setattr("keystone.aiport_detector.create_onnx_session", create)
+    (tmp_path / "yolox_s.onnx").write_bytes(b"model")
+    YoloxDetector(model_dir=tmp_path, variant="yolox_s", threads=1, allow_spinning=False)._load_sync()
+    assert seen["threads"] == 1 and seen["allow_spinning"] is False
+
+
+def test_session_options_turn_off_spinning():
+    import onnxruntime as ort
+
+    from keystone.ort_runtime import _make_session_options
+
+    quiet = _make_session_options(ort, 1, allow_spinning=False)
+    assert quiet.intra_op_num_threads == 1
+    assert quiet.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    with pytest.raises(RuntimeError):  # ORT's default (spinning) leaves the entry unset
+        _make_session_options(ort, 2).get_session_config_entry("session.intra_op.allow_spinning")
 
 
 def test_local_models_entry_point_is_registered():

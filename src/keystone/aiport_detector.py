@@ -252,6 +252,7 @@ class YoloxDetector:
         nms_threshold: float = 0.45,
         cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
+        allow_spinning: bool = True,
     ) -> None:
         if variant not in YOLOX_URLS:
             raise ValueError(f"Unsupported YOLOX variant {variant!r}; expected {sorted(YOLOX_URLS)}")
@@ -264,6 +265,7 @@ class YoloxDetector:
         self.nms_threshold = nms_threshold
         self.cache_dir = cache_dir
         self.acceleration = acceleration
+        self.allow_spinning = allow_spinning
 
         self._session: Any = None
         self._input_name: str = "images"
@@ -295,6 +297,7 @@ class YoloxDetector:
         self._session, _ = create_onnx_session(
             self.model_path,
             threads=self.threads,
+            allow_spinning=self.allow_spinning,
             acceleration=self.acceleration,
             graph_cache_dir=self.cache_dir,
             allow_openvino=True,

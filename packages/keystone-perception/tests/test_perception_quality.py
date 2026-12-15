@@ -12,7 +12,7 @@ from keystone_perception import BoundingBox, FrameInput, PerceptionRequest, anal
 from keystone_perception import vlm as perception_vlm
 from keystone_perception.cloud_adapters import WorkersAiDetrDetector
 from keystone_perception.config import DetectorConfig, EngineConfig, VisionConfig
-from keystone_perception.pipeline import headline_from
+from keystone_perception.pipeline import _middle_out, headline_from
 from keystone_perception.vlm import (
     _EVENT_SCHEMA,
     _LIVE_JSON_SCHEMA,
@@ -159,6 +159,35 @@ async def test_one_frame_vehicle_events_are_never_dropped_as_parked():
 
 
 
+@pytest.mark.parametrize(
+    ("caption", "expected"),
+    [
+        ("A dark sedan is parked on the asphalt driveway.", "A dark sedan is on the asphalt driveway."),
+        ("A parked white car in the driveway.", "A white car in the driveway."),
+        ("Parked car at the gate", "Car at the gate"),
+        ("A car is parked.", "A car is in view."),
+        ("A silver SUV remains stationary near the gate.", "A silver SUV remains near the gate."),
+    ],
+)
+async def test_one_still_never_claims_a_vehicle_is_parked(caption, expected):
+    client, _ = _client({"description": caption, "headline": caption, "subjects": ["vehicle"], "tags": ["car", "parked"]})
+    req = PerceptionRequest(mode="live_fast", frames=_frames(2), trigger_labels=("vehicle",))
+    result = await analyze_event(req, vision_client=client)
+    assert result.caption == expected
+    assert "parked" not in result.headline.casefold() and "parked" not in result.tags
+
+
+async def test_parked_wording_stays_when_frames_can_show_it_or_no_vehicle_is_the_subject():
+    caption = "A dark sedan is parked on the driveway."
+    client, _ = _client({"description": caption, "subjects": ["vehicle"]})
+    req = PerceptionRequest(frames=_frames(2), trigger_labels=("vehicle",))
+    assert (await analyze_event(req, vision_client=client)).caption == caption
+    caption = "A person walks past a parked car."
+    client, _ = _client({"description": caption, "subjects": ["person"]})
+    req = PerceptionRequest(mode="live_fast", frames=_frames(1), trigger_labels=("person",))
+    assert (await analyze_event(req, vision_client=client)).caption == caption
+
+
 def _car(x: float, track: int) -> BoundingBox:
     return BoundingBox("vehicle", x, 0.25, x + 0.2, 0.4, 0.9, track_id=track)
 
@@ -249,6 +278,31 @@ async def test_tiles_only_for_animal_triggers_on_large_frames(triggers, size, co
     req = PerceptionRequest(frames=_frames(1, size=size, square=(0.05, 0.6, 0.08, 0.65)), trigger_labels=triggers)
     await analyze_event(req, vision_client=client, detector=detector, config=config)
     assert len(detector.sizes) == 1
+
+
+@pytest.mark.parametrize(
+    ("cap", "tiled", "zooms"), [(2, 2, ("F2", "F3")), (3, 3, ("F1", "F3")), (0, 0, ())]
+)
+async def test_tiling_covers_at_most_tile_max_frames_nearest_the_middle(cap, tiled, zooms):
+    detector = Downscaling()
+    client, transport = _client({"description": "A squirrel.", "subjects": ["animal"]})
+    req = PerceptionRequest(
+        frames=_frames(3, size=(1920, 1080), square=(0.05, 0.6, 0.08, 0.65)), trigger_labels=("animal",)
+    )
+    config = EngineConfig(detector=DetectorConfig(tile_max_frames=cap))
+    result = await analyze_event(req, vision_client=client, detector=detector, config=config)
+    assert len(detector.sizes) == 3 + 4 * tiled
+    assert len(result.detections) == tiled
+    user = transport.calls[0]["user"]
+    assert all(f"Zoom {frame}" in user for frame in zooms) and ("Zoom" in user) is bool(zooms)
+
+
+@pytest.mark.parametrize(
+    ("indices", "limit", "expected"),
+    [([0, 1, 2], 2, [1, 2]), ([0, 1, 2, 3], 2, [1, 2]), ([0, 1], 1, [1]), ([4], 2, [4]), ([0, 1, 2], 0, [])],
+)
+def test_middle_out_prefers_the_middle_then_later_frames(indices, limit, expected):
+    assert _middle_out(indices, limit) == expected
 
 
 async def test_live_fast_tiles_only_the_frame_it_describes():

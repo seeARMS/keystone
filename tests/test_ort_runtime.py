@@ -1924,8 +1924,9 @@ def test_clip_embedder_falls_back_to_cpu_when_hardware_outputs_non_finite(
         openvino_require_finite: bool = False,
         label: str = "",
         graph_cache_dir: Path | None = None,
+        allow_spinning: bool = True,
     ) -> tuple[ort_runtime.GuardedSession, str]:
-        assert graph_cache_dir is None
+        assert graph_cache_dir is None and allow_spinning
         calls.append((label, allow_openvino))
         if not allow_openvino and label in failed_refs:
             guarded_ref, raw_ref = failed_refs[label]

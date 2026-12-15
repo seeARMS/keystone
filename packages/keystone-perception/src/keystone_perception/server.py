@@ -17,6 +17,12 @@ from environment variables, and the main ones can be overridden on the command l
 ``PERCEPTION_MODEL_DIR``
     Where local ONNX models live; enables ``yolox`` and ``clip`` when ONNX Runtime is installed
     and a ``keystone_perception.local_models`` entry point provides them (Keystone does).
+    Keystone's models also read ``PERCEPTION_YOLOX_VARIANT``, ``PERCEPTION_ORT_THREADS`` and
+    ``PERCEPTION_ORT_SPINNING`` (see :mod:`keystone.perception_models`).
+``PERCEPTION_MAX_CONCURRENT_ANALYSES``
+    How many requests may run detection or crop embedding at once (default 0: no limit).
+``PERCEPTION_TILE_MAX_FRAMES``
+    How many frames of an animal event may get the 2x2 tiled detector pass (default 2, 0 turns it off).
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ from .cloud_adapters import WorkersAiDetrDetector, WorkersAiEmbedder, workers_ai
 from .config import (
     DEFAULT_OLLAMA_URL,
     DEFAULT_VISION_MODEL,
+    DetectorConfig,
     EngineConfig,
     VisionConfig,
     WildlifeConfig,
@@ -87,12 +94,22 @@ class ServerSettings:
     model_dir: str = ""
     cache_dir: str = ""
     preload: str = ""
+    max_concurrent_analyses: int = 0
+    tile_max_frames: int = DetectorConfig.tile_max_frames
     wildlife: WildlifeConfig = field(default_factory=WildlifeConfig)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ServerSettings:
         def get(*names: str) -> str:
             return next((env[n].strip() for n in names if env.get(n, "").strip()), "")
+
+        def count(name: str, default: int) -> int:
+            raw = get(name)
+            if not raw:
+                return default
+            if not raw.isdigit():
+                raise ValueError(f"{name} must be 0 or a positive integer (got {raw!r})")
+            return int(raw)
 
         provider = get("PERCEPTION_VLM_PROVIDER").lower() or "ollama"
         return cls(
@@ -107,6 +124,8 @@ class ServerSettings:
             embed_model=get("PERCEPTION_EMBED_MODEL"),
             cache_dir=get("PERCEPTION_CACHE_DIR"),
             preload=get("PERCEPTION_PRELOAD"),
+            max_concurrent_analyses=count("PERCEPTION_MAX_CONCURRENT_ANALYSES", 0),
+            tile_max_frames=count("PERCEPTION_TILE_MAX_FRAMES", DetectorConfig.tile_max_frames),
             wildlife=WildlifeConfig(
                 min_score=float(get("PERCEPTION_WILDLIFE_MIN_SCORE") or WildlifeConfig.min_score),
                 min_background_margin=float(get("PERCEPTION_WILDLIFE_MIN_BG_MARGIN") or WildlifeConfig.min_background_margin),
@@ -177,8 +196,12 @@ def build_service(
     client = vision_client or VisionClient(vision)
     # The engine picks frames by the same vision limits the client applies.
     wildlife = replace(settings.wildlife, cache_dir=settings.cache_dir or None)
+    config = EngineConfig(
+        vision=vision, wildlife=wildlife, detector=DetectorConfig(tile_max_frames=settings.tile_max_frames)
+    )
     return PerceptionService(
-        client, config=EngineConfig(vision=vision, wildlife=wildlife), detectors=detectors, embedders=embedders
+        client, config=config, detectors=detectors, embedders=embedders,
+        max_concurrent_analyses=settings.max_concurrent_analyses,
     )
 
 

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import threading
 from io import BytesIO
 
 import pytest
@@ -11,7 +12,7 @@ from keystone_perception import BoundingBox, PerceptionService
 from keystone_perception import pipeline as pipeline_module
 from keystone_perception import server as server_module
 from keystone_perception.server import ServerSettings, build_service, create_app, main
-from keystone_perception.types import ENGINE_VERSION
+from keystone_perception.types import ENGINE_VERSION, PerceptionRequest
 from keystone_perception.vlm import VisionResult
 
 
@@ -344,7 +345,7 @@ def test_embedding_proxy_and_threshold_overrides(monkeypatch):
     main(["--provider", "workers-ai", "--base-url", "http://proxy.local/ai/run"])
     cli_service = started["app"][server_module.SERVICE]
     assert "workers_ai" in cli_service.available_embedders
-    assert cli_service._adapter("embedder", "workers_ai")._model.url == (
+    assert cli_service._adapter("embedder", "workers_ai").embedder._model.url == (
         "http://proxy.local/ai/run/@cf/google/embeddinggemma-2"
     )
 
@@ -370,3 +371,105 @@ async def test_explicit_embedder_warm_retries_failed_load(tmp_path):
         result = await (await client.post("/v1/warm", json=body)).json()
         assert result["warmed_detectors"] == [] and result["warmed_embedders"] == ["test"]
         assert service.preloaded["embedders"] == ["test"] and embedder.calls == 2
+
+
+# --- Inference concurrency --------------------------------------------------------------------
+
+class ThreadedDetector:
+    """Detection in a worker thread that, like ONNX Runtime, cannot be interrupted once it starts."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.lock = threading.Lock()
+        self.started = 0
+        self.finished = 0
+        self.running = 0
+        self.peak = 0
+
+    def _work(self, n: int) -> list[list[BoundingBox]]:
+        with self.lock:
+            self.started += 1
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+        self.release.wait(5)
+        with self.lock:
+            self.running -= 1
+            self.finished += 1
+        return [[] for _ in range(n)]
+
+    async def detect(self, frames):
+        return await asyncio.to_thread(self._work, len(frames))
+
+
+async def _until(condition, timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not condition():
+        assert loop.time() < deadline, "timed out"
+        await asyncio.sleep(0.005)
+
+
+def _analysis(service: PerceptionService) -> asyncio.Task:
+    req = PerceptionRequest.from_dict({**_request(), "options": {"detector": "yolox"}})
+    return asyncio.create_task(service.analyze(req))
+
+
+@pytest.mark.parametrize(("limit", "peak"), [(0, 2), (1, 1)])
+async def test_concurrent_analyses_share_the_inference_limit(limit, peak):
+    detector = ThreadedDetector()
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": lambda: detector}, max_concurrent_analyses=limit
+    )
+    service._adapter("detector", "yolox").ready = True  # skip the serialized first load
+    tasks = [_analysis(service), _analysis(service)]
+    await _until(lambda: detector.started == peak)
+    await asyncio.sleep(0.05)
+    assert detector.started == peak
+    detector.release.set()
+    await asyncio.gather(*tasks)
+    assert detector.started == 2 and detector.peak == peak
+
+
+async def test_a_cancelled_request_holds_its_slot_until_its_inference_thread_finishes():
+    detector = ThreadedDetector()
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": lambda: detector}, max_concurrent_analyses=1
+    )
+    first = _analysis(service)
+    await _until(lambda: detector.started == 1)
+    first.cancel()  # the client gave up mid-inference
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    second = _analysis(service)
+    await asyncio.sleep(0.05)
+    assert detector.started == 1 and detector.running == 1  # the abandoned thread still owns the slot
+    detector.release.set()
+    await second
+    assert detector.started == detector.finished == 2 and detector.peak == 1
+
+
+async def test_a_failed_call_frees_its_slot():
+    class Failing:
+        async def detect(self, frames):
+            raise RuntimeError("model crashed")
+
+    service = PerceptionService(
+        FakeVision(VisionResult("x")), detectors={"yolox": Failing}, max_concurrent_analyses=1
+    )
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="model crashed"):
+            await _analysis(service)
+
+
+def test_concurrency_and_tiling_settings_from_environment():
+    settings = ServerSettings.from_env({"PERCEPTION_MAX_CONCURRENT_ANALYSES": "2", "PERCEPTION_TILE_MAX_FRAMES": "0"})
+    assert settings.max_concurrent_analyses == 2 and settings.tile_max_frames == 0
+    service = build_service(settings, vision_client=FakeVision(VisionResult("x")))
+    assert service.max_concurrent_analyses == 2 and service.config.detector.tile_max_frames == 0
+
+    defaults = ServerSettings.from_env({})
+    assert defaults.max_concurrent_analyses == 0 and defaults.tile_max_frames == 2
+    for name in ("PERCEPTION_MAX_CONCURRENT_ANALYSES", "PERCEPTION_TILE_MAX_FRAMES"):
+        for bad in ("-1", "two", "1.5"):
+            with pytest.raises(ValueError, match=name):
+                ServerSettings.from_env({name: bad})

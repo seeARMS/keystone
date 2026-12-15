@@ -779,11 +779,14 @@ class GpuWatchdog:
 GPU_WATCHDOG = GpuWatchdog()
 
 
-def _make_session_options(ort: Any, threads: int) -> Any:
+def _make_session_options(ort: Any, threads: int, *, allow_spinning: bool = True) -> Any:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = max(1, int(threads))
     opts.inter_op_num_threads = 1
     opts.log_severity_level = 3
+    if not allow_spinning:
+        # Idle intra-op threads sleep instead of busy-waiting, leaving a small CPU quota to real work.
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     opt_level = getattr(ort, "GraphOptimizationLevel", None)
     if opt_level is not None and hasattr(opt_level, "ORT_ENABLE_ALL"):
         opts.graph_optimization_level = opt_level.ORT_ENABLE_ALL
@@ -1041,11 +1044,12 @@ def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, 
 
 
 def _cached_session(
-    ort: Any, path: Path, threads: int, cache_dir: Path | None, **providers: Any,
+    ort: Any, path: Path, threads: int, cache_dir: Path | None, *, allow_spinning: bool = True,
+    **providers: Any,
 ) -> Any:
     """Keep optimized graphs specific to the source model, runtime and execution provider."""
     def load(source: Path, output: Path | None = None) -> Any:
-        opts = _make_session_options(ort, threads)
+        opts = _make_session_options(ort, threads, allow_spinning=allow_spinning)
         if output:
             opts.optimized_model_filepath = str(output)
         return ort.InferenceSession(str(source), opts, **providers)
@@ -1090,6 +1094,7 @@ def create_onnx_session(
     label: str = "",
     verify: Callable[[], None] | None = None,
     graph_cache_dir: Path | None = None,
+    allow_spinning: bool = True,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
@@ -1097,6 +1102,7 @@ def create_onnx_session(
     ORT still handles provider errors and its own provider switches.
     ``verify`` runs before the model file is reopened to rebuild a CUDA or MIGraphX
     session after a fallback; it raises to keep the session on CPU.
+    ``allow_spinning=False`` stops idle intra-op threads from busy-waiting.
     """
     import onnxruntime as ort
 
@@ -1131,7 +1137,9 @@ def create_onnx_session(
     fallback_reason = None
 
     def create_cpu() -> Any:
-        return _cached_session(ort, Path(model_path), n_threads, graph_cache_dir, providers=[CPU_EP])
+        return _cached_session(
+            ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning, providers=[CPU_EP]
+        )
 
     def try_accelerated(
         ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
@@ -1146,7 +1154,7 @@ def create_onnx_session(
 
             def create(*, retry: bool = False) -> tuple[Any, str]:
                 session = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir,
+                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
                     providers=[ep, CPU_EP],
                     provider_options=[options(), {}],
                 )
@@ -1271,7 +1279,7 @@ def create_onnx_session(
             with_load_config = "load_config" in options
             try:
                 sess = _cached_session(
-                    ort, Path(model_path), n_threads, graph_cache_dir,
+                    ort, Path(model_path), n_threads, graph_cache_dir, allow_spinning=allow_spinning,
                     providers=[OPENVINO_EP, CPU_EP],
                     provider_options=[options, {}],
                 )
