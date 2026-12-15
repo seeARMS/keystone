@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from io import BytesIO
 
@@ -100,6 +101,7 @@ async def test_healthz_reports_engine_and_adapters(served):
         "model": "@cf/google/gemma-4-26b-a4b-it",
         "available_detectors": ["none", "motion_diff", "workers_ai_detr"],
         "available_embedders": ["none"],
+        "preloaded": {"detectors": [], "embedders": []},
     }
 
 
@@ -241,7 +243,114 @@ def test_cli_overrides_environment(monkeypatch):
     monkeypatch.setenv("PERCEPTION_VLM_PROVIDER", "gemini")
     monkeypatch.setenv("PERCEPTION_VLM_API_KEY", "k")
     monkeypatch.setattr(server_module.web, "run_app", lambda app, **kw: started.update(kw, app=app))
-    main(["--port", "9999", "--model", "gemini-x"])
+    main(["--port", "9999", "--model", "gemini-x", "--preload", "clip", "--cache-dir", "cache"])
     assert started["host"] == "127.0.0.1" and started["port"] == 9999
     settings = started["app"][server_module.SETTINGS]
     assert settings.provider == "gemini" and settings.model == "gemini-x"
+    assert settings.preload == "clip" and settings.cache_dir == "cache"
+
+
+async def test_warm_defaults_validation_and_health(served):
+    client, _, detector, built = served
+    first, second = await asyncio.gather(client.post("/v1/warm"), client.post("/v1/warm", json={}))
+    for response in (first, second):
+        assert response.status == 200
+        body = await response.json()
+        assert body.pop("timings_ms")["workers_ai_detr"] >= 0
+        assert body == {"ok": True, "cache_dir": None, "warmed_detectors": ["workers_ai_detr"], "warmed_embedders": []}
+    health = await (await client.get("/healthz")).json()
+    assert health["preloaded"] == {"detectors": ["workers_ai_detr"], "embedders": []}
+    assert detector.frames == 1 and built == [detector]
+    for invalid in ([], {"detectors": "bad"}, {"embedders": [1]}, {"detectors": ["none"]}, {"other": []}):
+        assert (await client.post("/v1/warm", json=invalid)).status == 400
+    assert (await client.post("/v1/warm", data=b"{")).status == 400
+
+
+async def test_preload_and_analysis_share_first_load(tmp_path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowDetector(FakeDetector):
+        async def detect(self, frames):
+            if not started.is_set():
+                assert Image.open(BytesIO(frames[0])).size == (64, 64)
+                started.set()
+                await release.wait()
+            else:
+                assert release.is_set()
+            return await super().detect(frames)
+
+    built = []
+
+    def factory():
+        built.append(SlowDetector())
+        return built[-1]
+
+    vision = FakeVision(VisionResult(description="A person.", subjects=["person"]))
+    service = PerceptionService(vision, detectors={"workers_ai_detr": factory, "unused": FakeDetector})
+    settings = ServerSettings(preload="workers_ai_detr", cache_dir=str(tmp_path))
+    async with TestClient(TestServer(create_app(service, settings))) as client:
+        await asyncio.wait_for(started.wait(), 2)
+        analysis = asyncio.ensure_future(client.post("/v1/analyze", json=_request()))
+        health = await (await client.get("/healthz")).json()
+        assert health["preloaded"]["detectors"] == []
+        release.set()
+        assert (await analysis).status == 200
+        warmed = await (await client.post("/v1/warm")).json()
+        assert warmed["warmed_detectors"] == ["workers_ai_detr"] and warmed["cache_dir"] == str(tmp_path)
+        assert len(built) == 1 and built[0].frames == 3
+
+
+async def test_cancel_preload_on_shutdown():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Blocked:
+        async def embed_texts(self, prompts):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    service = PerceptionService(FakeVision(VisionResult("x")), embedders={"clip": Blocked})
+    async with TestClient(TestServer(create_app(service, ServerSettings(preload="clip")))):
+        await asyncio.wait_for(started.wait(), 2)
+    assert cancelled.is_set()
+
+
+def test_embedding_proxy_and_threshold_overrides():
+    env = {"PERCEPTION_VLM_PROVIDER": "workers-ai", "PERCEPTION_VLM_BASE_URL": "https://example.org/run",
+           "PERCEPTION_EMBED_MODEL": "@cf/google/embeddinggemma-2", "PERCEPTION_WILDLIFE_MIN_SCORE": "0.1",
+           "PERCEPTION_WILDLIFE_MIN_BG_MARGIN": "0", "PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN": "0.01"}
+    settings = ServerSettings.from_env(env)
+    assert settings.embed_base_url == settings.base_url
+    service = build_service(settings, vision_client=FakeVision(VisionResult("x")))
+    assert "workers_ai" in service.available_embedders
+    cfg = service.config.wildlife
+    assert (cfg.min_score, cfg.min_background_margin, cfg.min_species_margin) == (0.1, 0, 0.01)
+    assert ServerSettings.from_env(dict(env, PERCEPTION_EMBED_BASE_URL="explicit")).embed_base_url == "explicit"
+    assert not ServerSettings.from_env(dict(env, PERCEPTION_VLM_PROVIDER="ollama")).embed_base_url
+
+
+async def test_explicit_embedder_warm_retries_failed_load(tmp_path):
+    class RetryEmbedder:
+        calls = 0
+
+        async def embed_texts(self, texts):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("offline")
+            return [[0, 1]] * len(texts)
+
+    settings = ServerSettings.from_env({"PERCEPTION_CACHE_DIR": str(tmp_path)})
+    embedder = RetryEmbedder()
+    service = PerceptionService(FakeVision(VisionResult("x")), detectors={"unused": FakeDetector},
+                                embedders={"test": lambda: embedder})
+    async with TestClient(TestServer(create_app(service, settings))) as client:
+        body = {"embedders": ["test", "test"]}
+        assert (await client.post("/v1/warm", json=body)).status == 502
+        assert not service.preloaded["embedders"]
+        result = await (await client.post("/v1/warm", json=body)).json()
+        assert result["warmed_detectors"] == [] and result["warmed_embedders"] == ["test"]
+        assert service.preloaded["embedders"] == ["test"] and embedder.calls == 2

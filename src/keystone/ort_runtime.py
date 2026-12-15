@@ -1040,6 +1040,43 @@ def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, 
     return backend == "openvino" and openvino_targets_gpu(device)
 
 
+def _cached_session(
+    ort: Any, path: Path, threads: int, cache_dir: Path | None, **providers: Any,
+) -> Any:
+    """Keep optimized graphs specific to the source model, runtime and execution provider."""
+    def load(source: Path, output: Path | None = None) -> Any:
+        opts = _make_session_options(ort, threads)
+        if output:
+            opts.optimized_model_filepath = str(output)
+        return ort.InferenceSession(str(source), opts, **providers)
+
+    if cache_dir is None:
+        return load(path)
+    try:
+        stat = path.stat()
+        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), providers)
+        suffix = hashlib.sha256(repr(key).encode()).hexdigest()[:16]
+        graph = cache_dir / f"{path.stem}-{ort.__version__}-{suffix}.onnx"
+        if graph.is_file():
+            try:
+                return load(graph)
+            except Exception:
+                LOG.warning("Rebuilding unreadable optimized model %s", graph.name)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
+            output = Path(tmp) / graph.name
+            session = load(path, output)
+            try:
+                output.replace(graph)
+            except OSError:
+                LOG.debug("Could not publish optimized model %s", graph.name)
+            return session
+    except Exception:
+        # Some execution providers cannot serialize their optimized graph.
+        LOG.debug("Optimized model cache unavailable for %s", path.name, exc_info=True)
+    return load(path)
+
+
 def create_onnx_session(
     model_path: str | Path,
     *,
@@ -1052,6 +1089,7 @@ def create_onnx_session(
     openvino_require_finite: bool = False,
     label: str = "",
     verify: Callable[[], None] | None = None,
+    graph_cache_dir: Path | None = None,
 ) -> tuple[GuardedSession, str]:
     """Return a guarded ONNX session and its initial provider label.
 
@@ -1093,9 +1131,7 @@ def create_onnx_session(
     fallback_reason = None
 
     def create_cpu() -> Any:
-        return ort.InferenceSession(
-            path_str, _make_session_options(ort, n_threads), providers=[CPU_EP]
-        )
+        return _cached_session(ort, Path(model_path), n_threads, graph_cache_dir, providers=[CPU_EP])
 
     def try_accelerated(
         ep: str, options: Callable[[], dict[str, str]], *, usable: bool = True
@@ -1109,9 +1145,8 @@ def create_onnx_session(
         else:
 
             def create(*, retry: bool = False) -> tuple[Any, str]:
-                session = ort.InferenceSession(
-                    path_str,
-                    _make_session_options(ort, n_threads),
+                session = _cached_session(
+                    ort, Path(model_path), n_threads, graph_cache_dir,
                     providers=[ep, CPU_EP],
                     provider_options=[options(), {}],
                 )
@@ -1235,9 +1270,8 @@ def create_onnx_session(
         for options in attempts:
             with_load_config = "load_config" in options
             try:
-                sess = ort.InferenceSession(
-                    path_str,
-                    _make_session_options(ort, n_threads),
+                sess = _cached_session(
+                    ort, Path(model_path), n_threads, graph_cache_dir,
                     providers=[OPENVINO_EP, CPU_EP],
                     provider_options=[options, {}],
                 )

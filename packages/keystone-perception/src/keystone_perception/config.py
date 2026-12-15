@@ -93,6 +93,7 @@ class WildlifeConfig:
     min_score: float = 0.25
     min_background_margin: float = 0.04
     min_species_margin: float = 0.02
+    cache_dir: str | os.PathLike[str] | None = None
 
 
 @dataclass

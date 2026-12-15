@@ -17,7 +17,13 @@ from PIL import Image
 
 from .adapters import MultimodalEmbedder, ObjectDetector
 from .config import DetectorConfig, EngineConfig
-from .crops import CaptionEvidence, TrackObservation, crop_jpegs, select_caption_evidence
+from .crops import (
+    CaptionEvidence,
+    TrackObservation,
+    crop_jpegs,
+    encode_jpeg,
+    select_caption_evidence,
+)
 from .motion_detector import MotionDiffDetector, link_tracks
 from .reflection import _reflection_indices
 from .taxonomy import DELIVERY_TOKENS, parcel_carrier
@@ -37,6 +43,7 @@ from .wildlife import (
     WildlifeResult,
     assess_animal_detail,
     consolidate_wildlife_crops,
+    corroborated_species,
     extract_vlm_animals,
     reconcile_wildlife_with_vlm,
     with_detected_animals,
@@ -305,7 +312,7 @@ async def _detect_tiled_animals(
         animals = [
             BoundingBox(
                 "animal", x1 + b.x1 * (x2 - x1), y1 + b.y1 * (y2 - y1), x1 + b.x2 * (x2 - x1), y1 + b.y2 * (y2 - y1),
-                b.confidence,
+                b.confidence, subclass=b.subclass,
             )
             for (x1, y1, x2, y2), tile_boxes in zip(regions, found[n * len(regions):(n + 1) * len(regions)], strict=True)
             for b in tile_boxes
@@ -494,6 +501,7 @@ async def analyze_event(
             animals = [b for b in frame_boxes if _subject_of(b.label, req.trigger_labels) == "animal"]
             if not animals:
                 continue
+            await classifier.warm()
             vectors = await embedder.embed_image_crops(image, [b.xyxy for b in animals])
             for box, vector in zip(animals, vectors, strict=True):
                 if (match := await classifier.classify(vector)) is not None:
@@ -553,10 +561,28 @@ async def analyze_event(
 
     english = req.options.language.strip().casefold() in {"", "en", "english"}
     language = "" if english else req.options.language
+    confirmed = None
+    if not clip_species and vision.animal_evidence != "absent" and set(vision.subjects or ()) == {"animal"}:
+        animals = [b for frame in boxes for b in frame if b.label == "animal"]
+        subclasses = {b.subclass for b in animals if b.subclass and b.confidence >= 0.45}
+        if subclasses:
+            confirmed, pet_tie = corroborated_species(
+                subclasses, vision.animals or (), vision.description if english else "", vision.tags,
+            )
+            # Only break a pet tie for a single track. Discard conflicting prose and tags together.
+            if pet_tie:
+                tracks = {b.track_id for b in animals}
+                if english and (len(animals) == 1 or (len(tracks) == 1 and None not in tracks)):
+                    vision = replace(
+                        vision, description=f"{confirmed.capitalize()} in view.", headline=None,
+                        tags=[confirmed], animals=[confirmed],
+                    )
+                else:
+                    confirmed = None
     if regions and single_animal:
         outcome = assess_animal_detail(
             vision.animal_evidence, vision.animals, vision.subjects,
-            vision.description if english else "", vision.tags, set(clip_species),
+            vision.description if english else "", vision.tags, {confirmed} if confirmed else set(clip_species),
             features=vision.visible_features, basis=vision.evidence_basis,
             supporting_frames=vision.supporting_frames,
         )
@@ -564,7 +590,10 @@ async def analyze_event(
             clip_by_crop.clear()
             clip_species.clear()
             vision = vision.without_species(absent=outcome == "absent", language=language)
-    elif set(vision.subjects or ()) == {"animal"} and not clip_species and _names_a_species(vision, english):
+    elif (
+        set(vision.subjects or ()) == {"animal"} and not clip_species
+        and not confirmed and _names_a_species(vision, english)
+    ):
         # No close-up or embedder backs the species, so the model must name the anatomy it saw.
         outcome = assess_animal_detail(
             vision.animal_evidence, vision.animals, vision.subjects,
@@ -613,6 +642,31 @@ class UnsupportedAdapterError(ValueError):
     """A request named a detector or embedder this service does not offer."""
 
 
+class _ServiceDetector:
+    """Serialize only the first inference, whether from warm-up or an event."""
+
+    def __init__(self, detector: ObjectDetector) -> None:
+        self.detector = detector
+        self.lock = asyncio.Lock()
+        self.ready = False
+
+    async def detect(self, frames: Sequence[bytes]) -> list[list[BoundingBox]]:
+        if not self.ready:
+            async with self.lock:
+                if not self.ready:
+                    boxes = await self.detector.detect(frames)
+                    self.ready = True
+                    return boxes
+        return await self.detector.detect(frames)
+
+    async def warm(self) -> None:
+        async with self.lock:
+            if not self.ready:
+                jpeg, _, _ = encode_jpeg(Image.new("RGB", (64, 64)), 64)
+                await self.detector.detect([jpeg])
+                self.ready = True
+
+
 class PerceptionService:
     """Run :func:`analyze_event` with the detector and embedder each request's options name.
 
@@ -639,6 +693,8 @@ class PerceptionService:
         self._built: dict[tuple[str, str], Any] = {}
         # Species prompt embeddings, kept per embedder so each event doesn't re-embed them.
         self._classifiers: dict[str, WildlifeClassifier] = {}
+        self._detectors: dict[str, _ServiceDetector] = {}
+        self.preloaded: dict[str, list[str]] = {"detectors": [], "embedders": []}
 
     @property
     def available_detectors(self) -> list[str]:
@@ -656,19 +712,49 @@ class PerceptionService:
             available = self.available_detectors if kind == "detector" else self.available_embedders
             raise UnsupportedAdapterError(f"{kind} {name!r} is not available (available: {available})")
         if (kind, name) not in self._built:
-            self._built[kind, name] = factories[name]()
+            # Factories are synchronous. The detector and classifier lock their own lazy loads.
+            adapter = factories[name]()
+            if kind == "detector":
+                self._detectors[name] = _ServiceDetector(adapter)
+            else:
+                wildlife = (self.config or EngineConfig()).wildlife
+                self._classifiers[name] = WildlifeClassifier(adapter, config=wildlife)
+            self._built[kind, name] = adapter
         return self._built[kind, name]
+
+    async def warm(self, detectors: Sequence[str] = (), embedders: Sequence[str] = ()) -> dict[str, Any]:
+        requested = {"detector": list(dict.fromkeys(detectors)), "embedder": list(dict.fromkeys(embedders))}
+        for kind, names in requested.items():
+            for name in names:
+                if name not in self._factories[kind]:
+                    raise UnsupportedAdapterError(f"Cannot warm {kind} {name!r}")
+        timings = {}
+        for kind, names in requested.items():
+            for name in names:
+                start = time.monotonic()
+                self._adapter(kind, name)
+                if kind == "detector":
+                    await self._detectors[name].warm()
+                else:
+                    await self._classifiers[name].warm()
+                warmed = self.preloaded[kind + "s"]
+                if name not in warmed:
+                    warmed.append(name)
+                timings[name] = round((time.monotonic() - start) * 1000, 2)
+        return {
+            "warmed_detectors": requested["detector"],
+            "warmed_embedders": requested["embedder"],
+            "timings_ms": timings,
+        }
 
     async def analyze(self, req: PerceptionRequest) -> PerceptionResult:
         name = req.options.embedder
         embedder = self._adapter("embedder", name)
-        if embedder is not None and name not in self._classifiers:
-            wildlife = (self.config or EngineConfig()).wildlife
-            self._classifiers[name] = WildlifeClassifier(embedder, config=wildlife)
+        self._adapter("detector", req.options.detector)
         return await analyze_event(
             req,
             vision_client=self.vision_client,
-            detector=self._adapter("detector", req.options.detector),
+            detector=self._detectors.get(req.options.detector),
             embedder=embedder,
             config=self.config,
             session=self.session,
@@ -682,3 +768,6 @@ class PerceptionService:
                 await close()
         self._built.clear()
         self._classifiers.clear()
+        self._detectors.clear()
+        for names in self.preloaded.values():
+            names.clear()

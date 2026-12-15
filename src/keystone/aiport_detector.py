@@ -100,7 +100,7 @@ _REENTRY_REVIEW_MS = 2_500
 # Fragments this close in time can be merged at leave on position alone (about two missed samples).
 _STITCH_GAP_MS = 2_000
 
-# COCO-80 class index -> (Protect objectType, optional vehicleType attribute)
+# COCO-80 class index -> (Protect objectType, optional vehicleType or animal subclass)
 _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
     0: ("person", None),
     1: ("vehicle", "bike"),
@@ -108,13 +108,13 @@ _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
     3: ("vehicle", "motorcycle"),
     5: ("vehicle", "bus"),
     7: ("vehicle", "truck"),
-    14: ("animal", None),  # bird
-    15: ("animal", None),  # cat
-    16: ("animal", None),  # dog
-    17: ("animal", None),  # horse
-    18: ("animal", None),  # sheep
-    19: ("animal", None),  # cow
-    21: ("animal", None),  # bear
+    14: ("animal", "bird"),
+    15: ("animal", "cat"),
+    16: ("animal", "dog"),
+    17: ("animal", "horse"),
+    18: ("animal", "sheep"),
+    19: ("animal", "cow"),
+    21: ("animal", "bear"),
 }
 
 
@@ -128,6 +128,7 @@ class Detection:
     plate: PlateDetection | None = None
     from_crop: bool = False
     clip_verified: bool = False
+    subclass: str | None = None
 
 
 def box_norm_to_1000(box: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
@@ -249,6 +250,7 @@ class YoloxDetector:
         threads: int = 2,
         confidence_threshold: float = 0.45,
         nms_threshold: float = 0.45,
+        cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
     ) -> None:
         if variant not in YOLOX_URLS:
@@ -260,6 +262,7 @@ class YoloxDetector:
         self.threads = max(1, threads)
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
+        self.cache_dir = cache_dir
         self.acceleration = acceleration
 
         self._session: Any = None
@@ -293,6 +296,7 @@ class YoloxDetector:
             self.model_path,
             threads=self.threads,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_openvino=True,
             allow_cuda=True,
             allow_migraphx=True,
@@ -452,14 +456,15 @@ class YoloxDetector:
                 nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
                 nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
                 box_1000 = box_norm_to_1000((nx1, ny1, nx2, ny2))
-                _, vtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
+                _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
                 out.append(
                     Detection(
                         object_type=obj_type,
                         confidence=float(scores_f[orig_idx]),
                         box_1000=box_1000,
                         box_norm=(nx1, ny1, nx2, ny2),
-                        vehicle_type=vtype,
+                        vehicle_type=subtype if obj_type == "vehicle" else None,
+                        subclass=subtype if obj_type == "animal" else None,
                         from_crop=from_crop,
                     )
                 )

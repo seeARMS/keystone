@@ -63,6 +63,29 @@ PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port
 | `PERCEPTION_DETR_BASE_URL`, `PERCEPTION_EMBED_BASE_URL` | Optional proxies for Workers AI detection and embedding calls |
 | `PERCEPTION_EMBED_MODEL` | A Workers AI multimodal embedding model, for the `workers_ai` embedder |
 | `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
+| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. |
+| `PERCEPTION_PRELOAD` | Comma-separated adapters to warm in the background at startup, for example `yolox,clip` or `yolox,workers_ai`. Empty by default. |
+| `PERCEPTION_WILDLIFE_MIN_SCORE` | Minimum cosine score (default `0.25`) |
+| `PERCEPTION_WILDLIFE_MIN_BG_MARGIN` | Minimum lead over background prompts (default `0.04`) |
+| `PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN` | Minimum lead over the next species (default `0.02`) |
+
+The CLI accepts `--cache-dir` and `--preload`. For Workers AI, set `PERCEPTION_EMBED_MODEL=@cf/google/embeddinggemma-2` to embed text and JPEG crops in the same space. With `PERCEPTION_VLM_PROVIDER=workers-ai`, the embedder reuses `PERCEPTION_VLM_BASE_URL` unless you specify `PERCEPTION_EMBED_BASE_URL`.
+
+`POST /v1/warm` waits for a detector's first inference and the embedder's wildlife prompts. A cold detector uses a synthetic 64×64 JPEG. Cloud adapters can incur usage charges. Omit the body or send `{}` to use the preload list, or all configured adapters except `none` and `motion_diff` if that list is empty. Specify either array to warm only the names you supply.
+
+```json
+{"detectors":["yolox"],"embedders":["clip"]}
+```
+
+A successful response includes elapsed milliseconds per adapter and the configured cache path (null when unset).
+
+```json
+{"ok":true,"warmed_detectors":["yolox"],"warmed_embedders":["clip"],"cache_dir":null,"timings_ms":{"yolox":82,"clip":51}}
+```
+
+`GET /healthz` lists completed warm-ups under `preloaded.detectors` and `preloaded.embedders`. Startup can serve requests while the lists are still empty. Invalid selections return HTTP 400 and failed warm-ups return HTTP 502.
+
+Animal boxes retain `label: "animal"` and may include a COCO `subclass`. A score of at least 0.45 can corroborate a matching visual identification. A dog box alone cannot identify a dog since the detector can also use that label for wild canids.
 
 Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to include it with the YOLOX and CLIP loaders.
 

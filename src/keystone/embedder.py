@@ -285,15 +285,18 @@ class ClipOnnxEmbedder:
         self,
         config: EmbeddingsConfig,
         *,
+        cache_dir: Path | None = None,
         acceleration: AccelerationConfig | None = None,
     ) -> None:
         self.config = config
+        self.cache_dir = cache_dir
         self.acceleration = acceleration
         self.model_dir = Path(config.model_dir)
         self.clip_model = normalize_clip_model(config.model)
         default_repo = CLIP_MODEL_SOURCES[self.clip_model][0]
         self.hf_repo = str(config.hf_repo or "").strip() or default_repo
         self.quantization = normalize_quantization(config.quantization, model=self.clip_model)
+        self.cache_id = f"clip:{self.hf_repo}:{self.clip_model}:{self.quantization}"
         self.lazy_text_model = bool(getattr(config, "lazy_text_model", False))
         self.text_idle_unload_seconds = max(
             0.0, float(getattr(config, "text_model_idle_unload_seconds", 0) or 0)
@@ -393,6 +396,7 @@ class ClipOnnxEmbedder:
             path,
             threads=self.config.threads,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_cuda=True,
             # OpenAI text inputs vary in length, which triggers repeated MIGraphX compilation.
             allow_migraphx=encoder == "vision",
@@ -429,6 +433,7 @@ class ClipOnnxEmbedder:
             path,
             threads=self.config.threads,
             acceleration=self.acceleration,
+            graph_cache_dir=self.cache_dir,
             allow_openvino=False,
             label=f"clip:{encoder}",
         )
@@ -723,11 +728,11 @@ class OllamaTextEmbedder:
 
 
 def create_embedder(
-    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None
+    config: EmbeddingsConfig, *, acceleration: AccelerationConfig | None = None, cache_dir: Path | None = None
 ) -> Embedder:
     backend = str(config.backend or "clip").strip().lower()
     if backend == "clip":
-        return ClipOnnxEmbedder(config, acceleration=acceleration)
+        return ClipOnnxEmbedder(config, acceleration=acceleration, cache_dir=cache_dir)
     if backend == "ollama":
         normalize_clip_model(config.model, backend=backend)
         return OllamaTextEmbedder(config)

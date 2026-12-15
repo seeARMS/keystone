@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 from io import BytesIO
 
 import numpy as np
@@ -86,7 +87,7 @@ def link_tracks(per_frame: list[list[BoundingBox]]) -> list[list[BoundingBox]]:
                 track = nearest.track_id
             else:
                 track, next_id = next_id, next_id + 1
-            current.append(BoundingBox(box.label, box.x1, box.y1, box.x2, box.y2, box.confidence, track))
+            current.append(replace(box, track_id=track))
         linked.append(current)
         previous = current
     return linked

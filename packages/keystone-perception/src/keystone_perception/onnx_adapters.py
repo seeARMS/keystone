@@ -54,7 +54,9 @@ class YoloxOnnxDetector:
         out: list[list[BoundingBox]] = []
         for frame in frames:
             out.append([
-                BoundingBox(d.object_type, *d.box_norm, confidence=float(d.confidence))
+                BoundingBox(
+                    d.object_type, *d.box_norm, confidence=float(d.confidence), subclass=getattr(d, "subclass", None)
+                )
                 for d in await self.detector.detect(frame)
                 if d.confidence >= self.min_confidence
             ])
@@ -68,7 +70,17 @@ class ClipOnnxEmbedder:
     def __init__(self, model: _ClipModel, *, dimensions: int | None = None) -> None:
         _require_onnx()
         self.model = model
+        self.cache_id = getattr(model, "cache_id", type(model).__qualname__)
         self.dimensions = dimensions
+
+    async def close(self) -> None:
+        if close := getattr(self.model, "close", None):
+            await close()
+
+    async def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
+        if batch := getattr(self.model, "embed_texts_batch", None):
+            return [l2_normalize(v, self.dimensions) for v in await batch(texts)]
+        return [await self.embed_text(text) for text in texts]
 
     async def embed_text(self, text: str) -> list[float]:
         return l2_normalize(await self.model.embed_text(text), self.dimensions)

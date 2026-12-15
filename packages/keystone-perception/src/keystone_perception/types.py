@@ -32,6 +32,7 @@ class BoundingBox:
     y2: float
     confidence: float
     track_id: int | None = None
+    subclass: str | None = None
 
     @property
     def xyxy(self) -> tuple[float, float, float, float]:
@@ -45,6 +46,7 @@ class BoundingBox:
         return {
             "label": self.label, "x1": self.x1, "y1": self.y1, "x2": self.x2, "y2": self.y2,
             "confidence": self.confidence, "track_id": self.track_id,
+            **({"subclass": self.subclass} if self.subclass is not None else {}),
         }
 
     @classmethod
@@ -55,6 +57,7 @@ class BoundingBox:
             x1=float(data["x1"]), y1=float(data["y1"]), x2=float(data["x2"]), y2=float(data["y2"]),
             confidence=float(data.get("confidence", 0.0)),
             track_id=None if track is None else int(track),
+            subclass=str(data["subclass"]) if data.get("subclass") is not None else None,
         )
 
 

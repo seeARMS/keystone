@@ -65,3 +65,12 @@ def test_empty_result_defaults():
     wire = PerceptionResult().to_dict()
     assert wire["primary_subject"] is None and wire["animal"] is None and wire["vehicle"] is None
     assert PerceptionResult.from_dict({}) == PerceptionResult()
+
+
+def test_subclass_is_optional_on_v1_boxes():
+    box = BoundingBox("animal", 0, 0, 1, 1, 0.8)
+    legacy = box.to_dict()
+    assert "subclass" not in legacy
+    assert BoundingBox.from_dict(legacy) == box
+    enriched = dict(legacy, subclass="bird")
+    assert BoundingBox.from_dict(enriched).to_dict() == enriched

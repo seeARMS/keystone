@@ -22,10 +22,12 @@ from environment variables, and the main ones can be overridden on the command l
 from __future__ import annotations
 
 import argparse
+import asyncio
+import inspect
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from importlib.metadata import entry_points
 from pathlib import Path
 from typing import Any
@@ -35,9 +37,15 @@ from aiohttp import web
 from PIL import UnidentifiedImageError
 
 from .cloud_adapters import WorkersAiDetrDetector, WorkersAiEmbedder, workers_ai_base_url
-from .config import DEFAULT_OLLAMA_URL, DEFAULT_VISION_MODEL, EngineConfig, VisionConfig
+from .config import (
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_VISION_MODEL,
+    EngineConfig,
+    VisionConfig,
+    WildlifeConfig,
+)
 from .onnx_adapters import onnx_available
-from .pipeline import PerceptionService
+from .pipeline import PerceptionService, UnsupportedAdapterError
 from .types import ENGINE_VERSION, SCHEMA_VERSION, PerceptionRequest
 from .vlm import GEMINI_BASE_URL, VisionClient
 
@@ -62,7 +70,7 @@ _DEFAULT_BASE_URLS = {
 _PROVIDER_KEYS = {"openai": "OPENAI_API_KEY", "gemini": "GEMINI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 
 # Returned by a local-models entry point: {"detectors": {name: factory}, "embedders": {...}}.
-LocalModels = Callable[[Path], Mapping[str, Mapping[str, Callable[[], Any]]]]
+LocalModels = Callable[..., Mapping[str, Mapping[str, Callable[[], Any]]]]
 
 
 @dataclass(frozen=True)
@@ -77,6 +85,9 @@ class ServerSettings:
     embed_base_url: str = ""
     embed_model: str = ""
     model_dir: str = ""
+    cache_dir: str = ""
+    preload: str = ""
+    wildlife: WildlifeConfig = field(default_factory=WildlifeConfig)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> ServerSettings:
@@ -84,6 +95,8 @@ class ServerSettings:
             return next((env[n].strip() for n in names if env.get(n, "").strip()), "")
 
         provider = get("PERCEPTION_VLM_PROVIDER").lower() or "ollama"
+        embed_model = get("PERCEPTION_EMBED_MODEL")
+        proxy = get("PERCEPTION_VLM_BASE_URL") if provider == "workers-ai" and embed_model else ""
         return cls(
             provider=provider,
             model=get("PERCEPTION_VLM_MODEL"),
@@ -92,8 +105,15 @@ class ServerSettings:
             cf_account_id=get("PERCEPTION_CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"),
             cf_api_token=get("PERCEPTION_CF_API_TOKEN", "CLOUDFLARE_API_TOKEN"),
             detr_base_url=get("PERCEPTION_DETR_BASE_URL"),
-            embed_base_url=get("PERCEPTION_EMBED_BASE_URL"),
-            embed_model=get("PERCEPTION_EMBED_MODEL"),
+            embed_base_url=get("PERCEPTION_EMBED_BASE_URL") or proxy,
+            embed_model=embed_model,
+            cache_dir=get("PERCEPTION_CACHE_DIR"),
+            preload=get("PERCEPTION_PRELOAD"),
+            wildlife=WildlifeConfig(
+                min_score=float(get("PERCEPTION_WILDLIFE_MIN_SCORE") or WildlifeConfig.min_score),
+                min_background_margin=float(get("PERCEPTION_WILDLIFE_MIN_BG_MARGIN") or WildlifeConfig.min_background_margin),
+                min_species_margin=float(get("PERCEPTION_WILDLIFE_MIN_SPECIES_MARGIN") or WildlifeConfig.min_species_margin),
+            ),
             model_dir=get("PERCEPTION_MODEL_DIR"),
         )
 
@@ -135,18 +155,23 @@ def build_service(
         )
     if settings.embed_model and (settings.embed_base_url or settings.cf_account_id):
         embedders["workers_ai"] = lambda: WorkersAiEmbedder(
-            model=settings.embed_model, base_url=settings.embed_base_url or None, **cloudflare
+            model=settings.embed_model, base_url=settings.embed_base_url or None,
+            dimensions=768 if settings.embed_model == "@cf/google/embeddinggemma-2" else None, **cloudflare,
         )
     if settings.model_dir and onnx_available():
         for provide in _entry_point_models() if local_models is None else local_models:
-            models = provide(Path(settings.model_dir))
+            kwargs = {}
+            if settings.cache_dir and "cache_dir" in inspect.signature(provide).parameters:
+                kwargs["cache_dir"] = Path(settings.cache_dir)
+            models = provide(Path(settings.model_dir), **kwargs)
             detectors.update(models.get("detectors", {}))
             embedders.update(models.get("embedders", {}))
     vision = settings.vision_config()
     client = vision_client or VisionClient(vision)
     # The engine picks frames by the same vision limits the client applies.
+    wildlife = replace(settings.wildlife, cache_dir=settings.cache_dir or None)
     return PerceptionService(
-        client, config=EngineConfig(vision=vision), detectors=detectors, embedders=embedders
+        client, config=EngineConfig(vision=vision, wildlife=wildlife), detectors=detectors, embedders=embedders
     )
 
 
@@ -168,7 +193,41 @@ async def healthz(request: web.Request) -> web.Response:
         "model": settings.model or _DEFAULT_MODELS.get(settings.provider, ""),
         "available_detectors": service.available_detectors,
         "available_embedders": service.available_embedders,
+        "preloaded": service.preloaded,
     })
+
+
+def _warm_targets(service: PerceptionService, preload: str) -> dict[str, list[str]]:
+    names = [part.strip() for part in preload.split(",") if part.strip()]
+    detectors = [name for name in service.available_detectors if name not in {"none", "motion_diff"}]
+    embedders = [name for name in service.available_embedders if name != "none"]
+    if names:
+        unknown = set(names) - set(detectors) - set(embedders)
+        if unknown:
+            raise UnsupportedAdapterError(f"Unavailable preload adapters: {sorted(unknown)}")
+        detectors = [name for name in names if name in detectors]
+        embedders = [name for name in names if name in embedders]
+    return {"detectors": detectors, "embedders": embedders}
+
+
+async def warm(request: web.Request) -> web.Response:
+    service = request.app[SERVICE]
+    settings = request.app[SETTINGS]
+    try:
+        body = await request.json() if await request.read() else {}
+    except ValueError:
+        return _error(400, "Request body must be JSON")
+    if (not isinstance(body, dict) or body.keys() - {"detectors", "embedders"}
+            or any(not isinstance(v, list) or not all(isinstance(n, str) for n in v) for v in body.values())):
+        return _error(400, "Expected detectors and/or embedders as arrays of names")
+    try:
+        result = await service.warm(**(body or _warm_targets(service, settings.preload)))
+    except UnsupportedAdapterError as exc:
+        return _error(400, str(exc))
+    except Exception:
+        LOG.exception("Adapter warm-up failed")
+        return _error(502, "Adapter warm-up failed")
+    return web.json_response({"ok": True, "cache_dir": settings.cache_dir or None, **result})
 
 
 async def analyze(request: web.Request) -> web.Response:
@@ -200,11 +259,22 @@ def create_app(service: PerceptionService, settings: ServerSettings) -> web.Appl
     app[SETTINGS] = settings
     app.router.add_get("/healthz", healthz)
     app.router.add_post("/v1/analyze", analyze)
+    app.router.add_post("/v1/warm", warm)
+
+    async def preload() -> None:
+        try:
+            await service.warm(**_warm_targets(service, settings.preload))
+        except Exception:
+            LOG.exception("Startup preload failed")
 
     async def lifecycle(app: web.Application) -> AsyncIterator[None]:
         # media_url frames are fetched with a bounded timeout (and pipeline.MAX_MEDIA_BYTES).
         service.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=MEDIA_TIMEOUT_S))
+        task = asyncio.create_task(preload()) if settings.preload else None
         yield
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await service.session.close()
         await service.close()
         if (close := getattr(service.vision_client, "close", None)) is not None:
@@ -224,6 +294,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--model", help="overrides PERCEPTION_VLM_MODEL")
     parser.add_argument("--base-url", dest="base_url", help="overrides PERCEPTION_VLM_BASE_URL")
     parser.add_argument("--model-dir", dest="model_dir", help="overrides PERCEPTION_MODEL_DIR")
+    parser.add_argument("--cache-dir", help="overrides PERCEPTION_CACHE_DIR")
+    parser.add_argument("--preload", help="overrides PERCEPTION_PRELOAD")
     args = parser.parse_args(argv)
     overrides = {f.name: getattr(args, f.name) for f in fields(ServerSettings) if getattr(args, f.name, None)}
     settings = replace(ServerSettings.from_env(), **overrides)

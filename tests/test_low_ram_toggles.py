@@ -211,8 +211,9 @@ class _FakeOrt:
 
             def run(self, outputs, inputs):
                 if self.is_text:
-                    vec = np.zeros((1, CLIP_DIM), dtype=np.float32)
-                    vec[0, int(inputs["input_ids"].sum()) % CLIP_DIM] = 1.0
+                    ids = inputs["input_ids"]
+                    vec = np.zeros((len(ids), CLIP_DIM), dtype=np.float32)
+                    vec[np.arange(len(ids)), ids.sum(axis=1) % CLIP_DIM] = 1.0
                     return [vec]
                 n = inputs["pixel_values"].shape[0]
                 return [np.ones((n, CLIP_DIM), dtype=np.float32)]
@@ -808,3 +809,42 @@ async def test_real_int8_stays_compatible_with_fp32():
     assert float(np.dot(t32, t8)) > 0.98
     await fp32.close()
     await int8.close()
+
+
+@pytest.mark.parametrize(("cls_id", "kind"), [
+    (14, "bird"), (15, "cat"), (16, "dog"), (17, "horse"), (18, "sheep"), (19, "cow"), (21, "bear"),
+])
+async def test_yolox_animal_subclass_survives_tracking(cls_id, kind):
+    from keystone_perception.onnx_adapters import YoloxOnnxDetector
+
+    detector = _detector_for_frame("yolox_tiny", 320, 180, (0.2, 0.2, 0.8, 0.8), cls_id)
+    frame = _frame(320, 180)
+    [raw] = await detector.detect(frame)
+    assert raw.object_type == "animal" and raw.vehicle_type is None
+    [[box]] = await YoloxOnnxDetector(detector).detect([frame])
+    assert box.label == "animal" and box.subclass == kind and box.track_id == 1
+
+
+async def test_cached_wildlife_prompts_keep_clip_text_unloaded(tmp_path, monkeypatch):
+    from keystone_perception.config import WildlifeConfig
+    from keystone_perception.wildlife import WildlifeClassifier
+
+    from keystone.perception_models import local_models
+
+    _seed_model_dir(tmp_path / "clip", "int8")
+    cache = tmp_path / "cache"
+    factories = local_models(tmp_path, cache_dir=cache)
+    first = factories["embedders"]["clip"]()
+    second = factories["embedders"]["clip"]()
+    assert factories["detectors"]["yolox"]().detector.cache_dir == second.model.cache_dir == cache
+    fake = _install_fakes(monkeypatch)
+    config = WildlifeConfig(cache_dir=cache)
+    await WildlifeClassifier(first, config=config).warm()
+    assert first.model.text_model_loaded
+    await first.model.close()
+    fake.loads.clear()
+    await WildlifeClassifier(second, config=config).warm()
+    [vector] = await second.embed_image_crops(_jpeg(), [(0, 0, 1, 1)])
+    assert len(vector) == CLIP_DIM and not second.model.text_model_loaded
+    assert len(fake.loads) == 1 and fake.loads[0].startswith("vision_model")
+    await second.model.close()

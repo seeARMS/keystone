@@ -19,17 +19,17 @@ from .config import AiPortConfig, EmbeddingsConfig
 from .embedder import CLIP_DIM, create_embedder
 
 
-def local_models(model_dir: Path) -> dict[str, dict[str, Callable[[], Any]]]:
+def local_models(model_dir: Path, *, cache_dir: Path | None = None) -> dict[str, dict[str, Callable[[], Any]]]:
     """Factories for the server's ``yolox`` detector and ``clip`` embedder under ``model_dir``."""
 
     def yolox() -> YoloxOnnxDetector:
         return YoloxOnnxDetector(
-            YoloxDetector(model_dir=model_dir / "yolox", variant=AiPortConfig.detector_variant)
+            YoloxDetector(model_dir=model_dir / "yolox", variant=AiPortConfig.detector_variant, cache_dir=cache_dir)
         )
 
     def clip() -> ClipOnnxEmbedder:
         # int8 CLIP keeps a perception container small.
-        config = EmbeddingsConfig(model_dir=str(model_dir / "clip"), quantization="int8")
-        return ClipOnnxEmbedder(create_embedder(config), dimensions=CLIP_DIM)
+        config = EmbeddingsConfig(model_dir=str(model_dir / "clip"), quantization="int8", lazy_text_model=True)
+        return ClipOnnxEmbedder(create_embedder(config, cache_dir=cache_dir), dimensions=CLIP_DIM)
 
     return {"detectors": {"yolox": yolox}, "embedders": {"clip": clip}}
