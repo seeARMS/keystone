@@ -63,6 +63,12 @@ Enable the smart detections you want on each camera. Package detection and all 9
 </Step>
 </Steps>
 
+## Parked vehicles [#parked-vehicles]
+
+Keystone stops reporting a vehicle after it stays still for `aiport.stationary_timeout_seconds` (12 seconds by default). Rain, glare or a passing object can hide part of a parked vehicle. If a corner stays in place as the detection box changes size, Keystone treats that as a change in visibility. It also checks for background detail that remains visible through changes in lighting.
+
+Keystone tracks each vehicle separately, so another vehicle can still trigger an event nearby. If the detector loses sight of a vehicle for long enough to forget it, seeing it again can start a new event.
+
 ## Camera motion events [#camera-motion-events]
 
 Frame-based detection is the default. To use a paired ONVIF camera's own start and end signals instead, set `aiport.camera_motion_events: auto` and restart Keystone.

@@ -28,7 +28,7 @@ from keystone_perception.reflection import roi_bounds as _roi_bounds
 from PIL import Image
 
 from .aiport_camera_clock import frame_clock_changed
-from .aiport_motion import MATCH_GATE, Kinematics, box_geometry, min_cost_matching, prior_for
+from .aiport_motion import MATCH_GATE, Box, Kinematics, box_geometry, min_cost_matching, prior_for
 from .brand import USER_AGENT
 from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
@@ -94,8 +94,10 @@ _MIN_BOX_PX_AT_REF_WIDTH = 12.0
 # to come back where the object left. Below 0.5 two fragments are taken to be different objects.
 _SAME_APPEARANCE = 0.8
 _DIFFERENT_APPEARANCE = 0.5
-# Near the border a person may need a few samples to step into view and give a usable color crop.
-_REENTRY_BORDER = 0.005
+# Edges this close to the image boundary may be clipped by the camera.
+_FRAME_BORDER = 0.005
+# Allow detector jitter at a fixed vehicle corner, relative to the more complete view.
+_VEHICLE_EDGE_TOLERANCE = 1 / 8
 _REENTRY_REVIEW_MS = 2_500
 # Fragments this close in time can be merged at leave on position alone (about two missed samples).
 _STITCH_GAP_MS = 2_000
@@ -163,6 +165,28 @@ def _box_center_shift(
     dx = ((a[0] + a[2]) - (b[0] + b[2])) * 0.5
     dy = ((a[1] + a[3]) - (b[1] + b[3])) * 0.5
     return math.hypot(dx, dy)
+
+
+def _vehicle_resized_in_place(a: Box, b: Box) -> bool:
+    """A partial view can change a vehicle's extent while one corner stays put.
+
+    Require an unclipped edge to agree on each axis. A frame boundary can also
+    stay fixed as a vehicle drives into view, and is not evidence of stillness.
+    """
+    resized = False
+    for i in (0, 1):
+        lo, hi = a[i], a[i + 2]
+        new_lo, new_hi = b[i], b[i + 2]
+        tolerance = _VEHICLE_EDGE_TOLERANCE * max(hi - lo, new_hi - new_lo)
+        lo_shift, hi_shift = abs(lo - new_lo), abs(hi - new_hi)
+        fixed_lo = min(lo, new_lo) > _FRAME_BORDER and lo_shift <= tolerance
+        fixed_hi = max(hi, new_hi) < 1 - _FRAME_BORDER and hi_shift <= tolerance
+        if not (fixed_lo or fixed_hi):
+            return False
+        # Translation and head-on motion move opposite edges by similar amounts.
+        if abs(lo_shift - hi_shift) > tolerance / 2:
+            resized = True
+    return resized
 
 
 def _frame_edges(box: tuple[float, float, float, float]) -> set[tuple[str, int]]:
@@ -662,13 +686,31 @@ class MotionGate:
         x1, y1, x2, y2 = bounds
         mx = int((x2 - x1) * 0.2)
         my = int((y2 - y1) * 0.2)
-        core = delta[y1 + my : y2 - my, x1 + mx : x2 - mx]
+        interior = np.s_[y1 + my : y2 - my, x1 + mx : x2 - mx]
+        core = delta[interior]
         # Exclude the candidate so a close-up object cannot cancel its own contrast.
         bg_shift = _outside_exposure_shift(delta, bounds)
         core_diff = np.abs(core - bg_shift)
-        if float(np.median(core_diff)) >= min_core_median:
+        if (
+            float(np.median(core_diff)) < min_core_median
+            and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction
+        ):
+            return False
+        # Local lighting and haze can change brightness while preserving detail.
+        # Tiny or flat patches can't establish that the background is unchanged.
+        changed = core_diff >= min_core_median
+        count = np.count_nonzero(changed)
+        if self._prev is None or count < 64:
             return True
-        return float(np.mean(core_diff >= pixel_delta)) >= min_core_fraction
+        current = self._prev[interior]
+        background = current - core  # before this frame blended into the background
+        # Check the changed cells separately so a fixed highlight can't hide a real arrival.
+        now, before = (current, background) if count == core.size else (current[changed], background[changed])
+        if min(now.std(), before.std()) < 8.0:
+            return True
+        if count < core.size and np.corrcoef(now, before)[0, 1] < 0.80:
+            return True
+        return bool(np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90)
 
     def motion_blobs(
         self,
@@ -2018,7 +2060,7 @@ class SmartDetectTracker:
                 holding and det.object_type == "person"
                 and wall_ms - first_seen_ms < _REENTRY_REVIEW_MS
             )
-            clipped = min(x1, y1, 1 - x2, 1 - y2) <= _REENTRY_BORDER
+            clipped = min(x1, y1, 1 - x2, 1 - y2) <= _FRAME_BORDER
             seen = appearance_signature(rgb, det.box_norm, det.object_type)
             for tid, tr in departed.items():
                 if tr.object_type != det.object_type or first_seen_ms <= tr.last_seen_ms:
@@ -2168,6 +2210,9 @@ class SmartDetectTracker:
                         tr.first_box_norm = det.box_norm
                 iou_anchor = _iou_norm(tr.anchor_box_norm, det.box_norm)
                 shift_anchor = _box_center_shift(tr.anchor_box_norm, det.box_norm)
+                resize_only = tr.object_type == "vehicle" and _vehicle_resized_in_place(
+                    tr.anchor_box_norm, det.box_norm
+                )
                 waking = False
                 if tr.stationary:
                     clip_moving = (
@@ -2176,7 +2221,9 @@ class SmartDetectTracker:
                         or box_motion_fn is None
                         or box_motion_fn(det.box_norm)
                     )
-                    if clip_moving and (iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift):
+                    if clip_moving and not resize_only and (
+                        iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift
+                    ):
                         tr.wake_hits += 1
                         waking = tr.wake_hits >= 2 or (
                             not det.clip_verified and (iou_anchor < 0.45 or shift_anchor >= 0.12)
@@ -2236,7 +2283,9 @@ class SmartDetectTracker:
                     continue
 
                 self._observe_geometry(tr, wall_ms)
-                moved = iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                moved = not resize_only and (
+                    iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
+                )
                 anchor_locked = False
                 if not tr.confirmed:
                     has_fg = (
@@ -2252,7 +2301,7 @@ class SmartDetectTracker:
                     ):
                         del self._tracks[best_tid]
                         continue
-                    clear_move = iou_anchor < 0.65 or shift_anchor >= self.wake_shift
+                    clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)
                     if not has_fg and not clear_move:
                         # Interior still matches the static background and the box has not
                         # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).

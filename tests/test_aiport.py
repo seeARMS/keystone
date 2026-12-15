@@ -1248,6 +1248,51 @@ def test_broad_light_change_with_foreground_still_confirms(exposure_scene, objec
     assert events[0]["descriptors"][0]["objectType"] == object_type
 
 
+def test_local_light_over_texture_does_not_reclassify_a_parked_vehicle(exposure_scene):
+    gate = MotionGate()
+    tracker = SmartDetectTracker("camera", SnapshotRingBuffer())
+    car = Detection("vehicle", 0.92, (500, 200, 400, 600), (0.5, 0.2, 0.9, 0.8))
+    region = np.s_[36:144, 160:288]
+    # The camera sees the parked car before the detector recognizes it.
+    for _ in range(6):
+        gate.has_motion(_scene_jpeg(exposure_scene))
+
+    for ms, gain in [(1000, 1.4), (1500, 1.8)]:
+        lit = exposure_scene.copy()
+        lit[region] = lit[region] * gain + 10
+        frame = _scene_jpeg(lit)
+        gate.has_motion(frame)
+        assert gate.box_has_motion(car.box_norm)
+        assert not gate.box_has_foreground(car.box_norm)
+        assert tracker.update(
+            [car], frame, wall_ms=ms, stream_ms=ms,
+            box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+        ) == []
+
+    # An arrival at the same spot replaces the texture even under the same light.
+    lit[region] = np.flipud(lit[region])
+    frame = _scene_jpeg(lit)
+    gate.has_motion(frame)
+    assert gate.box_has_foreground(car.box_norm)
+    (arrival,) = tracker.update(
+        [car], frame, wall_ms=2000, stream_ms=2000,
+        box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_has_foreground,
+    )
+    assert arrival["edgeType"] == "enter"
+
+
+def test_unchanged_bright_detail_cannot_hide_a_real_foreground_change():
+    gate = MotionGate()
+    scene = np.full((180, 320), 40)
+    scene[40:140, 170:215] = 230
+    for _ in range(6):
+        gate.has_motion(_scene_jpeg(scene))
+    # A dark object covers half the interior next to a static highlight.
+    scene[40:140, 100:168] = 68
+    gate.has_motion(_scene_jpeg(scene))
+    assert gate.box_has_foreground((0.2, 0.2, 0.8, 0.8))
+
+
 def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
     from PIL import ImageDraw
 
