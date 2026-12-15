@@ -203,6 +203,27 @@ async def test_vehicle_cleanup_keeps_a_persons_posture():
     assert (await analyze_event(req, vision_client=client)).caption == "A person sits beside a van."
 
 
+@pytest.mark.parametrize(("subject", "action", "tag"), [
+    ("person", "A person is sitting", "sitting"),
+    ("person", "Two people sit", "sit"),
+    ("animal", "A dog rests", "rests"),
+    ("animal", "Two dogs are resting", "resting"),
+    ("animal", "A cat is at rest", "at rest"),
+])
+async def test_mixed_scene_preserves_posture_in_caption_headline_and_tags(subject, action, tag):
+    client, _ = _client({
+        "description": f"{action}. A parked van is nearby.",
+        "headline": action,
+        "subjects": ["vehicle", subject],
+        "tags": [tag, f"{subject} {tag}", "parked van", "idling"],
+    })
+    req = PerceptionRequest(mode="live_fast", frames=_frames(1))
+    result = await analyze_event(req, vision_client=client)
+    assert result.caption == f"{action}. A van is nearby."
+    assert result.headline == action
+    assert result.tags == (tag, f"{subject} {tag}")
+
+
 async def test_vehicle_delta_with_client_max_frames_1_strips_parked_claims():
     transport = Transport({"description": "A white sedan is parked on the driveway.", "subjects": ["vehicle"]})
     client = VisionClient(VisionConfig(provider="local", max_frames=1), transport=transport)

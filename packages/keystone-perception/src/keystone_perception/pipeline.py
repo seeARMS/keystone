@@ -65,18 +65,30 @@ _DANGLING_WORDS = frozenset(
 )
 # Words that place a vehicle at rest, and words for anything it might be doing instead.
 _PARKED_WORDS = frozenset({"parked", "stationary"})
-_POSTURE = r"parked|stationary|stopped|positioned|stationed|sitting|resting|idling|at\s+rest"
-_BARE_PARKED_SINGULAR_RE = re.compile(
-    rf"\b(?:(?:is|remains|stays|sits)\s+(?:{_POSTURE})|sits|idles|rests)\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
-)
-_BARE_PARKED_PLURAL_RE = re.compile(
-    rf"\b(?:(?:are|remain|stay|sit)\s+(?:{_POSTURE})|sit|idle)\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
-)
-_PARKED_TOKEN_RE = re.compile(
-    rf"(?P<neg>(?:\b(?:not|never)|n['\u2019]t)\s+)?\b"
-    rf"(?:(?:is|are)\s+(?:positioned|stationed)|(?:sits?|idles?|rests?)\s+(?:{_POSTURE})|"
-    rf"{_POSTURE}|sits?|idles?|rests)\b", re.IGNORECASE
-)
+
+
+def _posture_patterns(*, mixed: bool) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    # Sitting and resting can describe a person or animal in a mixed scene.
+    posture = "parked|stationary|stopped|positioned|stationed|idling"
+    singular, plural = "idles", "idle"
+    if not mixed:
+        posture += r"|sitting|resting|at\s+rest"
+        singular += "|sits|rests"
+        plural += "|sit"
+
+    def bare(auxiliary: str, verbs: str) -> re.Pattern[str]:
+        return re.compile(rf"\b(?:(?:{auxiliary})\s+(?:{posture})|{verbs})\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE)
+
+    token = re.compile(
+        rf"(?P<neg>(?:\b(?:not|never)|n['\u2019]t)\s+)?\b"
+        rf"(?:(?:is|are)\s+(?:positioned|stationed)|(?:sits?|idles?|rests?)\s+(?:{posture})|"
+        rf"{posture}|{singular}|{plural})\b", re.IGNORECASE
+    )
+    return bare("is|remains|stays|sits", singular), bare("are|remain|stay|sit", plural), token
+
+
+_VEHICLE_POSTURE = _posture_patterns(mixed=False)
+_MIXED_POSTURE = _posture_patterns(mixed=True)
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;!])")
 _MOVING_WORDS = frozenset(
@@ -373,22 +385,22 @@ def _all_vehicles_stationary(detections: Sequence[BoundingBox], trigger_labels: 
 def _without_parked_claims(vision: VisionResult) -> VisionResult:
     """Remove unsupported claims that a vehicle is at rest."""
 
-    # In mixed scenes, sitting and resting can describe a person or animal.
-    mixed = bool({"person", "animal"}.intersection(vision.subjects or ()))
+    mixed = {"person", "animal"}.intersection(vision.subjects or ())
+    singular, plural, token = _MIXED_POSTURE if mixed else _VEHICLE_POSTURE
 
     def strip(text: str) -> str:
-        cleaned, n1 = _BARE_PARKED_SINGULAR_RE.subn("is in view", text)
-        cleaned, n2 = _BARE_PARKED_PLURAL_RE.subn("are in view", cleaned)
+        cleaned, n1 = singular.subn("is in view", text)
+        cleaned, n2 = plural.subn("are in view", cleaned)
         changed = bool(n1 or n2)
 
         def drop(match: re.Match[str]) -> str:
             nonlocal changed
-            if match.group("neg") or (mixed and match.group().lower() in {"sit", "sits", "sitting", "rests", "resting"}):
+            if match.group("neg"):
                 return match.group(0)
             changed = True
             return ""
 
-        cleaned = _PARKED_TOKEN_RE.sub(drop, cleaned)
+        cleaned = token.sub(drop, cleaned)
         if not changed:
             return text
         cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", _MULTI_SPACE_RE.sub(" ", cleaned)).strip()
@@ -398,7 +410,7 @@ def _without_parked_claims(vision: VisionResult) -> VisionResult:
         vision,
         description=strip(vision.description),
         headline=strip(vision.headline) if vision.headline else vision.headline,
-        tags=[tag for tag in vision.tags if not _PARKED_TOKEN_RE.search(tag)],
+        tags=[tag for tag in vision.tags if not token.search(tag)],
     )
 
 
