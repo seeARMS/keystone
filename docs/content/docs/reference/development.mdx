@@ -45,6 +45,12 @@ pytest -q
 
 The package also runs as a stateless HTTP server for hosts that call it over the network. `POST /v1/analyze` takes a perception request (frames as `image_base64` or `media_url`) and returns the same JSON as the webhook [`perception` field](/docs/features/dashboard-and-integrations/). `GET /healthz` reports the engine version, the vision model and the detectors and embedders the server can use.
 
+If a requested local detector or embedder fails on its own, for example an ONNX model that can't run on this CPU, the server describes the frames again without local models. It returns `200`, lists the requested adapters the result went without in `"degraded"` (for example `["detector", "embedder"]`), and sends the same list comma-separated in the `X-Perception-Degraded` header. Such a result has no detections or wildlife crop matches. Both indicators are absent when every requested adapter ran. Other failures don't fall back:
+
+- `400`: a malformed request, unreadable frames or an unavailable adapter.
+- `502`: a failed vision model call or media fetch.
+- `500`: anything else. The error names only the exception class.
+
 ```sh
 # No ONNX: frame differencing or Workers AI DETR, with a hosted vision model
 PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
@@ -63,7 +69,7 @@ PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port
 | `PERCEPTION_DETR_BASE_URL`, `PERCEPTION_EMBED_BASE_URL` | Optional proxies for Workers AI detection and embedding calls |
 | `PERCEPTION_EMBED_MODEL` | A Workers AI multimodal embedding model, for the `workers_ai` embedder |
 | `PERCEPTION_MODEL_DIR` | Where the `yolox` detector and `clip` embedder download their weights |
-| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. |
+| `PERCEPTION_CACHE_DIR` | Optional writable directory for normalized wildlife prompts and optimized ONNX graphs. Use a trusted volume local to the host. Unavailable caches fall back to normal inference. Optimized graphs are kept per CPU instruction set, and a cached CPU graph that can't run on this host is rebuilt. |
 | `PERCEPTION_PRELOAD` | Comma-separated adapters to warm in the background at startup, for example `yolox,clip` or `yolox,workers_ai`. Empty by default. |
 | `PERCEPTION_YOLOX_VARIANT` | `yolox_tiny`, `yolox_s`, `yolox_m` (default) or `yolox_l`. `yolox_s` uses about half the CPU of `yolox_m`. |
 | `PERCEPTION_ORT_THREADS` | ONNX Runtime threads for each of the `yolox` and `clip` models (default `2`). Use `1` on a one-vCPU container. |

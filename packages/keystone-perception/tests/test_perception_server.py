@@ -213,15 +213,37 @@ async def test_broken_local_model_still_describes_the_frames():
         assert len(vision.calls) == 1
 
 
-async def test_unexpected_failures_name_the_error_class():
+async def test_broken_embedder_still_describes_the_frames():
+    class AnimalDetector(FakeDetector):
+        async def detect(self, frames):
+            return [[BoundingBox("animal", 0.4, 0.5, 0.5, 0.6, 0.9, track_id=1)] for _ in frames]
+
+    class BrokenEmbedder:
+        async def embed_texts(self, texts):
+            raise Exception("CLIP graph cannot run here")  # noqa: TRY002 - ONNX Runtime's base
+
+    vision = FakeVision(VisionResult(description="A fox crosses the lawn.", subjects=["animal"], evidence_frame=1))
+    service = PerceptionService(vision, detectors={"yolox": AnimalDetector}, embedders={"clip": BrokenEmbedder})
+    async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
+        resp = await client.post("/v1/analyze", json=_request(
+            trigger_labels=["animal"], options={"detector": "yolox", "embedder": "clip"},
+        ))
+        assert resp.status == 200 and resp.headers["X-Perception-Degraded"] == "detector,embedder"
+        assert len(vision.calls) == 1
+
+
+async def test_unexpected_failures_name_the_error_class_and_never_repeat_the_vision_call():
     class Corrupt(Exception):
         pass
 
-    service = PerceptionService(FakeVision(Corrupt("camera 192.0.2.7 frame")))
+    # A failure after inference, such as an unparseable reply, is not a broken local model.
+    vision = FakeVision(Corrupt("camera 192.0.2.7 frame"))
+    service = PerceptionService(vision, detectors={"yolox": FakeDetector})
     async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
-        resp = await client.post("/v1/analyze", json=_request(options={}))
+        resp = await client.post("/v1/analyze", json=_request(options={"detector": "yolox"}))
         assert resp.status == 500
         assert (await resp.json())["error"] == "Perception analysis failed: Corrupt"
+        assert len(vision.calls) == 1
 
 
 def test_settings_from_environment():
