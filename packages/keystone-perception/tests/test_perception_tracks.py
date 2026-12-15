@@ -49,6 +49,19 @@ def test_wide_steps_need_the_same_vertical_band_and_scale(per_frame):
     assert _tracks(per_frame) == [[1], [2]]
 
 
+def test_large_perspective_changes_need_close_adjacent_samples_of_one_vehicle():
+    far = _car(0.2, cy=0.25, h=0.0615)
+    near = _car(0.8, cy=0.34, h=0.1567)
+    for first, last in ((far, near), (near, far)):
+        pair = [[first], [last]]
+        assert _tracks(pair, [0, 1300]) == [[1], [1]]
+        assert _tracks(pair, [0, 3000]) == [[1], [2]]
+        assert _tracks(pair) == [[1], [2]]
+        assert _tracks([[first], [], [last]], [0, 650, 1300]) == [[1], [], [2]]
+    assert _tracks([[far], [_car(0.8, h=0.17)]], [0, 1300]) == [[1], [2]]
+    assert _tracks([[far, _car(0.4)], [near]], [0, 1300]) == [[1, 2], [3]]
+
+
 def test_vehicles_seen_together_never_share_a_track():
     # A second car arrives while the first is in view, then only one car remains far away.
     assert _tracks([[_car(0.20)], [_car(0.25), _car(0.90)], [_car(0.92)]]) == [[1], [1, 2], [2]]
@@ -115,10 +128,14 @@ def _request(timestamps):
     )
 
 
-async def test_a_fast_single_vehicle_pass_gets_one_subject_and_a_direction():
+@pytest.mark.parametrize(("gap_ms", "start", "end"), [
+    (2790, _car(0.20), _car(0.91)),
+    (1300, _car(0.20, cy=0.25, h=0.0615), _car(0.80, cy=0.34, h=0.1567)),
+])
+async def test_a_fast_single_vehicle_pass_gets_one_subject_and_a_direction(gap_ms, start, end):
     vision = Vision()
     result = await analyze_event(
-        _request([0, 2_790]), vision_client=vision, detector=Detector([[_car(0.20)], [_car(0.91)]])
+        _request([0, gap_ms]), vision_client=vision, detector=Detector([[start], [end]])
     )
     assert {b.track_id for b in result.detections} == {1}
     assert result.primary_subject.count == "one"

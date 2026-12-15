@@ -169,6 +169,17 @@ async def test_one_frame_vehicle_events_are_never_dropped_as_parked():
         ("A car remains parked.", "A car is in view."),
         ("Two cars remain stationary.", "Two cars are in view."),
         ("A silver SUV remains stationary near the gate.", "A silver SUV remains near the gate."),
+        ("A silver hatchback is positioned on the driveway near the trees.",
+         "A silver hatchback on the driveway near the trees."),
+        ("A sedan sits on the driveway.", "A sedan on the driveway."),
+        ("A van is stationed near the gate.", "A van near the gate."),
+        ("A truck is sitting beside a wall.", "A truck is beside a wall."),
+        ("A resting vehicle nearby.", "A vehicle nearby."),
+        ("A sedan idles.", "A sedan is in view."),
+        ("A van is idling.", "A van is in view."),
+        ("Two cars are at rest.", "Two cars are in view."),
+        ("A sedan at rest near the curb.", "A sedan near the curb."),
+        ("A truck is stopped near the gate.", "A truck is near the gate."),
         ("A car is not parked.", "A car is not parked."),
         ("A car isn't parked.", "A car isn't parked."),
     ],
@@ -184,6 +195,12 @@ async def test_one_still_never_claims_a_vehicle_is_parked(caption, expected):
     assert result.tags == ("car",)
     if "not parked" not in caption and "isn't parked" not in caption:
         assert "parked" not in result.headline.casefold()
+
+
+async def test_vehicle_cleanup_keeps_a_persons_posture():
+    client, _ = _client({"description": "A person sits beside a parked van.", "subjects": ["vehicle", "person"]})
+    req = PerceptionRequest(mode="live_fast", frames=_frames(1))
+    assert (await analyze_event(req, vision_client=client)).caption == "A person sits beside a van."
 
 
 async def test_vehicle_delta_with_client_max_frames_1_strips_parked_claims():
@@ -219,6 +236,52 @@ def _car(x: float, track: int) -> BoundingBox:
 
 PARKED_AT_EDGE = {"description": "A dark sedan is parked on the driveway.", "subjects": ["vehicle"],
                   "vehicle_interaction": "none", "evidence_frame": 0}
+
+
+@pytest.mark.parametrize(("count", "index"), [(2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])
+async def test_a_vehicle_in_one_sample_overrides_static_scene(count, index):
+    client, _ = _client({**PARKED_AT_EDGE, "headline": "Sedan sits near gate",
+                         "tags": ["sedan", "at rest", "idling car", "positioned"]})
+    req = PerceptionRequest(frames=_frames(count), trigger_labels=("vehicle",))
+    boxes = [[_car(0.3, 1)] if i == index else [] for i in range(count)]
+    result = await analyze_event(req, vision_client=client, detector=Boxes(boxes))
+    assert not result.scene_empty and result.evidence_frame_id == f"f{index}"
+    assert result.caption == "A dark sedan is on the driveway."
+    assert result.headline == "Sedan near gate"
+    assert result.tags == ("sedan",)
+    assert result.vehicle.direction is None
+
+
+@pytest.mark.parametrize(("caption", "attributes", "expected"), [
+    ("A van is positioned nearby.", {}, "A van nearby."),
+    ("A van passes a parked car.", {}, "A van passes a parked car."),
+    ("A van is parked nearby.", {"carrier": "ups"}, "A van is parked nearby."),
+])
+async def test_sparse_vehicle_caption_respects_motion_and_carriers(caption, attributes, expected):
+    client, _ = _client({"description": caption, "subjects": ["vehicle"], "attributes": attributes})
+    req = PerceptionRequest(frames=_frames(2), trigger_labels=("vehicle",))
+    for boxes in ([[], []], [[_car(0.1, 1), _car(0.6, 2)], []]):
+        result = await analyze_event(req, vision_client=client, detector=Boxes(boxes))
+        assert result.caption == expected
+
+
+async def test_stopping_across_frames_keeps_the_caption():
+    caption = "A sedan stops and sits near the gate."
+    client, _ = _client({"description": caption, "subjects": ["vehicle"]})
+    req = PerceptionRequest(frames=_frames(3), trigger_labels=("vehicle",))
+    boxes = [[_car(x, 1)] for x in (0.1, 0.5, 0.5)]
+    assert (await analyze_event(req, vision_client=client, detector=Boxes(boxes))).caption == caption
+
+
+@pytest.mark.parametrize("mode", ["live_fast", "full"])
+async def test_vehicle_prompts_require_evidence_of_stopping(mode):
+    client, transport = _client(PARKED)
+    req = PerceptionRequest(mode=mode, frames=_frames(2), trigger_labels=("vehicle",))
+    await analyze_event(req, vision_client=client)
+    prompt = transport.calls[0]["system"]
+    assert "positioned" in prompt and "entering and coming to a stop" in prompt
+    if mode == "full":
+        assert "other frames are empty is passing through" in prompt
 
 
 async def test_the_model_sees_the_frames_where_the_detector_found_the_subject():

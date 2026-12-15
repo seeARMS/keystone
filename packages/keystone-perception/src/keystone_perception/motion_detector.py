@@ -27,7 +27,10 @@ _MAX_TRACK_STEP = 0.25
 # and direction, moves at least _MIN_TRAVEL, and (with timestamps) follows within _MAX_WIDE_GAP_MS.
 _WIDE_STEP_LABELS = frozenset({"vehicle"})
 _MIN_TRAVEL = 0.1
-_MAX_WIDE_SCALE = 2.0  # Largest ratio between the two boxes' heights
+_MAX_WIDE_SCALE = 2.0
+# Perspective can change height quickly on an angled road. Only relax scale on close adjacent samples.
+_MAX_ADJACENT_SCALE = 2.6
+_MAX_ADJACENT_GAP_MS = 2_000
 _MAX_WIDE_GAP_MS = 10_000
 
 
@@ -75,15 +78,17 @@ def _center_y(box: BoundingBox) -> float:
     return (box.y1 + box.y2) / 2
 
 
-def _wide_step(box: BoundingBox, last: BoundingBox, gap_ms: float | None, start_x: float) -> bool:
+def _wide_step(box: BoundingBox, last: BoundingBox, gap_ms: float | None, start_x: float, *, adjacent: bool) -> bool:
     """Whether a sole vehicle continues the sole vehicle track whose latest box is ``last``."""
+    close = adjacent and gap_ms is not None and 0 < gap_ms <= _MAX_ADJACENT_GAP_MS
+    scale_limit = _MAX_ADJACENT_SCALE if close else _MAX_WIDE_SCALE
     dx = box.center_x - last.center_x
     h, last_h = box.y2 - box.y1, last.y2 - last.y1
     return (
         abs(dx) >= _MIN_TRAVEL
         and abs(_center_y(box) - _center_y(last)) <= min(_MAX_TRACK_STEP, max(h, last_h))
         and min(h, last_h) > 0
-        and max(h, last_h) / min(h, last_h) <= _MAX_WIDE_SCALE
+        and max(h, last_h) / min(h, last_h) <= scale_limit
         # A track that already moved one way does not jump back across the view.
         and (last.center_x - start_x) * (1 if dx > 0 else -1) > -_MIN_TRAVEL
         and (gap_ms is None or gap_ms <= _MAX_WIDE_GAP_MS)
@@ -124,7 +129,9 @@ def link_tracks(
                 for j in range(i - 1, max(i - 3, -1), -1):
                     if seen := [b for b in linked[j] if b.label == box.label]:
                         gap = None if timestamps_ms is None else timestamps_ms[i] - timestamps_ms[j]
-                        if len(seen) == 1 and _wide_step(box, seen[0], gap, start_x[seen[0].track_id]):
+                        if len(seen) == 1 and _wide_step(
+                            box, seen[0], gap, start_x[seen[0].track_id], adjacent=j == i - 1
+                        ):
                             track = seen[0].track_id
                         break
             if track is None:

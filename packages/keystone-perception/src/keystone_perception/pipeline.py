@@ -65,18 +65,23 @@ _DANGLING_WORDS = frozenset(
 )
 # Words that place a vehicle at rest, and words for anything it might be doing instead.
 _PARKED_WORDS = frozenset({"parked", "stationary"})
-_PARKED_ALT = "|".join(sorted(_PARKED_WORDS))
+_POSTURE = r"parked|stationary|stopped|positioned|stationed|sitting|resting|idling|at\s+rest"
 _BARE_PARKED_SINGULAR_RE = re.compile(
-    rf"\b(?:is|remains|stays|sits)\s+(?:{_PARKED_ALT})\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
+    rf"\b(?:(?:is|remains|stays|sits)\s+(?:{_POSTURE})|sits|idles|rests)\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
 )
 _BARE_PARKED_PLURAL_RE = re.compile(
-    rf"\b(?:are|remain|stay|sit)\s+(?:{_PARKED_ALT})\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
+    rf"\b(?:(?:are|remain|stay|sit)\s+(?:{_POSTURE})|sit|idle)\b(?=\s*(?:[.,;!]|$))", re.IGNORECASE
 )
-_PARKED_TOKEN_RE = re.compile(rf"(?P<neg>(?:\b(?:not|never)|n['\u2019]t)\s+)?\b(?:{_PARKED_ALT})\b", re.IGNORECASE)
+_PARKED_TOKEN_RE = re.compile(
+    rf"(?P<neg>(?:\b(?:not|never)|n['\u2019]t)\s+)?\b"
+    rf"(?:(?:is|are)\s+(?:positioned|stationed)|(?:sits?|idles?|rests?)\s+(?:{_POSTURE})|"
+    rf"{_POSTURE}|sits?|idles?|rests)\b", re.IGNORECASE
+)
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([.,;!])")
 _MOVING_WORDS = frozenset(
-    "arrive arrives arriving depart departs departing leave leaves leaving drive drives driving pull pulls "
+    "pass passes passing passed drove arrive arrives arrived arriving depart departs departing "
+    "leave leaves leaving drive drives driving pull pulls "
     "pulling move moves moving enter enters entering exit exits exiting approach approaches approaching "
     "stop stops stopping reverse reverses reversing turn turns turning deliver delivers delivering "
     "unload unloads unloading".split()
@@ -356,23 +361,8 @@ def _stationary(track: Sequence[BoundingBox]) -> bool:
     )
 
 
-def _parked_vehicles_only(
-    vision: VisionResult, detections: Sequence[BoundingBox], trigger_labels: Collection[str]
-) -> bool:
-    """Whether the answer only describes parked vehicles, and every vehicle track stayed put.
-
-    A carrier's vehicle, any described movement, or any vehicle seen in only one frame keeps the event.
-    """
-    words = set(tokenize_words(vision.description))
-    if (
-        set(vision.subjects or ()) != {"vehicle"}
-        or vision.vehicle_interaction not in (None, "none")
-        or vision.attributes.get("carrier")
-        or words & DELIVERY_TOKENS
-        or not words & _PARKED_WORDS
-        or words & _MOVING_WORDS
-    ):
-        return False
+def _all_vehicles_stationary(detections: Sequence[BoundingBox], trigger_labels: Collection[str]) -> bool:
+    """Require every vehicle to have a stationary track across multiple frames."""
     tracks: dict[int | None, list[BoundingBox]] = defaultdict(list)
     for box in detections:
         if _subject_of(box.label, trigger_labels) == "vehicle":
@@ -381,7 +371,10 @@ def _parked_vehicles_only(
 
 
 def _without_parked_claims(vision: VisionResult) -> VisionResult:
-    """``vision`` without saying a vehicle is parked or stationary, which one still cannot show."""
+    """Remove unsupported claims that a vehicle is at rest."""
+
+    # In mixed scenes, sitting and resting can describe a person or animal.
+    mixed = bool({"person", "animal"}.intersection(vision.subjects or ()))
 
     def strip(text: str) -> str:
         cleaned, n1 = _BARE_PARKED_SINGULAR_RE.subn("is in view", text)
@@ -390,7 +383,7 @@ def _without_parked_claims(vision: VisionResult) -> VisionResult:
 
         def drop(match: re.Match[str]) -> str:
             nonlocal changed
-            if match.group("neg"):
+            if match.group("neg") or (mixed and match.group().lower() in {"sit", "sits", "sitting", "rests", "resting"}):
                 return match.group(0)
             changed = True
             return ""
@@ -405,7 +398,7 @@ def _without_parked_claims(vision: VisionResult) -> VisionResult:
         vision,
         description=strip(vision.description),
         headline=strip(vision.headline) if vision.headline else vision.headline,
-        tags=[tag for tag in vision.tags if not (set(tokenize_words(tag)) & _PARKED_WORDS)],
+        tags=[tag for tag in vision.tags if not _PARKED_TOKEN_RE.search(tag)],
     )
 
 
@@ -608,12 +601,33 @@ async def analyze_event(
     mark = lap("vision", mark)
     if req.options.redact_pii:
         vision = vision.redacted()
-    # Nothing there, or only static objects, lighting changes or shadows: nothing to report.
+    direction = evidence.direction(frame_keys)
+    subjects = set(vision.subjects or ())
+    vehicle_subject = "vehicle" in subjects
+    vehicle_frames = [
+        i for i, frame in enumerate(all_boxes)
+        if vehicle_subject and any(_subject_of(b.label, req.trigger_labels) == "vehicle" for b in frame)
+    ]
+    # A brief appearance between empty samples is itself movement, even without a second track point.
+    transient = len(all_boxes) > 1 and len(vehicle_frames) == 1
+    words = set(tokenize_words(vision.description)) if vehicle_subject else set()
+    activity = bool(vision.attributes.get("carrier") or words & DELIVERY_TOKENS or words & _MOVING_WORDS)
+    # A carrier or a described action keeps the event even when the vehicle stays put.
+    parked_only = (
+        req.mode == "full"
+        and len(vehicle_frames) >= 2
+        and not activity
+        and not words.isdisjoint(_PARKED_WORDS)
+        and subjects == {"vehicle"}
+        and vision.vehicle_interaction in (None, "none")
+        and _all_vehicles_stationary(detections, req.trigger_labels)
+    )
     if vision.scene_empty or (vision.subjects == [] and not vision.animals):
         reason = "empty"
-    elif (
-        vision.evidence_frame == 0 and not _tracked_through_view(all_boxes, vision.subjects or (), req.trigger_labels)
-    ) or (req.mode == "full" and _parked_vehicles_only(vision, detections, req.trigger_labels)):
+    elif parked_only or (
+        vision.evidence_frame == 0 and not transient
+        and not _tracked_through_view(all_boxes, subjects, req.trigger_labels)
+    ):
         reason = "static_scene"
     else:
         reason = None
@@ -621,7 +635,15 @@ async def analyze_event(
         lap("total", started)
         return _rejected(reason, detections, timings)
 
-    if len(frames) == 1 and "vehicle" in (vision.subjects or ()):
+    # With no detector or supplied boxes, only the model can compare the frames.
+    sparse_vehicle = (
+        vehicle_subject
+        and (detect or bool(detections))
+        and len(vehicle_frames) <= 1
+        and not direction
+        and not activity
+    )
+    if (vehicle_subject and len(frames) == 1) or sparse_vehicle:
         vision = _without_parked_claims(vision)
 
     english = req.options.language.strip().casefold() in {"", "en", "english"}
@@ -691,6 +713,8 @@ async def analyze_event(
     detail_idx = min(evidence.details, default=None)
     if vision.evidence_frame and vision.evidence_frame <= len(frames):
         evidence_index = vision.evidence_frame - 1
+    elif transient and vehicle_frames[0] in keep:
+        evidence_index = keep.index(vehicle_frames[0])
     elif detail_idx is not None:
         evidence_index = detail_idx
     else:
@@ -703,7 +727,7 @@ async def analyze_event(
         detections=detections,
         frame_detections=boxes,
         evidence_frame_id=frames[evidence_index].id,
-        direction=evidence.direction(frame_keys),
+        direction=direction,
         single_subject=evidence.single_subject,
         timings_ms=timings,
     )

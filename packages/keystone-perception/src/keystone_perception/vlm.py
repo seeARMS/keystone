@@ -166,7 +166,17 @@ _SPECIES_RULE = (
     "animal_evidence to clear. Otherwise call it an animal."
 )
 
+_VEHICLE_POSTURE_RULE = (
+    "From a single still never describe a vehicle as parked, stopped, stationary, positioned, stationed, "
+    "sitting, resting, idling or at rest, or say it sits or idles. Describe its appearance and location. "
+    "Never claim a vehicle arrived, stopped or parked unless frames show it entering and coming to a stop. "
+)
+
 _SCENE_RULES = (
+    f"{_VEHICLE_POSTURE_RULE}"
+    "A vehicle visible in only one frame while the other frames are empty is passing through. "
+    "Report that frame as evidence of movement. Only describe a vehicle as stationary if it stays "
+    "in the same place across multiple frames. "
     "Find the moving subject by comparing frames against the background. A parked vehicle, bicycle, bin or "
     "other static object that does not move across frames, with no person or animal interacting with it, is "
     "not activity, nor is one exposed by lighting, headlights or shadows. Set evidence_frame to the 1-based "
@@ -246,7 +256,8 @@ _SUMMARY_SYSTEM_PROMPT = (
     "Analyze a security camera frame. Return ONLY compact single-line JSON (no markdown or extra whitespace/newlines).\n"
     "Write one concrete sentence (<= 22 words) describing clearly visible details: "
     "vehicle color/make/type, person clothing/accessories/action, or animal species/color. "
-    "Do not guess parked vs moving from a single still unless unmistakable. "
+    "Do not guess parked vs moving from a single still. "
+    f"{_VEHICLE_POSTURE_RULE}"
     f"{_OCCUPANCY_RULE} "
     "Use camera layout hints for direction and related-camera sightings to carry over specific details "
     "(vehicle make/model, carrier, clothing, species) when visually consistent.\n"
@@ -266,7 +277,7 @@ _LIVE_SYSTEM_PROMPT = (
     "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and its location, "
     "and one concrete sentence (<= 22 words) with clearly visible details: vehicle color and type, person "
     "clothing and action, or animal species. Omit guesses about motion, direction or parking. "
-    f"{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n"
+    f"{_VEHICLE_POSTURE_RULE}{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n"
     "Use related-camera hints only when visually consistent.\n"
     f"{NAME_RULES}"
     'Schema: {"scene_empty":false,"headline":"...","description":"...",'
