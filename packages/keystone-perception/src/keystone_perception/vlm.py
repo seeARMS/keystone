@@ -152,9 +152,9 @@ CARRIER_RULE = (
 _VIEW_RULE = (
     "The Camera context names the camera that took the frames, not where the subject is: place the "
     "subject only by visible scenery (road, driveway, lawn, porch). Place a vehicle where its wheels "
-    "meet the ground; one beyond the far edge of a driveway or lawn is on the road. A vehicle that "
-    "crosses the view without growing larger or coming closer is passing on the road, not entering or "
-    "crossing the driveway. Fog, rain, glare and night vision wash out color: name a color only when "
+    "meet the ground; one beyond the far edge of a driveway or lawn is on the road. When the ground "
+    "under it is unclear, a vehicle that crosses the view without growing larger or coming closer is "
+    "passing on the road, not entering or crossing the driveway. Fog, rain, glare and night vision wash out color: name a color only when "
     "it is clearly visible."
 )
 IDENTIFIER_GUARD = "Do not transcribe license plates, phone numbers or other private identifiers."

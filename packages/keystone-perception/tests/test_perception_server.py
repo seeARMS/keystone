@@ -202,25 +202,42 @@ async def test_broken_local_model_still_describes_the_frames():
     vision = FakeVision(VisionResult(
         description="A brown UPS truck drives past.", tags=["truck"], subjects=["vehicle"], evidence_frame=1,
     ))
+    fetches = []
+
+    async def still(request):
+        fetches.append(request.path)
+        return await _still(request)
+
+    media = web.Application()
+    media.router.add_get("/still.jpg", still)
     service = PerceptionService(vision, detectors={"yolox": BrokenDetector})
-    async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
+    async with (
+        TestServer(media) as media_server,
+        TestClient(TestServer(create_app(service, ServerSettings()))) as client,
+    ):
         resp = await client.post("/v1/analyze", json=_request(
+            frames=[{"id": "m1", "timestamp_ms": 0, "media_url": str(media_server.make_url("/still.jpg"))}],
             trigger_labels=["vehicle"], options={"detector": "yolox"},
         ))
         body = await resp.json()
         assert resp.status == 200 and resp.headers["X-Perception-Degraded"] == "detector"
         assert body["caption"] == "A brown UPS truck drives past." and body["degraded"] == ["detector"]
-        assert len(vision.calls) == 1
+        # The retry describes the frames already fetched; a signed URL may not serve them twice.
+        assert len(vision.calls) == 1 and vision.calls[0]["images"] == [_jpeg()] and fetches == ["/still.jpg"]
 
 
-async def test_broken_embedder_still_describes_the_frames():
+@pytest.mark.parametrize("error", [
+    Exception("CLIP graph cannot run here"),  # ONNX Runtime's base
+    ValueError("Embedding contains non-finite values"),
+])
+async def test_broken_embedder_still_describes_the_frames(error):
     class AnimalDetector(FakeDetector):
         async def detect(self, frames):
             return [[BoundingBox("animal", 0.4, 0.5, 0.5, 0.6, 0.9, track_id=1)] for _ in frames]
 
     class BrokenEmbedder:
         async def embed_texts(self, texts):
-            raise Exception("CLIP graph cannot run here")  # noqa: TRY002 - ONNX Runtime's base
+            raise error
 
     vision = FakeVision(VisionResult(description="A fox crosses the lawn.", subjects=["animal"], evidence_frame=1))
     service = PerceptionService(vision, detectors={"yolox": AnimalDetector}, embedders={"clip": BrokenEmbedder})

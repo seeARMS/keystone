@@ -54,23 +54,30 @@ from .wildlife import (
 
 LOG = logging.getLogger(__name__)
 
-# Bad frames, unreachable media or a failed model call: retrying without local models won't help.
-_REQUEST_ERRORS = (ValueError, OSError, aiohttp.ClientError, RuntimeError)
+# Unreadable frames (PIL raises OSError), unreachable media or a failed remote call: retrying without
+# local models won't help. A ValueError comes from the model's own output, such as a non-finite embedding.
+_REQUEST_ERRORS = (OSError, aiohttp.ClientError, RuntimeError)
+
+_Media = tuple[list[bytes], bytes | None]
 
 
 class _AdapterFailure(Exception):
     """A local detector or embedder failed on its own, not because of the request or the vision call."""
 
+    def __init__(self, kind: str, media: _Media) -> None:
+        super().__init__(kind)
+        self.media = media  # Already fetched, so describing the frames again never fetches them twice.
+
 
 @contextmanager
-def _adapter_failure(kind: str) -> Iterator[None]:
+def _adapter_failure(kind: str, media: _Media) -> Iterator[None]:
     # ONNX Runtime raises plain Exceptions, which a service can recover from by skipping the model.
     try:
         yield
     except _REQUEST_ERRORS:
         raise
     except Exception as exc:
-        raise _AdapterFailure(kind) from exc
+        raise _AdapterFailure(kind, media) from exc
 
 HEADLINE_MAX_WORDS = 8
 # Media fetched for one frame (media_url) may not exceed this many bytes.
@@ -480,6 +487,7 @@ async def analyze_event(
     session: aiohttp.ClientSession | None = None,
     classifier: WildlifeClassifier | None = None,
     _slots: _InferenceSlots | None = None,
+    _media: _Media | None = None,
 ) -> PerceptionResult:
     """Perceive one event: align frames, ground the VLM in close-ups, reconcile wildlife.
 
@@ -503,7 +511,8 @@ async def analyze_event(
 
     frames = tuple(sorted(req.frames, key=lambda f: f.timestamp_ms))
     req = replace(req, frames=frames)
-    images, reference = await _load_images(req, session)
+    media = await _load_images(req, session) if _media is None else _media
+    images, reference = media
     mark = lap("fetch", started)
 
     triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
@@ -514,7 +523,7 @@ async def analyze_event(
     inner_detector = detector.detector if isinstance(detector, _ServiceDetector) else detector
     detect = detector is not None and not any(boxes)
     if detect:
-        with _adapter_failure("detector"):
+        with _adapter_failure("detector", media):
             boxes = [list(b) for b in await detector.detect(images)]
         mark = lap("detect", mark)
     # The frames the model will see (respecting both EngineConfig and VisionClient's own cap).
@@ -534,7 +543,7 @@ async def analyze_event(
         and not isinstance(inner_detector, MotionDiffDetector)
         and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
     ):
-        with _adapter_failure("detector"):
+        with _adapter_failure("detector", media):
             boxes = await _detect_tiled_animals(detector, images, boxes, cfg.detector, keep)
         mark = lap("detect_tiles", mark)
 
@@ -594,7 +603,7 @@ async def analyze_event(
             animals = [b for b in frame_boxes if _subject_of(b.label, req.trigger_labels) == "animal"]
             if not animals:
                 continue
-            with _adapter_failure("embedder"):
+            with _adapter_failure("embedder", media):
                 await classifier.warm()
                 vectors = await embedder.embed_image_crops(image, [b.xyxy for b in animals])
                 for box, vector in zip(animals, vectors, strict=True):
@@ -988,12 +997,13 @@ class PerceptionService:
         try:
             classifier = self._classifiers.get(name)
             return await run(req, detector=detector, embedder=embedder, classifier=classifier)
-        except _AdapterFailure:
+        except _AdapterFailure as failure:
             # A broken local model must not take the caption down with it. Local models run before
             # the vision call, so describing the frames again never bills it twice.
             LOG.exception("Perception adapters failed; describing the frames without them")
+            media = failure.media
         plain = replace(req, options=replace(req.options, detector="none", embedder="none"))
-        result = await run(plain, detector=None, embedder=None, classifier=None)
+        result = await run(plain, detector=None, embedder=None, classifier=None, _media=media)
         adapters = (("detector", req.options.detector), ("embedder", name))
         return replace(result, degraded=tuple(kind for kind, used in adapters if used != "none"))
 

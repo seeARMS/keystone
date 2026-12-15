@@ -45,7 +45,7 @@ pytest -q
 
 The package also runs as a stateless HTTP server for hosts that call it over the network. `POST /v1/analyze` takes a perception request (frames as `image_base64` or `media_url`) and returns the same JSON as the webhook [`perception` field](/docs/features/dashboard-and-integrations/). `GET /healthz` reports the engine version, the vision model and the detectors and embedders the server can use.
 
-If a requested local detector or embedder fails on its own, for example an ONNX model that can't run on this CPU, the server describes the frames again without local models. It returns `200`, lists the requested adapters the result went without in `"degraded"` (for example `["detector", "embedder"]`), and sends the same list comma-separated in the `X-Perception-Degraded` header. Such a result has no detections or wildlife crop matches. Both indicators are absent when every requested adapter ran. Other failures don't fall back:
+If a requested local detector or embedder fails on its own, for example an ONNX model that can't run on this CPU, the server describes the frames again without local models. It returns `200`, lists the requested adapters the result went without in `"degraded"` (for example `["detector", "embedder"]`), and sends the same list comma-separated in the `X-Perception-Degraded` header. Such a result has no wildlife crop matches, and its only detections are the boxes the request supplied in `frames[].boxes`. Both indicators are absent when every requested adapter ran. Other failures don't fall back:
 
 - `400`: a malformed request, unreadable frames or an unavailable adapter.
 - `502`: a failed vision model call or media fetch.

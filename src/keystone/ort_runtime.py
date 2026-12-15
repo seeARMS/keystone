@@ -1112,6 +1112,7 @@ def _cached_session(
                     _probe_run(session)
                 return session
             except Exception:
+                session = None  # Release the failed model before loading its replacement.
                 LOG.warning("Rebuilding unusable optimized model %s", graph.name)
         cache_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
