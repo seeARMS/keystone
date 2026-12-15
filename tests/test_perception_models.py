@@ -117,3 +117,44 @@ def test_graph_cache_hit_corruption_version_and_unwritable_directory(tmp_path):
     ort.__version__ = "2"
     assert _cached_session(ort, raw, 1, cache) == raw
     assert _cached_session(ort, raw, 1, graph) == raw
+
+
+def test_graph_cache_is_per_cpu_and_rebuilds_a_graph_that_cannot_run(tmp_path, monkeypatch):
+    """A container snapshot can carry a graph optimized for another CPU: it loads, then every run fails."""
+    from pathlib import Path
+
+    from keystone import ort_runtime
+    from keystone.ort_runtime import CPU_EP, _cached_session
+
+    raw = tmp_path / "model.onnx"
+    raw.write_bytes(b"raw")
+    cache = tmp_path / "cache"
+    runnable = {b"raw", b"optimized"}
+
+    class Session:
+        def __init__(self, path, opts, **kwargs):
+            self.path = Path(path)
+            if output := getattr(opts, "optimized_model_filepath", None):
+                Path(output).write_bytes(b"optimized")
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="images", type="tensor(float)", shape=[1, 3, "h", None])]
+
+        def run(self, outputs, feed):
+            assert feed["images"].shape == (1, 3, 1, 1)
+            if self.path.read_bytes() not in runnable:
+                raise Exception("NchwcConv: unexpected weight layout")  # noqa: TRY002 - ORT's own base class
+
+    ort = SimpleNamespace(__version__="1", InferenceSession=Session, SessionOptions=SimpleNamespace)
+    cpu = {"providers": [CPU_EP]}
+    monkeypatch.setattr(ort_runtime, "_cpu_isa", lambda: "avx avx2 avx512f")
+    assert _cached_session(ort, raw, 1, cache, **cpu).path == raw
+    [graph] = cache.glob("*.onnx")
+    graph.write_bytes(b"other-cpu-layout")
+    rebuilt = _cached_session(ort, raw, 1, cache, **cpu)
+    assert rebuilt.path == raw and graph.read_bytes() == b"optimized"
+    assert _cached_session(ort, raw, 1, cache, **cpu).path == graph
+
+    monkeypatch.setattr(ort_runtime, "_cpu_isa", lambda: "avx avx2")
+    assert _cached_session(ort, raw, 1, cache, **cpu).path == raw
+    assert len(list(cache.glob("*.onnx"))) == 2

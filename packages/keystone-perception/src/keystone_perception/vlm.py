@@ -144,7 +144,18 @@ PERCEPTION_MODES = ("live_fast", "full", "vehicle_delta")
 
 CARRIER_RULE = (
     "Name a carrier (USPS, UPS, FedEx, Amazon, DHL) only from a legible logo or lettering, never from "
-    "color or vehicle shape alone. A passing branded vehicle does not establish a delivery."
+    "color or vehicle shape alone. A gold shield or the words Worldwide Services mean UPS (brown trucks), "
+    "not a business name; USPS trucks are white with a blue eagle. "
+    "A passing branded vehicle does not establish a delivery."
+)
+# Perception requests name the camera. Models otherwise place the subject "at the gate".
+_VIEW_RULE = (
+    "The Camera context names the camera that took the frames, not where the subject is: place the "
+    "subject only by visible scenery (road, driveway, lawn, porch). Place a vehicle where its wheels "
+    "meet the ground; one beyond the far edge of a driveway or lawn is on the road. A vehicle that "
+    "crosses the view without growing larger or coming closer is passing on the road, not entering or "
+    "crossing the driveway. Fog, rain, glare and night vision wash out color: name a color only when "
+    "it is clearly visible."
 )
 IDENTIFIER_GUARD = "Do not transcribe license plates, phone numbers or other private identifiers."
 
@@ -182,7 +193,7 @@ _SCENE_RULES = (
     "not activity, nor is one exposed by lighting, headlights or shadows. Set evidence_frame to the 1-based "
     "number of the clearest frame showing the moving subject, or 0 if nothing moves; when nothing moves, "
     "also set scene_empty true and subjects [].\n"
-    f"{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_HEADLINE_RULE}"
+    f"{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_VIEW_RULE}\n{_HEADLINE_RULE}"
 )
 
 _ANIMAL_EVIDENCE_FIELDS: dict[str, Any] = {
@@ -274,10 +285,10 @@ _SUMMARY_JSON_SCHEMA: dict[str, Any] = {
 # live_fast: one still, so no motion, direction or parking claims.
 _LIVE_SYSTEM_PROMPT = (
     "Analyze one security camera still. Return ONLY compact single-line JSON (no markdown).\n"
-    "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and its location, "
+    "Write a headline (a complete, natural phrase of at most 8 words) naming the subject and where it is, "
     "and one concrete sentence (<= 22 words) with clearly visible details: vehicle color and type, person "
     "clothing and action, or animal species. Omit guesses about motion, direction or parking. "
-    f"{_VEHICLE_POSTURE_RULE}{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n"
+    f"{_VEHICLE_POSTURE_RULE}{_OCCUPANCY_RULE}\n{_EMPTY_SCENE_RULE}\n{_SPECIES_RULE}\n{CARRIER_RULE}\n{_VIEW_RULE}\n"
     "Use related-camera hints only when visually consistent.\n"
     f"{NAME_RULES}"
     'Schema: {"scene_empty":false,"headline":"...","description":"...",'

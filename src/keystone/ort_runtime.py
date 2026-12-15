@@ -1043,11 +1043,54 @@ def _onnx_gpu_through_openvino_package(acceleration: AccelerationConfig | None, 
     return backend == "openvino" and openvino_targets_gpu(device)
 
 
+# Instruction sets that change the kernels and blocked weight layouts ONNX Runtime bakes into an
+# ORT_ENABLE_ALL graph. Such a graph can load on a CPU without them and then fail every run.
+_GRAPH_ISA_FLAGS = frozenset({
+    "sse4_1", "sse4_2", "avx", "avx2", "fma", "f16c", "avx512f", "avx512bw", "avx512dq", "avx512vl",
+    "avx512_vnni", "avx512_bf16", "avx512_fp16", "avx_vnni", "amx_tile", "amx_int8", "amx_bf16",
+    "asimd", "asimddp", "i8mm", "bf16", "sve", "sve2",
+})
+
+_PROBE_DTYPES = {
+    "tensor(float)": "float32", "tensor(float16)": "float16", "tensor(double)": "float64",
+    "tensor(int64)": "int64", "tensor(int32)": "int32", "tensor(int8)": "int8", "tensor(uint8)": "uint8",
+    "tensor(bool)": "bool",
+}
+
+
+@lru_cache(maxsize=1)
+def _cpu_isa() -> str:
+    """The CPU features an optimized graph depends on, so a disk cache moved to another host misses."""
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return platform.processor()
+    for line in cpuinfo.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() in {"flags", "Features"}:
+            return " ".join(sorted(_GRAPH_ISA_FLAGS.intersection(value.split())))
+    return platform.processor()
+
+
+def _probe_run(session: Any) -> None:
+    """Run one zero-filled inference so a cached graph that loads but cannot run here is rebuilt."""
+    import numpy as np
+
+    feed = {}
+    for node in session.get_inputs():
+        dtype = _PROBE_DTYPES.get(node.type)
+        if dtype is None:
+            return
+        shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in node.shape]
+        feed[node.name] = np.zeros(shape, dtype=dtype)
+    session.run(None, feed)
+
+
 def _cached_session(
     ort: Any, path: Path, threads: int, cache_dir: Path | None, *, allow_spinning: bool = True,
     **providers: Any,
 ) -> Any:
-    """Keep optimized graphs specific to the source model, runtime and execution provider."""
+    """Keep optimized graphs specific to the source model, runtime, CPU and execution provider."""
     def load(source: Path, output: Path | None = None) -> Any:
         opts = _make_session_options(ort, threads, allow_spinning=allow_spinning)
         if output:
@@ -1058,14 +1101,18 @@ def _cached_session(
         return load(path)
     try:
         stat = path.stat()
-        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), providers)
+        key = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, platform.machine(), _cpu_isa(), providers)
         suffix = hashlib.sha256(repr(key).encode()).hexdigest()[:16]
         graph = cache_dir / f"{path.stem}-{ort.__version__}-{suffix}.onnx"
         if graph.is_file():
             try:
-                return load(graph)
+                session = load(graph)
+                # Only CPU graphs carry host-specific layouts. A GPU probe could trip the device watchdog.
+                if providers.get("providers") == [CPU_EP]:
+                    _probe_run(session)
+                return session
             except Exception:
-                LOG.warning("Rebuilding unreadable optimized model %s", graph.name)
+                LOG.warning("Rebuilding unusable optimized model %s", graph.name)
         cache_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=cache_dir) as tmp:
             output = Path(tmp) / graph.name

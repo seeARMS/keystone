@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from itertools import count
 from typing import Any, Protocol
@@ -48,6 +50,8 @@ from .wildlife import (
     reconcile_wildlife_with_vlm,
     with_detected_animals,
 )
+
+LOG = logging.getLogger(__name__)
 
 HEADLINE_MAX_WORDS = 8
 # Media fetched for one frame (media_url) may not exceed this many bytes.
@@ -555,7 +559,8 @@ async def analyze_event(
     # An animal track with no other trigger class (or no trigger labels at all).
     single_animal = evidence.single_subject == "animal" and triggers <= {"animal"}
 
-    hint = " ".join(filter(None, (req.camera_hint or "", *req.cross_camera_hints)))
+    camera = (req.camera_hint or "").strip().rstrip(".")
+    hint = " ".join(filter(None, (camera and f"Camera: {camera}.", *req.cross_camera_hints)))
     if position := evidence.position_hint(frame_keys):
         hint = f"{hint} {position}".strip()
 
@@ -744,6 +749,10 @@ async def analyze_event(
         timings_ms=timings,
     )
     return _rejected(result.rejection_reason or "empty", detections, timings) if result.scene_empty else result
+
+
+# Bad frames, unreachable media or a failed model call: retrying without local models won't help.
+_REQUEST_ERRORS = (ValueError, OSError, aiohttp.ClientError, RuntimeError)
 
 
 class UnsupportedAdapterError(ValueError):
@@ -954,16 +963,26 @@ class PerceptionService:
         name = req.options.embedder
         embedder = self._adapter("embedder", name)
         detector = self._adapter("detector", req.options.detector)
-        return await analyze_event(
-            req,
-            vision_client=self.vision_client,
-            detector=detector,
-            embedder=embedder,
-            config=self.config,
-            session=self.session,
-            classifier=self._classifiers.get(name),
+        run = partial(
+            analyze_event, vision_client=self.vision_client, config=self.config, session=self.session,
             _slots=self._slots,
         )
+        adapters = (("detector", req.options.detector), ("embedder", name))
+        degraded = tuple(kind for kind, used in adapters if used != "none")
+        try:
+            classifier = self._classifiers.get(name)
+            return await run(req, detector=detector, embedder=embedder, classifier=classifier)
+        except _REQUEST_ERRORS:
+            raise
+        except Exception:
+            if not degraded:
+                raise
+            # A broken local model (ONNX Runtime raises plain Exceptions) must not take the caption
+            # down with it. Adapters run before the vision call, so their failure never bills it twice.
+            LOG.exception("Perception adapters failed; describing the frames without them")
+        plain = replace(req, options=replace(req.options, detector="none", embedder="none"))
+        result = await run(plain, detector=None, embedder=None, classifier=None)
+        return replace(result, degraded=degraded)
 
     async def close(self) -> None:
         """Wait for in-flight inference, then close the adapters this service built."""

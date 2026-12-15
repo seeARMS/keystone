@@ -194,6 +194,36 @@ async def test_model_failures_get_502():
         assert resp.status == 502 and "boom" in (await resp.json())["error"]
 
 
+async def test_broken_local_model_still_describes_the_frames():
+    class BrokenDetector(FakeDetector):
+        async def detect(self, frames):
+            raise Exception("NchwcConv: unexpected weight layout")  # noqa: TRY002 - ONNX Runtime's base
+
+    vision = FakeVision(VisionResult(
+        description="A brown UPS truck drives past.", tags=["truck"], subjects=["vehicle"], evidence_frame=1,
+    ))
+    service = PerceptionService(vision, detectors={"yolox": BrokenDetector})
+    async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
+        resp = await client.post("/v1/analyze", json=_request(
+            trigger_labels=["vehicle"], options={"detector": "yolox"},
+        ))
+        body = await resp.json()
+        assert resp.status == 200 and resp.headers["X-Perception-Degraded"] == "detector"
+        assert body["caption"] == "A brown UPS truck drives past." and body["degraded"] == ["detector"]
+        assert len(vision.calls) == 1
+
+
+async def test_unexpected_failures_name_the_error_class():
+    class Corrupt(Exception):
+        pass
+
+    service = PerceptionService(FakeVision(Corrupt("camera 192.0.2.7 frame")))
+    async with TestClient(TestServer(create_app(service, ServerSettings()))) as client:
+        resp = await client.post("/v1/analyze", json=_request(options={}))
+        assert resp.status == 500
+        assert (await resp.json())["error"] == "Perception analysis failed: Corrupt"
+
+
 def test_settings_from_environment():
     settings = ServerSettings.from_env({
         "PERCEPTION_VLM_PROVIDER": "Workers-AI",

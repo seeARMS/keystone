@@ -280,7 +280,14 @@ async def analyze(request: web.Request) -> web.Response:
     except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
         LOG.warning("Perception request failed: %s", exc)
         return _error(502, f"Upstream request failed: {type(exc).__name__}: {exc}"[:400])
-    return web.json_response(result.to_dict())
+    except Exception as exc:
+        # Name the class only: callers log it, and messages can echo request details.
+        LOG.exception("Perception analysis failed")
+        return _error(500, f"Perception analysis failed: {type(exc).__name__}")
+    response = web.json_response(result.to_dict())
+    if result.degraded:
+        response.headers["X-Perception-Degraded"] = ",".join(result.degraded)
+    return response
 
 
 def create_app(service: PerceptionService, settings: ServerSettings) -> web.Application:
