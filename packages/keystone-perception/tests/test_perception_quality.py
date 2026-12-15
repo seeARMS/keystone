@@ -158,6 +158,40 @@ async def test_one_frame_vehicle_events_are_never_dropped_as_parked():
         assert not result.scene_empty and result.primary_subject.kind == "vehicle"
 
 
+
+def _car(x: float, track: int) -> BoundingBox:
+    return BoundingBox("vehicle", x, 0.25, x + 0.2, 0.4, 0.9, track_id=track)
+
+
+PARKED_AT_EDGE = {"description": "A dark sedan is parked on the driveway.", "subjects": ["vehicle"],
+                  "vehicle_interaction": "none", "evidence_frame": 0}
+
+
+async def test_the_model_sees_the_frames_where_the_detector_found_the_subject():
+    # A car crosses in the first two of four frames; three frames spread evenly would show it once.
+    client, transport = _client(PARKED_AT_EDGE)
+    req = PerceptionRequest(frames=_frames(4), trigger_labels=("vehicle",))
+    await analyze_event(req, vision_client=client, detector=Boxes([[_car(0.65, 1)], [_car(0.58, 1)], [], []]))
+    assert "t=+0.5s" in transport.calls[0]["user"] and "t=+1.5s" not in transport.calls[0]["user"]
+
+
+@pytest.mark.parametrize(
+    ("boxes", "rejected"),
+    [
+        ([[_car(0.65, 1)], [_car(0.58, 1)], []], False),  # drives across, then leaves the view
+        ([[_car(0.40, 1)], [], [_car(0.40, 1)]], True),  # a parked car the detector misses once
+        # A parked car stays in view while a partial box of it shifts.
+        ([[_car(0.40, 1)], [_car(0.40, 1), _car(0.30, 2)], [_car(0.40, 1), _car(0.36, 2)]], True),
+    ],
+)
+async def test_a_static_answer_yields_to_a_tracked_subject_entering_or_leaving(boxes, rejected):
+    client, _ = _client(PARKED_AT_EDGE)
+    req = PerceptionRequest(frames=_frames(3), trigger_labels=("vehicle",))
+    result = await analyze_event(req, vision_client=client, detector=Boxes(boxes))
+    assert (result.rejection_reason == "static_scene") is rejected
+    assert result.scene_empty is rejected
+
+
 # --- Small animals in large frames ----------------------------------------------------------
 
 class Downscaling:
@@ -253,6 +287,20 @@ async def test_wide_view_species_need_named_anatomy(answer, species, mode):
     assert "evidence_basis" in transport.calls[0]["schema"]["properties"]
     assert result.animal.species == species
     assert (result.caption == "Animal in view.") is (species is None)
+
+
+
+@pytest.mark.parametrize("mode", ["live_fast", "full"])
+async def test_animal_events_ask_for_the_evidence_the_species_gate_reads(mode):
+    fields = {"animals", "visible_features", "evidence_basis", "animal_evidence"}
+    client, transport = _client(SMALL_DOG)
+    await analyze_event(PerceptionRequest(mode=mode, frames=_frames(2), trigger_labels=("animal",)), vision_client=client)
+    await analyze_event(PerceptionRequest(mode=mode, frames=_frames(2), trigger_labels=("person",)), vision_client=client)
+    await client.describe([_jpeg(), _jpeg()], focus_objects=["animal"])  # no mode: prompts stay as they were
+    animal, person, legacy = transport.calls
+    assert fields <= set(animal["schema"]["required"]) and '"visible_features"' in animal["system"]
+    for call in (person, legacy):
+        assert not fields & set(call["schema"].get("required", ())) and '"visible_features"' not in call["system"]
 
 
 async def test_generic_animal_captions_and_mixed_scenes_keep_their_wording():

@@ -237,6 +237,25 @@ def _spread(count: int, limit: int) -> list[int]:
     return sorted({round(i * (count - 1) / (limit - 1)) for i in range(limit)})
 
 
+def _subject_frames(
+    boxes: Sequence[Sequence[BoundingBox]], limit: int, trigger_labels: Collection[str]
+) -> list[int]:
+    """Up to ``limit`` frames spread over the stretch where the detector saw a subject.
+
+    A short stretch is padded with its nearest neighbors, so a subject that crosses the view in two
+    frames of eight is still shown moving, and then gone, rather than once beside empty frames.
+    """
+    seen = [i for i, fb in enumerate(boxes) if any(_subject_of(b.label, trigger_labels) for b in fb)]
+    if not seen:
+        return _spread(len(boxes), limit)
+    first, last = seen[0], seen[-1]
+    if last - first + 1 >= limit:
+        return [first + i for i in _spread(last - first + 1, limit)]
+    # Ties go to the later frame, which shows where the subject went.
+    nearest = sorted(range(len(boxes)), key=lambda i: (max(first - i, i - last, 0), i < first))
+    return sorted(nearest[:limit])
+
+
 def _drop_reflections(
     images: Sequence[bytes], reference: bytes, boxes: list[list[BoundingBox]]
 ) -> tuple[list[list[BoundingBox]], int]:
@@ -334,6 +353,28 @@ def _parked_vehicles_only(
     return bool(tracks) and None not in tracks and all(len(t) >= 2 and _stationary(t) for t in tracks.values())
 
 
+def _tracked_through_view(
+    boxes: Sequence[Sequence[BoundingBox]], kinds: Collection[str], trigger_labels: Collection[str]
+) -> bool:
+    """Whether the detector tracked one of ``kinds`` moving while it entered or left the view.
+
+    Both are needed: night footage drops a parked car from single frames, or splits it into
+    shifting partial boxes while it stays in view; neither alone shows a subject passing through.
+    """
+    for kind in kinds:
+        tracks: dict[int, list[BoundingBox]] = defaultdict(list)
+        missing = False
+        for frame_boxes in boxes:
+            found = [b for b in frame_boxes if _subject_of(b.label, trigger_labels) == kind]
+            missing = missing or not found
+            for box in found:
+                if box.track_id is not None:
+                    tracks[box.track_id].append(box)
+        if missing and any(len(t) >= 2 and not _stationary(t) for t in tracks.values()):
+            return True
+    return False
+
+
 def _names_a_species(vision: VisionResult, english: bool) -> bool:
     return bool(vision.animals) or (english and extract_vlm_animals(vision.description, vision.tags).has_specific_animal)
 
@@ -380,27 +421,29 @@ async def analyze_event(
     mark = lap("fetch", started)
 
     triggers = {t for t in req.trigger_labels if t in SUBJECT_TYPES}
+    boxes = [list(f.boxes) for f in frames]
+    if detector is None and req.options.detector == "motion_diff":
+        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
+    detect = detector is not None and not any(boxes)
+    if detect:
+        boxes = [list(b) for b in await detector.detect(images)]
+        mark = lap("detect", mark)
     # The frames the model will see.
     if req.mode == "live_fast":
         keep = [0]
     elif req.mode == "vehicle_delta":
         keep = sorted({0, len(frames) - 1})
     else:
-        keep = _spread(len(frames), cfg.vision.max_frames)
-    boxes = [list(f.boxes) for f in frames]
-    if detector is None and req.options.detector == "motion_diff":
-        detector = MotionDiffDetector(replace(cfg.detector, kind="motion_diff"), reference=reference)
-    if detector is not None and not any(boxes):
-        boxes = [list(b) for b in await detector.detect(images)]
-        mark = lap("detect", mark)
-        if (
-            "animal" in triggers
-            and cfg.detector.tile_min_side
-            and not isinstance(detector, MotionDiffDetector)
-            and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
-        ):
-            boxes = await _detect_tiled_animals(detector, images, boxes, cfg.detector, keep)
-            mark = lap("detect_tiles", mark)
+        keep = _subject_frames(boxes, cfg.vision.max_frames, req.trigger_labels)
+    if (
+        detect
+        and "animal" in triggers
+        and cfg.detector.tile_min_side
+        and not isinstance(detector, MotionDiffDetector)
+        and not any(_subject_of(b.label, req.trigger_labels) == "animal" for fb in boxes for b in fb)
+    ):
+        boxes = await _detect_tiled_animals(detector, images, boxes, cfg.detector, keep)
+        mark = lap("detect_tiles", mark)
 
     if req.options.run_reflection_check and reference is not None and any(boxes):
         boxes, rejected = _drop_reflections(images, reference, boxes)
@@ -409,6 +452,7 @@ async def analyze_event(
             lap("total", started)
             return _rejected("reflection", (), timings)
 
+    all_boxes = boxes
     detections = [b for frame_boxes in boxes for b in frame_boxes]
     # From here on, keep only the frames the model will see, so close-ups, offsets and its
     # 1-based frame numbers all refer to them.
@@ -497,9 +541,9 @@ async def analyze_event(
     # Nothing there, or only static objects, lighting changes or shadows: nothing to report.
     if vision.scene_empty or (vision.subjects == [] and not vision.animals):
         reason = "empty"
-    elif vision.evidence_frame == 0 or (
-        req.mode == "full" and _parked_vehicles_only(vision, detections, req.trigger_labels)
-    ):
+    elif (
+        vision.evidence_frame == 0 and not _tracked_through_view(all_boxes, vision.subjects or (), req.trigger_labels)
+    ) or (req.mode == "full" and _parked_vehicles_only(vision, detections, req.trigger_labels)):
         reason = "static_scene"
     else:
         reason = None

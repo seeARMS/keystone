@@ -194,6 +194,20 @@ def _with_fields(schema: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any
 
 _EVENT_SCHEMA = _with_fields(_JSON_SCHEMA, _GROUNDED_FIELDS)
 _EVENT_ANIMAL_SCHEMA = _with_fields(_ANIMAL_SCHEMA, _GROUNDED_FIELDS)
+# An animal-triggered event without close-ups: the species gate reads these fields, so ask for them.
+_ANIMAL_EVIDENCE_REQUIRED = ["animals", *_ANIMAL_EVIDENCE_FIELDS]
+_EVENT_ANIMAL_EVIDENCE_SCHEMA = {
+    **_EVENT_SCHEMA, "required": [*_EVENT_SCHEMA["required"], *_ANIMAL_EVIDENCE_REQUIRED],
+}
+_ANIMAL_FIELDS_RULE = (
+    'For animals also return "animals": the kind of animal visible anatomy shows (such as dog, bird or '
+    'squirrel), else [], '
+    '"visible_features":"anatomy seen, without the species name", '
+    '"evidence_basis":"anatomy"|"structure"|"markings"|"indistinct" and '
+    '"animal_evidence":"clear"|"uncertain"|"absent". evidence_basis is anatomy for identifying body '
+    "parts (ears, snout, tail, beak, feathers, legs), structure for overall shape alone, markings for "
+    "color pattern alone, else indistinct."
+)
 
 _ANIMAL_PROMPT = (
     " Follow one tracked animal. First list visible anatomy (tail shape, ears, proportions, "
@@ -266,9 +280,13 @@ _LIVE_JSON_SCHEMA: dict[str, Any] = {
         "headline": {"type": "string"},
         "description": {"type": "string"},
         "subjects": _JSON_SCHEMA["properties"]["subjects"],
+        "animals": _JSON_SCHEMA["properties"]["animals"],
         **_ANIMAL_EVIDENCE_FIELDS,
     },
     "required": ["scene_empty", "description", "subjects"],
+}
+_LIVE_ANIMAL_SCHEMA = {
+    **_LIVE_JSON_SCHEMA, "required": [*_LIVE_JSON_SCHEMA["required"], *_ANIMAL_EVIDENCE_REQUIRED],
 }
 
 # Workers AI decodes with xgrammar, which rejects string nodes that combine format, pattern or
@@ -985,10 +1003,13 @@ class VisionClient:
         )
 
         n_frames = len(selected)
+        animal_focus = mode is not None and "animal" in {str(k).strip().lower() for k in focus_objects or ()}
         if summary_only:
             prepared = [prepare_image_jpeg(selected[0], max_side=max_side)]
             if mode == "live_fast":
                 system_prompt, schema = _LIVE_SYSTEM_PROMPT, _LIVE_JSON_SCHEMA
+                if animal_focus:
+                    system_prompt, schema = f"{system_prompt}\n{_ANIMAL_FIELDS_RULE}", _LIVE_ANIMAL_SCHEMA
             else:
                 system_prompt, schema = _SUMMARY_SYSTEM_PROMPT, _SUMMARY_JSON_SCHEMA
             user_prompt = "Describe this security camera frame in one concise sentence."
@@ -997,6 +1018,9 @@ class VisionClient:
             if mode is not None:
                 system_prompt += f"\n{_SCENE_RULES}"
             schema = _EVENT_SCHEMA if mode is not None else _JSON_SCHEMA
+            if animal_focus:
+                system_prompt += f"\n{_ANIMAL_FIELDS_RULE}"
+                schema = _EVENT_ANIMAL_EVIDENCE_SCHEMA
             has_offsets = bool(frame_offsets_s and len(frame_offsets_s) >= n_frames)
 
             def _offset_labels(prefix: str) -> str:
