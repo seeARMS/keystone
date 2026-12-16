@@ -1683,6 +1683,19 @@ def test_aiport_change_smart_detect_settings_keeps_license_plate(tmp_path: Path)
     assert plain._tracker_types(cam2) == {"licensePlate"}
 
 
+def test_aiport_change_smart_detect_settings_logs_payload_at_debug(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc = _aiport(tmp_path)
+    payload = {"deviceID": "CAM1", "enableSmartDetect": [], "zones": {"1": {"objectTypes": ["person"]}}}
+    with caplog.at_level(logging.INFO, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert "ChangeSmartDetectSettings payload" not in caplog.text
+    with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings(payload)
+    assert f"ChangeSmartDetectSettings payload: {json.dumps(payload)}" in caplog.text
+
+
 def _vehicle_det(x: float = 0.2) -> Detection:
     return Detection(
         object_type="vehicle",

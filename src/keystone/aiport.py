@@ -2946,6 +2946,8 @@ class AiPortService:
         }
 
     def _handle_smart_detect_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if LOG.isEnabledFor(logging.DEBUG):
+            LOG.debug("AI Port ChangeSmartDetectSettings payload: %s", json.dumps(payload))
         dev_id = str(payload.get("deviceID") or "").strip().upper()
         cam = self._cameras.get(dev_id)
         if cam is not None:
