@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import shutil
 import socket
 import ssl
@@ -8506,7 +8507,7 @@ async def test_aiport_run_loop_backs_off_on_immediate_server_close(
     else:
         assert svc.last_error is not None and expect_error_sub in svc.last_error
         assert ("Protect 7.4.118+" in svc.last_error) is expect_hint
-        reset_cmd = f"keystone reset-adoption --state-dir {svc.config.state_dir} --target aiport --yes"
+        reset_cmd = f"keystone reset-adoption --state-dir {shlex.quote(str(svc.config.state_dir))} --target aiport --yes"
         assert (reset_cmd in svc.last_error) is expect_hint
         assert ("(see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)" in svc.last_error) is expect_hint
         if expect_hint:
