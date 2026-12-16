@@ -732,21 +732,32 @@ class GpuWatchdog:
             self._losses.append(now)
             while self._losses and now - self._losses[0] > _LOSS_WINDOW_S:
                 self._losses.popleft()
-            if self.triggered or len(self._losses) < _LOSS_THRESHOLD:
+            if len(self._losses) < _LOSS_THRESHOLD:
+                return
+        self._trigger(
+            label,
+            error,
+            f"GPU context lost: {_LOSS_THRESHOLD} device-lost errors in {_LOSS_WINDOW_S:.0f} s "
+            f"(latest from {label}: {error.splitlines()[0][:300] if error else ''}). "
+            "Every GPU model in this process will keep failing until it restarts.",
+        )
+
+    def report_hang(self, label: str, provider: str, error: str) -> None:
+        """A GPU run never returned (stuck in the driver): only a new process frees its thread."""
+        if self.stopping or not provider_uses_gpu(provider):
+            return
+        self._trigger(label, error, f"GPU run stuck in {label}: {error[:300]}")
+
+    def _trigger(self, label: str, error: str, headline: str) -> None:
+        with self._lock:
+            if self.triggered:
                 return
             self.triggered = True
             self.loss_detected_at = _now_ms()
             self.loss_label = label
             self.loss_error = error[:_MAX_ERROR_CHARS]
             handler = self.handler if self.enabled else None
-        LOG.critical(
-            "GPU context lost: %d device-lost errors in %.0f s (latest from %s: %s). "
-            "Every GPU model in this process will keep failing until it restarts.",
-            _LOSS_THRESHOLD,
-            _LOSS_WINDOW_S,
-            label,
-            error.splitlines()[0][:300] if error else "",
-        )
+        LOG.critical("%s", headline)
         if not self.enabled:
             LOG.critical("acceleration.restart_on_gpu_loss is off; staying up with the GPU unusable.")
             return

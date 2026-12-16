@@ -42,6 +42,9 @@ _WARMUP_SIZE = (1540, 288)  # Keystone's 3-frame strip, so the first caption doe
 Downloader = Callable[[str, Path, str, Callable[[int], None]], None]
 _MAX_TAGS = 12  # small models can repeat tags until max_tokens cuts the JSON off
 _MAX_ITEMS = 6
+#: How long a cancelled caption may hold the model's thread before it counts as stuck in the driver.
+#: The streamer stops a healthy run at its next token; prefill (no tokens) takes well under this.
+_HANG_GRACE_S = 120.0
 _OUT_OF_MEMORY_RE = re.compile(r"out[ _]of[ _](?:\w+[ _])?memory|failed to allocate", re.IGNORECASE)
 
 
@@ -226,6 +229,8 @@ class OpenVinoCaptioner:
         self._session: Any = None
         self._failed_devices: dict[str, str] = {}  # devices that failed real captions, skipped on reload
         self._failures_in_a_row = 0
+        self._running: threading.Event | None = None  # the cancel flag of the caption on the thread
+        self._stuck = False  # a cancelled run never returned: the one worker thread is gone
         self._closing = threading.Event()
         self._publish_lock = threading.Lock()  # close() and a finishing load never both win
         self._prepare_lock = asyncio.Lock()
@@ -234,7 +239,7 @@ class OpenVinoCaptioner:
     # -- loading -------------------------------------------------------------------------------
     async def prepare(self) -> None:
         async with self._prepare_lock:
-            if self.state == "ready":
+            if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
                 return
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(self._executor, self._load_sync)
@@ -367,7 +372,27 @@ class OpenVinoCaptioner:
             return await future
         except asyncio.CancelledError:
             cancel.set()  # the streamer stops at the next token, freeing the GPU for whoever needs it
+            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel)
             raise
+
+    def _check_stuck(self, cancel: threading.Event) -> None:
+        """Runs on the event loop ``_HANG_GRACE_S`` after a cancel: is that run still on the thread?
+
+        A pipeline waiting on a GPU fence that never signals produces no token, so the streamer never
+        sees the cancel and every later caption would queue behind it until its own budget ran out.
+        """
+        if self._running is not cancel or self._stuck or self._closing.is_set():
+            return
+        self._stuck = True
+        self.state = "failed"
+        self.last_error = (
+            f"Caption generation on {self.device} did not return {_HANG_GRACE_S:.0f} s after it was "
+            "cancelled: the OpenVINO pipeline is stuck (GPU driver hang?). Restart Keystone to recover."
+        )
+        LOG.error("Local vision model %s: %s", self.model, self.last_error)
+        from .ort_runtime import GPU_WATCHDOG
+
+        GPU_WATCHDOG.report_hang(self.label, self.active_provider, self.last_error)
 
     def _generate_sync(
         self, system: str, user: str, images: list[bytes], schema: dict[str, Any] | None,
@@ -379,6 +404,7 @@ class OpenVinoCaptioner:
         if session is None:
             raise RuntimeError("Local vision model not loaded")
         tensors = self._tensors(images)
+        self._running = cancel
         try:
             text = self._run(session, system, user, tensors, schema, max_tokens, cancel)
         except _Cancelled:
@@ -391,6 +417,12 @@ class OpenVinoCaptioner:
                 self._failed_devices[str(self.device)] = f"{type(exc).__name__}: {exc}"[:400]
             self.state = "idle"  # reload on the next caption (GuardedSession reported any GPU loss)
             raise
+        finally:
+            self._running = None
+            if self._stuck:  # the driver let go after all: reload on the next caption
+                LOG.warning("Local vision model %s: the stuck caption returned; reloading", self.model)
+                self._stuck = False
+                self.state = "idle"
         self._failures_in_a_row = 0
         return text
 
