@@ -559,10 +559,13 @@ class StuckPipeline(FakePipeline):
     """Warms up, then blocks in generate() without a token, like a GPU fence that never signals."""
 
     release = None  # threading.Event, set by the test
+    started = None  # threading.Event, set once a caption is blocked
 
     def generate(self, user, images, generation_config, streamer):
         if self.calls:
             self.calls.append({})
+            if self.started is not None:
+                self.started.set()
             self.release.wait(10)
             return _Result(self.text)
         return super().generate(user, images, generation_config, streamer)
@@ -600,25 +603,29 @@ async def test_stuck_caption_is_reported_restarts_and_later_captions_fail_fast(
 
 
 async def test_stuck_caption_with_restarts_off_is_reported_without_exiting(
-    tmp_path: Path, fake_openvino, watchdog, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, fake_openvino, watchdog, advance_clock
 ):
     wd, exits = watchdog
     wd.configure(tmp_path / "off", enabled=False)
-    monkeypatch.setattr(vlm_openvino, "_HANG_GRACE_S", 0.1)
-    StuckPipeline.release = threading.Event()
+    StuckPipeline.release, StuckPipeline.started = threading.Event(), threading.Event()
     cap = _captioner(tmp_path, StuckPipeline)
     try:
         await cap.prepare()
         task = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))
-        await asyncio.sleep(0.1)
+        await asyncio.to_thread(StuckPipeline.started.wait, 5)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        await asyncio.sleep(0.3)
+        queued = asyncio.create_task(cap.generate("sys", "user", [_jpeg()]))  # waits behind the stuck run
+        await asyncio.sleep(0)
+        await advance_clock(vlm_openvino._HANG_GRACE_S + 1)
         assert cap.state == "failed" and "stuck" in cap.last_error
+        with pytest.raises(RuntimeError, match="not ready"):  # fails now, not at its own budget
+            await queued
         assert exits == [] and wd.status()["lossDetectedAt"] is not None  # reported, not restarted
     finally:
         StuckPipeline.release.set()
+        StuckPipeline.started = None
         cap.close()
 
 
