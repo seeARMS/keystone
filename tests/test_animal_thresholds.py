@@ -203,3 +203,12 @@ async def test_animal_integration_settings(shadow):
         assert updated["integration"] == new and updated["limits"] == data["limits"]
         assert (await c.post(url, headers=headers, json=req)).status == 400
     assert AnimalShadow(shadow.config).store.snapshot()["integration"] == new
+
+
+def test_preview_includes_reviews_beyond_first_page(shadow):
+    for i in range(26):
+        detection(shadow.store, str(i), eventId=str(i))
+        shadow.store.change(dict(action="review", id=str(i), review="one"))
+    assert len(shadow.store.snapshot()["detections"]) == 25
+    preview = shadow.preview(dict(id="", limits=BASE))
+    assert {row["id"] for row in preview["rows"]} == {str(i) for i in range(26)}

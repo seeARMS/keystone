@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Camera, Cat, Dog, ImageOff, PawPrint, Plus, RefreshCw, Trash2 } from "lucide-react"
+import { Camera, Cat, ChevronLeft, ChevronRight, Dog, ImageOff, PawPrint, Plus, RefreshCw, Trash2 } from "lucide-react"
 
 import { AnimalSettings } from "@/components/animal-settings"
 import { SectionHead } from "@/components/services"
@@ -8,13 +8,13 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   animalApi,
-  animalSummary,
+  reviewSearch,
+  type ReviewQuery,
   type AnimalSummary,
   displayScore,
   type Limits,
   outcome,
   outcomes,
-  reviewedCounts,
   type Animal,
   type Detection,
 } from "@/lib/animals"
@@ -27,7 +27,12 @@ type Integration = NonNullable<AnimalSummary["integration"]>
 type Snapshot = {
   limits: Limits
   animals: Animal[]
-  detections: Detection[]
+  summary: AnimalSummary & {
+    events: number
+    reviewed: Record<string, { count: number; events: number }>
+  }
+  detections?: (Detection & { matches: boolean })[]
+  page?: { anchor: number; newer: boolean; total: number; nextCursor: string | null }
   integration?: Integration
   protectReady?: boolean
 }
@@ -286,24 +291,27 @@ export function Animals({ cameras, refreshAt, onSummary }: {
   refreshAt: number | null
   onSummary: (summary: AnimalSummary | null) => void
 }) {
-  const [snapshot, setSnapshot] = useState<Snapshot>({
-    animals: [],
-    detections: [],
-    limits: { min_similarity: null, min_margin: null, single_min_similarity: null },
-  })
-  const [filter, setFilter] = useState("all")
-  const [animal, setAnimal] = useState("")
-  const [limit, setLimit] = useState(10)
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
+  const [query, setQuery] = useState<ReviewQuery | null>(null)
+  const anchor = useRef<number | undefined>(undefined)
+  const saving = useRef(false)
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
   const version = useRef(0)
+  const navigate = useCallback((next: ReviewQuery | null, latest = false) => {
+    version.current++
+    if (latest) anchor.current = undefined
+    setSnapshot((state) => state && { ...state, page: undefined, detections: undefined })
+    setQuery(next)
+  }, [])
   const load = useCallback(async (data?: Record<string, unknown> | File, id?: string) => {
+    if (!data && saving.current) return false
     const token = ++version.current
     try {
       const file = data instanceof File
       if (file && data.size >= 1048576) throw Error("Choose a crop under 1 MiB.")
       const response = await fetch(
-        id ? animalApi + "/" + encodeURIComponent(id) + "/photo" : animalApi,
+        (id ? animalApi + "/" + encodeURIComponent(id) + "/photo" : animalApi) + reviewSearch(query, anchor.current),
         data
           ? {
               method: "POST",
@@ -317,11 +325,13 @@ export function Animals({ cameras, refreshAt, onSummary }: {
       if (version.current === token) {
         setSnapshot(state)
         onSummary({
-          ...animalSummary(state.animals, state.detections),
+          ...state.summary,
           integration: state.integration,
           protectReady: state.protectReady,
         })
-        setAnimal((current) => (state.animals.some((a) => a.id === current) ? current : ""))
+        anchor.current = state.page?.anchor
+        if (query?.animal && !state.animals.some((a) => a.id === query.animal))
+          navigate({ ...query, animal: "", cursors: [] }, true)
         if (data) setError("")
       }
       return true
@@ -332,39 +342,31 @@ export function Animals({ cameras, refreshAt, onSummary }: {
       }
       return false
     }
-  }, [onSummary])
+  }, [navigate, onSummary, query])
   useEffect(() => {
-    if (busy) return
     const first = setTimeout(() => void load(), 0)
     return () => clearTimeout(first)
-  }, [refreshAt, busy, load])
+  }, [refreshAt, load])
   const change: Change = async (data, id) => {
+    saving.current = true
     setBusy(true)
     try {
       return await load(data, id)
     } finally {
+      saving.current = false
       setBusy(false)
     }
   }
-  const { animals, detections, limits } = snapshot
+  if (!snapshot) return error ? <p role="alert">{error}</p> : null
+  const { animals, detections = [], limits, summary, page } = snapshot
   const eligible = animals.filter((a) => a.refs.length >= 3)
   const single = eligible.length === 1
-  const allRows = new Map<string, Detection[]>()
   const name = (id: string) => (id === "unknown" ? "Unknown" : (animals.find((a) => a.id === id)?.name ?? id))
-  const groups = new Map<string, Detection[]>()
+  const groups = new Map<string, { all: Detection[]; visible: Detection[] }>()
   for (const d of detections) {
-    const full = allRows.get(d.eventId) ?? []
-    full.push(d)
-    allRows.set(d.eventId, full)
-    if (animal && d.identity !== animal && d.review !== animal) continue
-    const result = outcome(d)
-    if (filter === "unknown" && d.identity !== "unknown") continue
-    if (filter === "foreign" && d.review !== "foreign") continue
-    if (filter === "correct" && !["correct", "rejected"].includes(result)) continue
-    if (filter === "wrong" && !["wrong", "accepted", "missed"].includes(result)) continue
-    if (filter === "pending" && result !== "pending") continue
-    const group = groups.get(d.eventId) ?? []
-    group.push(d)
+    const group = groups.get(d.eventId) ?? { all: [], visible: [] }
+    group.all.push(d)
+    if (d.matches) group.visible.push(d)
     groups.set(d.eventId, group)
   }
 
@@ -406,67 +408,70 @@ export function Animals({ cameras, refreshAt, onSummary }: {
         </div>
         <div className="pt-6">
           <SectionHead title="Animal Detection Review">
-            <Button variant="outline" onClick={() => void load()}>
-              <RefreshCw /> Refresh
+            <Button
+              variant="outline"
+              aria-expanded={!!query}
+              onClick={() => navigate(query ? null : { filter: "all", animal: "", cursors: [] }, true)}
+            >
+              {query ? "Close review" : "Review detections"}
             </Button>
           </SectionHead>
         </div>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          {reviewedCounts(detections).map((c) => (
-            <div key={c.label} className="rounded-xl border bg-card p-3">
-              <div className="text-sm text-muted-foreground">{c.label}</div>
-              <strong className="block text-lg tabular">
-                {c.count} detection{c.count === 1 ? "" : "s"}
-              </strong>
-              <span className="text-xs text-muted-foreground">
-                Across {c.events} event{c.events === 1 ? "" : "s"}
-              </span>
-            </div>
-          ))}
+          {Object.entries({ all: "Reviewed", ...outcomes }).map(([key, label]) => {
+            const c = summary.reviewed[key]
+            return (
+              <div key={key} className="rounded-xl border bg-card p-3">
+                <div className="text-sm text-muted-foreground">{label}</div>
+                <strong className="block text-lg tabular">
+                  {c.count} detection{c.count === 1 ? "" : "s"}
+                </strong>
+                <span className="text-xs text-muted-foreground">
+                  Across {c.events} event{c.events === 1 ? "" : "s"}
+                </span>
+              </div>
+            )
+          })}
         </div>
         <p className="text-xs text-muted-foreground">
           All reviewed detections / distinct Protect events. Unsure and unusable crops count only toward Reviewed.
           Events can span outcomes.
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            className={select}
-            aria-label="Review filter"
-            value={filter}
-            onChange={(e) => {
-              setFilter(e.target.value)
-              setLimit(10)
-            }}
-          >
-            {Object.entries(filters).map(([v, label]) => (
-              <option value={v} key={v}>
-                {label}
-              </option>
-            ))}
-          </select>
-          <select
-            className={select}
-            aria-label="Animal filter"
-            value={animal}
-            onChange={(e) => {
-              setAnimal(e.target.value)
-              setLimit(10)
-            }}
-          >
-            <option value="">All animals</option>
-            {animals.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
-          <span className="text-sm text-muted-foreground">
-            {groups.size} event{groups.size === 1 ? "" : "s"}
-          </span>
-        </div>
-        {Array.from(groups)
-          .slice(0, limit)
-          .map(([event, rows]) => (
+        {query && <>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              className={select}
+              aria-label="Review filter"
+              value={query.filter}
+              onChange={(e) => navigate({ ...query, filter: e.target.value, cursors: [] }, true)}
+            >
+              {Object.entries(filters).map(([v, label]) => (
+                <option value={v} key={v}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <select
+              className={select}
+              aria-label="Animal filter"
+              value={query.animal}
+              onChange={(e) => navigate({ ...query, animal: e.target.value, cursors: [] }, true)}
+            >
+              <option value="">All animals</option>
+              {animals.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+            {page && <span className="text-sm text-muted-foreground">
+              {page.total} event{page.total === 1 ? "" : "s"}
+            </span>}
+            <Button variant="outline" onClick={() => navigate({ ...query, cursors: [] }, true)}>
+              <RefreshCw /> {page?.newer ? "Show new detections" : "Refresh latest"}
+            </Button>
+          </div>
+          {Array.from(groups).map(([event, { all, visible: rows }]) => (
             <article key={event} className="divide-y rounded-xl border bg-card">
               <header className="flex flex-wrap items-center gap-2 p-3 text-sm">
                 <Camera className="size-4" />
@@ -476,9 +481,7 @@ export function Animals({ cameras, refreshAt, onSummary }: {
                   {rows.length} detection{rows.length === 1 ? "" : "s"}
                 </SoftBadge>
               </header>
-              {(allRows.get(event)?.length ?? 0) > 1 && (
-                <EventReview rows={allRows.get(event)!} animals={animals} change={change} />
-              )}
+              {all.length > 1 && <EventReview rows={all} animals={animals} change={change} />}
               {rows.map((d) => {
                 const result = outcome(d)
                 const confirmed = animals.find((a) => a.id === d.review)
@@ -577,12 +580,20 @@ export function Animals({ cameras, refreshAt, onSummary }: {
               })}
             </article>
           ))}
-        {!groups.size && <p className="py-6 text-center text-sm text-muted-foreground">No matching detections.</p>}
-        {groups.size > limit && (
-          <Button variant="outline" onClick={() => setLimit(limit + 10)}>
-            Show more events
-          </Button>
-        )}
+          {page && !groups.size && <p className="py-6 text-center text-sm text-muted-foreground">No matching detections on this page.</p>}
+          {(query.cursors.length > 0 || page?.nextCursor) && (
+            <nav aria-label="Animal review pages" className="flex justify-end gap-2">
+              <Button variant="outline" size="sm" disabled={!query.cursors.length}
+                onClick={() => navigate({ ...query, cursors: query.cursors.slice(0, -1) })}>
+                <ChevronLeft /> Newer events
+              </Button>
+              <Button variant="outline" size="sm" disabled={!page?.nextCursor}
+                onClick={() => page?.nextCursor && navigate({ ...query, cursors: [...query.cursors, page.nextCursor] })}>
+                Older events <ChevronRight />
+              </Button>
+            </nav>
+          )}
+        </>}
       </fieldset>
     </section>
   )

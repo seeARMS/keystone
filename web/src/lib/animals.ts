@@ -65,29 +65,25 @@ export function reviewedCounts(rows: Pick<Detection, "eventId" | "review" | "ide
   })
 }
 
-export function animalSummary(
-  animals: Pick<Animal, "refs">[],
-  detections: Pick<Detection, "identity" | "review" | "inferenceMs">[],
-) {
-  let total = 0, assigned = 0, confirmed = 0, elapsed = 0, timed = 0
-  for (const d of detections) {
-    if (!d.identity) continue
-    total++
-    if (d.identity !== "unknown") assigned++
-    if (outcome(d) === "correct") confirmed++
-    if (d.inferenceMs != null && Number.isFinite(d.inferenceMs)) {
-      elapsed += d.inferenceMs
-      timed++
-    }
-  }
-  return {
-    registered: animals.length,
-    photos: animals.reduce((n, a) => n + a.refs.filter((r) => r.photo).length, 0),
-    total, assigned, confirmed, averageMs: timed ? elapsed / timed : null,
-  }
+export type ReviewQuery = { filter: string; animal: string; cursors: string[] }
+
+export function reviewSearch(query: ReviewQuery | null, anchor?: number) {
+  if (!query) return ""
+  const params = new URLSearchParams({ review: query.filter })
+  if (query.animal) params.set("animal", query.animal)
+  if (anchor != null) params.set("anchor", String(anchor))
+  const before = query.cursors.at(-1)
+  if (before) params.set("before", before)
+  return "?" + params
 }
 
-export type AnimalSummary = ReturnType<typeof animalSummary> & {
+export type AnimalSummary = {
+  registered: number
+  photos: number
+  total: number
+  assigned: number
+  confirmed: number
+  averageMs: number | null
   integration?: { enabled: boolean; shadow: boolean; publish: boolean }
   protectReady?: boolean
 }
