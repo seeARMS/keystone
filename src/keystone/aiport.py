@@ -1953,6 +1953,7 @@ class AiPortService:
                             self.mac,
                             configured_mac=self.config.aiport.mac,
                             config_key="aiport.mac",
+                            state_dir=self.config.state_dir,
                             target="aiport",
                         )
                     raise ConnectionError(f"AI Port WSS closed (close_code={close_code}){hint}")

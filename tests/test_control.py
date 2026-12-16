@@ -2003,7 +2003,7 @@ async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti
             request.transport.close()
         return ws
 
-    async with _control_fixture(tmp_path, drop_socket) as (ctrl, cfg):
+    async with _control_fixture(tmp_path / "with spaces", drop_socket) as (ctrl, cfg):
         ctrl.store.state["mac"] = mac
         ctrl.store.state["adopted"] = True
         ctrl.store.save()
@@ -2014,9 +2014,12 @@ async def test_control_abnormal_1006_reports_protect_74118_hint_for_non_ubiquiti
         assert "close_code=1006" in ctrl.last_error
         if expect_hint:
             assert "Protect 7.4.118+" in ctrl.last_error
-            assert "keystone reset-adoption --target aikey --yes" in ctrl.last_error
+            assert f"keystone reset-adoption --state-dir '{cfg.state_dir}' --target aikey --yes" in ctrl.last_error
+            assert "(see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)" in ctrl.last_error
             if pinned:
-                assert "device.mac=" in ctrl.last_error
+                assert f"(device.mac={mac})" in ctrl.last_error
                 assert "update device.mac to a Ubiquiti OUI MAC" in ctrl.last_error
+            else:
+                assert f"(MAC={mac}); stop Keystone" in ctrl.last_error
         else:
             assert "Protect 7.4.118+" not in ctrl.last_error

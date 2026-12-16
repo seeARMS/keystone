@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -66,21 +67,22 @@ def is_ubiquiti_mac(mac: str) -> bool:
 
 
 def non_ubiquiti_mac_hint(
-    mac: str, *, configured_mac: str, config_key: str, target: str
+    mac: str, *, configured_mac: str, config_key: str, state_dir: Path, target: str
 ) -> str:
     """Return an actionable hint when Protect 7.4.118+ refuses a non-Ubiquiti MAC."""
     if is_ubiquiti_mac(mac):
         return ""
-    reset_cmd = f"keystone reset-adoption --target {target} --yes"
+    reset_cmd = f"keystone reset-adoption --state-dir {shlex.quote(str(state_dir))} --target {target} --yes"
+    docs_hint = " (see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)"
     if configured_mac:
         return (
             f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes ({config_key}={mac}); "
             f"update {config_key} to a Ubiquiti OUI MAC (or clear {config_key} and run '{reset_cmd}'), "
-            "then restart Keystone to re-adopt in Protect"
+            f"then restart Keystone to re-adopt in Protect{docs_hint}"
         )
     return (
         f" — Protect 7.4.118+ refuses non-Ubiquiti MAC prefixes (MAC={mac}); "
-        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect"
+        f"stop Keystone, run '{reset_cmd}', restart, and re-adopt in Protect{docs_hint}"
     )
 
 

@@ -328,6 +328,7 @@ Files it removes:
 | `all` without `--keep-tls-pins` | `controller-control.sha256`, `controller-control.pem`, `controller-search.sha256`, `controller-search.pem`, `controller-api.sha256`, `controller-api.pem` |
 
 - Without `--yes`, it lists the files and asks `Proceed? [y/N]:`. In a non-interactive shell it exits with status `1` and asks for `--yes` or `--dry-run`.
+- If the state directory doesn't exist, it exits with status `1`. Pass `--state-dir` with the directory Keystone uses.
 - It refuses to modify a symlinked state directory, `aiport` directory or state file.
 - If `device.mac` or `aiport.mac` is set in the config, it warns that the MAC stays pinned. Clear or change it if you need a fresh MAC.
 - If `controller.auto_pin_tls` is `false` and a needed fingerprint is not configured, it tells you to run `keystone trust --pin` before starting Keystone.

@@ -345,6 +345,11 @@ def reset_adoption_state(
         raise ValueError(f"Refusing to modify symlinked state_dir: {state_dir}")
 
     resolved = expanded.resolve()
+    if not resolved.exists():
+        raise ValueError(
+            f"state directory {resolved} does not exist; pass --state-dir with the directory "
+            "Keystone runs with (/var/lib/keystone for the Linux installer)"
+        )
     if clear_tls_pins is None:
         clear_tls_pins = target == "all"
 

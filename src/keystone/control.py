@@ -815,6 +815,7 @@ class ControlService:
                             self.store.mac,
                             configured_mac=self.config.device.mac,
                             config_key="device.mac",
+                            state_dir=self.config.state_dir,
                             target="aikey",
                         )
                     raise ConnectionError(f"Control WSS closed (close_code={ws.close_code}){hint}")

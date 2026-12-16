@@ -8457,12 +8457,13 @@ class _ClosingAiPortWS:
 
 
 @pytest.mark.parametrize(
-    ("close_code", "mac", "expect_error_sub", "expect_hint"),
+    ("close_code", "mac", "pinned", "expect_error_sub", "expect_hint"),
     [
-        (1006, "BE9934112233", "AI Port WSS closed (close_code=1006)", True),
-        (1006, "942A6F112233", "AI Port WSS closed (close_code=1006)", False),
-        (1008, "942A6F112233", "AI Port WSS closed (close_code=1008)", False),
-        (1000, "942A6F112233", None, False),
+        (1006, "BE9934112233", False, "AI Port WSS closed (close_code=1006)", True),
+        (1006, "BE9934112233", True, "AI Port WSS closed (close_code=1006)", True),
+        (1006, "942A6F112233", False, "AI Port WSS closed (close_code=1006)", False),
+        (1008, "942A6F112233", False, "AI Port WSS closed (close_code=1008)", False),
+        (1000, "942A6F112233", False, None, False),
     ],
 )
 async def test_aiport_run_loop_backs_off_on_immediate_server_close(
@@ -8471,6 +8472,7 @@ async def test_aiport_run_loop_backs_off_on_immediate_server_close(
     caplog: pytest.LogCaptureFixture,
     close_code: int,
     mac: str,
+    pinned: bool,
     expect_error_sub: str | None,
     expect_hint: bool,
 ):
@@ -8483,6 +8485,8 @@ async def test_aiport_run_loop_backs_off_on_immediate_server_close(
         return _ClosingAiPortWS(close_code)
 
     svc = _make_reconnect_aiport_service(tmp_path, next_ws, mac=mac)
+    if pinned:
+        svc.config.aiport.mac = mac
     sleeps: list[float] = []
 
     async def fake_wait_for(coro: Any, *, timeout: float) -> Any:
@@ -8502,7 +8506,14 @@ async def test_aiport_run_loop_backs_off_on_immediate_server_close(
     else:
         assert svc.last_error is not None and expect_error_sub in svc.last_error
         assert ("Protect 7.4.118+" in svc.last_error) is expect_hint
-        assert ("--target aiport --yes" in svc.last_error) is expect_hint
+        reset_cmd = f"keystone reset-adoption --state-dir {svc.config.state_dir} --target aiport --yes"
+        assert (reset_cmd in svc.last_error) is expect_hint
+        assert ("(see https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac)" in svc.last_error) is expect_hint
+        if expect_hint:
+            if pinned:
+                assert f"(aiport.mac={mac}); update aiport.mac to a Ubiquiti OUI MAC" in svc.last_error
+            else:
+                assert f"(MAC={mac}); stop Keystone" in svc.last_error
     warnings = [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
     assert len(warnings) == 6
     assert "retrying in 1s" in warnings[0]
