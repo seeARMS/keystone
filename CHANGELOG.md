@@ -2,6 +2,14 @@
 
 Release notes for each Keystone version, newest first. When a release pull request merges, the Release workflow publishes its section as the GitHub release. Notes for releases before 0.1.8 are on the [releases page](https://github.com/seeARMS/keystone/releases).
 
+## 0.1.15
+
+- Captions use wide shots and close-ups to better distinguish passing vehicles from parked ones. AI Port also sends fewer repeat alerts for parked cars and filters out more reflections mistaken for wildlife.
+- You can now adjust detection confidence, face scan angles and ONVIF substream discovery for each camera.
+- AI Port reconnects when video freezes but audio continues. Recent Protect clips now play back with accurate timestamps.
+- OpenVINO adds optional speech recognition and automatic recovery when GPU captioning stalls.
+- Developers can run Keystone’s event analysis independently with the new `keystone-perception` Python package and HTTP server.
+
 ## 0.1.14
 
 Restores compatibility with UniFi Protect 7.4.118+, improves AI Port live stream timing, mid-stream resolution changes, Intel VA-API decoding, face scans, thumbnail ranking, and animal false-positive filtering, and adds event frame caching and richer webhook/MQTT notifications.
