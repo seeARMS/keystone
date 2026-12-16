@@ -300,6 +300,7 @@ class CameraContextConfig:
     hint: str = ""
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
+    substream_discovery: bool | None = None
 
 
 def lookup_camera_config(
@@ -739,6 +740,10 @@ class Config:
                 entry.confidence_threshold,
                 field_name=f"cameras.{key}.confidence_threshold",
             )
+            if isinstance(entry.substream_discovery, str) and entry.substream_discovery.strip().lower() in _BOOL_STRINGS:
+                entry.substream_discovery = _as_bool(entry.substream_discovery)
+            if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
+                raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
 
     def validate_web(self) -> None:
         """Normalize web.allowed_clients (raises ValueError on invalid entries)."""
@@ -1292,6 +1297,9 @@ class Config:
         self.vision.provider = self.vision.provider.strip().lower()
 
 
+_BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
+
+
 def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1308,7 +1316,7 @@ def _as_str_list(val: str) -> list[str]:
 
 
 def _search_env_bool(value: str) -> bool:
-    if value.strip().lower() not in {"1", "true", "yes", "on", "0", "false", "no", "off"}:
+    if value.strip().lower() not in _BOOL_STRINGS:
         raise ValueError("search translation environment settings must be boolean")
     return _as_bool(value)
 
@@ -1349,6 +1357,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 hint=str(entry.get("hint") or "").strip(),
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
+                substream_discovery=entry.get("substream_discovery"),
             )
     return parsed
 

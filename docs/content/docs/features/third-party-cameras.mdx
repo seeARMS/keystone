@@ -296,7 +296,13 @@ Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries th
 
 Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay.
 
-Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable sub-stream discovery on single-session Wi-Fi cameras.
+Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable discovery globally. To skip discovery for a single camera, set `substream_discovery: false` under its MAC address in `cameras`. A per-camera `true` enables discovery even when the global setting is off.
+
+```yaml title="config.yaml"
+cameras:
+  "02:00:00:00:00:01":
+    substream_discovery: false
+```
 
 ## Camera names [#camera-names]
 

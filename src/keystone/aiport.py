@@ -268,6 +268,7 @@ class PairedCameraState:
     substream_relay: FlvStreamRelay | None = None
     substream_task: asyncio.Task[None] | None = None
     substream_fallback_task: asyncio.Task[None] | None = None
+    substream_skip_logged: bool = False
     analyzer_task: asyncio.Task[None] | None = None
     motion_listener: asyncio.Task[None] | None = None
     motion_subscription: str = "inactive"
@@ -2479,9 +2480,9 @@ class AiPortService:
         cam.relay.start()
         if (
             onvif
-            and self.config.aiport.substream_discovery
             and not cam.substream_url
             and (cam.substream_task is None or cam.substream_task.done())
+            and self._camera_substream_discovery_enabled(cam)
         ):
             cam.substream_task = asyncio.create_task(
                 self._discover_and_attach_substream(cam, stream_url),
@@ -2509,6 +2510,26 @@ class AiPortService:
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    def _camera_substream_discovery_enabled(self, cam: PairedCameraState) -> bool:
+        global_enabled = self.config.aiport.substream_discovery
+        override = next(
+            (
+                entry.substream_discovery
+                for entry in self._camera_config_entries(cam.device_id)
+                if entry.substream_discovery is not None
+            ),
+            None,
+        )
+        if override is None:
+            return global_enabled
+        if not override and global_enabled and not cam.substream_skip_logged:
+            LOG.info(
+                "ONVIF substream discovery disabled for camera %s by cameras.<id>.substream_discovery",
+                cam.device_id,
+            )
+            cam.substream_skip_logged = True
+        return override
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()

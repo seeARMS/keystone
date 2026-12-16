@@ -8,11 +8,12 @@ import re
 import urllib.parse
 from pathlib import Path
 
+import pytest
 from aiohttp import web
 
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_flv import FlvStreamRelay, MotionVideoBuffer, VaapiTranscode, build_flv_tag
-from keystone.config import Config
+from keystone.config import Config, load_config
 from keystone.onvif_substream import (
     _MAX_SOAP_RESPONSE_BYTES,
     OnvifProfile,
@@ -815,6 +816,80 @@ async def test_substream_discovery_yaml_string_coercion(tmp_path: Path, monkeypa
         assert not called
     finally:
         await svc._stop_camera_pipelines(svc._cameras["CAM_OFF"])
+
+
+@pytest.mark.parametrize(
+    ("global_enabled", "camera_setting", "expected_discovery", "expected_skip_logs"),
+    [
+        (True, "substream_discovery: false", False, 1),
+        (False, "substream_discovery: true", True, 0),
+        (True, 'substream_discovery: "false"', False, 1),
+        (False, "substream_discovery: false", False, 0),
+        (True, "name: Garden", True, 0),
+        (False, "name: Garden", False, 0),
+        (True, "substream_discovery: null", True, 0),
+    ],
+)
+async def test_aiport_camera_substream_discovery_override(
+    tmp_path: Path, monkeypatch, caplog, global_enabled, camera_setting,
+    expected_discovery, expected_skip_logs,
+):
+    calls = []
+
+    async def fake_discover(stream_url: str, *, main_width: int):
+        calls.append(stream_url)
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport:\n"
+        "  enabled: true\n"
+        "  camera_motion_events: off\n"
+        f"  substream_discovery: {str(global_enabled).lower()}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    {camera_setting}\n",
+        encoding="utf-8",
+    )
+    warnings: list[str] = []
+    cfg = load_config(path, use_env=False, yaml_warnings=warnings)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    device_id = "AABBCCDDEE01"
+    stream_url = "rtsp://127.0.0.1/main"
+    payload = {"deviceID": device_id, "streamUrl": stream_url, "audio": False}
+
+    try:
+        with caplog.at_level("INFO", logger="keystone.aiport"):
+            await svc._handle_onvif_stream_control(payload)
+            if not expected_discovery:
+                await svc._handle_onvif_stream_control(payload)
+        task = svc._cameras[device_id].substream_task
+        if task is not None:
+            await task
+        assert calls == ([stream_url] if expected_discovery else [])
+        assert not warnings
+        assert sum(
+            message.startswith(f"ONVIF substream discovery disabled for camera {device_id} ")
+            for message in caplog.messages
+        ) == expected_skip_logs
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("invalid_value", ['"maybe"', "3"])
+def test_camera_substream_discovery_rejects_invalid_yaml_value(tmp_path: Path, invalid_value):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "device: {advertise_ip: 127.0.0.1}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    substream_discovery: {invalid_value}\n",
+        encoding="utf-8",
+    )
+    message = "cameras.aa:bb:cc:dd:ee:01.substream_discovery must be a boolean"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        load_config(path, use_env=False, yaml_warnings=[])
 
 
 async def test_flv_relay_wait_until_ready_fails_fast_and_fires_on_unavailable(tmp_path: Path):
