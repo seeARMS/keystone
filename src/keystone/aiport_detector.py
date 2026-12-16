@@ -23,6 +23,7 @@ from keystone_perception.color import (
     classify_vehicle_color,
 )
 from keystone_perception.model_assets import YOLOX_SHA256, YOLOX_URLS
+from keystone_perception.onnx_models import _build_yolox_grids, _nms
 from keystone_perception.reflection import EXPOSURE_GRID_SHAPE
 from keystone_perception.reflection import exposure_gain as _exposure_gain
 from keystone_perception.reflection import roi_bounds as _roi_bounds
@@ -200,41 +201,6 @@ def _decode_rgb(frame_bytes: bytes) -> Image.Image | None:
             return img.convert("RGB")
     except (OSError, ValueError):
         return None
-
-
-def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
-    if len(boxes) == 0:
-        return []
-    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
-    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
-    order = scores.argsort()[::-1]
-    keep: list[int] = []
-    while order.size > 0:
-        i = int(order[0])
-        keep.append(i)
-        if order.size == 1:
-            break
-        xx1 = np.maximum(x1[i], x1[order[1:]])
-        yy1 = np.maximum(y1[i], y1[order[1:]])
-        xx2 = np.minimum(x2[i], x2[order[1:]])
-        yy2 = np.minimum(y2[i], y2[order[1:]])
-        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
-        iou = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
-        order = order[1:][iou <= iou_thresh]
-    return keep
-
-
-def _build_yolox_grids(input_size: int) -> tuple[np.ndarray, np.ndarray]:
-    grids: list[np.ndarray] = []
-    strides: list[np.ndarray] = []
-    for stride in (8, 16, 32):
-        h = input_size // stride
-        w = input_size // stride
-        yv, xv = np.meshgrid(np.arange(h), np.arange(w), indexing="ij")
-        grid = np.stack((xv, yv), axis=2).reshape(1, -1, 2).astype(np.float32)
-        grids.append(grid)
-        strides.append(np.full((1, grid.shape[1], 1), stride, dtype=np.float32))
-    return np.concatenate(grids, axis=1), np.concatenate(strides, axis=1)
 
 
 class YoloxDetector:

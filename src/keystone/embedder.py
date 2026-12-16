@@ -17,6 +17,7 @@ import numpy as np
 from keystone_perception.adapters import l2_normalize as _l2_normalize
 from keystone_perception.model_assets import CLIP_HF_REPO as DEFAULT_CLIP_HF_REPO
 from keystone_perception.model_assets import CLIP_HF_REVISION, CLIP_INT8_SHA256
+from keystone_perception.onnx_models import _clip_text_feed, _clip_text_inputs
 from PIL import Image
 
 from .brand import USER_AGENT
@@ -200,42 +201,6 @@ def preprocess_clip_image(img: Image.Image, *, model: str = OPENAI_CLIP_MODEL) -
 def _clip_output_name(sess: Any, preferred: str) -> str:
     names = [out.name for out in sess.get_outputs()]
     return preferred if preferred in names else names[0]
-
-
-def _clip_text_inputs(sess: Any) -> tuple[Any, Any]:
-    inputs = {inp.name: inp for inp in sess.get_inputs()}
-    mask = inputs.pop("attention_mask", None)
-    return next(iter(inputs.values())), mask
-
-
-def _clip_text_feed(
-    inputs: tuple[Any, Any],
-    sequences: Sequence[Sequence[int]],
-    *,
-    pad_id: int,
-    min_length: int = 1,
-) -> dict[str, np.ndarray]:
-    tokens, attention_mask = inputs
-    length = tokens.shape[1]
-    if not isinstance(length, int):
-        length = max(min_length, max(map(len, sequences)))
-    ids_dtype = np.int32 if tokens.type == "tensor(int32)" else np.int64
-    ids = np.full((len(sequences), length), pad_id, dtype=ids_dtype)
-    mask = None
-    if attention_mask is not None:
-        mask_dtype = np.int32 if attention_mask.type == "tensor(int32)" else np.int64
-        mask = np.zeros(ids.shape, dtype=mask_dtype)
-    for row, seq in enumerate(sequences):
-        width = min(len(seq), length)
-        ids[row, :width] = seq[:width]
-        if len(seq) > length:
-            ids[row, length - 1] = seq[-1]  # Preserve EOS if a custom graph has a shorter context.
-        if mask is not None:
-            mask[row, :width] = 1
-    feed = {tokens.name: ids}
-    if mask is not None:
-        feed[attention_mask.name] = mask
-    return feed
 
 
 def _download_file(

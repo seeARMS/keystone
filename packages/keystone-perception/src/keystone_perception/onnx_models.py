@@ -15,6 +15,7 @@ import tempfile
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,8 @@ _COCO_LABELS: dict[int, tuple[str, str | None]] = {
     21: ("animal", "bear"),
 }
 
-# Instruction sets that change the kernels ONNX Runtime bakes into an optimized graph.
+# Instruction sets that change the kernels and blocked weight layouts ONNX Runtime bakes into an
+# ORT_ENABLE_ALL graph. Such a graph can load on a CPU without them and then fail every run.
 _GRAPH_ISA_FLAGS = frozenset({
     "sse4_1", "sse4_2", "avx", "avx2", "fma", "f16c", "avx512f", "avx512bw", "avx512dq", "avx512vl",
     "avx512_vnni", "avx512_bf16", "avx512_fp16", "avx_vnni", "amx_tile", "amx_int8", "amx_bf16",
@@ -142,7 +144,9 @@ def _make_session_options(ort: Any, threads: int, *, allow_spinning: bool) -> An
     return opts
 
 
+@lru_cache(maxsize=1)
 def _cpu_isa() -> str:
+    """The CPU features an optimized graph depends on, so a disk cache moved to another host misses."""
     try:
         cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -155,6 +159,7 @@ def _cpu_isa() -> str:
 
 
 def _probe_run(session: Any) -> None:
+    """Run one zero-filled inference so a cached graph that loads but cannot run here is rebuilt."""
     feed = {}
     for node in session.get_inputs():
         dtype = _PROBE_DTYPES.get(node.type)
@@ -377,12 +382,12 @@ def _clip_text_inputs(sess: Any) -> tuple[Any, Any]:
 
 
 def _clip_text_feed(
-    inputs: tuple[Any, Any], sequences: Sequence[Sequence[int]], *, pad_id: int,
+    inputs: tuple[Any, Any], sequences: Sequence[Sequence[int]], *, pad_id: int, min_length: int = 1,
 ) -> dict[str, np.ndarray]:
     tokens, attention_mask = inputs
     length = tokens.shape[1]
     if not isinstance(length, int):
-        length = max(1, max(map(len, sequences)))
+        length = max(min_length, max(map(len, sequences)))
     ids_dtype = np.int32 if tokens.type == "tensor(int32)" else np.int64
     ids = np.full((len(sequences), length), pad_id, dtype=ids_dtype)
     mask = None
@@ -393,7 +398,7 @@ def _clip_text_feed(
         width = min(len(seq), length)
         ids[row, :width] = seq[:width]
         if len(seq) > length:
-            ids[row, length - 1] = seq[-1]
+            ids[row, length - 1] = seq[-1]  # Preserve EOS if a custom graph has a shorter context.
         if mask is not None:
             mask[row, :width] = 1
     feed = {tokens.name: ids}
