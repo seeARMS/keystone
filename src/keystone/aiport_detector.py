@@ -479,10 +479,11 @@ class YoloxDetector:
             if mapped is None:
                 continue
             obj_type = mapped[0]
-            if isinstance(threshold, Mapping) and float(scores_f[idx]) < threshold.get(
-                obj_type, self.confidence_threshold
-            ):
-                continue
+            if isinstance(threshold, Mapping):
+                cutoff = threshold.get(obj_type, self.confidence_threshold)
+                # Match the precision of the vectorized threshold check above.
+                if scores_f[idx] < scores_f.dtype.type(cutoff):
+                    continue
             grouped.setdefault(obj_type, []).append(idx)
 
         # Drop boxes under 12px at the historical 960px analyzer width. Scale the floor with the

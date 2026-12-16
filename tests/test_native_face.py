@@ -16,7 +16,12 @@ from aiohttp.test_utils import TestServer
 from PIL import Image
 
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
+from keystone.aiport_detector import (
+    Detection,
+    SmartDetectTracker,
+    SnapshotRingBuffer,
+    YoloxDetector,
+)
 from keystone.config import CameraContextConfig, Config, FacesConfig, load_config
 from keystone.control import ControlService, DeviceStateStore
 from keystone.face import (
@@ -837,8 +842,6 @@ async def test_aiport_face_scan_rotations_per_camera_and_default_off(tmp_path):
 
 
 def test_yolox_detector_confidence_threshold_override_leaves_default_unchanged(tmp_path):
-    from keystone.aiport_detector import YoloxDetector
-
     det = YoloxDetector(model_dir=tmp_path, auto_download=False, confidence_threshold=0.45)
 
     class _FakeSession:
@@ -894,6 +897,23 @@ def test_yolox_detector_confidence_threshold_override_leaves_default_unchanged(t
     ]
     assert det.confidence_threshold == 0.45
     assert sorted(d.object_type for d in det._detect_sync(frame)) == ["animal", "vehicle"]
+
+
+@pytest.mark.parametrize("override", [{"person": 0.35}, {"vehicle": 0.85}])
+def test_yolox_per_type_threshold_includes_exact_float32_cutoff(tmp_path, override):
+    det = YoloxDetector(model_dir=tmp_path, auto_download=False, confidence_threshold=0.35)
+
+    class _FakeSession:
+        def run(self, _out, _inp):
+            arr = np.zeros((1, det._grids.shape[1], 85), dtype=np.float32)
+            arr[0, 0, :6] = [2, 2, 2.5, 2.5, 1, 0.35]  # person at the cutoff
+            return [arr]
+
+    det._session = _FakeSession()
+    frame = _jpeg()
+    expected = det._detect_sync(frame)
+    assert [d.object_type for d in expected] == ["person"]
+    assert det._detect_sync(frame, confidence_threshold=override) == expected
 
 
 async def test_aiport_per_camera_confidence_threshold_and_mac_protect_precedence(tmp_path):
