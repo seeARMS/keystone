@@ -16,9 +16,9 @@ from environment variables, and the main ones can be overridden on the command l
     A Workers AI multimodal embedding model; enables the ``workers_ai`` embedder.
 ``PERCEPTION_MODEL_DIR``
     Where local ONNX models live; enables ``yolox`` and ``clip`` when ONNX Runtime is installed
-    and a ``keystone_perception.local_models`` entry point provides them (Keystone does).
-    Keystone's models also read ``PERCEPTION_YOLOX_VARIANT``, ``PERCEPTION_ORT_THREADS`` and
-    ``PERCEPTION_ORT_SPINNING`` (see :mod:`keystone.perception_models`).
+    and a ``keystone_perception.local_models`` entry point provides them. This package registers
+    one with the ``[onnx]`` extra (see :mod:`keystone_perception.local_models`). It reads
+    ``PERCEPTION_YOLOX_VARIANT``, ``PERCEPTION_ORT_THREADS`` and ``PERCEPTION_ORT_SPINNING``.
 ``PERCEPTION_MAX_CONCURRENT_ANALYSES``
     How many requests may run detection or crop embedding at once (default 0: no limit).
 ``PERCEPTION_TILE_MAX_FRAMES``

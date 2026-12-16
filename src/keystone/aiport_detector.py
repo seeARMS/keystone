@@ -22,6 +22,7 @@ from keystone_perception.color import (
     classify_person_color,
     classify_vehicle_color,
 )
+from keystone_perception.model_assets import YOLOX_SHA256, YOLOX_URLS
 from keystone_perception.reflection import EXPOSURE_GRID_SHAPE
 from keystone_perception.reflection import exposure_gain as _exposure_gain
 from keystone_perception.reflection import roi_bounds as _roi_bounds
@@ -37,32 +38,6 @@ from .native_face import build_face_track_attributes, face_mask, link_person_tra
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
-
-YOLOX_URLS: dict[str, tuple[str, int]] = {
-    "yolox_tiny": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_tiny.onnx",
-        416,
-    ),
-    "yolox_s": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx",
-        640,
-    ),
-    "yolox_m": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx",
-        640,
-    ),
-    "yolox_l": (
-        "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_l.onnx",
-        640,
-    ),
-}
-
-YOLOX_SHA256: dict[str, str] = {
-    "yolox_tiny": "427cc366d34e27ff7a03e2899b5e3671425c262ea2291f88bb942bc1cc70b0f7",
-    "yolox_s": "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063",
-    "yolox_m": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
-    "yolox_l": "7860ae79de6c89a3c1eb72ae9a2756c0ccfbe04b7791bb5880afabd97855a411",
-}
 
 
 def _download_verified(url: str, dest: Path, expected_sha256: str) -> None:

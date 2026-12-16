@@ -2,21 +2,21 @@ from importlib.metadata import entry_points
 from types import SimpleNamespace
 
 import pytest
+from keystone_perception.model_assets import CLIP_DIM
 from keystone_perception.onnx_adapters import ClipOnnxEmbedder, YoloxOnnxDetector
+from keystone_perception.onnx_models import ClipLocalEmbedder, YoloxLocalDetector
 
 from keystone.aiport_detector import YoloxDetector
-from keystone.embedder import CLIP_DIM
-from keystone.embedder import ClipOnnxEmbedder as KeystoneClip
 from keystone.perception_models import local_models
 
 
-def test_local_models_wrap_keystone_yolox_and_clip_without_loading_them(tmp_path):
+def test_local_models_wrap_yolox_and_clip_without_loading_them(tmp_path):
     models = local_models(tmp_path, env={})
     detector = models["detectors"]["yolox"]()
     embedder = models["embedders"]["clip"]()
-    assert isinstance(detector, YoloxOnnxDetector) and isinstance(detector.detector, YoloxDetector)
+    assert isinstance(detector, YoloxOnnxDetector) and isinstance(detector.detector, YoloxLocalDetector)
     assert detector.detector.model_path == tmp_path / "yolox" / "yolox_m.onnx"
-    assert isinstance(embedder, ClipOnnxEmbedder) and isinstance(embedder.model, KeystoneClip)
+    assert isinstance(embedder, ClipOnnxEmbedder) and isinstance(embedder.model, ClipLocalEmbedder)
     assert embedder.dimensions == CLIP_DIM and embedder.model.quantization == "int8"
     assert detector.detector.threads == embedder.model.config.threads == 2
     assert detector.detector.allow_spinning and embedder.model.allow_spinning
@@ -87,6 +87,21 @@ def test_session_options_turn_off_spinning():
 def test_local_models_entry_point_is_registered():
     names = {ep.value for ep in entry_points(group="keystone_perception.local_models")}
     assert "keystone.perception_models:local_models" in names
+
+
+def test_perception_package_pins_the_same_int8_clip_and_yolox_weights():
+    from keystone_perception.model_assets import CLIP_HF_REPO, CLIP_INT8_SHA256
+    from keystone_perception.model_assets import CLIP_HF_REVISION as revision
+    from keystone_perception.model_assets import YOLOX_SHA256 as pinned_sha
+    from keystone_perception.model_assets import YOLOX_URLS as pinned_urls
+
+    from keystone.aiport_detector import YOLOX_SHA256, YOLOX_URLS
+    from keystone.embedder import CLIP_FILE_SHA256, CLIP_HF_REVISION, DEFAULT_CLIP_HF_REPO
+
+    assert YOLOX_URLS is pinned_urls and YOLOX_SHA256 is pinned_sha
+    assert DEFAULT_CLIP_HF_REPO == CLIP_HF_REPO and CLIP_HF_REVISION == revision
+    for name, digest in CLIP_INT8_SHA256.items():
+        assert CLIP_FILE_SHA256[name] == digest
 
 
 def test_graph_cache_hit_corruption_version_and_unwritable_directory(tmp_path):

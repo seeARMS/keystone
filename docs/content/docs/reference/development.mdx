@@ -56,7 +56,7 @@ If a requested local detector or embedder fails on its own, for example an ONNX 
 PERCEPTION_VLM_PROVIDER=workers-ai CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> \
   python -m keystone_perception.server --host 127.0.0.1 --port 8799
 
-# Also local YOLOX and CLIP: run it from a Keystone install, which provides the model loaders
+# Also local YOLOX and CLIP: pip install 'keystone-perception[onnx]' registers the loaders
 PERCEPTION_MODEL_DIR=/path/to/models python -m keystone_perception.server --port 8799
 ```
 
@@ -98,7 +98,7 @@ A successful response includes elapsed milliseconds per adapter and the configur
 
 Animal boxes retain `label: "animal"` and may include a COCO `subclass`. A score of at least 0.45 can corroborate a matching visual identification. A dog box alone cannot identify a dog since the detector can also use that label for wild canids.
 
-Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to include it with the YOLOX and CLIP loaders.
+Each request picks its `mode` (`live_fast` for one still, `full`, or `vehicle_delta` to compare the first and last frames), `options.detector` (`none`, `motion_diff`, `workers_ai_detr`, `yolox`) and `options.embedder` (`none`, `workers_ai`, `clip`). `options.redact_pii` keeps plates and phone numbers out of the caption, headline and tags. `options.language` (for example `fr`) and `options.frame_layout` (`separate`, `strip`, `hybrid`) apply to that request only. A `full` request sends at most three frames, spread from the first to the last. `docker/Dockerfile.perception` builds the server image without ONNX Runtime; pass `--build-arg WITH_ONNX=1` to install the `[onnx]` extra, which adds the YOLOX and int8 CLIP loaders. The image does not install the Keystone application.
 
 To run Keystone against your own Protect controller, follow the [manual Python install](/docs/install/manual-python/) to create a local configuration, pin the controller certificate and start the service.
 
