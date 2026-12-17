@@ -2,6 +2,18 @@ import type { KeystoneStatus } from "./types"
 
 export const animalApi = "api/animals"
 
+type Refresh = () => Promise<unknown>
+
+export async function refreshAnimals(pending: { current: Refresh | null }, load: Refresh) {
+  if (pending.current === load) return
+  pending.current = load
+  try {
+    await load()
+  } finally {
+    if (pending.current === load) pending.current = null
+  }
+}
+
 export function animalCameras(
   registry: KeystoneStatus["cameras"],
   paired: { id: string; name: string }[],

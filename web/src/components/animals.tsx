@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
   animalApi,
+  refreshAnimals,
   reviewSearch,
   type ReviewQuery,
   type AnimalSummary,
@@ -343,8 +344,10 @@ export function Animals({ cameras, refreshAt, onSummary }: {
       return false
     }
   }, [navigate, onSummary, query])
+  // The load callback changes on navigation, so a slow GET never blocks a new filter or page.
+  const pending = useRef<typeof load | null>(null)
   useEffect(() => {
-    const first = setTimeout(() => void load(), 0)
+    const first = setTimeout(() => void refreshAnimals(pending, load), 0)
     return () => clearTimeout(first)
   }, [refreshAt, load])
   const change: Change = async (data, id) => {
