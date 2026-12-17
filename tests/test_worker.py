@@ -2553,3 +2553,39 @@ async def test_animal_summary_respects_detail_review(worker, animal_summary, vis
     animal_summary._embed.assert_called_once()
     summary = worker._post_ram_callback.await_args.args[1]["description"]
     assert summary == ("Cat in view. Recognized pet: Maple." if visible else "No animal visible.")
+
+
+@pytest.mark.parametrize("worker", [1], indirect=True)
+async def test_dashboard_json_shares_caption_and_summary_capacity(worker):
+    from aiohttp.test_utils import TestClient, TestServer
+    from keystone_perception import PerceptionService
+
+    from keystone.web_ui import create_status_app
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return {"data": []}
+
+    async def run_summary():
+        async with worker._vlm_gate.summary("event"):
+            assert release.is_set()
+
+    worker.vision.json_ready = True
+    worker.vision.generate_json = generate
+    app = create_status_app(
+        dict, list, perception=PerceptionService(worker.vision), vision_slot=worker.dashboard_vision_slot,
+    )
+    async with TestClient(TestServer(app)) as http, asyncio.timeout(3):
+        request = asyncio.ensure_future(http.post("/v1/vlm/json", json={"prompt": "Count"}))
+        try:
+            await entered.wait()
+            waiting = asyncio.create_task(run_summary())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+        finally:
+            release.set()
+        assert (await request).status == 200
+        await waiting

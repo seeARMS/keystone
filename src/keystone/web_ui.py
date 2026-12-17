@@ -18,6 +18,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
+from contextlib import AbstractAsyncContextManager
 from functools import lru_cache
 from html.parser import HTMLParser
 from importlib import resources
@@ -318,6 +319,8 @@ def create_status_app(
     animal_shadow: AnimalShadow | None = None,
     allowed_clients: Iterable[str] = (),
     perception: PerceptionService | None = None,
+    external_origin: str = "",
+    vision_slot: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     ffmpeg: str = "ffmpeg",
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
@@ -333,7 +336,10 @@ def create_status_app(
 
     app = web.Application(middlewares=[only_allowed_clients] if networks else [])
 
-    register_routes(app, perception, authorize=event_clips.authorize if event_clips else None, ffmpeg=ffmpeg)
+    register_routes(
+        app, perception, authorize=event_clips.authorize if event_clips else None,
+        external_origin=external_origin, vision_slot=vision_slot, ffmpeg=ffmpeg,
+    )
     if perception is not None:
         async def media_session(_app):
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=MEDIA_TIMEOUT_S)) as session:

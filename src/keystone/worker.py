@@ -1692,6 +1692,12 @@ class WorkerService:
         self._episode_seq = itertools.count(1)
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
+    @asynccontextmanager
+    async def dashboard_vision_slot(self) -> AsyncIterator[None]:
+        """Share caption capacity and wake queued summaries when the request finishes."""
+        async with self._vlm_gate.caption("", ""):
+            yield
+
     def _lookup_camera_config(self, camera_id: str) -> Any:
         return lookup_camera_config(self.config.cameras, camera_id)
 

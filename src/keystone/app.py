@@ -581,6 +581,8 @@ class KeystoneRuntime:
                 self._live_activity,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
+                external_origin=self.config.web.external_origin,
+                vision_slot=self.worker.dashboard_vision_slot if self.worker else None,
                 perception=PerceptionService(
                     self.vision, detectors={"yolox": live_detector}, max_concurrent_analyses=2,
                 ),

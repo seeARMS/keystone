@@ -42,3 +42,30 @@ async def test_dashboard_uses_live_client():
         vision.config.provider = "disabled"
         assert (await http.post("/v1/vlm/json", json={"prompt": "Count"})).status == 503
     assert service.session.closed
+
+
+@pytest.mark.parametrize("path", PATHS)
+async def test_dashboard_origin_and_json_required(path):
+    app = create_status_app(dict, list, event_clips=EventClips("", "ffmpeg"))
+    async with TestClient(TestServer(app)) as http:
+        same = str(http.make_url("/").origin())
+        assert (await http.post(path, data="{}")).status == 415
+        for origin in ("null", "https://example.com"):
+            assert (await http.post(path, headers={"Origin": origin}, json={})).status == 403
+        assert (await http.post(path, headers={"Origin": same}, json={})).status == 503
+        assert (await http.post(path, json={})).status == 503
+
+
+async def test_external_origin_and_authenticated_requests():
+    origin = "https://dashboard.example"
+    path = "/v1/vlm/json"
+    app = create_status_app(dict, list, external_origin=origin)
+    async with TestClient(TestServer(app)) as http:
+        assert (await http.post(path, headers={"Origin": origin}, json={})).status == 503
+        headers = {"Origin": "https://other.example", "X-Forwarded-Host": "other.example"}
+        assert (await http.post(path, headers=headers, json={})).status == 403
+    token = secrets.token_urlsafe()
+    app = create_status_app(dict, list, event_clips=EventClips(token, "ffmpeg"))
+    async with TestClient(TestServer(app)) as http:
+        headers = {"Origin": origin, "Authorization": f"Bearer {token}"}
+        assert (await http.post(path, headers=headers, json={})).status == 503

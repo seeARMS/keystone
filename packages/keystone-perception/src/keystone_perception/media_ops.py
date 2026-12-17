@@ -6,13 +6,16 @@ import io
 import math
 import tempfile
 import time
+from contextlib import nullcontext
 from functools import partial
+from operator import itemgetter
 from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 from PIL import Image
 
+from .geometry import iou_xyxy
 from .pipeline import UnsupportedAdapterError
 
 VIDEO_LIMIT = 10 * 1024 * 1024
@@ -43,16 +46,7 @@ def map_subject_kind(label):
     return None
 
 
-def compute_iou(a, b):
-    def area(box):
-        return max(0, box["x2"] - box["x1"]) * max(0, box["y2"] - box["y1"])
-
-    width = min(a["x2"], b["x2"]) - max(a["x1"], b["x1"])
-    height = min(a["y2"], b["y2"]) - max(a["y1"], b["y1"])
-    if width <= 0 or height <= 0:
-        return 0.0
-    overlap = width * height
-    return overlap / (area(a) + area(b) - overlap)
+_corners = itemgetter("x1", "y1", "x2", "y2")
 
 
 def subject_boxes(detections):
@@ -68,12 +62,13 @@ def subject_boxes(detections):
 
 
 def classify_diff(baseline, current, iou_threshold=0.55):
-    previous = list(subject_boxes(baseline))
+    previous = [(box["kind"], _corners(box)) for box in subject_boxes(baseline)]
     active, static = [], []
     for box in subject_boxes(current):
+        corners = _corners(box)
         stationary = any(
-            old["kind"] == box["kind"] and compute_iou(old, box) >= iou_threshold
-            for old in previous
+            kind == box["kind"] and iou_xyxy(old, corners) >= iou_threshold
+            for kind, old in previous
         )
         (static if stationary else active).append(box)
     return {
@@ -228,14 +223,10 @@ def best_subject(detections, kind, hint=None):
     return min(matches, key=lambda box: (distance(box), -box["confidence"]))
 
 
-def unit(value):
-    return round(min(1.0, max(0.0, float(value))), 6)
-
-
 def region_from_box(box):
     if box is None:
         return None
-    x1, y1, x2, y2 = (unit(box[key]) for key in ("x1", "y1", "x2", "y2"))
+    x1, y1, x2, y2 = (round(box[key], 6) for key in ("x1", "y1", "x2", "y2"))
     width, height = round(x2 - x1, 6), round(y2 - y1, 6)
     if width <= 0 or height <= 0:
         return None
@@ -329,7 +320,7 @@ async def select_frame(service, ffmpeg, video, timestamp, width, kind, hint):
         return jpeg, region
 
 
-async def extract_frame(service, body, ffmpeg="ffmpeg"):
+async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     timestamp = number(body.get("timestamp_sec"), 0, 600)
     width = number(body.get("max_width", 1280), 160, 1920)
     if int(width) != width:
@@ -341,7 +332,8 @@ async def extract_frame(service, body, ffmpeg="ffmpeg"):
         raise ValueError("Invalid crop flag")
     padding = number(body.get("crop_padding", 0.15), 0, 0.5)
     video = await read_media(service.session, body, "", VIDEO_LIMIT)
-    jpeg, region = await select_frame(service, ffmpeg, video, timestamp, int(width), kind, hint)
+    async with extraction_slots:
+        jpeg, region = await select_frame(service, ffmpeg, video, timestamp, int(width), kind, hint)
     result = await asyncio.to_thread(
         frame_result, jpeg, (region or hint) if crop else None, padding
     )
@@ -386,6 +378,9 @@ def verify_image(frame, *, jpeg_only=False):
             if jpeg_only and image.format != "JPEG":
                 raise ValueError("Expected JPEG")
             image.verify()
+        # Pillow requires reopening after verify(), which does not decode JPEG pixels.
+        with Image.open(io.BytesIO(frame)) as image:
+            image.load()
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc
 
@@ -401,7 +396,7 @@ async def detect_diff(service, body):
     return classify_diff(boxes[0] if baseline is not None else [], boxes[-1], threshold)
 
 
-async def vlm_json(service, body):
+async def vlm_json(service, body, *, vision_slot):
     prompt = body.get("prompt")
     system = body.get("system_prompt", "")
     name = body.get("schema_name", "daymark_response")
@@ -439,26 +434,35 @@ async def vlm_json(service, body):
     if not getattr(client, "json_ready", False):
         raise web.HTTPServiceUnavailable()
     try:
-        return await client.generate_json(
-            "\n".join([*labels, prompt]),
-            frames,
-            system_prompt=system,
-            schema=schema,
-            schema_name=name,
-            max_tokens=tokens,
-            temperature=temperature,
-        )
+        async with vision_slot():
+            return await client.generate_json(
+                "\n".join([*labels, prompt]),
+                frames,
+                system_prompt=system,
+                schema=schema,
+                schema_name=name,
+                max_tokens=tokens,
+                temperature=temperature,
+            )
     except Exception as exc:
         raise web.HTTPBadGateway() from exc
 
 
-def register_routes(app, service, *, authorize=None, ffmpeg="ffmpeg"):
+def register_routes(
+    app, service, *, authorize=None, external_origin=None, ffmpeg="ffmpeg", vision_slot=None
+):
     """Share handlers without raising the body limit for unrelated dashboard routes."""
 
     def endpoint(handler, limit):
         async def handle(request):
-            if authorize:
-                authorize(request)
+            authenticated = authorize and authorize(request)
+            if request.content_type != "application/json":
+                raise web.HTTPUnsupportedMediaType()
+            if external_origin is not None and not authenticated:
+                expected = external_origin or f"{request.scheme}://{request.host}"
+                origin = request.headers.get("Origin")
+                if origin is not None and origin != expected:
+                    raise web.HTTPForbidden()
             if service is None:
                 return web.json_response({"error": "Perception unavailable"}, status=503)
             started = time.monotonic()
@@ -478,6 +482,7 @@ def register_routes(app, service, *, authorize=None, ffmpeg="ffmpeg"):
 
         return handle
 
-    app.router.add_post("/v1/extract-frame", endpoint(partial(extract_frame, ffmpeg=ffmpeg), 15))
+    extract = partial(extract_frame, ffmpeg=ffmpeg, extraction_slots=asyncio.Semaphore(2))
+    app.router.add_post("/v1/extract-frame", endpoint(extract, 15))
     app.router.add_post("/v1/detect-diff", endpoint(detect_diff, 12))
-    app.router.add_post("/v1/vlm/json", endpoint(vlm_json, 66))
+    app.router.add_post("/v1/vlm/json", endpoint(partial(vlm_json, vision_slot=vision_slot or nullcontext), 66))

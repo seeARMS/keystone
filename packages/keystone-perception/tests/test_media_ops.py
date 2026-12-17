@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import shutil
@@ -5,6 +6,7 @@ import subprocess
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
@@ -170,6 +172,7 @@ async def test_invalid_json(client, override):
 async def test_json_providers(client, provider):
     http, _, vision = client
     vision.config.provider = provider
+    vision.config.model = "gemma-test"
     vision.config.base_url = "https://example.com/v1"
     vision._api_key = "test"
     answer = '<think>thinking</think>\n```json\n{"ok":true}\n```'
@@ -219,6 +222,17 @@ async def test_json_providers(client, provider):
     if provider == "ollama":
         assert payload["format"] == body["schema"]
 
+    del body["schema"]
+    assert (await http.post("/v1/vlm/json", json=body)).status == 200
+    payload = post.await_args.args[1 if provider.startswith("openai") else 2]
+    if provider == "ollama":
+        assert payload["format"] == "json"
+    elif provider == "gemini":
+        assert payload["generationConfig"]["responseMimeType"] == "application/json"
+        assert "responseJsonSchema" not in payload["generationConfig"]
+    else:
+        assert "response_format" not in payload
+
 
 @pytest.mark.parametrize("failure", [RuntimeError("private"), {"message": {"content": "bad"}}])
 async def test_upstream(client, failure):
@@ -251,3 +265,56 @@ async def test_grounding_miss_keeps_null_region(client, monkeypatch):
     body["hint_box"] = HINT
     result = await (await http.post("/v1/extract-frame", json=body)).json()
     assert result["thumbnail_region"] is None and result["subject_crop_width"] == 92
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_json_recovers_after_auth_error(client, status):
+    http, _, vision = client
+    attempts = 0
+
+    async def upstream(request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return web.Response(status=status)
+        return web.json_response({"message": {"content": '["<think>literal</think>"]'}})
+
+    app = web.Application()
+    app.router.add_post("/api/chat", upstream)
+    async with TestServer(app) as server:
+        vision.config.base_url = str(server.make_url("/"))
+        assert (await http.post("/v1/vlm/json", json={"prompt": "test"})).status == 502
+        assert vision.auth_error
+        response = await http.post("/v1/vlm/json", json={"prompt": "test"})
+        assert (await response.json())["data"] == ["<think>literal</think>"]
+        assert not vision.auth_error
+
+
+async def test_truncated_jpeg_rejected_before_inference(client):
+    http, detector, vision = client
+    vision._post_json = AsyncMock()
+    truncated = base64.b64encode(jpeg()[:-32]).decode()
+    for path, body in [
+        ("/v1/detect-diff", {"current_image_base64": truncated}),
+        ("/v1/vlm/json", {"prompt": "test", "images": [{"image_base64": truncated}]}),
+    ]:
+        assert (await http.post(path, json=body)).status == 400
+    detector.detect.assert_not_awaited()
+    vision._post_json.assert_not_awaited()
+
+
+async def test_bounded_frame_extraction(client, monkeypatch):
+    active = peak = 0
+
+    async def run(command):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return 0, jpeg()
+
+    monkeypatch.setattr(media_ops, "run_process", run)
+    replies = await asyncio.gather(*(client[0].post("/v1/extract-frame", json=VIDEO) for _ in range(6)))
+    assert all(reply.status == 200 for reply in replies)
+    assert peak == 2

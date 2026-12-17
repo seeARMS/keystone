@@ -1199,7 +1199,7 @@ class VisionClient:
     @property
     def json_ready(self) -> bool:
         provider = self.config.provider.lower()
-        if not self.ready or self.local is not None:
+        if not self.enabled or self.local is not None:
             return False
         if provider in {"openai", "anthropic", "gemini"} and not self._api_key:
             return False
@@ -1217,9 +1217,12 @@ class VisionClient:
             instruction += " Follow this JSON schema: " + json.dumps(schema, allow_nan=False)
         raw = await self._generate(
             f"{system_prompt}\n{instruction}".strip(), prompt, images,
-            schema if schema is not None else {"type": "object"}, max_tokens, request,
+            schema, max_tokens, request,
         )
-        data = json.loads(_strip_think_and_fences(raw))
+        try:
+            data = json.loads(raw.strip())
+        except json.JSONDecodeError:
+            data = json.loads(_strip_think_and_fences(raw))
         # json.loads also accepts NaN, Infinity and out-of-range exponents.
         json.dumps(data, allow_nan=False)
         return {"data": data, "model": self.config.model, "provider": self.config.provider.lower(),
@@ -1227,7 +1230,7 @@ class VisionClient:
 
     async def _generate(
         self, system_prompt: str, user_prompt: str, prepared: list[bytes],
-        schema: dict[str, Any], max_tokens: int, request: _JsonRequest | None = None,
+        schema: dict[str, Any] | None, max_tokens: int, request: _JsonRequest | None = None,
     ) -> str:
         provider = self.config.provider.lower()
         if self.local is not None and provider not in {"ollama", "openai", "openai-compatible", "anthropic"}:
@@ -1259,7 +1262,7 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any] = _JSON_SCHEMA,
+        schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
@@ -1271,7 +1274,7 @@ class VisionClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt, "images": b64_images},
             ],
-            "format": schema,
+            "format": schema if schema is not None else "json",
             "stream": False,
             "think": False,
             "keep_alive": self.config.keep_alive,
@@ -1280,14 +1283,11 @@ class VisionClient:
                 "num_ctx": self.config.num_ctx,
             },
         }
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["options"]["num_predict"] = budget
-            data = await self._post_json("Ollama", url, payload)
-            if request:
-                request.record(data)
-            return _ollama_answer(data)
+            return await self._post_json("Ollama", url, payload)
 
-        return await self._complete(send, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _ollama_answer, max_tokens or self.config.max_tokens, request)
 
     async def _call_openai(
         self,
@@ -1295,7 +1295,7 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any] = _JSON_SCHEMA,
+        schema: dict[str, Any] | None = _JSON_SCHEMA,
         max_tokens: int | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
@@ -1310,7 +1310,7 @@ class VisionClient:
         response_format: dict[str, Any] | None = None
         if self.config.structured_output == "json_object" and not request:
             response_format = {"type": "json_object"}
-        elif request or self.config.structured_output == "json_schema":
+        elif schema is not None and (request or self.config.structured_output == "json_schema"):
             response_format = {
                 "type": "json_schema",
                 "json_schema": {"name": request.schema_name if request else "keystone_caption", "schema": schema},
@@ -1335,31 +1335,33 @@ class VisionClient:
             payload.pop("response_format")
         fix_key = None if request else (self.config.model, json.dumps(payload.get("response_format"), sort_keys=True))
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
             for fix in self._openai_fixes.get(fix_key, ()):
                 _OPENAI_FIXES[fix][1](payload)
-            data = await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
-            if request:
-                request.record(data)
-            return _openai_answer(data)
+            return await self._post_openai(url, payload, headers, fix_key, fallback_url=fallback_url)
 
-        return await self._complete(send, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _openai_answer, max_tokens or self.config.max_tokens, request)
 
     async def _complete(
-        self, send: Callable[[int], Awaitable[tuple[str, str | None]]], max_tokens: int,
+        self,
+        send: Callable[[int], Awaitable[dict[str, Any]]],
+        decode: Callable[[dict[str, Any]], tuple[str, str | None]],
+        max_tokens: int,
         request: _JsonRequest | None = None,
     ) -> str:
         """Send with ``max_tokens`` and return the answer, retrying once with
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
         if request:
             # The caller's explicit budget takes precedence over caption retries.
-            text, _ = await send(max_tokens)
+            data = await send(max_tokens)
+            request.record(data)
+            text, _ = decode(data)
             return text
         reasoning_budget = self.config.reasoning_max_tokens
         if self.config.reasoning_first or self._reasoning_model == self.config.model:
             max_tokens = max(max_tokens, reasoning_budget)
-        text, cut_off = await send(max_tokens)
+        text, cut_off = decode(await send(max_tokens))
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
             LOG.warning(
                 "Vision model %s spent max_tokens=%d on reasoning; retrying with %d",
@@ -1368,7 +1370,7 @@ class VisionClient:
                 reasoning_budget,
             )
             max_tokens = reasoning_budget
-            text, cut_off = await send(max_tokens)
+            text, cut_off = decode(await send(max_tokens))
             self._reasoning_model = self.config.model
         if cut_off == "reasoning":
             raise RuntimeError(
@@ -1468,7 +1470,7 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         max_tokens: int,
         request: _JsonRequest | None = None,
     ) -> str:
@@ -1476,7 +1478,9 @@ class VisionClient:
         url = f"{base}/models/{quote(self.config.model, safe='')}:generateContent"
         generation: dict[str, Any] = {"temperature": request.temperature if request else 0}
         if request or self.config.structured_output != "none":
-            generation.update(responseMimeType="application/json", responseJsonSchema=schema)
+            generation["responseMimeType"] = "application/json"
+            if schema is not None:
+                generation["responseJsonSchema"] = schema
         payload: dict[str, Any] = {
             **self.config.extra_body,
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -1491,16 +1495,13 @@ class VisionClient:
         }
         headers = {"x-goog-api-key": self._api_key}
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             generation["maxOutputTokens"] = budget
-            data = await self._post_json(
+            return await self._post_json(
                 "Gemini", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
-            if request:
-                request.record(data)
-            return _gemini_answer(data)
 
-        return await self._complete(send, max_tokens, request)
+        return await self._complete(send, _gemini_answer, max_tokens, request)
 
     async def _call_workers_ai(
         self,
@@ -1508,7 +1509,7 @@ class VisionClient:
         user_prompt: str,
         b64_images: list[str],
         *,
-        schema: dict[str, Any],
+        schema: dict[str, Any] | None,
         max_tokens: int,
         request: _JsonRequest | None = None,
     ) -> str:
@@ -1530,7 +1531,7 @@ class VisionClient:
                 ],
             }],
         }
-        if request or self.config.structured_output != "none":
+        if schema is not None and (request or self.config.structured_output != "none"):
             payload["response_format"] = (
                 {"type": "json_schema", "json_schema": sanitize_json_schema(schema)}
                 if gemma else {"type": "json_object"}
@@ -1539,16 +1540,13 @@ class VisionClient:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
-            data = await self._post_json(
+            return await self._post_json(
                 "Workers AI", url, payload, headers, retry_statuses=TRANSIENT_HTTP_STATUSES
             )
-            if request:
-                request.record(data)
-            return _workers_ai_answer(data)
 
-        return await self._complete(send, max_tokens, request)
+        return await self._complete(send, _workers_ai_answer, max_tokens, request)
 
     async def _call_anthropic(
         self,
@@ -1583,11 +1581,8 @@ class VisionClient:
         if request:
             payload["temperature"] = request.temperature
 
-        async def send(budget: int) -> tuple[str, str | None]:
+        async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
-            data = await self._post_json("Anthropic", url, payload, headers)
-            if request:
-                request.record(data)
-            return _anthropic_answer(data)
+            return await self._post_json("Anthropic", url, payload, headers)
 
-        return await self._complete(send, max_tokens or self.config.max_tokens, request)
+        return await self._complete(send, _anthropic_answer, max_tokens or self.config.max_tokens, request)
