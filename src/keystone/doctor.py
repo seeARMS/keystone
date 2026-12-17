@@ -507,11 +507,12 @@ def command(path: str | None) -> int:
                 f"WARN  AI Port mgmt_port is {cfg.aiport.mgmt_port} "
                 "(UniFi Protect hardcodes TCP 443 for adoption unless redirected)"
             )
-        firmware = _parse_semver_tuple(str(cfg.aiport.firmware_version))
+        firmware_raw = cfg.aiport.firmware_version
+        firmware = _parse_semver_tuple(firmware_raw) if isinstance(firmware_raw, str) else None
         if firmware is None or firmware < (4, 9, 2):
             print(
-                f"WARN  aiport.firmware_version is {cfg.aiport.firmware_version!r}. "
-                "UniFi Protect requires 4.9.2 or newer to adopt over HTTPS on TCP 443. "
+                f"WARN  aiport.firmware_version is {firmware_raw!r}. "
+                "UniFi Protect requires a quoted string 4.9.2 or newer to adopt over HTTPS on TCP 443. "
                 "Older or unrecognized versions fall back to HTTP on TCP 80."
             )
     if cfg.device.discovery_enabled:

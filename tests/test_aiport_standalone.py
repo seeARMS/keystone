@@ -441,6 +441,7 @@ def test_doctor_aiport_only_and_linux_port_443_diagnostics(
         ("not a version", True),
         ("", True),
         ("4.9", True),
+        (5.0, True),
         ("4.9.2", False),
         ("5.0.0", False),
         (" V4.9.2-build.1 ", False),
