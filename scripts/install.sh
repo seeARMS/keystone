@@ -482,7 +482,7 @@ pip_uninstall_installed() {
 }
 
 install_keystone_intel() (
-  local pip="$VENV/bin/pip" requirements requirement wheel_dir
+  local pip="$VENV/bin/pip" requirements requirement tmp_root="${TMPDIR:-/tmp}" wheel_dir
   local app_args=() openvino_args=() app_wheels conflicts=(keystone)
   requirements=$(keystone_app_requirements_without_onnxruntime)
   while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
@@ -496,7 +496,7 @@ PY
   )
   while IFS= read -r requirement; do openvino_args+=("$requirement"); done <<<"$requirements"
 
-  wheel_dir=$(mktemp -d "${TMPDIR:-/tmp}/keystone.XXXXXXXXXX")
+  wheel_dir=$(mktemp -d "${tmp_root%/}/keystone.XXXXXXXXXX")
   trap 'rm -rf "$wheel_dir"' EXIT
   # Resolve OpenVINO and the app dependencies together before touching the venv.
   "$pip" wheel --quiet --disable-pip-version-check --wheel-dir "$wheel_dir" "${openvino_args[@]}" "${app_args[@]}" ||
@@ -518,7 +518,7 @@ PY
 
 install_keystone_cuda() (
   local pip="$VENV/bin/pip" cuda_requirements="$SRC_DIR/docker/cuda-requirements.txt"
-  local requirements requirement gpu_version wheel_dir app_dir cuda_dir
+  local requirements requirement gpu_version tmp_root="${TMPDIR:-/tmp}" wheel_dir app_dir cuda_dir
   local app_args=() cuda_args=() app_wheels conflicts=(onnxruntime onnxruntime-gpu)
   local uninstall=(keystone)
   requirements=$(keystone_app_requirements_without_onnxruntime)
@@ -533,7 +533,7 @@ install_keystone_cuda() (
     gpu_version=$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("onnxruntime-gpu"))')
     cuda_args=(--no-deps "onnxruntime-gpu==$gpu_version")
   fi
-  wheel_dir=$(mktemp -d "${TMPDIR:-/tmp}/keystone.XXXXXXXXXX")
+  wheel_dir=$(mktemp -d "${tmp_root%/}/keystone.XXXXXXXXXX")
   trap 'rm -rf "$wheel_dir"' EXIT
   app_dir="$wheel_dir/app"
   cuda_dir="$wheel_dir/cuda"
