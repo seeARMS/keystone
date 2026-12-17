@@ -160,7 +160,9 @@ vision:
   # using the provider above. Leave every summary_* setting commented out to
   # send summaries to the main provider, exactly as before. Each summary_*
   # value overrides only its own field; the rest fall back to the main
-  # provider's settings. summary_extra_body is YAML-only (like extra_body).
+  # provider's settings. summary_api_key is inherited only when the summary
+  # backend is the same provider on the same origin; a second server sends no
+  # key unless summary_api_key is set. summary_extra_body is YAML-only (like extra_body).
   # Example: a fast local model for summaries, a larger model for captions.
   # summary_provider: ollama
   # summary_base_url: http://192.0.2.30:11434

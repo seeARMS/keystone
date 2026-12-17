@@ -26,6 +26,7 @@ from .config import (
     VisionConfig,
     VisionEndpoint,
     caption_language,
+    vision_origin,
 )
 from .crops import (  # noqa: F401 - DETAIL_* are re-exported for vlm callers
     DETAIL_PADDING,
@@ -792,6 +793,15 @@ def _openai_fix(body: str, payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _backend_key(endpoint: VisionEndpoint) -> tuple[str, str, str]:
+    """(provider, origin, model) identifying one vision backend.
+
+    Learned request fixes and reasoning budgets are scoped to this key:
+    two servers sharing a model ID are different backends.
+    """
+    return (endpoint.provider.strip().lower(), vision_origin(endpoint.base_url), endpoint.model)
+
+
 def _openai_chat_urls(base_url: str) -> tuple[str, str | None]:
     """Resolve the chat URL and, for a custom prefix, the legacy /v1 fallback."""
     base = urlsplit(base_url)._replace(fragment="")
@@ -956,12 +966,14 @@ class VisionClient:
             if self.config.endpoint(summary_only=True).provider in _API_KEY_PROVIDERS:
                 self._summary_api_key = self.config.resolved_summary_api_key()
         self._session: aiohttp.ClientSession | None = None
-        # Request changes each model's OpenAI-compatible server asked for, per response_format
-        # sent (see _OPENAI_FIXES): a server can reject the event schema but accept the summary one.
-        self._openai_fixes: dict[tuple[str, str], set[str]] = {}
+        # Request changes each backend asked for, per response_format sent
+        # (see _OPENAI_FIXES): a server can reject the event schema but accept
+        # the summary one, and two servers sharing a model ID may differ.
+        self._openai_fixes: dict[tuple[str, str, str, str], set[str]] = {}
         self._openai_last_url: str | None = None
-        # A retry that reached the backend confirms it accepts the larger budget.
-        self._reasoning_models: set[str] = set()
+        # Backends a retry confirmed accept the larger budget, keyed by
+        # _backend_key: the same model ID on another server is a new backend.
+        self._reasoning_models: set[tuple[str, str, str]] = set()
 
     @property
     def enabled(self) -> bool:
@@ -1356,7 +1368,7 @@ class VisionClient:
         payload.pop("stream", None)
         if payload["response_format"] is None:
             payload.pop("response_format")
-        fix_key = None if request else (endpoint.model, json.dumps(payload.get("response_format"), sort_keys=True))
+        fix_key = None if request else (*_backend_key(endpoint), json.dumps(payload.get("response_format"), sort_keys=True))
 
         async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
@@ -1378,6 +1390,7 @@ class VisionClient:
         vision.reasoning_max_tokens when the model spent the budget on reasoning."""
         endpoint = endpoint or self.config.endpoint(summary_only=False)
         model = endpoint.model
+        backend_key = _backend_key(endpoint)
         if request:
             # The caller's explicit budget takes precedence over caption retries.
             data = await send(max_tokens)
@@ -1385,7 +1398,7 @@ class VisionClient:
             text, _ = decode(data)
             return text
         reasoning_budget = self.config.reasoning_max_tokens
-        if self.config.reasoning_first or model in self._reasoning_models:
+        if self.config.reasoning_first or backend_key in self._reasoning_models:
             max_tokens = max(max_tokens, reasoning_budget)
         text, cut_off = decode(await send(max_tokens))
         if cut_off == "reasoning" and max_tokens < reasoning_budget:
@@ -1397,7 +1410,7 @@ class VisionClient:
             )
             max_tokens = reasoning_budget
             text, cut_off = decode(await send(max_tokens))
-            self._reasoning_models.add(model)
+            self._reasoning_models.add(backend_key)
         if cut_off == "reasoning":
             raise RuntimeError(
                 f"Vision model {model} spent its max_tokens={max_tokens} budget on "
@@ -1449,7 +1462,7 @@ class VisionClient:
         url: str,
         payload: dict[str, Any],
         headers: dict[str, str],
-        fix_key: tuple[str, str] | None,
+        fix_key: tuple[str, str, str, str] | None,
         *,
         fallback_url: str | None,
     ) -> dict[str, Any]:
