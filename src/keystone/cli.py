@@ -616,7 +616,7 @@ def _cmd_announce(args: argparse.Namespace) -> int:
     failed = False
     for model, target in targets:
         try:
-            dest_ip, dest_port = send_discovery_announce(target, host, int(port))
+            dest_ip, dest_port = send_discovery_announce(target, host, int(port), source_port=cfg.device.discovery_port)
         except (OSError, ValueError) as exc:
             print(
                 f"announce: failed to send discovery packet for {target.hostname} ({target.mac}): {exc}",

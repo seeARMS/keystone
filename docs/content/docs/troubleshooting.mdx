@@ -70,9 +70,13 @@ docker compose up -d
 
 For Linux/Proxmox, macOS LaunchDaemons, and targeted `--target aikey` / `--target aiport` resets, see [Resetting adoption](/docs/after-adoption/#resetting-adoption). If Protect still caches the old MAC card, hard-refresh your browser and restart UniFi Protect.
 
+If AI Port adoption fails and Protect hides the device (`canAdopt=false` with no **Forget** button), stop Keystone, clear `aiport.mac` if you pinned it, and run `keystone reset-adoption --target aiport --yes` against Keystone's active state directory. Restart Keystone to generate a fresh MAC, then adopt the new device in Protect.
+
 ## Port 443 conflict with the Virtual AI Port (TrueNAS / NAS hosts) [#port-443]
 
-UniFi Protect hardcodes **TCP `443`** for AI Port adoption, `TCP 8080` for AI Key adoption, and `TCP 5432` for Find Anything — changing `aiport.mgmt_port` alone will fail adoption.
+UniFi Protect hardcodes **TCP `443`** for AI Port adoption over HTTPS, `TCP 8080` for AI Key adoption, and `TCP 5432` for Find Anything. Changing `aiport.mgmt_port` alone will fail HTTPS adoption.
+
+If `keystone doctor` warns about `aiport.firmware_version`, restore the default `5.0.0`. Versions below `4.9.2` fall back to HTTP on TCP `80` during adoption.
 
 - **TrueNAS SCALE:** Either move the TrueNAS Web UI HTTPS port off `443` (e.g. `9443`, leaving HTTP-to-HTTPS redirect off if you host HTTP apps) or run `ghcr.io/seearms/keystone-aio` on its own LAN IP via Docker `macvlan`. See [TrueNAS SCALE](/docs/install/docker/#truenas-scale).
 - **OMV / Synology / Portainer / Kubernetes:** Give `keystone-aio` a dedicated LAN IP (`macvlan`, Multus, or `LoadBalancer` with `externalTrafficPolicy: Local`). See [Kubernetes and dedicated IPs](/docs/networking/kubernetes-and-dedicated-ips/).
