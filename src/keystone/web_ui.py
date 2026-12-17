@@ -24,8 +24,12 @@ from importlib import resources
 from ipaddress import ip_address
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from aiohttp.typedefs import Handler
+from keystone_perception.media_ops import register_routes
+from keystone_perception.pipeline import PerceptionService
+from keystone_perception.server import MEDIA_TIMEOUT_S
 
 from .animal_reid import AnimalShadow
 from .auth import normalize_ip
@@ -313,6 +317,8 @@ def create_status_app(
     event_clips: EventClips | None = None,
     animal_shadow: AnimalShadow | None = None,
     allowed_clients: Iterable[str] = (),
+    perception: PerceptionService | None = None,
+    ffmpeg: str = "ffmpeg",
 ) -> web.Application:
     networks = [parse_peer_network(entry) for entry in allowed_clients]
 
@@ -326,6 +332,16 @@ def create_status_app(
         return await handler(request)
 
     app = web.Application(middlewares=[only_allowed_clients] if networks else [])
+
+    register_routes(app, perception, authorize=event_clips.authorize if event_clips else None, ffmpeg=ffmpeg)
+    if perception is not None:
+        async def media_session(_app):
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=MEDIA_TIMEOUT_S)) as session:
+                perception.session = session
+                yield
+                await perception.close()
+
+        app.cleanup_ctx.append(media_session)
 
     if history is None and events_provider is None:
         raise ValueError("A history store or events provider is required")

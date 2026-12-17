@@ -51,6 +51,7 @@ from .config import (
     VisionConfig,
     WildlifeConfig,
 )
+from .media_ops import register_routes
 from .onnx_adapters import onnx_available
 from .pipeline import PerceptionService, UnsupportedAdapterError
 from .types import ENGINE_VERSION, SCHEMA_VERSION, PerceptionRequest
@@ -292,6 +293,7 @@ async def analyze(request: web.Request) -> web.Response:
 
 def create_app(service: PerceptionService, settings: ServerSettings) -> web.Application:
     app = web.Application(client_max_size=MAX_REQUEST_BYTES)
+    register_routes(app, service)
     app[SERVICE] = service
     app[SETTINGS] = settings
     app.router.add_get("/healthz", healthz)
