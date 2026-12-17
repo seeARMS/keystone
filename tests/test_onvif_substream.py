@@ -1096,3 +1096,195 @@ def test_discover_substream_default_ports_include_tapo_onvif_port(monkeypatch):
 
     assert result is None
     assert probed == [80, 8000, 8080, 2020]
+
+
+async def test_substream_recovers_after_coincident_outage(tmp_path: Path, monkeypatch):
+    """After a coincident outage falls back to main, substream re-attaches once main recovers."""
+    from keystone import aiport as aiport_mod
+
+    discover_calls = 0
+
+    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+        nonlocal discover_calls
+        discover_calls += 1
+        return OnvifSubstream(
+            url=stream_url.replace("stream1", "stream2"),
+            profile_token="profile_2",
+            width=640,
+            height=360,
+            fps=20,
+            bitrate_kbps=512,
+        )
+
+    async def fake_ready(self: FlvStreamRelay, *, timeout: float = 15.0, max_failures: int = 2) -> bool:
+        return True
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fake_ready)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    monkeypatch.setattr(aiport_mod, "_SUBSTREAM_RECOVERY_OUTAGE_DELAY_S", 0.0)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+
+    try:
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_OUTAGE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        cam = svc._cameras["CAM_OUTAGE"]
+        sink = {"avSerializer": {"destinations": ["tcp://127.0.0.1:7550"], "parameters": {"streamName": "s"}}}
+        await svc._handle_change_video_settings(
+            {"deviceID": "CAM_OUTAGE", "video": {"video1": sink, "video2": sink, "video3": sink}}
+        )
+        assert cam.substream_task is not None
+        await cam.substream_task
+        assert cam.substream_ready is True
+        assert cam.substream_relay is not None
+        assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
+        assert discover_calls == 1
+
+        # Simulate a coincident outage: main relay is unestablished/failing when substream falls back.
+        assert cam.relay is not None
+        cam.relay._stream_established = False
+        cam.relay._consecutive_failures = 3
+        cam.substream_recovery_failures = 2  # Prior healthy-main failures must be reset by outage.
+        assert cam.substream_relay._on_unavailable is not None
+        cam.substream_relay._on_unavailable()
+        assert cam.substream_fallback_task is not None
+        await cam.substream_fallback_task
+
+        assert cam.substream_relay is None
+        assert cam.substream_ready is False
+        assert cam.substream_recovery_failures == 0
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+        assert cam.substream_retry_task is not None
+        assert not cam.substream_retry_task.done()
+
+        # While main is still down, discovery must not run yet, and a repeated identical
+        # OnvifStreamControl must not cancel the pending recovery task.
+        retry_task = cam.substream_retry_task
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_OUTAGE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        assert cam.substream_retry_task is retry_task
+        assert not retry_task.done()
+        await asyncio.sleep(0.05)
+        assert discover_calls == 1
+
+        # Main relay recovers (delivers AVC sequence header + keyframe).
+        cam.relay._consecutive_failures = 0
+        cam.relay._stream_established = True
+        cam.relay._media_changed.set()
+
+        await asyncio.wait_for(cam.substream_retry_task, timeout=2.0)
+        assert discover_calls == 2
+        assert cam.substream_ready is True
+        assert cam.substream_relay is not None
+        assert cam.relay.active_channels == ["video1"]
+        assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
+    finally:
+        await svc._stop_camera_pipelines(svc._cameras["CAM_OUTAGE"])
+
+
+async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Path, monkeypatch):
+    """When main stays healthy during substream failure (#409), retries back off and eventually stop."""
+    from keystone import aiport as aiport_mod
+
+    discover_calls = 0
+    probe_should_succeed = True
+    sleep_delays: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+        nonlocal discover_calls
+        discover_calls += 1
+        return OnvifSubstream(
+            url=stream_url.replace("stream1", "stream2"),
+            profile_token="profile_2",
+            width=640,
+            height=360,
+            fps=20,
+            bitrate_kbps=512,
+        )
+
+    async def fake_ready(self: FlvStreamRelay, *, timeout: float = 15.0, max_failures: int = 2) -> bool:
+        if not probe_should_succeed:
+            self.last_error = "500 ServerInternal"
+            return False
+        return True
+
+    async def recording_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fake_ready)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+
+    cfg = Config(state_dir=tmp_path / "state")
+    cfg.aiport.enabled = True
+    cfg.resolve_defaults()
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+
+    try:
+        await svc._handle_onvif_stream_control(
+            {
+                "deviceID": "CAM_SINGLE",
+                "streamUrl": "rtsp://127.0.0.1:554/stream1",
+                "width": 2560,
+                "height": 1440,
+                "fps": 20,
+                "audio": False,
+            }
+        )
+        cam = svc._cameras["CAM_SINGLE"]
+        sink = {"avSerializer": {"destinations": ["tcp://127.0.0.1:7550"], "parameters": {"streamName": "s"}}}
+        await svc._handle_change_video_settings(
+            {"deviceID": "CAM_SINGLE", "video": {"video1": sink, "video2": sink, "video3": sink}}
+        )
+        assert cam.substream_task is not None
+        await cam.substream_task
+        assert cam.substream_ready is True
+        assert discover_calls == 1
+
+        # Main stream is healthy when substream fails, and subsequent probes keep failing.
+        assert cam.relay is not None
+        cam.relay._stream_established = True
+        cam.relay._consecutive_failures = 0
+        probe_should_succeed = False
+        monkeypatch.setattr(aiport_mod.asyncio, "sleep", recording_sleep)
+
+        assert cam.substream_relay is not None and cam.substream_relay._on_unavailable is not None
+        cam.substream_relay._on_unavailable()
+        assert cam.substream_fallback_task is not None
+        await cam.substream_fallback_task
+
+        assert cam.substream_retry_task is not None
+        await asyncio.wait_for(cam.substream_retry_task, timeout=2.0)
+
+        assert [d for d in sleep_delays if d >= 1.0] == list(aiport_mod._SUBSTREAM_RECOVERY_BACKOFF_S)
+        assert discover_calls == 1 + len(aiport_mod._SUBSTREAM_RECOVERY_BACKOFF_S)
+        assert cam.substream_ready is False
+        assert cam.substream_relay is None
+        assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+    finally:
+        await svc._stop_camera_pipelines(svc._cameras["CAM_SINGLE"])
+

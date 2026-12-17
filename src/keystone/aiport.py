@@ -268,6 +268,8 @@ class PairedCameraState:
     substream_relay: FlvStreamRelay | None = None
     substream_task: asyncio.Task[None] | None = None
     substream_fallback_task: asyncio.Task[None] | None = None
+    substream_retry_task: asyncio.Task[None] | None = None
+    substream_recovery_failures: int = 0
     substream_skip_logged: bool = False
     analyzer_task: asyncio.Task[None] | None = None
     motion_listener: asyncio.Task[None] | None = None
@@ -394,6 +396,8 @@ class MotionDecoderSchedule:
 # Target interval per camera. Queued frames can trigger native face scans closer together.
 FACE_SCAN_INTERVAL_S = 1.5
 _SUBSTREAM_CHANNELS = ("video2", "video3")
+_SUBSTREAM_RECOVERY_OUTAGE_DELAY_S = 2.0
+_SUBSTREAM_RECOVERY_BACKOFF_S = (300.0, 900.0, 3600.0)
 # A quality=max snapshot uses the analyzer's frames only while they are this recent.
 LIVE_FRAME_MAX_AGE_S = 10.0
 ANALYZER_STALL_SECONDS = 180
@@ -2448,6 +2452,7 @@ class AiPortService:
                 return {"status": "error", "description": "AI Port is stopping"}
             cam.stream_url = stream_url
             self._clear_substream_state(cam)
+            cam.substream_recovery_failures = 0
             cam.hwaccel_disabled = False
             cam.latest_frame = b""
             cam.latest_frame_at = 0.0
@@ -2482,6 +2487,7 @@ class AiPortService:
             onvif
             and not cam.substream_url
             and (cam.substream_task is None or cam.substream_task.done())
+            and (cam.substream_retry_task is None or cam.substream_retry_task.done())
             and self._camera_substream_discovery_enabled(cam)
         ):
             cam.substream_task = asyncio.create_task(
@@ -2630,6 +2636,11 @@ class AiPortService:
                 or cam.substream_relay is not failed_relay
             ):
                 return
+            coincident_outage = (
+                cam.relay is None
+                or not cam.relay.stream_established
+                or cam.relay.consecutive_failures > 0
+            )
             LOG.warning(
                 "AI Port substream relay failed for %s; falling back to main relay for video2/video3",
                 cam.device_id,
@@ -2651,20 +2662,101 @@ class AiPortService:
                 for ch_key, (dest, stream_name) in sub_channels.items():
                     cam.relay.set_channel(ch_key, dest, stream_name)
                 cam.relay.start()
+            if cam.relay is not None:
+                self._schedule_substream_recovery(cam, coincident_outage=coincident_outage)
+
+    def _schedule_substream_recovery(
+        self, cam: PairedCameraState, *, coincident_outage: bool
+    ) -> None:
+        if self._stopping or cam.stopping_pipelines or not self._camera_substream_discovery_enabled(cam):
+            return
+        if cam.substream_retry_task is not None and not cam.substream_retry_task.done():
+            return
+        if coincident_outage:
+            cam.substream_recovery_failures = 0
+        else:
+            cam.substream_recovery_failures += 1
+            if cam.substream_recovery_failures > len(_SUBSTREAM_RECOVERY_BACKOFF_S):
+                LOG.info(
+                    "AI Port giving up ONVIF substream recovery for %s after %d healthy-main failure(s)",
+                    cam.device_id,
+                    cam.substream_recovery_failures - 1,
+                )
+                return
+        cam.substream_retry_task = asyncio.create_task(
+            self._recover_substream_after_fallback(
+                cam, cam.stream_url, coincident_outage=coincident_outage
+            ),
+            name=f"keystone-substream-retry-{cam.device_id}",
+        )
+
+    def _can_retry_substream(self, cam: PairedCameraState, stream_url: str) -> bool:
+        return (
+            not self._stopping
+            and self._cameras.get(cam.device_id) is cam
+            and not cam.stopping_pipelines
+            and cam.stream_url == stream_url
+            and not cam.substream_url
+            and self._camera_substream_discovery_enabled(cam)
+        )
+
+    async def _recover_substream_after_fallback(
+        self,
+        cam: PairedCameraState,
+        stream_url: str,
+        *,
+        coincident_outage: bool,
+    ) -> None:
+        outage_attempt = coincident_outage
+        while self._can_retry_substream(cam, stream_url):
+            relay = cam.relay
+            if relay is None or not await relay.wait_until_established():
+                return
+            delay = (
+                _SUBSTREAM_RECOVERY_OUTAGE_DELAY_S
+                if outage_attempt
+                else _SUBSTREAM_RECOVERY_BACKOFF_S[cam.substream_recovery_failures - 1]
+            )
+            await asyncio.sleep(delay)
+            if not self._can_retry_substream(cam, stream_url):
+                return
+            relay = cam.relay
+            if relay is None:
+                return
+            if not relay.stream_established:
+                continue
+            if await self._discover_and_attach_substream(cam, stream_url):
+                return
+            if not self._can_retry_substream(cam, stream_url):
+                return
+            relay = cam.relay
+            if relay is not None and (not relay.stream_established or relay.consecutive_failures > 0):
+                cam.substream_recovery_failures = 0
+                outage_attempt = True
+                continue
+            outage_attempt = False
+            cam.substream_recovery_failures += 1
+            if cam.substream_recovery_failures > len(_SUBSTREAM_RECOVERY_BACKOFF_S):
+                LOG.info(
+                    "AI Port giving up ONVIF substream recovery for %s after %d healthy-main failure(s)",
+                    cam.device_id,
+                    cam.substream_recovery_failures - 1,
+                )
+                return
 
     async def _discover_and_attach_substream(
         self, cam: PairedCameraState, stream_url: str
-    ) -> None:
+    ) -> bool:
         try:
             sub = await discover_onvif_substream(stream_url, main_width=cam.width)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOG.debug("ONVIF substream discovery failed for %s: %s", cam.device_id, exc)
-            return
+            return False
 
         if sub is None:
-            return
+            return False
 
         # Probe the substream relay for a valid H.264 sequence header + keyframe before
         # moving video2/video3 off cam.relay so single-session or non-H.264 substreams
@@ -2676,10 +2768,10 @@ class AiPortService:
                 or cam.stopping_pipelines
                 or cam.stream_url != stream_url
             ):
-                return
+                return False
             await self._stop_substream_relay(cam)
             if self._stopping:
-                return
+                return False
             probe_relay = self._create_substream_relay(cam, sub.url)
             cam.substream_relay = probe_relay
             probe_timeout = (
@@ -2705,7 +2797,7 @@ class AiPortService:
                             await self._stop_substream_relay(cam)
                         else:
                             await probe_relay.stop()
-                        return
+                        return False
 
                     if not ready or probe_relay.avc_incompatible or probe_relay.unavailable:
                         LOG.warning(
@@ -2719,7 +2811,7 @@ class AiPortService:
                         )
                         await self._stop_substream_relay(cam)
                         self._clear_substream_state(cam)
-                        return
+                        return False
 
                     cam.substream_url = sub.url
                     cam.substream_ready = True
@@ -2746,6 +2838,7 @@ class AiPortService:
                         probe_relay.start()
                     else:
                         await self._stop_substream_relay(cam)
+                    return True
             except asyncio.CancelledError:
                 await probe_relay.stop()
                 raise
@@ -3915,6 +4008,11 @@ class AiPortService:
         if fb_task is not None:
             fb_task.cancel()
             await join_cancelled_task(fb_task)
+        retry_task = cam.substream_retry_task
+        cam.substream_retry_task = None
+        if retry_task is not None:
+            retry_task.cancel()
+            await join_cancelled_task(retry_task)
         await self._stop_substream_relay(cam)
         if cam.relay is not None:
             await cam.relay.stop()

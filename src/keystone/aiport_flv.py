@@ -1220,6 +1220,23 @@ class FlvStreamRelay:
         finally:
             self._probe_waiters -= 1
 
+    @property
+    def stream_established(self) -> bool:
+        return self._stream_established
+
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    async def wait_until_established(self) -> bool:
+        """Wait passively until the current stream session delivers an AVC sequence header and keyframe."""
+        while not self._stopped and not self.avc_incompatible and not self.unavailable:
+            if self._stream_established:
+                return True
+            self._media_changed.clear()
+            await self._media_changed.wait()
+        return False
+
     async def wait_until_ready(
         self, *, timeout: float = 15.0, max_failures: int = 2
     ) -> bool:
@@ -1662,6 +1679,7 @@ class FlvStreamRelay:
                     )
             finally:
                 self.running = False
+                self._stream_established = False
                 self._stream_has_audio = False
                 audio_upgraded = self._audio_upgrade_pending
                 self._audio_upgrade_pending = False
