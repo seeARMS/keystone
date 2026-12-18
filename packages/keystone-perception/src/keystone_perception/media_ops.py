@@ -20,6 +20,8 @@ from .pipeline import UnsupportedAdapterError
 
 VIDEO_LIMIT = 10 * 1024 * 1024
 IMAGE_LIMIT = 4 * 1024 * 1024
+NATIVE_CROP_MAX_WIDTH = 4096
+CROP_MAX_EDGE = 1920
 
 
 def map_subject_kind(label):
@@ -331,24 +333,39 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     if not isinstance(crop, bool):
         raise ValueError("Invalid crop flag")
     padding = number(body.get("crop_padding", 0.15), 0, 0.5)
+    can_crop = crop and (kind in DETECTABLE_KINDS or hint is not None)
+    extract_width = NATIVE_CROP_MAX_WIDTH if can_crop else int(width)
     video = await read_media(service.session, body, "", VIDEO_LIMIT)
     async with extraction_slots:
-        jpeg, region = await select_frame(service, ffmpeg, video, timestamp, int(width), kind, hint)
+        jpeg, region = await select_frame(service, ffmpeg, video, timestamp, extract_width, kind, hint)
     result = await asyncio.to_thread(
-        frame_result, jpeg, (region or hint) if crop else None, padding
+        frame_result, jpeg, (region or hint) if crop else None, padding, int(width)
     )
     if kind is not None:
         result["thumbnail_region"] = region
     return result
 
 
-def frame_result(jpeg, box, padding):
+def frame_result(jpeg, box, padding, max_width=None):
     with Image.open(io.BytesIO(jpeg)) as image:
+        wide_bytes = jpeg
+        wide_width, wide_height = image.width, image.height
+        if max_width is not None and image.width > max_width:
+            wide_width = max_width
+            wide_height = (
+                max(2, round(image.height * max_width / image.width / 2) * 2)
+                if image.height >= 2
+                else 1
+            )
+            wide = image.resize((wide_width, wide_height), Image.Resampling.LANCZOS)
+            wide_out = io.BytesIO()
+            wide.save(wide_out, format="JPEG", quality=90)
+            wide_bytes = wide_out.getvalue()
         result = {
-            "image_base64": base64.b64encode(jpeg).decode("ascii"),
+            "image_base64": base64.b64encode(wide_bytes).decode("ascii"),
             "mime_type": "image/jpeg",
-            "width": image.width,
-            "height": image.height,
+            "width": wide_width,
+            "height": wide_height,
         }
         if box:
 
@@ -361,6 +378,8 @@ def frame_result(jpeg, box, padding):
             left, right = bounds(box["x"], box["w"], image.width)
             top, bottom = bounds(box["y"], box["h"], image.height)
             crop = image.crop((left, top, right, bottom))
+            if max(crop.width, crop.height) > CROP_MAX_EDGE:
+                crop.thumbnail((CROP_MAX_EDGE, CROP_MAX_EDGE), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             crop.save(output, format="JPEG", quality=90)
             result.update(

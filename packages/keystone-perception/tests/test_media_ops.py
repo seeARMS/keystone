@@ -130,14 +130,51 @@ async def test_real_clip(client, tmp_path):
         ],
         check=True,
     )
-    body = {
-        "timestamp_sec": 0.1,
-        "video_base64": base64.b64encode(path.read_bytes()).decode(),
-        "max_width": 160,
-    }
+    video_b64 = base64.b64encode(path.read_bytes()).decode()
+    body = {"timestamp_sec": 0.1, "video_base64": video_b64, "max_width": 160}
     result = await (await client[0].post("/v1/extract-frame", json=body)).json()
     assert (result["width"], result["height"]) == (160, 80)
     assert "subject_crop_base64" not in result and "thumbnail_region" not in result
+
+    crop_body = {
+        **body,
+        "return_subject_crop": True,
+        "hint_box": {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5},
+        "crop_padding": 0,
+    }
+    cropped = await (await client[0].post("/v1/extract-frame", json=crop_body)).json()
+    assert (cropped["width"], cropped["height"]) == (160, 80)
+    with Image.open(io.BytesIO(base64.b64decode(cropped["image_base64"]))) as wide:
+        assert wide.size == (160, 80)
+    # Crop is sliced at native 320x160 before downscaling the wide poster to 160x80.
+    assert (cropped["subject_crop_width"], cropped["subject_crop_height"]) == (160, 80)
+    with Image.open(io.BytesIO(base64.b64decode(cropped["subject_crop_base64"]))) as crop:
+        assert crop.size == (160, 80) and crop.format == "JPEG"
+
+
+def test_frame_result_caps_wide_poster_and_large_crop():
+    output = io.BytesIO()
+    Image.new("RGB", (2400, 1200)).save(output, "JPEG")
+    large = output.getvalue()
+
+    cropped = media_ops.frame_result(
+        large, {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}, 0, max_width=1280
+    )
+    assert (cropped["width"], cropped["height"]) == (1280, 640)
+    assert (cropped["subject_crop_width"], cropped["subject_crop_height"]) == (1920, 960)
+
+    wide_only = media_ops.frame_result(large, None, 0, max_width=1280)
+    assert (wide_only["width"], wide_only["height"]) == (1280, 640)
+    assert "subject_crop_base64" not in wide_only
+
+
+async def test_native_extract_skipped_without_crop_source(client, monkeypatch):
+    extract = AsyncMock(return_value=jpeg())
+    monkeypatch.setattr(media_ops, "extract_jpeg_at", extract)
+    body = {**VIDEO, "max_width": 640, "return_subject_crop": True}
+    result = await (await client[0].post("/v1/extract-frame", json=body)).json()
+    assert extract.await_args.args[3] == 640
+    assert "subject_crop_base64" not in result
 
 
 @pytest.mark.parametrize(
