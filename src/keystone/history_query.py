@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from keystone_perception.config import normalize_camera_id
 
 if TYPE_CHECKING:
     from .history import HistoryStore
@@ -220,4 +223,70 @@ def query_history(store: HistoryStore, query: HistoryQuery) -> dict[str, Any]:
         "counts": counts,
         "cameraCounts": camera_counts,
         "nextCursor": next_cursor,
+    }
+
+
+def query_episodes(
+    store: HistoryStore, params: Mapping[str, str], allowed_cameras: list[str]
+) -> dict[str, Any]:
+    """Page complete episodes, keeping later activity out of subsequent pages."""
+    raw_limit = params.get("limit", "10")
+    if not re.fullmatch(r"[0-9]{1,2}", raw_limit) or not 1 <= int(raw_limit) <= 25:
+        raise ValueError("limit must be between 1 and 25")
+    limit = int(raw_limit)
+    offset = 0
+    with store.read_connection() as conn:
+        conn.execute("BEGIN")
+        if "cursor" in params:
+            if not re.fullmatch(r"[0-9]{1,18}\.[0-9]{1,18}", params["cursor"]):
+                raise ValueError("Invalid episode cursor")
+            snapshot, offset = map(int, params["cursor"].split("."))
+        else:
+            snapshot = conn.execute("SELECT coalesce(max(id), 0) FROM activity").fetchone()[0]
+
+        # Filter before grouping so a removed camera cannot affect times, text or counts.
+        where = "activity_id <= ? AND a.timestamp >= ? AND camera_key != ''"
+        args: list[int | str] = [snapshot, int(time.time() * 1000) - RETENTION_MS]
+        if allowed_cameras:
+            where += " AND camera_key IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps([normalize_camera_id(c) for c in allowed_cameras]))
+        rows = conn.execute(
+            f"""SELECT episode_id, min(start_ms) AS first, max(end_ms) AS last,
+                       count(DISTINCT camera_key) AS cameras
+                FROM episode_event JOIN activity a ON a.id = activity_id
+                WHERE {where}
+                GROUP BY episode_id HAVING cameras >= 2
+                ORDER BY first DESC, episode_id DESC LIMIT ? OFFSET ?""",
+            [*args, limit + 1, offset],
+        ).fetchall()
+        items = {
+            row["episode_id"]: {
+                "id": row["episode_id"], "startMs": row["first"], "endMs": row["last"],
+                "durationMs": row["last"] - row["first"], "cameraCount": row["cameras"],
+                "events": [],
+            }
+            for row in rows[:limit]
+        }
+        for row in conn.execute(
+            f"""SELECT episode_id, event_id, start_ms, end_ms, description, a.camera_id,
+                       json_extract(a.payload, '$.cameraName') AS name,
+                       json_extract(a.payload, '$.thumbnail') AS thumbnail
+                FROM episode_event JOIN activity a ON a.id = activity_id
+                WHERE {where} AND episode_id IN (SELECT value FROM json_each(?))
+                ORDER BY start_ms, event_id""",
+            [*args, json.dumps(list(items))],
+        ):
+            items[row["episode_id"]]["events"].append({
+                "eventId": row["event_id"], "cameraId": row["camera_id"],
+                "cameraName": row["name"] or row["camera_id"],
+                "timestamp": row["start_ms"], "endMs": row["end_ms"],
+                "description": row["description"],
+                **({"thumbnail": row["thumbnail"]} if row["thumbnail"] else {}),
+            })
+
+    for item in items.values():
+        item["description"] = " ".join(dict.fromkeys(e["description"] for e in item["events"]))
+    return {
+        "items": list(items.values()),
+        "nextCursor": f"{snapshot}.{offset + limit}" if len(rows) > limit else None,
     }

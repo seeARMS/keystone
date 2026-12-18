@@ -206,6 +206,10 @@ class KeystoneRuntime:
             "searchDb": self.search_db.status(),
             "aiport": self.aiport.status() if self.aiport else {"enabled": False},
             "animalReview": animals is not None,
+            "episodes": (
+                ai_key and self.config.vision.captions_enabled
+                and self.config.vision.cross_camera_context_seconds > 0
+            ),
             "animalReid": animals.status() if animals else {"enabled": False},
             "worker": self.worker.status() if self.worker else {},
             "vision": {
@@ -580,6 +584,7 @@ class KeystoneRuntime:
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
                 history=self.history,
+                episode_vision=self.config.vision if self.config.device.enabled else None,
                 allowed_clients=self.config.web.allowed_clients,
                 external_origin=self.config.web.external_origin,
                 vision_slot=self.worker.dashboard_vision_slot if self.worker else None,

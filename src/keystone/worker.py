@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 from collections import Counter, OrderedDict, deque
 from collections.abc import (
     AsyncIterator,
@@ -82,7 +83,7 @@ from .enhancer import FaceEnhancer
 from .event_clips import EventClips
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .frame_cache import EventFrameCache
-from .history import MAX_THUMB_ITEMS, HistoryStore
+from .history import MAX_THUMB_ITEMS, EpisodeLinks, HistoryStore
 from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
@@ -1690,6 +1691,8 @@ class WorkerService:
         self.recent_activity: deque[dict[str, Any]] = deque(maxlen=ACTIVITY_MAX_ITEMS)
         self._recent_sightings: deque[_RecentSighting] = deque(maxlen=96)
         self._episode_seq = itertools.count(1)
+        # Matching uses process-local integers. Namespace only the persisted links.
+        self._episode_namespace = uuid.uuid4().hex
         self._event_identities: OrderedDict[str, list[Identity]] = OrderedDict()
 
     @asynccontextmanager
@@ -1716,7 +1719,8 @@ class WorkerService:
         return camera_id
 
     async def record_activity(
-        self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None, worker_event: bool = False
+        self, entry: dict[str, Any], *, thumb_jpeg: bytes | None = None,
+        worker_event: bool = False, episodes: EpisodeLinks | None = None,
     ) -> dict[str, Any]:
         item = dict(entry)
         cam_id = str(item.get("cameraId") or "")
@@ -1724,7 +1728,7 @@ class WorkerService:
             item["cameraName"] = self._camera_label(cam_id)
         item = append_activity(self.recent_activity, item, thumb_jpeg=thumb_jpeg)
         if self.history is not None:
-            await self.history.record_async(dict(item), worker_event=worker_event)
+            await self.history.record_async(dict(item), worker_event=worker_event, episodes=episodes)
         return item
 
     @staticmethod
@@ -2084,9 +2088,9 @@ class WorkerService:
         subjects: Sequence[str] | None = None,
         animals: Sequence[str] | None = None,
         vehicle_interaction: str | None = None,
-    ) -> None:
+    ) -> EpisodeLinks | None:
         if not self.config.vision.allows_camera(camera_id):
-            return
+            return None
         # Keep stored descriptions for matching heuristics and redact verified names and plates.
         # Prompt appearance hints and verified identity propagation use separate structured fields.
         raw_desc = description.strip()
@@ -2110,7 +2114,7 @@ class WorkerService:
             or _is_empty_description(desc, subjects=subjects)
             or self.config.vision.cross_camera_context_seconds <= 0
         ):
-            return
+            return None
 
         # Group multi-view CLIP vectors per object class, preserving chronological order.
         grouped: dict[str | None, list[list[float]]] = {}
@@ -2124,7 +2128,7 @@ class WorkerService:
                 if norm_class in _SNAPSHOT_TYPES:
                     grouped.setdefault(norm_class, [])
         if not grouped:
-            return
+            return None
 
         now = time.monotonic()
         label = self._camera_label(camera_id)
@@ -2187,7 +2191,7 @@ class WorkerService:
         if subjects is None and species:
             full_frame_subject = "animal"
         tracker_counts = class_trackers or {}
-        added = 0
+        recorded = []
         for norm_class, raw_vecs in grouped.items():
             if norm_class and not mentions_class(norm_class):
                 # In mixed-class events (e.g. vehicle + distant person), never attach a
@@ -2262,9 +2266,16 @@ class WorkerService:
                     full_frame_subject=full_frame_subject if norm_class is None else None,
                 )
             )
-            added += 1
-            if added >= 4:
+            recorded.append(ep_id)
+            if len(recorded) >= 4:
                 break
+
+        if not recorded or not event_id.strip() or start_ms <= 0:
+            return None
+        return EpisodeLinks(
+            tuple(f"{self._episode_namespace}-{ep}" for ep in dict.fromkeys(recorded)),
+            start_ms, max(start_ms, end_ms), desc,
+        )
 
     # ------------------------------------------------------------------ faces / identities
 
@@ -4509,6 +4520,7 @@ class WorkerService:
             or any((t[3] or "").lower() == "animal" for t in targets)
         )
         detected_types = sorted(protect_types)
+        episodes = None
         skip_reason = self._caption_skip_reason(camera_id, detected_types)
         if self.vision.enabled and skip_reason is None:
             async with self._vlm_gate.caption(camera_id, event_id) as slot:
@@ -4745,7 +4757,7 @@ class WorkerService:
                     vlm_result.description, reconciled_wildlife.append_species
                 )
 
-                self._record_sightings(
+                episodes = self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
                     end_ms=end_ms,
@@ -5077,6 +5089,7 @@ class WorkerService:
         await self.record_activity(
             {**event_record, "kind": "caption"},
             worker_event=True,
+            episodes=episodes,
             thumb_jpeg=self._pick_activity_thumb(
                 face_result,
                 plate_result,
@@ -5204,6 +5217,7 @@ class WorkerService:
         describe_wildlife = None
         trigger_objects = extract_trigger_objects(body)
         detected_types = sorted(event_detection_types(body))
+        episodes = None
         skip_reason = self._caption_skip_reason(camera_id, detected_types)
         if skip_reason is not None:
             self._record_caption_skip(job, skip_reason, detected_types)
@@ -5302,7 +5316,7 @@ class WorkerService:
                     vlm_result.description = with_detected_animals(
                         vlm_result.description, describe_wildlife.append_species
                     )
-                self._record_sightings(
+                episodes = self._record_sightings(
                     camera_id=camera_id,
                     start_ms=start_ms,
                     end_ms=end_ms,
@@ -5372,6 +5386,7 @@ class WorkerService:
         await self._await_frame_write(job)
         await self.record_activity(
             activity,
+            episodes=episodes,
             thumb_jpeg=self._pick_activity_thumb(face_result, None, img_bytes),
         )
         if skip_reason is None:

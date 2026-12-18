@@ -35,10 +35,11 @@ from keystone_perception.server import MEDIA_TIMEOUT_S
 from .animal_reid import AnimalShadow
 from .auth import normalize_ip
 from .brand import APP_NAME
+from .config import VisionConfig
 from .event_clips import EventClips
 from .frame_cache import EventFrameCache
 from .history import HistoryStore
-from .history_query import HistoryQuery, query_history
+from .history_query import HistoryQuery, query_episodes, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
@@ -314,6 +315,7 @@ def create_status_app(
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
     history: HistoryStore | None = None,
+    episode_vision: VisionConfig | None = None,
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
     animal_shadow: AnimalShadow | None = None,
@@ -452,6 +454,25 @@ def create_status_app(
             raise web.HTTPServiceUnavailable(text="Activity history is unavailable") from exc
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
+    async def api_episodes(request: web.Request) -> web.Response:
+        assert history is not None and episode_vision is not None
+        if not episode_vision.captions_enabled or episode_vision.cross_camera_context_seconds <= 0:
+            raise web.HTTPNotFound()
+        try:
+            result = await asyncio.to_thread(
+                query_episodes, history, dict(request.query), episode_vision.allowed_cameras
+            )
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+        except (sqlite3.Error, OSError) as exc:
+            raise web.HTTPServiceUnavailable(text="Episode history is unavailable") from exc
+        if event_clips is not None:
+            for episode in result["items"]:
+                for event in episode["events"]:
+                    if event_clips.can_link(event["eventId"]):
+                        event["clipAvailable"] = True
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
     async def healthz(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
 
@@ -472,6 +493,8 @@ def create_status_app(
     app.router.add_get("/api/activity", api_activity)
     if history is not None:
         app.router.add_get("/api/history", api_history)
+        if episode_vision is not None:
+            app.router.add_get("/api/episodes", api_episodes)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
     return app
