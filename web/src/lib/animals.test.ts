@@ -1,6 +1,6 @@
-import { expect, it } from "vitest"
+import { expect, it, vi } from "vitest"
 
-import { animalApi, animalCameras, displayScore, parseScore, outcome, reviewedCounts, type Detection } from "./animals"
+import { animalApi, refreshAnimals, animalCameras, displayScore, parseScore, outcome, reviewedCounts, reviewSearch, type Detection } from "./animals"
 
 it.each(["/", "/api/hassio_ingress/session/"])("resolves animal requests under %s", (prefix) => {
   const dashboard = new URL(prefix, "https://dashboard.example")
@@ -48,4 +48,54 @@ it("scales edits once, retaining unchanged values at full precision", () => {
   for (const s of ["", "NaN", "Infinity", "100.1", "-100.1", "1.11"])
     expect(() => parseScore("min_similarity", s, null)).toThrow()
   expect(() => parseScore("min_margin", "-0.1", null)).toThrow()
+})
+
+it("requests only totals when closed and preserves the filtered review cursor on refresh", () => {
+  expect(reviewSearch(null)).toBe("")
+  const query = { filter: "wrong", animal: "cat & dog", cursors: ["100:52", "99:25"] }
+  const path = animalApi + reviewSearch(query, 77)
+  const url = new URL(path, "https://dashboard.example/api/hassio_ingress/session/")
+  expect(url.pathname).toBe("/api/hassio_ingress/session/api/animals")
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    review: "wrong", animal: "cat & dog", anchor: "77", before: "99:25",
+  })
+  expect(reviewSearch({ filter: "all", animal: "", cursors: [] })).toBe("?review=all")
+})
+
+it("skips a three-second tick during a slow refresh and recovers after failure", async () => {
+  vi.useFakeTimers()
+  try {
+    const load = vi.fn(async () => {})
+      .mockImplementationOnce(() => new Promise<void>((resolve) => setTimeout(resolve, 4000)))
+      .mockRejectedValueOnce(new Error("offline"))
+    const pending = { current: null }
+    const refresh = () => refreshAnimals(pending, load)
+    const first = refresh()
+    await vi.advanceTimersByTimeAsync(3000)
+    await refresh()
+    expect(load).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(3000)
+    await first
+    await expect(refresh()).rejects.toThrow("offline")
+    await vi.advanceTimersByTimeAsync(3000)
+    await refresh()
+    expect(load).toHaveBeenCalledTimes(3)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it("lets navigation start a new GET without an old response unlocking it", async () => {
+  const pending = { current: null }
+  const old = refreshAnimals(pending, async () => {})
+  let finish!: () => void
+  const page = new Promise<void>((resolve) => { finish = resolve })
+  const loadPage = vi.fn(() => page)
+  const next = refreshAnimals(pending, loadPage)
+  await old
+  expect(loadPage).toHaveBeenCalledTimes(1)
+  await refreshAnimals(pending, loadPage)
+  expect(loadPage).toHaveBeenCalledTimes(1)
+  finish()
+  await next
 })

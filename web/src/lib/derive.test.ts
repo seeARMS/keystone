@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest"
 
-import { animalSummary } from "@/lib/animals"
 import demo from "@/test/fixtures/demo.json"
 import {
   cameraTotals,
@@ -987,18 +986,13 @@ describe("Animal recognition service", () => {
   })
 
   it("separates automatic and confirmed matches and counts actual photos", () => {
-    const counts = animalSummary([{ refs: [{ id: "x", photo: true }, { id: "y", photo: false }] }], [
-      { identity: "one", review: "one", inferenceMs: 120 },
-      { identity: "one", review: null },
-      { identity: "one", review: "foreign", inferenceMs: 100 },
-      { identity: "unknown", review: "foreign" },
-    ])
+    const counts = { registered: 1, photos: 1, assigned: 3, total: 4, confirmed: 1, averageMs: 110 }
     const input = { ...active, inference: { "pet-reid": { provider: "OpenVINO(GPU)", lastSuccessAt: 1234567890000 } } }
     const card = (shadow: boolean) => deriveServices(input, [], [], {
       ...counts, integration: { enabled: true, shadow, publish: true }, protectReady: true,
     }).find((s) => s.id === "animals")!
     expect(card(true).stats?.map((s) => s.value)).toEqual(["3 / 4", "1", "1"])
-    expect(counts.photos).toBe(1)
+    expect(card(true).headlineSub).toBe("1 ref photo")
     expect(card(true).chips[1].label).toBe("OpenVINO · GPU")
     expect(card(true).rows.map((r) => r.value)).toEqual(["110 ms", expect.any(String), "On", "Off"])
     expect(card(false).rows.at(-1)?.value).toBe("On")

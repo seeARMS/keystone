@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager
+from itertools import batched
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
@@ -29,6 +30,9 @@ CREATE TABLE IF NOT EXISTS settings(model TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS animal_integration(
  id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, shadow INTEGER NOT NULL, publish INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS animal_event ON detections(json_extract(prediction,'$.eventId'));
+CREATE INDEX IF NOT EXISTS animal_stats ON detections(
+ json_extract(prediction,'$.eventId'), review, json_extract(prediction,'$.identity'),
+ json_extract(prediction,'$.inferenceMs'), json_type(prediction,'$.inferenceMs'), created);
 CREATE TABLE IF NOT EXISTS animal_thresholds(
  owner TEXT PRIMARY KEY, min_similarity REAL, min_margin REAL, single_min_similarity REAL);
 """
@@ -99,6 +103,142 @@ class Integration(NamedTuple):
         ):
             raise ValueError("Expected three integration switches")
         return cls(**values)
+
+
+REVIEW_PAGE_SIZE = 25
+REVIEW_FILTERS = {
+    "all": "1",
+    "pending": "review IS NULL",
+    "foreign": "review='foreign'",
+    "unknown": "identity='unknown'",
+    "correct": "outcome IN ('correct','rejected')",
+    "wrong": "outcome IN ('wrong','accepted','missed')",
+}
+
+# Keep the event expression identical to the existing animal_event index.
+DETECTION_ROWS = """
+WITH predictions AS (
+    SELECT rowid AS seq, id, created, review, prediction, photo IS NOT NULL AS has_photo,
+           json_extract(prediction,'$.eventId') AS event,
+           json_extract(prediction,'$.identity') AS identity
+    FROM detections
+), classified AS (
+    SELECT *, CASE
+        WHEN review IS NULL OR review IN ('invalid','unsure') THEN NULL
+        WHEN review='foreign' THEN IIF(identity='unknown','rejected','accepted')
+        WHEN identity='unknown' THEN 'missed'
+        WHEN review=identity THEN 'correct'
+        ELSE 'wrong'
+    END AS outcome FROM predictions
+)
+"""
+
+
+def detection_stats(db):
+    categories = {"all": "review IS NOT NULL"}
+    for key in ("correct", "wrong", "missed", "accepted", "rejected"):
+        categories[key] = f"outcome='{key}'"
+    counts = ", ".join(
+        f"COUNT(*) FILTER (WHERE {condition}), COUNT(DISTINCT event) FILTER (WHERE {condition})"
+        for condition in categories.values()
+    )
+    total, events, assigned, average, *pairs = db.execute(DETECTION_ROWS + f"""
+        SELECT COUNT(NULLIF(identity,'')), COUNT(DISTINCT event),
+               COUNT(*) FILTER (WHERE identity NOT IN ('','unknown')),
+               AVG(json_extract(prediction,'$.inferenceMs')) FILTER (
+                   WHERE identity != '' AND json_type(prediction,'$.inferenceMs') IN ('integer','real')
+               ), {counts}
+        FROM classified""").fetchone()
+    reviewed = {
+        key: dict(count=count, events=distinct)
+        for key, (count, distinct) in zip(categories, batched(pairs, 2), strict=True)
+    }
+    return dict(
+        total=total, events=events, assigned=assigned, averageMs=average,
+        confirmed=reviewed["correct"]["count"], reviewed=reviewed,
+    )
+
+
+class ReviewPage(NamedTuple):
+    status: str = "all"
+    animal: str = ""
+    anchor: int | None = None
+    before: tuple[int, int] | None = None
+
+    @classmethod
+    def parse(cls, query):
+        if "review" not in query:
+            return None
+        status = query["review"]
+        if status not in REVIEW_FILTERS:
+            raise ValueError("Invalid review filter")
+
+        def number(raw):
+            value = int(raw)
+            if not 0 <= value < 2**63:
+                raise ValueError("Invalid review cursor")
+            return value
+
+        anchor = number(query["anchor"]) if "anchor" in query else None
+        before = None
+        if "before" in query:
+            created, seq = query["before"].split(":")
+            if anchor is None:
+                raise ValueError("Missing review anchor")
+            before = number(created), number(seq)
+        return cls(status, query.get("animal", ""), anchor, before)
+
+    def fetch(self, db):
+        latest = db.execute("SELECT COALESCE(MAX(rowid),0) FROM detections").fetchone()[0]
+        anchor = latest if self.anchor is None else self.anchor
+        match = REVIEW_FILTERS[self.status]
+        params = {"anchor": anchor, "animal": self.animal, "limit": REVIEW_PAGE_SIZE + 1}
+        if self.animal:
+            match += " AND (identity=:animal OR review=:animal)"
+        # Pin the order to the first request. A new tracker must not move an
+        # older event across the cursor. Match both filters on the same tracker.
+        boundary = ""
+        if self.before:
+            boundary = "WHERE (stamp, last) < (:stamp, :last)"
+            params["stamp"], params["last"] = self.before
+        page = db.execute(DETECTION_ROWS + f"""
+            , events AS (
+                SELECT event, MAX(created) AS stamp, MAX(seq) AS last
+                FROM classified WHERE seq <= :anchor GROUP BY event HAVING MAX({match})
+            ), selected AS (
+                SELECT * FROM events {boundary} ORDER BY stamp DESC, last DESC LIMIT :limit
+            )
+            SELECT event, stamp, last, total FROM (SELECT COUNT(*) AS total FROM events)
+            LEFT JOIN selected ON TRUE ORDER BY stamp DESC, last DESC""", params).fetchall()
+        total = page[0][3]
+        if page[0][0] is None:
+            page = []
+        next_cursor = None
+        if len(page) > REVIEW_PAGE_SIZE:
+            page.pop()
+            next_cursor = f"{page[-1][1]}:{page[-1][2]}"
+
+        # Include hidden trackers for the existing atomic reviewEvent check.
+        groups = {event: [] for event, *_ in page}
+        if groups:
+            params["events"] = json.dumps(list(groups))
+            rows = db.execute(DETECTION_ROWS + f"""
+                SELECT c.event,c.id,c.prediction,c.review,c.has_photo,r.animal,({match})
+                FROM classified c LEFT JOIN refs r ON r.source=c.id
+                WHERE c.event IN (SELECT value FROM json_each(:events))
+                ORDER BY c.created DESC,c.seq DESC""", params)
+            for event, key, pred, review, photo, ref, visible in rows:
+                groups[event].append(dict(
+                    json.loads(pred), id=key, review=review, photo=bool(photo),
+                    reference=ref, matches=bool(visible),
+                ))
+        return dict(
+            detections=[row for group in groups.values() for row in group],
+            page=dict(anchor=anchor, newer=latest > anchor, nextCursor=next_cursor, total=total),
+        )
+
+
+FIRST_REVIEW_PAGE = ReviewPage()
 
 
 class AnimalStore:
@@ -315,26 +455,24 @@ class AnimalStore:
                 self._limits(db),
             )
 
-    def snapshot(self):
+    def snapshot(self, page: ReviewPage | None = FIRST_REVIEW_PAGE):
         with self.transaction() as db:
             animals = {
                 i: dict(id=i, name=n, species=s, refs=[])
                 for i, n, s in db.execute("SELECT * FROM animals ORDER BY name")
             }
+            photos = 0
             for key, owner, photo in db.execute("SELECT id,animal,photo IS NOT NULL FROM refs"):
                 animals[owner]["refs"].append(dict(id=key, photo=bool(photo)))
-            rows = db.execute("""SELECT d.id,d.prediction,d.review,d.photo IS NOT NULL,
-                r.animal FROM detections d LEFT JOIN refs r ON r.source=d.id
-                ORDER BY d.created DESC,d.rowid DESC""")
-            detections = [
-                dict(json.loads(pred), id=i, review=review, photo=bool(photo), reference=ref)
-                for i, pred, review, photo, ref in rows
-            ]
+                photos += photo
+            summary = detection_stats(db)
+            summary.update(registered=len(animals), photos=photos)
             limits = self._limits(db)
             for animal in animals.values():
                 animal["limits"] = limits.get(animal["id"], dict.fromkeys(LIMITS))
             return dict(
-                animals=list(animals.values()), detections=detections, limits=limits[""],
+                animals=list(animals.values()), summary=summary, limits=limits[""],
+                **(page.fetch(db) if page else {}),
                 integration=self.integration._asdict(),
             )
 
