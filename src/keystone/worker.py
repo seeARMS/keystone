@@ -4394,6 +4394,7 @@ class WorkerService:
                 clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
 
         animal_results = []
+        animal_absent = False
         defer_animals = self.animal_reid and (self.animal_reid.cold or (snapshot_mode and not clip_backend))
         if self.animal_reid and not defer_animals:
             # A late clip can put a different frame at the requested time in frame_cache.
@@ -4717,6 +4718,9 @@ class WorkerService:
                     )
                     LOG.info("Animal detail review crops=%d outcome=%s", len(regions), outcome)
                     if outcome == "absent":
+                        animal_absent = True
+                        if animal_results:
+                            await self.animal_reid.mark_absent(animal_results)
                         animal_results = []
                     if outcome in ("uncertain", "conflict", "absent"):
                         # Keep one consistent answer for captions, search, sightings and callbacks.
@@ -5097,7 +5101,9 @@ class WorkerService:
         )
 
         if defer_animals:
-            self._shadow_animals(body, cached_frames | extra_frames)
+            results = self._shadow_animals(body, cached_frames | extra_frames)
+            if animal_absent:
+                await self.animal_reid.mark_absent(results)
 
     async def _post_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],

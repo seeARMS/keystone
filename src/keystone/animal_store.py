@@ -307,12 +307,19 @@ class AnimalStore:
                 and old.get("box") == list(row["box"])
             ]
 
+    def mark_absent(self, key):
+        with self.transaction() as db:
+            db.execute(
+                """UPDATE detections SET prediction=json_set(prediction,'$.vlmAbsent',json('true'))
+                   WHERE id=?""", (key,)
+            )
+
     def summary_data(self, event, camera):
         with self.transaction() as db:
             return (
                 self._event_rows(db, event, camera),
                 dict(db.execute("SELECT id,name FROM animals")),
-                self._limits(db),
+                self._recognition(db),
             )
 
     def snapshot(self):

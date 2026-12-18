@@ -101,6 +101,7 @@ class AnimalShadow:
         self.protect_allowed: Callable[[str | None], bool] = lambda camera: False
         self._seen: OrderedDict[tuple[str, str, int], tuple[int, Region, Detection]] = OrderedDict()
         self._pending: deque[tuple[dict, bytes, Region, Detection]] = deque()
+        self._absent: set[Detection] = set()
         self._task: asyncio.Task | None = None
         self._session = None
         self._load_error: str | None = None
@@ -141,6 +142,21 @@ class AnimalShadow:
         if self._task is not None:
             await self._task
 
+    async def mark_absent(self, detections: list[Detection]) -> None:
+        for result in detections:
+            if result.done():
+                await self._mark_absent(result.result())
+            else:
+                # Let the consumer persist the verdict without delaying the callback.
+                self._absent.add(result)
+
+    async def _mark_absent(self, key: str | None) -> None:
+        if key is not None:
+            try:
+                await asyncio.to_thread(self.store.mark_absent, key)
+            except Exception as exc:
+                LOG.warning("Animal detail review storage unavailable (%s)", type(exc).__name__)
+
     async def _drain(self) -> None:
         while self._pending:
             row, jpeg, region, result = self._pending.popleft()
@@ -149,6 +165,9 @@ class AnimalShadow:
             except Exception as exc:
                 LOG.warning("Animal shadow output unavailable (%s)", type(exc).__name__)
                 key = None
+            if result in self._absent:
+                await self._mark_absent(key)
+                self._absent.remove(result)
             result.set_result(key)
 
     def _process_once(self, row, jpeg, region):
@@ -160,7 +179,7 @@ class AnimalShadow:
         return row["detectionId"] if not row["error"] else None
 
     def _names(self, event, camera, keys, moment, tracker):
-        rows, names, limits = self.store.summary_data(event, camera)
+        rows, names, (gallery, revision, limits) = self.store.summary_data(event, camera)
         selected = {}
         for key, row, review in rows:
             if keys is not None:
@@ -183,7 +202,7 @@ class AnimalShadow:
             identity = review
             if identity is None:
                 identity = row.get("identity")
-                if not identity or identity == "unknown":
+                if row.get("vlmAbsent") or row.get("galleryRevision") != revision or identity not in gallery:
                     continue
                 decision = decide(identity, row["score"], row["margin"], limits)
                 if decision["identity"] != identity:

@@ -2403,6 +2403,35 @@ async def test_animal_summary_review_scope_and_profiles(worker, animal_summary):
     assert next(d for d in s.snapshot()["detections"] if d["id"] == row["id"])["identity"] == "pet-one"
 
 
+@pytest.mark.parametrize("change", [
+    dict(action="remove", id="pet-two0"),  # The winner is eligible, but the margin is stale.
+    dict(action="remove", id="pet-one0"),
+    dict(action="delete", id="pet-one", confirm=True),
+    dict(action="thresholds", id="pet-one", limits=dict(
+        min_similarity=None, min_margin=1.1, single_min_similarity=None,
+    )),
+])
+async def test_animal_summary_rechecks_gallery_and_thresholds(worker, animal_summary, change):
+    store = animal_summary.store
+    await execute(worker, "recognizeKeyFrames", animal_body(1))
+    (row,) = store.snapshot()["detections"]
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=1)
+
+    async def request():
+        await execute(worker, "RequestAI", req)
+        return worker._post_json_callback.await_args.args[1]["description"]
+
+    original = "Original text!  "
+    assert await request() == original + "Recognized pet: Maple."
+    store.change(change)
+    assert await request() == original
+    store.change(dict(action="review", id=row["id"], review="pet-two"))
+    assert await request() == original + "Recognized pet: Pippin."
+    store.change(dict(action="delete", id="pet-two", confirm=True))
+    assert await request() == original
+
+
 async def test_animal_summary_corrected_unknown(worker, animal_summary):
     store = animal_summary.store
     await execute(worker, "recognizeKeyFrames", animal_body(4))
@@ -2534,8 +2563,12 @@ async def test_animal_reid_skips_box_before_first_video_frame(worker, animal_sum
     assert worker._post_ram_callback.await_args.args[1]["description"] == worker.notifier.notify.await_args.kwargs["description"]
 
 
-@pytest.mark.parametrize("visible", [True, False])
-async def test_animal_summary_respects_detail_review(worker, animal_summary, visible):
+@pytest.mark.parametrize(("visible", "cold"), [(True, False), (False, False), (False, True)])
+async def test_animal_summary_respects_detail_review(worker, animal_summary, visible, cold):
+    from keystone.animal_reid import AnimalShadow
+
+    if cold:
+        animal_summary._session = None
     body = animal_body(1, kind="video")
     body["thumbnailMeta"][0]["roi"].update(coord=[500, 200, 70, 80], subclass="cat")
 
@@ -2550,9 +2583,22 @@ async def test_animal_summary_respects_detail_review(worker, animal_summary, vis
     worker.vision.describe.side_effect = describe
     await execute(worker, "recognizeKeyFrames", body)
     assert worker.vision.describe.await_args.kwargs["single_animal"]
+    await animal_summary.close()
     animal_summary._embed.assert_called_once()
     summary = worker._post_ram_callback.await_args.args[1]["description"]
     assert summary == ("Cat in view. Recognized pet: Maple." if visible else "No animal visible.")
+
+    req = on_demand_request("pets")["payload"]
+    req["payload"].update(cameraId="cam-pets", timestamp=3000, trackerID=1)
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == summary
+
+    restarted = worker.animal_reid = AnimalShadow(worker.config)
+    (row,) = restarted.store.snapshot()["detections"]
+    assert row["identity"] == "pet-one" and row["review"] is None
+    restarted.protect_allowed = animal_summary.protect_allowed
+    await execute(worker, "RequestAI", req)
+    assert worker._post_json_callback.await_args.args[1]["description"] == summary
 
 
 @pytest.mark.parametrize("worker", [1], indirect=True)
