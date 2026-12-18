@@ -346,11 +346,11 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     return result
 
 
-def frame_result(jpeg, box, padding, max_width=None):
+def frame_result(jpeg, box, padding, max_width):
     with Image.open(io.BytesIO(jpeg)) as image:
         wide_bytes = jpeg
         wide_width, wide_height = image.width, image.height
-        if max_width is not None and image.width > max_width:
+        if image.width > max_width:
             wide_width = max_width
             wide_height = (
                 max(2, round(image.height * max_width / image.width / 2) * 2)
@@ -378,8 +378,7 @@ def frame_result(jpeg, box, padding, max_width=None):
             left, right = bounds(box["x"], box["w"], image.width)
             top, bottom = bounds(box["y"], box["h"], image.height)
             crop = image.crop((left, top, right, bottom))
-            if max(crop.width, crop.height) > CROP_MAX_EDGE:
-                crop.thumbnail((CROP_MAX_EDGE, CROP_MAX_EDGE), Image.Resampling.LANCZOS)
+            crop.thumbnail((CROP_MAX_EDGE, CROP_MAX_EDGE), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             crop.save(output, format="JPEG", quality=90)
             result.update(
