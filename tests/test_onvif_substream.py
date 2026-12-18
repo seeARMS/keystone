@@ -1288,3 +1288,32 @@ async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Pat
     finally:
         await svc._stop_camera_pipelines(svc._cameras["CAM_SINGLE"])
 
+
+
+@pytest.mark.parametrize(("camera_setting", "smooth"), [("relay_timestamps: smooth", True), ("name: Garden", False)])
+async def test_aiport_relay_timestamps_smooth_overrides_camera_clock(tmp_path: Path, monkeypatch, camera_setting, smooth):
+    async def fake_discover(stream_url: str, *, main_width: int):
+        return None
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport:\n  enabled: true\n  camera_motion_events: off\n  camera_clock: ALL\n"
+        f'cameras:\n  "aa:bb:cc:dd:ee:01":\n    {camera_setting}\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False, yaml_warnings=[])
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    payload = {"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main", "audio": False}
+    try:
+        await svc._handle_onvif_stream_control(payload)
+        cam = svc._cameras["AABBCCDDEE01"]
+        assert svc._uses_camera_clock(cam) is not smooth
+        relay = svc._create_camera_relay(cam)
+        assert relay.smooth_timestamps is smooth
+        assert relay._camera_clock_enabled is not smooth
+    finally:
+        await svc.stop()

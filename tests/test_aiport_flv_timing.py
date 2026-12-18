@@ -1,10 +1,14 @@
 import asyncio
+import re
+import struct
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from keystone import aiport_flv
+from keystone.config import load_config
 
 _VIDEO = 9
 _AUDIO = 8
@@ -342,3 +346,194 @@ async def test_relay_reconnects_when_video_stops_but_audio_continues(monkeypatch
         proc.terminate.assert_called_once()
     finally:
         await relay.stop()
+
+
+# cameras.<id>.relay_timestamps: smooth (#369): arrival-time video and audio for bursty cameras.
+
+_AAC_SEQUENCE = b"\xaf\x00\x11\x88"
+_AAC_FRAME = b"\xaf\x01\x21\x00"
+_FRAME_MS = aiport_flv._AudioTsSmoother._FRAME_MS
+
+
+def test_bursty_arrivals_become_even_and_monotonic():
+    # A 20 fps camera delivering frames in bursts: five at once, then a 250 ms gap.
+    arrivals = []
+    t = 0
+    for _ in range(40):
+        arrivals.extend([t] * 5)
+        t += 250
+    smooth = aiport_flv._VideoTsSmoother()
+    out = [smooth(ts) for ts in arrivals]
+    deltas = [b - a for a, b in zip(out[20:-1], out[21:], strict=True)]
+    assert all(d > 0 for d in deltas)
+    # Each step stays within the +/-25% correction bound and averages the true 50 ms.
+    assert all(37 <= d <= 63 for d in deltas)
+    assert abs(sum(deltas) / len(deltas) - 50) < 1
+
+
+def test_video_follows_a_lower_real_frame_rate():
+    smooth = aiport_flv._VideoTsSmoother()
+    out = [smooth(i * 105) for i in range(200)]  # ~9.5 fps in full dark
+    assert abs((out[-1] - out[-41]) / 40 - 105) < 5
+
+
+@pytest.mark.parametrize(
+    ("smoother", "step"), [(aiport_flv._VideoTsSmoother, 50), (aiport_flv._AudioTsSmoother, _FRAME_MS)],
+)
+def test_reanchors_after_an_outage(smoother, step):
+    smooth = smoother()
+    for i in range(50):
+        smooth(round(i * step))
+    assert smooth(60_000) == 60_000
+
+
+def test_audio_keeps_the_aac_cadence_through_bursty_arrivals():
+    smooth = aiport_flv._AudioTsSmoother()
+    clock = aiport_flv._AacSampleClock()
+    # Frames arrive in bursts of eight every ~171 ms, like the camera's RTP audio.
+    arrivals = [round((i // 8) * 8 * _FRAME_MS) for i in range(800)]
+    dts = [clock.advance(smooth(ts)) for ts in arrivals]
+    assert {b - a for a, b in zip(dts, dts[1:], strict=False)} == {1024}
+
+
+@pytest.mark.parametrize(
+    ("rate_error", "drop_every"),
+    [(-500e-6, 0), (500e-6, 0), (0.0, 300)],
+    ids=["slow-clock", "fast-clock", "skipped-frames"],
+)
+def test_audio_stays_locked_to_arrival_time(rate_error, drop_every):
+    """A pure sample count drifts seconds from the video over hours; the smoother must not."""
+    smooth = aiport_flv._AudioTsSmoother()
+    clock = aiport_flv._AacSampleClock()
+    frames = int(2 * 3600 * 1000 / _FRAME_MS)  # Two hours of audio.
+    worst, steps = 0.0, set()
+    for i in range(frames):
+        if drop_every and i % drop_every == 0:
+            continue  # The camera never sent this frame.
+        # Bursts of eight frames, delivered late, on top of the camera's clock error.
+        arrival = (i // 8 + 1) * 8 * _FRAME_MS * (1 + rate_error)
+        ts = smooth(round(arrival))
+        if ts is None:
+            continue
+        worst = max(worst, abs(ts - arrival))
+        last = clock.last_dts
+        dts = clock.advance(ts)
+        if last is not None:
+            steps.add(dts - last)
+    # A sample count alone would be 3.6 s off for the clock cases and 7.2 s for the skips.
+    assert worst < 250
+    # Between corrections the AAC cadence is exact; a correction is a gap of whole frames
+    # (to FLV's 1 ms resolution), never a small step or a step backward.
+    assert 1024 in steps
+    assert all(step == 1024 or step >= 2 * 1024 - 48 for step in steps)
+
+
+def _flv_tags(buf: bytes) -> list[tuple[int, int, bytes]]:
+    """Parse Protect extendedFlv tags (each followed by PreviousTagSize and a 16-byte trailer)."""
+    tags, off = [], 13
+    while off + 11 <= len(buf):
+        size = int.from_bytes(buf[off + 1:off + 4], "big")
+        end = off + 11 + size + 4 + 16
+        if end > len(buf):
+            break
+        ts = (buf[off + 7] << 24) | int.from_bytes(buf[off + 4:off + 7], "big")
+        tags.append((buf[off], ts, bytes(buf[off + 11:off + 11 + size])))
+        off = end
+    return tags
+
+
+def _amf_number(payload: bytes, key: bytes) -> float:
+    at = payload.index(key) + len(key)
+    assert payload[at] == 0x00  # AMF0 number marker
+    return struct.unpack(">d", payload[at + 1:at + 9])[0]
+
+
+@pytest.mark.parametrize("smooth", [True, False], ids=["smooth", "camera"])
+async def test_ffmpeg_args_use_arrival_time_only_in_smooth_mode(ffmpeg_launches, smooth):
+    relay = make_relay(smooth_timestamps=smooth, local_consumers_wanted=lambda: True)
+    relay.subscribe_local()
+    try:
+        async with asyncio.timeout(2):
+            proc = await ffmpeg_launches.get()
+        args = list(proc.args)
+        assert ("-use_wallclock_as_timestamps" in args) is smooth
+        if smooth:
+            assert args.index("-use_wallclock_as_timestamps") < args.index("-i")
+        assert not any("asetpts" in arg for arg in args)
+    finally:
+        await relay.stop()
+
+
+async def test_smooth_relay_anchors_protect_on_video_and_keeps_that_anchor(monkeypatch, ffmpeg_launches):
+    clock = SimpleNamespace(wall=1_000.0, mono=50.0)
+    monkeypatch.setattr(
+        aiport_flv, "time", SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.mono),
+    )
+    received = bytearray()
+    connected = asyncio.Event()
+
+    async def ingest(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connected.set()
+        while chunk := await reader.read(65536):
+            received.extend(chunk)
+        writer.close()
+
+    server = await asyncio.start_server(ingest, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    relay = make_relay(
+        destination=f"tcp://127.0.0.1:{port}", stream_name="REC", channel="video1",
+        include_audio=True, smooth_timestamps=True,
+    )
+    try:
+        async with asyncio.timeout(5):
+            relay.start()
+            proc = await ffmpeg_launches.get()
+            proc.stdout.feed_data(_FLV_HEADER)
+            proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            proc.tag(_AUDIO, _AAC_SEQUENCE, 0)
+            proc.tag(_VIDEO, _KEYFRAME, 10_000)
+            await connected.wait()
+            while relay._sinks["video1"].writer is None:
+                await asyncio.sleep(0.01)
+            # Audio running 1 s behind the video must not set Protect's anchor.
+            proc.tag(_AUDIO, _AAC_FRAME, 9_000)
+            proc.tag(_VIDEO, _INTERFRAME, 10_050)
+            # Later keyframes, well past the 2 s periodic sync interval.
+            for n in range(1, 4):
+                clock.mono += 3
+                proc.tag(_VIDEO, _KEYFRAME, 10_000 + 3_000 * n)
+            while len([t for t in _flv_tags(received) if t[0] == _VIDEO]) < 5:
+                await asyncio.sleep(0.01)
+    finally:
+        await relay.stop()
+        server.close()
+        await server.wait_closed()
+
+    syncs = [payload for kind, _, payload in _flv_tags(received) if kind == 18 and b"onClockSync" in payload]
+    assert len(syncs) == 1
+    # Anchored on the interframe: 50 ms of GOP before "now", not the audio tag's -1 s.
+    assert _amf_number(syncs[0], b"streamClock") == 10_000
+    assert _amf_number(syncs[0], b"wallClock") == 1_000_000 - 50
+
+
+@pytest.mark.parametrize(("value", "expected"), [("smooth", "smooth"), ("Camera", "camera")])
+def test_camera_relay_timestamps_config(tmp_path: Path, value, expected):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        'device: {advertise_ip: 127.0.0.1}\ncameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    relay_timestamps: {value}\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False, yaml_warnings=[])
+    assert cfg.cameras["aa:bb:cc:dd:ee:01"].relay_timestamps == expected
+
+
+def test_camera_relay_timestamps_rejects_unknown_mode(tmp_path: Path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        'device: {advertise_ip: 127.0.0.1}\ncameras:\n  "aa:bb:cc:dd:ee:01":\n    relay_timestamps: wallclock\n',
+        encoding="utf-8",
+    )
+    message = "cameras.aa:bb:cc:dd:ee:01.relay_timestamps must be one of: camera, smooth"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        load_config(path, use_env=False, yaml_warnings=[])

@@ -77,6 +77,8 @@ _FLV_AUDIO_CLOCKRATE = 48_000
 _FLV_AUDIO_TICKS_PER_MS = _FLV_AUDIO_CLOCKRATE // _FLV_SCRIPT_CLOCKRATE
 _FLV_CLOCKRATES = {_FLV_VIDEO: _FLV_VIDEO_CLOCKRATE, _FLV_AUDIO: _FLV_AUDIO_CLOCKRATE}
 _AAC_FRAME_SAMPLES = 1024
+# relay_timestamps: smooth re-anchors to arrival time after a gap this long instead of easing back.
+_SMOOTH_REANCHOR_MS = 3000
 _FLV_AVC_CODEC_TAG = 7
 _STRIPPED_AVC_NAL_TYPES = frozenset({6, 9})  # SEI and AUD
 _FLV_AVC_TAG_REJECTION = f"Tag [{_FLV_AVC_CODEC_TAG}][0][0][0] incompatible with output codec id"
@@ -237,6 +239,114 @@ class _AacSampleClock:
         return target
 
 
+class _VideoTsSmoother:
+    """Even out bursty arrival timestamps while following the camera's real frame rate.
+
+    Used with ``relay_timestamps: smooth``. Some cameras (Tapo C120) send RTP timestamps that
+    repeat and jump, and their arrival times are just as bursty (0-400 ms gaps). They also drop
+    from 20 to ~15 fps in low light, so a fixed rate drifts. Each frame is stamped one estimated
+    interval after the previous one and nudged slowly toward its arrival time.
+    """
+
+    def __init__(self, window: int = 40, gain: float = 0.05) -> None:
+        self._arrivals: deque[int] = deque(maxlen=window + 1)
+        self._gain = gain
+        self._out: float | None = None
+
+    def __call__(self, arrival_ms: int) -> int:
+        self._arrivals.append(arrival_ms)
+        if self._out is None:
+            self._out = float(arrival_ms)
+            return arrival_ms
+        a = self._arrivals
+        interval = (a[-1] - a[0]) / (len(a) - 1) if len(a) >= 10 else 50.0
+        # 20 ms .. 1 s covers 50 fps down to 1 fps (low light or low-rate cameras).
+        interval = min(max(interval, 20.0), 1000.0)
+        predicted = self._out + interval
+        err = arrival_ms - predicted
+        if abs(err) > _SMOOTH_REANCHOR_MS:
+            # A real outage: jump instead of crawling back over many seconds.
+            self._out = float(arrival_ms)
+        else:
+            limit = interval * 0.25
+            self._out = predicted + min(max(err * self._gain, -limit), limit)
+        return int(round(self._out))
+
+
+class _AudioTsSmoother:
+    """Stamp AAC frames on an exact sample cadence that stays locked to arrival time.
+
+    The cadence alone (``N / sample rate``) drifts from the wall clock when the camera's audio
+    clock runs off nominal or it skips frames; over hours the audio would end up seconds away
+    from the arrival-time video. Bursts make single arrivals useless for steering, but they
+    only ever arrive late, so the smallest arrival-minus-cadence offset over a window tracks
+    the real drift. When that moves by whole frames, the smoother leaves that many frame slots
+    empty (audio fell behind) or drops that many frames (audio ran ahead). Every emitted
+    timestamp stays on the 1024-sample grid that ``_AacSampleClock`` snaps to.
+    """
+
+    _FRAME_MS = _AAC_FRAME_SAMPLES * 1000 / _FLV_AUDIO_CLOCKRATE
+    _WINDOW = 470  # ~10 s of 48 kHz AAC frames; also the minimum spacing between corrections.
+
+    def __init__(self) -> None:
+        self._out: float | None = None
+        self._baseline: float | None = None
+        self._lows: deque[tuple[int, float]] = deque()  # (frame index, offset), increasing offsets
+        self._index = 0  # Frames since the window (re)started.
+        self._pending_drops = 0
+
+    def __call__(self, arrival_ms: int) -> int | None:
+        """Return the frame's timestamp, or ``None`` to drop it."""
+        if self._out is None or abs(arrival_ms - (self._out + self._FRAME_MS)) > _SMOOTH_REANCHOR_MS:
+            self._reset(arrival_ms)
+            return arrival_ms
+        if self._pending_drops:
+            self._pending_drops -= 1
+            return None
+        out = self._out + self._FRAME_MS
+        self._index += 1
+        offset = arrival_ms - out
+        while self._lows and self._lows[-1][1] >= offset:
+            self._lows.pop()
+        self._lows.append((self._index, offset))
+        while self._lows[0][0] <= self._index - self._WINDOW:
+            self._lows.popleft()
+        if self._index >= self._WINDOW:
+            low = self._lows[0][1]
+            if self._baseline is None:
+                self._baseline = low
+            frames = int((low - self._baseline) / self._FRAME_MS)
+            if frames > 0:
+                out += frames * self._FRAME_MS  # Audio fell behind: leave a gap.
+                self._restart_window()
+            elif frames < 0:
+                self._pending_drops = -frames - 1  # Audio ran ahead: drop frames.
+                self._restart_window()
+                return None
+        self._out = out
+        return int(round(out))
+
+    def _reset(self, arrival_ms: int) -> None:
+        self._out = float(arrival_ms)
+        self._baseline = None
+        self._pending_drops = 0
+        self._restart_window()
+
+    def _restart_window(self) -> None:
+        self._lows.clear()
+        self._index = 0
+
+
+def _flv_ts_bytes(ts_ms: int) -> bytes:
+    """FLV tag timestamp field: lower 24 bits big-endian, then the extended upper byte."""
+    ts = max(0, int(ts_ms)) & 0xFFFFFFFF
+    return bytes([(ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, (ts >> 24) & 0xFF])
+
+
+def _set_flv_tag_timestamp(tag_hdr: bytes, ts_ms: int) -> bytes:
+    return tag_hdr[:4] + _flv_ts_bytes(ts_ms) + tag_hdr[8:]
+
+
 def build_extended_trailer(dts: int, *, clockrate: int = _FLV_SCRIPT_CLOCKRATE, cts: int = 0) -> bytes:
     """Build UniFi Protect extendedFlv 16-byte tag trailer (clockrate, cts, dts)."""
     return _EXTENDED_TRAILER.pack(clockrate, cts, max(0, int(dts)))
@@ -253,22 +363,11 @@ def build_flv_tag(
 ) -> bytes:
     """Wrap a payload into an FLV v1 (or Protect extendedFlv) tag."""
     timestamp_ms = max(0, int(timestamp_ms))
-    ts = timestamp_ms & 0xFFFFFFFF
     size = len(payload)
-    header = bytes(
-        [
-            tag_type & 0xFF,
-            (size >> 16) & 0xFF,
-            (size >> 8) & 0xFF,
-            size & 0xFF,
-            (ts >> 16) & 0xFF,
-            (ts >> 8) & 0xFF,
-            ts & 0xFF,
-            (ts >> 24) & 0xFF,
-            0,
-            0,
-            0,
-        ]
+    header = (
+        bytes([tag_type & 0xFF, (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF])
+        + _flv_ts_bytes(timestamp_ms)
+        + b"\x00\x00\x00"
     )
     prev_size = struct.pack(">I", 11 + size)
     if extended:
@@ -1006,6 +1105,7 @@ class FlvStreamRelay:
         expected_fingerprint: str | None = None,
         clock_offset_ms: Callable[[], int] | None = None,
         camera_clock: bool = False,
+        smooth_timestamps: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         vaapi_transcode: VaapiTranscode | None = None,
         max_consecutive_failures: int = 0,
@@ -1052,6 +1152,7 @@ class FlvStreamRelay:
         self._probe_waiters = 0
         self.max_consecutive_failures = max(0, int(max_consecutive_failures))
         self._on_unavailable = on_unavailable
+        self.smooth_timestamps = smooth_timestamps
         self._camera_clock_enabled = camera_clock
         self._camera_clock: CameraClock | None = None
         self._clock_retry_at = 0.0
@@ -1752,6 +1853,12 @@ class FlvStreamRelay:
             self._drop_sink_connection(sink, reason=f"{type(exc).__name__}: {exc}")
             return False
 
+
+    @property
+    def _smoothing(self) -> bool:
+        """relay_timestamps: smooth (#369) re-times copied streams; a VAAPI transcode keeps its own clock."""
+        return self.smooth_timestamps and not self.transcoding
+
     def _bootstrap_sink(
         self,
         sink: _FlvChannelSink,
@@ -1845,6 +1952,9 @@ class FlvStreamRelay:
                 ])
             else:
                 args.extend(["-vaapi_device", transcode.device])
+        if self._smoothing:
+            # Arrival time follows the camera's real (light-dependent) frame rate; the relay evens it out.
+            args.extend(["-use_wallclock_as_timestamps", "1"])
         args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
         if transcode is not None:
             if not transcode.hardware_decode:
@@ -2004,6 +2114,8 @@ class FlvStreamRelay:
             cached_avc_seq: bytes | None = None
             cached_aac_seq: bytes | None = None
             audio_clock = _AacSampleClock()
+            smooth = self._smoothing
+            smoothers = {_FLV_VIDEO: _VideoTsSmoother(), _FLV_AUDIO: _AudioTsSmoother()} if smooth else {}
             sequence_dims: tuple[int, int] | None = None
             avc_nal_length_size = 4
             logged_nal_strip = False
@@ -2029,6 +2141,13 @@ class FlvStreamRelay:
                     proc.stdout.readexactly(data_size + 4), timeout=20.0
                 )
                 data = body_and_prev[:-4]
+                # Re-time media frames only; sequence headers keep FFmpeg's stamp.
+                if (smoother := smoothers.get(tag_type)) and data_size >= 2 and data[1] == 0x01:
+                    smoothed = smoother(ts_ms)
+                    if smoothed is None:
+                        continue  # The audio smoother drops a frame to catch up.
+                    ts_ms = smoothed
+                    tag_hdr = _set_flv_tag_timestamp(tag_hdr, ts_ms)
 
                 if tag_type == _FLV_VIDEO:
                     last_video_mono = time.monotonic()
@@ -2188,6 +2307,10 @@ class FlvStreamRelay:
                     if not sink.initialized:
                         if cached_avc_seq is None or not gop_tags:
                             continue
+                        if smooth and tag_type != _FLV_VIDEO:
+                            # Without periodic onClockSync the bootstrap anchor stands for the whole
+                            # connection, so take it from the video timeline Protect records against.
+                            continue
                         ok = self._bootstrap_sink(
                             sink,
                             ext_head=ext_head,
@@ -2201,7 +2324,8 @@ class FlvStreamRelay:
                         )
                         if not ok:
                             continue
-                    elif is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
+                    # Smoothed timestamps already track arrival time, so they keep only the bootstrap anchor.
+                    elif not smooth and is_keyframe and now_mono - sink.last_sync_mono >= 2.0:
                         sync_wire = build_clock_sync_tag(ts_ms, wall_ms)
                         if not self._write_to_sink(sink, sync_wire):
                             continue

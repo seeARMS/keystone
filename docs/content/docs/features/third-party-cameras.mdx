@@ -290,6 +290,18 @@ Once the camera clock calibrates, Keystone processes short bursts in order. It b
 
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
 
+### Smoothed relay timestamps [#relay-timestamps]
+
+Some cameras, such as the TP-Link Tapo C120, send RTSP timestamps in bursts: many frames repeat the previous timestamp and then jump ahead. Protect records them as they arrive, and its web player can stutter at a few frames per second with multi-second freezes. For such a camera, set `relay_timestamps: smooth` under its MAC address in `cameras`:
+
+```yaml title="config.yaml"
+cameras:
+  "02:00:00:00:00:01":
+    relay_timestamps: smooth
+```
+
+In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. Protect's timeline is anchored once per connection, from the video. The default, `camera`, keeps the camera's own timestamps. The setting applies to the main and sub-stream relays, takes precedence over `aiport.camera_clock` for that camera, and has no effect while the relay re-encodes with VA-API.
+
 ## ONVIF sub-stream relay [#substreams]
 
 Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels, while keeping `video1` (High/recording) and local AI analysis on the full main stream.

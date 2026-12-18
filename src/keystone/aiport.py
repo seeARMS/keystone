@@ -2537,9 +2537,22 @@ class AiPortService:
             cam.substream_skip_logged = True
         return override
 
+    def _smooth_relay_timestamps(self, cam: PairedCameraState) -> bool:
+        """True when cameras.<id>.relay_timestamps is ``smooth`` (#369)."""
+        mode = next(
+            (
+                entry.relay_timestamps
+                for entry in self._camera_config_entries(cam.device_id)
+                if entry.relay_timestamps is not None
+            ),
+            None,
+        )
+        return mode == "smooth"
+
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
-        return target in {"ALL", cam.device_id}
+        # relay_timestamps: smooth re-times the stream itself, so it takes precedence.
+        return target in {"ALL", cam.device_id} and not self._smooth_relay_timestamps(cam)
 
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
@@ -2557,6 +2570,7 @@ class AiPortService:
             expected_fingerprint=self.expected_fingerprint,
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
+            smooth_timestamps=self._smooth_relay_timestamps(cam),
             local_consumers_wanted=local_consumers_wanted,
             vaapi_transcode=self._relay_vaapi_transcode(),
         )
@@ -2591,6 +2605,7 @@ class AiPortService:
             expected_fingerprint=self.expected_fingerprint,
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=False,
+            smooth_timestamps=self._smooth_relay_timestamps(cam),
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
         )
