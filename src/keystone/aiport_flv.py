@@ -74,7 +74,6 @@ _FLV_SCRIPT = 0x12
 _FLV_SCRIPT_CLOCKRATE = 1000
 _FLV_VIDEO_CLOCKRATE = 90_000
 _FLV_AUDIO_CLOCKRATE = 48_000
-_FLV_AUDIO_TICKS_PER_MS = _FLV_AUDIO_CLOCKRATE // _FLV_SCRIPT_CLOCKRATE
 _FLV_CLOCKRATES = {_FLV_VIDEO: _FLV_VIDEO_CLOCKRATE, _FLV_AUDIO: _FLV_AUDIO_CLOCKRATE}
 _AAC_FRAME_SAMPLES = 1024
 _FLV_AVC_CODEC_TAG = 7
@@ -219,24 +218,26 @@ class _VideoFormatChange(Exception):
 class _AacSampleClock:
     """Recover the AAC sample cadence from FFmpeg's millisecond FLV timestamps."""
 
-    def __init__(self) -> None:
+    def __init__(self, rate: int = _FLV_AUDIO_CLOCKRATE) -> None:
+        self.rate = rate
+        self.ticks_per_ms = (rate + _FLV_SCRIPT_CLOCKRATE - 1) // _FLV_SCRIPT_CLOCKRATE
         self.last_dts: int | None = None
 
     def advance(self, timestamp_ms: int) -> int:
-        target = max(0, timestamp_ms) * _FLV_AUDIO_TICKS_PER_MS
+        target = max(0, timestamp_ms) * self.rate // _FLV_SCRIPT_CLOCKRATE
         if self.last_dts is not None:
             expected = self.last_dts + _AAC_FRAME_SAMPLES
-            if abs(target - expected) <= _FLV_AUDIO_TICKS_PER_MS:
+            if abs(target - expected) <= self.ticks_per_ms:
                 target = expected
-            elif self.last_dts - target <= _FLV_AUDIO_CLOCKRATE:
+            elif self.last_dts - target <= self.rate:
                 # Clamp minor backward jitter, but follow genuine timeline wraps (> 1 s).
                 target = max(self.last_dts, target)
         self.last_dts = target
         return target
 
     def config_dts(self, timestamp_ms: int) -> int:
-        target = max(0, timestamp_ms) * _FLV_AUDIO_TICKS_PER_MS
-        if self.last_dts is not None and self.last_dts - target <= _FLV_AUDIO_CLOCKRATE:
+        target = max(0, timestamp_ms) * self.rate // _FLV_SCRIPT_CLOCKRATE
+        if self.last_dts is not None and self.last_dts - target <= self.rate:
             return max(self.last_dts, target)
         return target
 
@@ -1001,6 +1002,7 @@ class FlvStreamRelay:
         stream_name: str = "",
         channel: str = "video1",
         include_audio: bool = True,
+        aac_passthrough: bool = False,
         audio_wanted: Callable[[], bool] | None = None,
         audio_header_timeout: float = DEFAULT_AUDIO_HEADER_TIMEOUT,
         video_header_timeout: float = DEFAULT_VIDEO_HEADER_TIMEOUT,
@@ -1026,6 +1028,7 @@ class FlvStreamRelay:
         self.destination = destination
         self.stream_name = stream_name
         self.include_audio = include_audio
+        self.aac_passthrough = aac_passthrough
         self._use_audio = include_audio
         self._audio_wanted = audio_wanted
         self._stream_has_audio: bool = False
@@ -1122,7 +1125,7 @@ class FlvStreamRelay:
     def audio_active(self) -> bool:
         return bool(self._use_audio)
 
-    def _should_transcode_audio(self) -> bool:
+    def _should_include_audio(self) -> bool:
         return self.include_audio and self._use_audio and (
             self._audio_wanted is None or bool(self._sinks) or self._audio_wanted()
         )
@@ -1133,7 +1136,7 @@ class FlvStreamRelay:
         if (
             proc is None or proc.returncode is not None or self._stopped
             or self._stream_has_audio or self._audio_upgrade_pending
-            or not self._should_transcode_audio()
+            or not self._should_include_audio()
         ):
             return
         with contextlib.suppress(ProcessLookupError):
@@ -1806,6 +1809,7 @@ class FlvStreamRelay:
         ts_ms: int,
         now_mono: float,
         last_audio_dts: int | None = None,
+        audio_rate: int = _FLV_AUDIO_CLOCKRATE,
     ) -> bool:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
         wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
@@ -1824,7 +1828,7 @@ class FlvStreamRelay:
         if cached_aac_seq is not None:
             # Keep the AAC header on the sample clock and within half of Protect's 1 s A/V sync window,
             # but never after the audio that follows it: Protect drops connections whose audio goes backward (#426).
-            default_audio_dts = max(0, bootstrap_ts) * _FLV_AUDIO_TICKS_PER_MS
+            default_audio_dts = max(0, bootstrap_ts) * audio_rate // _FLV_SCRIPT_CLOCKRATE
             candidate_dts = next(
                 (_EXTENDED_TRAILER.unpack_from(wire, len(wire) - _EXTENDED_TRAILER.size)[2]
                  for _, wire in gop_tags if wire[0] == _FLV_AUDIO),
@@ -1833,11 +1837,12 @@ class FlvStreamRelay:
             bootstrap_audio_dts = (
                 candidate_dts
                 if candidate_dts is not None
-                and candidate_dts - default_audio_dts <= 500 * _FLV_AUDIO_TICKS_PER_MS
+                and candidate_dts - default_audio_dts <= audio_rate // 2
                 else default_audio_dts
             )
             chunks.append(build_flv_tag(
-                _FLV_AUDIO, cached_aac_seq, bootstrap_audio_dts // _FLV_AUDIO_TICKS_PER_MS, dts=bootstrap_audio_dts,
+                _FLV_AUDIO, cached_aac_seq, bootstrap_audio_dts * _FLV_SCRIPT_CLOCKRATE // audio_rate,
+                clockrate=audio_rate, dts=bootstrap_audio_dts,
             ))
         chunks.append(build_clock_sync_tag(bootstrap_ts, bootstrap_wall_ms))
         for _tag_ts, tag_wire in gop_tags:
@@ -1907,11 +1912,11 @@ class FlvStreamRelay:
             "-tag:v",
             str(_FLV_AVC_CODEC_TAG),
         ])
-        self._stream_has_audio = self._should_transcode_audio()
+        self._stream_has_audio = self._should_include_audio()
         if self._stream_has_audio:
-            args.extend([
-                "-map", "0:a:0?", "-c:a", "aac", "-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k",
-            ])
+            args.extend(["-map", "0:a:0?", "-c:a", "copy" if self.aac_passthrough else "aac"])
+            if not self.aac_passthrough:
+                args.extend(["-ar", str(_FLV_AUDIO_CLOCKRATE), "-ac", "1", "-b:a", "64k"])
         else:
             args.append("-an")
         args.extend(
@@ -2033,7 +2038,7 @@ class FlvStreamRelay:
                 raise
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
-            if self._stream_has_audio:
+            if self._stream_has_audio and not self.aac_passthrough:
                 self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
@@ -2112,9 +2117,18 @@ class FlvStreamRelay:
                     and (data[0] >> 4) == 10
                     and data[1] == 0x00
                 ):
-                    cached_aac_seq = data
-                    self._aac_sequence = data
-                    seq_wire = build_flv_tag(_FLV_AUDIO, cached_aac_seq, ts_ms, dts=audio_clock.config_dts(ts_ms))
+                    if self.aac_passthrough and cached_aac_seq is None:
+                        _, _, value = (cached_metadata or b"").partition(_amf0_key("audiosamplerate") + b"\x00")
+                        rate = int(struct.unpack_from(">d", value)[0]) if len(value) >= 8 else 0
+                        if rate <= 0:
+                            raise _AudioHeaderError("AAC sample rate is unavailable")
+                        audio_clock = _AacSampleClock(rate)
+                        self._audio_header_failures = 0
+                        self._next_audio_retry_mono = 0.0
+                    cached_aac_seq = self._aac_sequence = data
+                    seq_wire = build_flv_tag(
+                        _FLV_AUDIO, data, ts_ms, clockrate=audio_clock.rate, dts=audio_clock.config_dts(ts_ms),
+                    )
                     self._publish_local(tag_type, seq_wire[:-_EXTENDED_TRAILER.size], ts_ms)
                     for sink in list(self._sinks.values()):
                         if sink.initialized:
@@ -2160,7 +2174,8 @@ class FlvStreamRelay:
                                 "video size changed from {}x{} to {}x{}".format(*sequence_dims, *inband_dims)
                             )
                 std_wire = tag_hdr + body_and_prev
-                clockrate = _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE)
+                clockrate = (audio_clock.rate if tag_type == _FLV_AUDIO
+                             else _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE))
                 dts = (audio_clock.advance(ts_ms) if tag_type == _FLV_AUDIO
                        else ts_ms * clockrate // _FLV_SCRIPT_CLOCKRATE)
                 raw_wire = std_wire + build_extended_trailer(dts, clockrate=clockrate)
@@ -2237,6 +2252,7 @@ class FlvStreamRelay:
                             ts_ms=ts_ms,
                             now_mono=now_mono,
                             last_audio_dts=audio_clock.last_dts,
+                            audio_rate=audio_clock.rate,
                         )
                         if not ok:
                             continue

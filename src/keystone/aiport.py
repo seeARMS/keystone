@@ -249,6 +249,7 @@ class PairedCameraState:
     height: int = 1080
     fps: int = 25
     audio: bool = True
+    aac_passthrough: bool = False
     destination: str = ""
     stream_name: str = ""
     relay_channel: str = "video1"
@@ -2438,6 +2439,10 @@ class AiPortService:
             return {"status": "error", "description": "missing streamUrl"}
 
         audio = bool(payload.get("audio", True))
+        aac_passthrough = next(
+            (entry.aac_passthrough for entry in self._camera_config_entries(dev_id)
+             if entry.aac_passthrough is not None), False,
+        )
         cam = self._cameras.get(dev_id)
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
@@ -2445,6 +2450,7 @@ class AiPortService:
         elif (
             cam.stream_url != stream_url
             or cam.audio != audio
+            or cam.aac_passthrough != aac_passthrough
             or getattr(cam.relay, "avc_incompatible", False)
         ):
             await self._stop_camera_pipelines(cam)
@@ -2484,6 +2490,7 @@ class AiPortService:
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
         cam.audio = audio
+        cam.aac_passthrough = aac_passthrough
 
         if cam.relay is None:
             cam.relay = self._create_camera_relay(cam)
@@ -2556,6 +2563,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_wanted=lambda: self._audio_vad_wanted(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2592,6 +2600,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,

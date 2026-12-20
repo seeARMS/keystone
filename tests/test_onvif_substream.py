@@ -878,18 +878,51 @@ async def test_aiport_camera_substream_discovery_override(
         await svc.stop()
 
 
+@pytest.mark.parametrize("field_name", ["substream_discovery", "aac_passthrough"])
 @pytest.mark.parametrize("invalid_value", ['"maybe"', "3"])
-def test_camera_substream_discovery_rejects_invalid_yaml_value(tmp_path: Path, invalid_value):
+def test_camera_boolean_override_rejects_invalid_yaml_value(tmp_path: Path, field_name, invalid_value):
     path = tmp_path / "config.yaml"
     path.write_text(
         "device: {advertise_ip: 127.0.0.1}\n"
         'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
-        f"    substream_discovery: {invalid_value}\n",
+        f"    {field_name}: {invalid_value}\n",
         encoding="utf-8",
     )
-    message = "cameras.aa:bb:cc:dd:ee:01.substream_discovery must be a boolean"
+    message = f"cameras.aa:bb:cc:dd:ee:01.{field_name} must be a boolean"
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         load_config(path, use_env=False, yaml_warnings=[])
+
+
+@pytest.mark.parametrize(
+    ("mac_setting", "protect_setting", "expected"),
+    [("null", "null", False), ("null", '"true"', True),
+     ("false", "true", False), ("true", "false", True)],
+)
+async def test_camera_aac_passthrough_override(tmp_path: Path, monkeypatch, mac_setting, protect_setting, expected):
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda self, cam: None)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport: {enabled: true, camera_motion_events: off, substream_discovery: false}\n"
+        'cameras:\n  "aa:bb:cc:dd:ee:01":\n'
+        f"    aac_passthrough: {mac_setting}\n"
+        '  "6b039e9301c6cf03e415a5aa":\n'
+        f"    aac_passthrough: {protect_setting}\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    svc._update_camera_names([{"id": "6b039e9301c6cf03e415a5aa", "mac": "AA:BB:CC:DD:EE:01", "name": "Camera"}])
+    try:
+        await svc._handle_onvif_stream_control({"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main"})
+        cam = svc._cameras["AABBCCDDEE01"]
+        assert cam.aac_passthrough is expected
+        assert cam.relay.aac_passthrough is expected
+        assert svc._create_substream_relay(cam, "rtsp://127.0.0.1/sub").aac_passthrough is expected
+    finally:
+        await svc.stop()
 
 
 async def test_flv_relay_wait_until_ready_fails_fast_and_fires_on_unavailable(tmp_path: Path):

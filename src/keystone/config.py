@@ -319,6 +319,7 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    aac_passthrough: bool | None = None
 
 
 def lookup_camera_config(
@@ -784,6 +785,10 @@ class Config:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            if isinstance(entry.aac_passthrough, str) and entry.aac_passthrough.strip().lower() in _BOOL_STRINGS:
+                entry.aac_passthrough = _as_bool(entry.aac_passthrough)
+            if entry.aac_passthrough is not None and not isinstance(entry.aac_passthrough, bool):
+                raise ValueError(f"cameras.{key}.aac_passthrough must be a boolean")
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1420,6 +1425,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                aac_passthrough=entry.get("aac_passthrough"),
             )
     return parsed
 
