@@ -168,6 +168,63 @@ async def test_bootstrap_ignores_anchors_for_a_different_gop(monkeypatch):
     assert video.frame_wall_ms(42) is None
 
 
+@pytest.mark.parametrize("rate,config", [(48000, b"\x11\x88"), (32000, b"\x12\x88"), (44100, b"\x12\x08"), (16000, b"\x14\x08")])
+async def test_aac_passthrough_sample_clock(rate, config, ffmpeg_launches):
+    relay = make_relay(aac_passthrough="auto")
+    video = relay.subscribe_local()
+    audio = relay.subscribe_local(video=False, audio=True)
+    try:
+        async with asyncio.timeout(2):
+            proc = await ffmpeg_launches.get()
+            relay._audio_header_failures = 1
+            relay._next_audio_retry_mono = aiport_flv.time.monotonic()
+            proc.stdout.feed_data(_FLV_HEADER)
+            metadata = aiport_flv._amf0_string("onMetaData") + aiport_flv.encode_amf0_object({"audiosamplerate": rate})
+            proc.tag(aiport_flv._FLV_SCRIPT, metadata, 0)
+            proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            proc.tag(_AUDIO, b"\xaf\x00" + config, 0)
+            assert await audio.read() is not None
+            assert relay._audio_header_failures == 0
+            assert relay._next_audio_retry_mono == 0.0
+            proc.tag(_VIDEO, _KEYFRAME, 0)
+            assert await video.read() is not None
+            for frame in range(100):
+                stamp = round(frame * 1024 * 1000 / rate)
+                proc.tag(_AUDIO, b"\xaf\x01\x01", stamp)
+                assert await audio.read() is not None
+                assert relay._gop[-1][1].endswith(aiport_flv.build_extended_trailer(frame * 1024, clockrate=rate))
+    finally:
+        await relay.stop()
+
+
+async def test_aac_auto_falls_back_to_transcoding(ffmpeg_launches):
+    relay = make_relay(aac_passthrough="auto", local_consumers_wanted=lambda: True)
+    relay.subscribe_local()
+    try:
+        async with asyncio.timeout(2):
+            copied = await ffmpeg_launches.get()
+            assert copied.args[copied.args.index("-c:a") + 1] == "copy"
+            copied.stdout.feed_data(_FLV_HEADER)
+            copied.tag(_AUDIO, b"\xaf\x00\x14\x08", 0)  # Missing source rate.
+            transcoded = await ffmpeg_launches.get()
+            assert transcoded.args[transcoded.args.index("-c:a") + 1] == "aac"
+            assert transcoded.args[transcoded.args.index("-ar") + 1] == "48000"
+            video = relay.subscribe_local()
+            audio = relay.subscribe_local(video=False, audio=True)
+            transcoded.stdout.feed_data(_FLV_HEADER)
+            transcoded.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            transcoded.tag(_AUDIO, b"\xaf\x00\x11\x88", 0)
+            assert await audio.read() is not None
+            transcoded.tag(_VIDEO, _KEYFRAME, 0)
+            assert await video.read() is not None
+            transcoded.tag(_AUDIO, b"\xaf\x01\x01", 21)
+            assert await audio.read() is not None
+            assert relay._gop[-1][1].endswith(aiport_flv.build_extended_trailer(1008, clockrate=48000))
+            assert relay._audio_header_failures == 0
+    finally:
+        await relay.stop()
+
+
 @pytest.mark.parametrize("init_error", [False, True], ids=["header-timeout", "early-eof"])
 async def test_audio_not_wanted_does_not_trigger_audio_fallback(ffmpeg_launches, init_error):
     unavailable = asyncio.Event()
@@ -276,7 +333,15 @@ async def test_audio_refresh_preserves_header_failure_cooldown(monkeypatch, ffmp
         await relay.stop()
 
 
-async def test_video_only_fallback_retries_audio_while_healthy(monkeypatch, ffmpeg_launches):
+@pytest.mark.parametrize(
+    ("aac_passthrough", "copy_failure"), [
+        ("off", None), ("auto", "timeout"), ("auto", "missing_metadata"),
+        ("auto", "stereo"), ("auto", "non_aac"), ("auto", "early_eof"),
+    ],
+)
+async def test_video_only_fallback_retries_audio_while_healthy(
+    monkeypatch, ffmpeg_launches, aac_passthrough, copy_failure,
+):
     real_sleep = asyncio.sleep
 
     async def no_wait(_delay: float) -> None:
@@ -284,13 +349,35 @@ async def test_video_only_fallback_retries_audio_while_healthy(monkeypatch, ffmp
 
     sleep = AsyncMock(side_effect=no_wait)
     monkeypatch.setattr(asyncio, "sleep", sleep)
-    relay = make_relay(audio_header_timeout=0.05, audio_retry_cooldown=0, local_consumers_wanted=lambda: True)
+    relay = make_relay(
+        audio_header_timeout=0.05, audio_retry_cooldown=0, local_consumers_wanted=lambda: True,
+        aac_passthrough=aac_passthrough,
+    )
     relay.subscribe_local()
     try:
         async with asyncio.timeout(5):
+            if copy_failure:
+                copy = await ffmpeg_launches.get()
+                assert copy.args[copy.args.index("-c:a") + 1] == "copy"
+                if copy_failure == "early_eof":
+                    copy.exit(1)
+                elif copy_failure != "timeout":
+                    copy.stdout.feed_data(_FLV_HEADER)
+                    if copy_failure == "stereo":
+                        metadata = aiport_flv._amf0_string("onMetaData") + aiport_flv.encode_amf0_object(
+                            {"audiosamplerate": 16000}
+                        )
+                        copy.tag(aiport_flv._FLV_SCRIPT, metadata, 0)
+                    packet = {
+                        "missing_metadata": b"\xaf\x00\x14\x08",
+                        "stereo": b"\xaf\x00\x14\x10",
+                        "non_aac": b"\x2f\x00",
+                    }[copy_failure]
+                    copy.tag(_AUDIO, packet, 0)
             for failures in range(1, aiport_flv._LIVE_AUDIO_RETRY_LIMIT + 2):
                 with_audio = await ffmpeg_launches.get()
-                assert "-c:a" in with_audio.args  # No audio header ever arrives, so the relay falls back.
+                assert with_audio.args[with_audio.args.index("-c:a") + 1] == "aac"
+                # If transcoding also fails, retain the existing video-only retry behavior.
                 video_only = await ffmpeg_launches.get()
                 assert "-an" in video_only.args
                 assert relay._audio_header_failures == failures
