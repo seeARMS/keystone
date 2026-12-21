@@ -282,9 +282,13 @@ aiport:
   snapshot_max_width: 0
 ```
 
-### Camera clock (experimental) [#camera-clock]
+### Camera clock synchronization [#camera-clock]
 
-To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
+Enable camera-based timing for recording and detections with `aiport.camera_clock: ALL` in `config.yaml` or `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit it to that camera. Leave the setting empty to use default timing.
+
+UTC timestamps are used for recording and detections when the RTSP connection supplies producer reference times and they fall within 250 ms of the earliest observed frame arrival. Main and substream recordings share capture time when both provide valid UTC. Otherwise, recording uses receipt time and the existing camera-clock calibration can synchronize detections.
+
+Recording starts at a keyframe after calibration, or falls back to receipt timing for the connection if calibration takes more than 15 seconds or the calibrated clock becomes unstable. Keystone confirms that the connection supplies producer-reference-time side data using FFmpeg framecrc output. Relative camera clocks remain supported without these side-data names.
 
 Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame. During catch-up it skips intermediate frames that lack a calibrated timestamp. The newest frame can fall back to the default timing.
 

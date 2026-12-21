@@ -6017,6 +6017,9 @@ async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
         async with asyncio.timeout(3):
             if cqp_succeeds:
                 stdout = await cqp_outputs.get()
+                # Simulate an unavailable camera clock for the synthetic stream.
+                assert relay._camera_clock is not None
+                relay._camera_clock.failed = True
                 while relay._sinks["video1"].writer is None:
                     await asyncio.sleep(0.01)
                 stdout.feed_data(
@@ -6836,6 +6839,15 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     ]
     mp4_out = b"".join(mp4_chunks)
     prft_pts = []
+    clock = CameraClock()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(err)
+    stderr.feed_eof()
+    await clock.read_stderr(stderr)
+    stream = asyncio.StreamReader()
+    stream.feed_data(mp4_out)
+    stream.feed_eof()
+    await clock.read_probe(stream, "CAM_PROBE")
     offset = 0
     while offset + 8 <= len(mp4_out):
         size, kind = struct.unpack(">I4s", mp4_out[offset:offset + 8])
@@ -6847,6 +6859,10 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     assert flv_pts and prft_pts
     assert flv_pts[0] >= 1000
     assert abs(flv_pts[0] - prft_pts[0]) <= 2
+    # The synthetic input has no packet PRFT side data, even though
+    # the muxer emits a PRFT box for every video packet.
+    assert not clock.calibrated
+    assert not clock.rtcp_seen
 
 
 async def test_flv_relay_start_ignored_while_stop_in_progress():
