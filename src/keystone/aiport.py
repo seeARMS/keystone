@@ -2198,6 +2198,8 @@ class AiPortService:
                         if normalize_camera_id(cam.device_id) == key:
                             cam.basic_motion.clear()
                             cam.basic_policy_since_ms = int(time.monotonic() * 1000)
+                            if policy and policy.polygons and cam.motion_video is not None:
+                                cam.motion_video.motion_changed.set()
                     LOG.info("ONVIF ordinary motion policy cam=%s policy=%s", key, policy)
             return payload
 
@@ -3135,7 +3137,7 @@ class AiPortService:
                     )
             if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
                 exclusions = parse_protect_zones(payload["excludeZones"])
-                if bool(exclusions) != bool(cam.exclude_zones):
+                if exclusions != cam.exclude_zones:
                     cam.basic_motion.clear()
                     cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                 cam.exclude_zones = exclusions
@@ -3455,8 +3457,13 @@ class AiPortService:
             return True
         key = normalize_camera_id(cam.device_id)
         sample = None
-        if observe_frame and cam.latest_frame and not cam.exclude_zones and key in self._motion_policies:
+        if observe_frame and cam.latest_frame and (policy := self._motion_policies.get(key)):
             sample = MotionSample(cam.latest_frame, wall_ms, stream_ms, 1000 / self.config.aiport.detect_fps)
+            if policy.polygons and frame_mono_ms >= cam.basic_policy_since_ms:
+                cam.basic_motion.observe(sample, policy=policy, tracker=cam.tracker,
+                                         motion_threshold=self.config.aiport.motion_threshold)
+            if policy.polygons or cam.exclude_zones:
+                sample = None
         while cam.motion_edges and self._camera_active(cam):
             active, occurrence_ms = cam.motion_edges[0]
             if occurrence_ms > frame_mono_ms:
@@ -3466,8 +3473,10 @@ class AiPortService:
             edge_wall, edge_stream = wall_ms - age, max(0, stream_ms - age)
             was_active = cam.tracker.camera_motion is True
             messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream)
-            policy = None if cam.exclude_zones else self._motion_policies.get(key)
-            if active is None:
+            policy = self._motion_policies.get(key)
+            spatial = bool(policy and policy.polygons)
+            policy = None if spatial or cam.exclude_zones else policy
+            if active is None and not spatial:
                 cam.basic_motion.discard_unconfirmed(edge_wall, edge_stream)
             elif not was_active and cam.tracker.camera_motion is True:
                 cam.basic_motion.begin(policy if occurrence_ms >= cam.basic_policy_since_ms else None)
@@ -4525,6 +4534,7 @@ class AiPortService:
             return recording_epoch
 
         arrival_clocks = partial(self._motion_clocks, cam)
+        motion_key = normalize_camera_id(cam.device_id)
 
         detect_fps = self.config.aiport.detect_fps
         analyze_width = self.config.aiport.analyze_max_width
@@ -4552,7 +4562,7 @@ class AiPortService:
                     ):
                         await self._emit_smart_event(cam, event)
                 seen_video_epoch = video.epoch
-                if cam.waiting_for_motion:
+                if cam.waiting_for_motion and not ((policy := self._motion_policies.get(motion_key)) and policy.polygons):
                     if cam.motion_edges:
                         # The next ON may already be in the packet cache. Advancing the idle
                         # tracker to receipt time would make those earlier frames look like a reset.
@@ -4836,7 +4846,7 @@ class AiPortService:
                         cam.latest_frame_at = now_mono
                         cam.frames_analyzed += 1
                         motion_clock_changed = False
-                        if cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
+                        if ((policy := self._motion_policies.get(motion_key)) and policy.polygons) or cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
                             motion_clock_changed = await self._apply_motion_edges(
                                 cam, wall_ms=wall_ms, stream_ms=stream_ms, clock_epoch=clock_epoch,
                                 frame_mono_ms=frame_mono_ms, read_mono_ms=read_mono_ms,
@@ -4856,7 +4866,8 @@ class AiPortService:
                                     await self._emit_smart_event(cam, event)
                             if cam.package_state and cam.package_state.person_present:
                                 cam.package_state.note_person_state(cam.tracker.has_active_person(), now_mono)
-                            if cam.waiting_for_motion and read_mono_ms / 1000 < schedule.next_check:
+                            if (cam.waiting_for_motion and read_mono_ms / 1000 < schedule.next_check
+                                    and not ((policy := self._motion_policies.get(motion_key)) and policy.polygons)):
                                 park = True
                                 break
                             continue

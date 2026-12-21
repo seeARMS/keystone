@@ -3258,7 +3258,10 @@ async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monke
         await svc._apply_motion_edges(cam, wall_ms=now, stream_ms=10_000,
                                       frame_mono_ms=now, read_mono_ms=now, clock_epoch=cam)
 
-    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == [7]
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == [7, 8]
+    await episode()
+    send.assert_not_awaited()
+    await rpc("ChangeSmartMotionSettings", {**settings, "zones": {"7": {"coord": full}}})
     await episode()
     # A fresh service remembers only which camera supplied a verified property.
     restarted = aiport.AiPortService(svc.config, expected_fingerprint="0" * 64, detector=_FakeDetector())
@@ -3277,6 +3280,7 @@ async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monke
     await episode()
     await rpc("ChangeSmartMotionSettings", {**settings, "zones": {"8": {"coord": partial}}})
     await episode()
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == [8]
     send.assert_not_awaited()
     await rpc("OnvifStreamControl", {**pair, "streaming": False})
     assert unsubscribed.is_set()
