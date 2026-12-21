@@ -3,13 +3,15 @@ import base64
 import io
 import shutil
 import subprocess
+import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from PIL import Image
+from PIL import Image, features
 
 from keystone_perception import BoundingBox, PerceptionService, media_ops
 from keystone_perception.server import ServerSettings, create_app
@@ -26,6 +28,7 @@ IMAGE = base64.b64encode(jpeg()).decode()
 VIDEO = {"video_base64": "YQ==", "timestamp_sec": 0}
 PERSON = BoundingBox("person", 0.25, 0.25, 0.75, 0.75, 0.9)
 HINT = {"x": 0, "y": 0, "w": 0.25, "h": 0.25}
+STILL = {"image_base64": IMAGE, "hint_box": HINT}
 
 
 @pytest.fixture
@@ -75,6 +78,14 @@ async def test_diff(client):
         ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": {}}),
         ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": [{**HINT, "w": 0}]}),
         ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": [HINT] * 9}),
+        ("crop-frame", {"video_base64": VIDEO["video_base64"], "hint_box": HINT}),
+        ("crop-frame", {"image_base64": IMAGE}),
+        ("crop-frame", {**STILL, "image_base64": "data:image/jpeg;base64," + IMAGE}),
+        ("crop-frame", {**STILL, "image_base64": base64.b64encode(jpeg()[:-32]).decode()}),
+        ("crop-frame", {**STILL, "hint_box": {**HINT, "w": 0}}),
+        ("crop-frame", {**STILL, "hint_box": {**HINT, "x": -0.1}}),
+        ("crop-frame", {**STILL, "hint_box": {**HINT, "y": 0.75001}}),
+        ("crop-frame", {**STILL, "hint_box": {**HINT, "h": True}}),
     ],
 )
 async def test_invalid_media(client, path, body):
@@ -102,7 +113,11 @@ async def test_internal_url():
     "kind,expected", [("person", (240, 120)), ("package", (100, 50)), (None, (100, 50))]
 )
 async def test_crop(client, monkeypatch, kind, expected):
-    run = AsyncMock(return_value=(0, jpeg()))
+    async def write_frame(command):
+        Path(command[-1].replace("%d", "0")).write_bytes(jpeg())
+        return 0, b""
+
+    run = AsyncMock(side_effect=write_frame)
     monkeypatch.setattr(media_ops, "run_process", run)
     body = {**VIDEO, "hint_box": HINT, "return_subject_crop": True, "crop_padding": 0.25}
     if kind:
@@ -115,9 +130,122 @@ async def test_crop(client, monkeypatch, kind, expected):
         {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5} if kind == "person" else None
     )
     assert result["image_base64"] == IMAGE
+    assert result["timestamp_sec"] == 0
     assert (result["subject_crop_width"], result["subject_crop_height"]) == expected
     with Image.open(io.BytesIO(base64.b64decode(result["subject_crop_base64"]))) as crop:
         assert crop.size == expected and crop.format == "JPEG"
+
+
+@pytest.mark.parametrize("format", ["JPEG", "PNG", "WEBP"])
+async def test_still_crop_uses_supplied_pixels_with_clipped_context(client, monkeypatch, format):
+    if format == "WEBP" and not features.check("webp"):
+        pytest.skip("requires Pillow WebP support")
+    http, detector, vision = client
+    run = AsyncMock()
+    monkeypatch.setattr(media_ops, "run_process", run)
+    vision._post_json = AsyncMock()
+    source = Image.new("RGB", (320, 160), "blue")
+    source.paste("red", (240, 40, 320, 50))
+    output = io.BytesIO()
+    source.save(output, format)
+    body = {
+        "image_base64": base64.b64encode(output.getvalue()).decode(),
+        "hint_box": {"x": 0.75, "y": 0.25, "w": 0.25, "h": 0.0625},
+    }
+    response = await http.post("/v1/crop-frame", json=body)
+    assert response.status == 200
+    result = await response.json()
+    assert set(result) == {"image_base64", "mime_type", "width", "height"}
+    assert result["mime_type"] == "image/jpeg"
+    # x gets 0.15 context on the left and clips at the right edge. y gets 0.08 on both sides.
+    assert (result["width"], result["height"]) == (128, 36)
+    with Image.open(io.BytesIO(base64.b64decode(result["image_base64"]))) as crop:
+        assert crop.size == (128, 36) and crop.format == "JPEG"
+        assert crop.getpixel((120, 18))[0] > 200  # red source subject at (312, 45)
+        assert crop.getpixel((20, 18))[2] > 200  # blue context at (212, 45)
+    detector.detect.assert_not_awaited()
+    vision._post_json.assert_not_awaited()
+    run.assert_not_awaited()
+
+
+@pytest.mark.parametrize("size", [(4097, 1), (4096, 2161)])
+async def test_still_crop_rejects_oversized_raster_before_decode(client, monkeypatch, size):
+    output = io.BytesIO()
+    Image.new("RGB", size).save(output, "PNG")
+    load = Mock(side_effect=AssertionError("oversized raster must not be decoded"))
+    monkeypatch.setattr("PIL.PngImagePlugin.PngImageFile.load", load)
+    body = {**STILL, "image_base64": base64.b64encode(output.getvalue()).decode()}
+    assert (await client[0].post("/v1/crop-frame", json=body)).status == 400
+    load.assert_not_called()
+
+
+@pytest.mark.skipif(not features.check("webp"), reason="requires Pillow WebP support")
+@pytest.mark.parametrize("mode,lossless", [("RGB", False), ("RGB", True), ("RGBA", False)])
+async def test_still_crop_checks_webp_canvas_before_open(client, monkeypatch, mode, lossless):
+    output = io.BytesIO()
+    Image.new(mode, (4097, 8)).save(output, "WEBP", lossless=lossless)
+    open_image = Mock(side_effect=AssertionError("oversized WebP canvas must not be opened"))
+    monkeypatch.setattr(Image, "open", open_image)
+    body = {**STILL, "image_base64": base64.b64encode(output.getvalue()).decode()}
+    assert (await client[0].post("/v1/crop-frame", json=body)).status == 400
+    open_image.assert_not_called()
+
+
+async def test_still_crop_rejects_large_payloads_and_animation(client):
+    output = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(
+        output, "PNG", save_all=True, append_images=[Image.new("RGB", (16, 16), "white")]
+    )
+    for encoded in (
+        base64.b64encode(output.getvalue()).decode(),
+        base64.b64encode(bytes(media_ops.IMAGE_LIMIT + 1)).decode(),
+        "A" * (6 * 1024 * 1024),
+    ):
+        body = {**STILL, "image_base64": encoded}
+        assert (await client[0].post("/v1/crop-frame", json=body)).status == 400
+
+
+async def test_still_crop_bounds_jpeg_size(client):
+    pixels = np.random.default_rng(42).integers(0, 256, (1350, 1800, 3), dtype=np.uint8)
+    output = io.BytesIO()
+    Image.fromarray(pixels).save(output, "JPEG", quality=95)
+    body = {
+        "image_base64": base64.b64encode(output.getvalue()).decode(),
+        "hint_box": {"x": 0, "y": 0, "w": 1, "h": 1},
+    }
+    response = await client[0].post("/v1/crop-frame", json=body)
+    assert response.status == 200
+    result = await response.json()
+    crop = base64.b64decode(result["image_base64"])
+    assert len(crop) <= 256 * 1024
+    with Image.open(io.BytesIO(crop)) as image:
+        assert image.size == (result["width"], result["height"])
+        assert image.width < 1800 and image.width / image.height == pytest.approx(4 / 3)
+
+
+async def test_still_crop_bounds_concurrent_work(client, monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Queue()
+    done = threading.Event()
+    render = media_ops.still_crop_result
+
+    def wait_then_crop(encoded, box):
+        loop.call_soon_threadsafe(started.put_nowait, None)
+        assert done.wait(5)
+        return render(encoded, box)
+
+    http, _, _ = client
+    monkeypatch.setattr(media_ops, "still_crop_result", wait_then_crop)
+    active = [asyncio.ensure_future(http.post("/v1/crop-frame", json=STILL)) for _ in range(2)]
+    try:
+        for _ in active:
+            await asyncio.wait_for(started.get(), timeout=5)
+        assert (await http.post("/v1/crop-frame", json=STILL)).status == 503
+    finally:
+        done.set()
+        replies = await asyncio.gather(*active)
+    assert all(reply.status == 200 for reply in replies)
+    assert (await http.post("/v1/crop-frame", json=STILL)).status == 200
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
@@ -177,8 +305,8 @@ def test_frame_result_caps_wide_poster_and_large_crop():
 
 
 async def test_native_extract_skipped_without_crop_source(client, monkeypatch):
-    extract = AsyncMock(return_value=jpeg())
-    monkeypatch.setattr(media_ops, "extract_jpeg_at", extract)
+    extract = AsyncMock(return_value=(jpeg(), 0))
+    monkeypatch.setattr(media_ops, "extract_timed_jpeg_at", extract)
     body = {**VIDEO, "max_width": 640, "return_subject_crop": True}
     result = await (await client[0].post("/v1/extract-frame", json=body)).json()
     assert extract.await_args.args[3] == 640
@@ -300,8 +428,8 @@ async def test_unconfigured_models(client):
 async def test_grounding_miss_keeps_null_region(client, monkeypatch):
     http, detector, _ = client
     detector.detect.side_effect = lambda frames: [[] for _ in frames]
-    extract = AsyncMock(return_value=jpeg())
-    monkeypatch.setattr(media_ops, "extract_jpeg_at", extract)
+    extract = AsyncMock(return_value=(jpeg(), 0))
+    monkeypatch.setattr(media_ops, "extract_timed_jpeg_at", extract)
     monkeypatch.setattr(media_ops, "media_duration", AsyncMock(return_value=3))
     body = {**VIDEO, "subject_kind": "animal", "return_subject_crop": True}
     result = await (await http.post("/v1/extract-frame", json=body)).json()
@@ -351,15 +479,15 @@ async def test_truncated_jpeg_rejected_before_inference(client):
 async def test_bounded_frame_extraction(client, monkeypatch):
     active = peak = 0
 
-    async def run(command):
+    async def extract(*args):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
         await asyncio.sleep(0.03)
         active -= 1
-        return 0, jpeg()
+        return jpeg(), 0
 
-    monkeypatch.setattr(media_ops, "run_process", run)
+    monkeypatch.setattr(media_ops, "extract_timed_jpeg_at", extract)
     replies = await asyncio.gather(*(client[0].post("/v1/extract-frame", json=VIDEO) for _ in range(6)))
     assert all(reply.status == 200 for reply in replies)
     assert peak == 2
@@ -405,6 +533,7 @@ async def test_multi_crop_motion_clip(client, tmp_path):
     res = await http.post("/v1/extract-frame", json=body)
     assert res.status == 200
     data = await res.json()
+    assert "timestamp_sec" not in data
     assert data["crop_source"] == "motion"
     assert 1 <= len(data["subject_crops"]) <= 3
     assert data["thumbnail_region"] is not None
@@ -484,6 +613,35 @@ def _bright_pixels(item):
     """Pixels of the white test subject in a crop (none in a blank crop)."""
     with Image.open(io.BytesIO(base64.b64decode(item["image_base64"]))) as crop:
         return int((np.asarray(crop.convert("L")) > 200).sum())
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="requires FFmpeg tools")
+async def test_single_extract_returns_presentation_time_of_wide_jpeg(client, tmp_path):
+    http, detector, _ = client
+    detector.detect.side_effect = lambda frames: [
+        [PERSON] if _bright_pixels({"image_base64": base64.b64encode(frame)}) else []
+        for frame in frames
+    ]
+    path = tmp_path / "offset.mp4"
+    _encode(
+        path,
+        "-f", "lavfi", "-i", "color=c=black:size=320x160:duration=3:rate=5",
+        "-vf", "drawbox=x=80:y=40:w=80:h=80:c=white:t=fill:enable='eq(n,6)+eq(n,13)'",
+        "-output_ts_offset", "4",
+    )
+    body = {"video_base64": base64.b64encode(path.read_bytes()).decode()}
+    for request_time, kind, expected, visible in (
+        (0.1, "none", 0.2, False),  # seek lands on the next source frame
+        (1.7, "person", 1.2, True),  # grounding selects the earlier probe
+        (3, "none", 2.6, True),  # the EOF seek lands after 2.5 on the frame grid
+    ):
+        response = await http.post(
+            "/v1/extract-frame", json={**body, "timestamp_sec": request_time, "subject_kind": kind}
+        )
+        assert response.status == 200
+        result = await response.json()
+        assert result["timestamp_sec"] == pytest.approx(expected)
+        assert bool(_bright_pixels(result)) == visible
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
