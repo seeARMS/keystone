@@ -2605,7 +2605,7 @@ class AiPortService:
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
             clock_offset_ms=lambda: self._clock_offset_ms,
-            camera_clock=False,
+            camera_clock=self._uses_camera_clock(cam),
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
         )
@@ -4766,7 +4766,11 @@ class AiPortService:
                                 )
                             else:
                                 wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, read_mono_ms)
-                            stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                            if local is not None and media_clock.utc_trusted and camera_clock.last_frame_pts_ms is not None:
+                                # The JPEG sampler retains the recording's PTS.
+                                stream_ms = max(0, camera_clock.last_frame_pts_ms)
+                            else:
+                                stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
                             if frames_this_run == 10:
                                 LOG.info(
                                     "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",

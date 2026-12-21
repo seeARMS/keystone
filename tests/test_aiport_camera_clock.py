@@ -1,11 +1,80 @@
 import asyncio
 import struct
 
+import pytest
+
 from keystone.aiport_camera_clock import CameraClock
 
 
 def _probe_packet(uptime_seconds: int, pts_seconds: int) -> bytes:
     return struct.pack(">IIQQ", 0x01000018, 1, (2_208_988_800 + uptime_seconds) << 32, pts_seconds * 90_000)
+
+
+async def test_absolute_camera_clock_uses_capture_utc_without_arrival_delay():
+    reference = 1_800_000_000
+    clock = CameraClock()
+    for index, delay in enumerate((200, 800, 450)):
+        packet = _probe_packet(reference + index, index)
+        utc = (reference + index) * 1000
+        clock.observe(packet, 1_000_000 + index * 1000 + delay, utc + delay)
+    clock.frame_times.put_nowait(3_000)
+    wall_ms, epoch = await clock.frame_timestamp(reference * 1000 + 10_125, 1_010_000)
+    assert wall_ms == reference * 1000 + 3_125 and epoch is not None
+    assert clock.last_frame_pts_ms == 3_000
+    assert clock.utc_trusted and clock.reference_at_zero_ms == reference * 1000
+
+
+async def test_absolute_camera_clock_requires_connection_confirmation(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = CameraClock()
+    reference = 1_800_000_000
+    stream = asyncio.StreamReader()
+    for index in range(3):
+        stream.feed_data(struct.pack(">I4s", 32, b"prft") + _probe_packet(reference + index, index))
+    stream.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"0, 0, 0, 6000, 2400, 0x12345678\n")
+    stderr.feed_eof()
+    assert await clock.read_stderr(stderr) == b""
+    await clock.read_probe(stream, "GATE")
+    assert not clock.rtcp_seen and not clock.calibrated
+
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"0, 270000, 270000, 6000, 2400, 0x12345678, S=1, Producer Reference Time\n")
+    stderr.feed_eof()
+    assert await clock.read_stderr(stderr) == b""
+    assert clock.rtcp_seen
+    mono_times = iter(index * 1_000_000_000 for index in range(3, 6))
+    wall_times = iter((reference + index) * 1_000_000_000 + 100_000_000 for index in range(3, 6))
+    monkeypatch.setattr("keystone.aiport_camera_clock.time", SimpleNamespace(
+        monotonic_ns=lambda: next(mono_times), time_ns=lambda: next(wall_times),
+    ))
+    stream = asyncio.StreamReader()
+    for index in range(3, 6):
+        stream.feed_data(struct.pack(">I4s", 32, b"prft") + _probe_packet(reference + index, index))
+    stream.feed_eof()
+    await clock.read_probe(stream, "GATE")
+    assert clock.utc_trusted and clock.reference_at_zero_ms == reference * 1000
+
+
+def test_bootstrap_without_camera_clock_keeps_receipt_time(monkeypatch):
+    from keystone import aiport_flv
+
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM_LEGACY", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.1:7550", camera_clock=False,
+    )
+    relay.last_wall_clock_ms = 98_000
+    monkeypatch.setattr(aiport_flv.time, "time", lambda: 100)
+    written = bytearray()
+    monkeypatch.setattr(relay, "_write_to_sink", lambda _, data: (written.extend(data), True)[1])
+    assert relay._bootstrap_sink(
+        relay._sinks["video1"], ext_head=b"", cached_metadata=None,
+        cached_avc_seq=b"sequence", cached_aac_seq=None, gop_tags=[],
+        ts_ms=2000, now_mono=1,
+    )
+    assert aiport_flv.build_clock_sync_tag(2000, 100_000) in written
 
 
 async def test_camera_clock_preserves_timing_when_inference_falls_behind():
@@ -176,3 +245,48 @@ async def test_camera_clock_discards_large_dropped_burst_without_overflow():
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
+
+def test_related_streams_use_verified_utc_independently():
+    reference = 1_800_000_000
+    high, low = CameraClock(), CameraClock()
+    for index in range(1, 4):
+        utc = (reference + index) * 1000
+        high.observe(_probe_packet(reference + index, index), index * 1000 + 20, utc + 20)
+        low.observe(_probe_packet(reference + index, index - 1), index * 1000 + 100, utc + 100)
+    assert high.utc_trusted and low.utc_trusted
+    assert high.reference_at_zero_ms == reference * 1000
+    assert low.reference_at_zero_ms == (reference + 1) * 1000
+
+
+async def test_relative_probe_remains_usable_without_framecrc_provenance():
+    clock = CameraClock()
+    stream = asyncio.StreamReader()
+    for index in range(3):
+        stream.feed_data(struct.pack(">I4s", 32, b"prft") + _probe_packet(100 + index, index))
+    stream.feed_eof()
+    await clock.read_probe(stream, "GATE")
+    assert clock.calibrated
+    assert not clock.utc_trusted
+
+def test_earliest_arrival_determines_utc_trust():
+    reference = 1_800_000_000
+    clock = CameraClock()
+    for index, delay in enumerate((65_000, 60, 35)):
+        capture = (reference + index) * 1000
+        clock.observe(_probe_packet(reference + index, index), index * 1000 + delay,
+                      capture + delay)
+    assert clock.utc_trusted and clock.reference_at_zero_ms == reference * 1000
+
+@pytest.mark.parametrize(("delay", "trusted"), [
+    (-5000, False), (-714, False), (-251, False), (-250, True), (-77, True), (0, True),
+    (250, True), (251, False), (2000, False), (65000, False),
+])
+def test_utc_trust_window_boundaries(delay, trusted):
+    reference = 1_800_000_000
+    clock = CameraClock()
+    for index in range(3):
+        capture = (reference + index) * 1000
+        clock.observe(_probe_packet(reference + index, index), index * 1000,
+                      capture + delay)
+    assert clock.calibrated
+    assert clock.utc_trusted is trusted

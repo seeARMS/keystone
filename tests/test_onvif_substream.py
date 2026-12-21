@@ -611,7 +611,7 @@ async def test_aiport_routes_video2_video3_after_probe_and_falls_back_on_runtime
         await cam.substream_task
         assert cam.substream_ready is True
         assert cam.substream_relay is not None
-        assert cam.substream_relay._camera_clock_enabled is False
+        assert cam.substream_relay._camera_clock_enabled is True
         assert cam.substream_relay.rtsp_url == "rtsp://127.0.0.1/media/video2"
         assert cam.relay.active_channels == ["video1"]
         assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
