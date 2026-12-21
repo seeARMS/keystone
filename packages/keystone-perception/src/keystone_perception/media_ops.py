@@ -15,6 +15,7 @@ import aiohttp
 from aiohttp import web
 from PIL import Image
 
+from .clip_crops import MIN_MULTI_CROP_EDGE, match_detector_box, scan_motion_candidates
 from .geometry import iou_xyxy
 from .pipeline import UnsupportedAdapterError
 
@@ -22,6 +23,7 @@ VIDEO_LIMIT = 10 * 1024 * 1024
 IMAGE_LIMIT = 4 * 1024 * 1024
 NATIVE_CROP_MAX_WIDTH = 4096
 CROP_MAX_EDGE = 1920
+MULTI_CROP_MAX_EDGE = 1024
 
 
 def map_subject_kind(label):
@@ -210,8 +212,19 @@ def read_hint_box(body):
     return box
 
 
+def read_max_crops(body):
+    if "max_crops" not in body or body["max_crops"] is None:
+        return None
+    value = number(body["max_crops"], 1, 4)
+    if int(value) != value:
+        raise ValueError("Expected integer max_crops")
+    return int(value)
+
+
 def best_subject(detections, kind, hint=None):
-    matches = [box for box in subject_boxes(detections) if box["kind"] == kind]
+    matches = [
+        box for box in subject_boxes(detections) if kind is None or box["kind"] == kind
+    ]
     if not matches:
         return None
     if not hint or len(matches) == 1:
@@ -240,6 +253,15 @@ async def detect(service, frames):
         return await service._adapter("detector", "yolox").detect(frames)
     except (UnsupportedAdapterError, RuntimeError, ImportError, OSError) as exc:
         raise web.HTTPServiceUnavailable() from exc
+
+
+async def detect_optional(service, frames):
+    if not frames:
+        return []
+    try:
+        return await detect(service, frames)
+    except web.HTTPServiceUnavailable:
+        return [[] for _ in frames]
 
 
 async def grounded_region(service, jpeg, kind, hint):
@@ -322,6 +344,46 @@ async def select_frame(service, ffmpeg, video, timestamp, width, kind, hint):
         return jpeg, region
 
 
+async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_crops):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "clip.mp4"
+        await asyncio.to_thread(path.write_bytes, video)
+        duration = await media_duration(path)
+        candidates = await scan_motion_candidates(
+            run_process, ffmpeg, path, duration, max_crops=max_crops
+        )
+        cand_frames = []
+        for cand in candidates:
+            jpeg = await extract_jpeg_at(ffmpeg, path, cand.timestamp_sec, NATIVE_CROP_MAX_WIDTH)
+            if jpeg:
+                cand_frames.append((cand, jpeg))
+
+        if cand_frames:
+            all_dets = await detect_optional(service, [jpeg for _, jpeg in cand_frames])
+            detect_kind = kind if kind in DETECTABLE_KINDS else None
+            items = []
+            for (cand, jpeg), dets in zip(cand_frames, all_dets, strict=True):
+                matched = match_detector_box(list(subject_boxes(dets)), cand.box, detect_kind)
+                box = matched or cand.box
+                source = "detector" if matched is not None else "motion"
+                items.append((jpeg, box, cand.timestamp_sec, source, cand.strength))
+            return None, items
+
+        fallback_jpeg = await extract_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
+        if not fallback_jpeg:
+            raise ValueError("Cannot extract a frame from this clip")
+        items = []
+        if kind is None or kind in DETECTABLE_KINDS:
+            found = await detect_optional(service, [fallback_jpeg])
+            chosen = best_subject(found[-1] if found else [], kind, hint)
+            region = region_from_box(chosen)
+            if region is not None:
+                items.append((fallback_jpeg, region, round(timestamp, 2), "detector", 1.0))
+        if not items and hint is not None:
+            items.append((fallback_jpeg, hint, round(timestamp, 2), "hint", 1.0))
+        return fallback_jpeg, items
+
+
 async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     timestamp = number(body.get("timestamp_sec"), 0, 600)
     width = number(body.get("max_width", 1280), 160, 1920)
@@ -333,9 +395,18 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     if not isinstance(crop, bool):
         raise ValueError("Invalid crop flag")
     padding = number(body.get("crop_padding", 0.15), 0, 0.5)
+    max_crops = read_max_crops(body)
+    video = await read_media(service.session, body, "", VIDEO_LIMIT)
+    if max_crops is not None:
+        async with extraction_slots:
+            fallback_jpeg, items = await select_multi_crops(
+                service, ffmpeg, video, timestamp, kind, hint, max_crops
+            )
+        return await asyncio.to_thread(
+            multi_crop_result, fallback_jpeg, items, padding, int(width)
+        )
     can_crop = crop and (kind in DETECTABLE_KINDS or hint is not None)
     extract_width = NATIVE_CROP_MAX_WIDTH if can_crop else int(width)
-    video = await read_media(service.session, body, "", VIDEO_LIMIT)
     async with extraction_slots:
         jpeg, region = await select_frame(service, ffmpeg, video, timestamp, extract_width, kind, hint)
     result = await asyncio.to_thread(
@@ -346,46 +417,127 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
     return result
 
 
+def _crop_bounds(start, size, pixels, padding, min_edge=0):
+    left = max(0, math.floor((start - padding * size) * pixels))
+    right = min(pixels, math.ceil((start + size + padding * size) * pixels))
+    if min_edge > 0 and right - left < min_edge:
+        target = min(pixels, min_edge)
+        center = (left + right) / 2
+        left = max(0, min(pixels - target, round(center - target / 2)))
+        right = left + target
+    if right <= left:
+        right = min(pixels, left + 1)
+        left = max(0, right - 1)
+    return left, right
+
+
+def _encode_wide(jpeg, image, max_width):
+    wide_bytes = jpeg
+    wide_width, wide_height = image.width, image.height
+    if image.width > max_width:
+        wide_width = max_width
+        wide_height = (
+            max(2, round(image.height * max_width / image.width / 2) * 2)
+            if image.height >= 2
+            else 1
+        )
+        wide = image.resize((wide_width, wide_height), Image.Resampling.LANCZOS)
+        wide_out = io.BytesIO()
+        wide.save(wide_out, format="JPEG", quality=90)
+        wide_bytes = wide_out.getvalue()
+    return {
+        "image_base64": base64.b64encode(wide_bytes).decode("ascii"),
+        "mime_type": "image/jpeg",
+        "width": wide_width,
+        "height": wide_height,
+    }
+
+
+def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE):
+    left, right = _crop_bounds(box["x"], box["w"], image.width, padding, min_edge)
+    top, bottom = _crop_bounds(box["y"], box["h"], image.height, padding, min_edge)
+    crop = image.crop((left, top, right, bottom))
+    crop.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    output = io.BytesIO()
+    crop.save(output, format="JPEG", quality=90)
+    return (
+        base64.b64encode(output.getvalue()).decode("ascii"),
+        crop.width,
+        crop.height,
+    )
+
+
+def multi_crop_result(fallback_jpeg, items, padding, max_width):
+    if not items:
+        with Image.open(io.BytesIO(fallback_jpeg)) as image:
+            result = _encode_wide(fallback_jpeg, image, max_width)
+        result["thumbnail_region"] = None
+        result["subject_crops"] = []
+        result["crop_source"] = "none"
+        return result
+
+    hero_index = max(
+        range(len(items)),
+        key=lambda i: (1 if items[i][3] == "detector" else 0, items[i][4]),
+    )
+    hero_box = items[hero_index][1]
+    result = None
+    crops = []
+    for index, (jpeg, box, timestamp_sec, source, _) in enumerate(items):
+        eff_padding = max(padding, 0.35) if source == "motion" else padding
+        with Image.open(io.BytesIO(jpeg)) as image:
+            if index == hero_index:
+                result = _encode_wide(jpeg, image, max_width)
+            encoded, crop_w, crop_h = _encode_crop(
+                image,
+                box,
+                eff_padding,
+                min_edge=MIN_MULTI_CROP_EDGE,
+                max_edge=MULTI_CROP_MAX_EDGE,
+            )
+        crops.append(
+            {
+                "image_base64": encoded,
+                "mime_type": "image/jpeg",
+                "width": crop_w,
+                "height": crop_h,
+                "timestamp_sec": timestamp_sec,
+                "box": box,
+                "source": source,
+            }
+        )
+
+    hero_crop = crops[hero_index]
+    sources = {item["source"] for item in crops}
+    crop_source = (
+        "detector"
+        if "detector" in sources
+        else "motion"
+        if "motion" in sources
+        else "hint"
+    )
+    result.update(
+        thumbnail_region=hero_box,
+        subject_crops=crops,
+        crop_source=crop_source,
+        subject_crop_base64=hero_crop["image_base64"],
+        subject_crop_mime_type="image/jpeg",
+        subject_crop_width=hero_crop["width"],
+        subject_crop_height=hero_crop["height"],
+    )
+    return result
+
+
 def frame_result(jpeg, box, padding, max_width):
     with Image.open(io.BytesIO(jpeg)) as image:
-        wide_bytes = jpeg
-        wide_width, wide_height = image.width, image.height
-        if image.width > max_width:
-            wide_width = max_width
-            wide_height = (
-                max(2, round(image.height * max_width / image.width / 2) * 2)
-                if image.height >= 2
-                else 1
-            )
-            wide = image.resize((wide_width, wide_height), Image.Resampling.LANCZOS)
-            wide_out = io.BytesIO()
-            wide.save(wide_out, format="JPEG", quality=90)
-            wide_bytes = wide_out.getvalue()
-        result = {
-            "image_base64": base64.b64encode(wide_bytes).decode("ascii"),
-            "mime_type": "image/jpeg",
-            "width": wide_width,
-            "height": wide_height,
-        }
+        result = _encode_wide(jpeg, image, max_width)
         if box:
-
-            def bounds(start, size, pixels):
-                return (
-                    max(0, math.floor((start - padding * size) * pixels)),
-                    min(pixels, math.ceil((start + size + padding * size) * pixels)),
-                )
-
-            left, right = bounds(box["x"], box["w"], image.width)
-            top, bottom = bounds(box["y"], box["h"], image.height)
-            crop = image.crop((left, top, right, bottom))
-            crop.thumbnail((CROP_MAX_EDGE, CROP_MAX_EDGE), Image.Resampling.LANCZOS)
-            output = io.BytesIO()
-            crop.save(output, format="JPEG", quality=90)
+            encoded, crop_w, crop_h = _encode_crop(image, box, padding)
             result.update(
-                subject_crop_base64=base64.b64encode(output.getvalue()).decode("ascii"),
+                subject_crop_base64=encoded,
                 subject_crop_mime_type="image/jpeg",
-                subject_crop_width=crop.width,
-                subject_crop_height=crop.height,
+                subject_crop_width=crop_w,
+                subject_crop_height=crop_h,
             )
     return result
 

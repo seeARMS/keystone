@@ -67,6 +67,10 @@ async def test_diff(client):
         ("extract-frame", {**VIDEO, "subject_kind": []}),
         ("extract-frame", {**VIDEO, "return_subject_crop": 1}),
         ("extract-frame", {**VIDEO, "hint_box": {**HINT, "h": 0}}),
+        ("extract-frame", {**VIDEO, "max_crops": 0}),
+        ("extract-frame", {**VIDEO, "max_crops": 5}),
+        ("extract-frame", {**VIDEO, "max_crops": 2.5}),
+        ("extract-frame", {**VIDEO, "max_crops": True}),
     ],
 )
 async def test_invalid_media(client, path, body):
@@ -355,3 +359,114 @@ async def test_bounded_frame_extraction(client, monkeypatch):
     replies = await asyncio.gather(*(client[0].post("/v1/extract-frame", json=VIDEO) for _ in range(6)))
     assert all(reply.status == 200 for reply in replies)
     assert peak == 2
+
+
+def _make_moving_clip(path, duration=4):
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x202020:size=640x360:duration={duration}:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=white:size=60x60:duration={duration}:rate=10",
+            "-filter_complex",
+            "overlay=x='40+t*110':y=150",
+            "-c:v",
+            "mpeg4",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_multi_crop_motion_clip(client, tmp_path):
+    http, detector, _ = client
+    detector.detect.side_effect = lambda frames: [[] for _ in frames]
+    path = tmp_path / "moving.mp4"
+    _make_moving_clip(path, duration=4)
+    body = {
+        "timestamp_sec": 2.0,
+        "video_base64": base64.b64encode(path.read_bytes()).decode(),
+        "max_width": 320,
+        "return_subject_crop": True,
+        "max_crops": 3,
+    }
+    res = await http.post("/v1/extract-frame", json=body)
+    assert res.status == 200
+    data = await res.json()
+    assert data["crop_source"] == "motion"
+    assert 1 <= len(data["subject_crops"]) <= 3
+    assert data["thumbnail_region"] is not None
+    assert data["subject_crop_base64"]
+    timestamps = [item["timestamp_sec"] for item in data["subject_crops"]]
+    assert timestamps == sorted(timestamps)
+    for item in data["subject_crops"]:
+        assert item["source"] == "motion"
+        assert item["width"] >= 260 and item["height"] >= 260
+        with Image.open(io.BytesIO(base64.b64decode(item["image_base64"]))) as crop:
+            assert crop.size == (item["width"], item["height"]) and crop.format == "JPEG"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_multi_crop_stationary_falls_back_to_detector(client, tmp_path):
+    http, detector, _ = client
+    path = tmp_path / "still.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x202020:size=640x360:duration=2:rate=5",
+            "-c:v",
+            "mpeg4",
+            str(path),
+        ],
+        check=True,
+    )
+    body = {
+        "timestamp_sec": 1.0,
+        "video_base64": base64.b64encode(path.read_bytes()).decode(),
+        "max_crops": 3,
+    }
+    data = await (await http.post("/v1/extract-frame", json=body)).json()
+    assert data["crop_source"] == "detector"
+    assert len(data["subject_crops"]) == 1
+    assert data["subject_crops"][0]["source"] == "detector"
+    assert data["thumbnail_region"] == {"x": 0.25, "y": 0.25, "w": 0.5, "h": 0.5}
+
+    # With no detector hits and no hint, returns empty crops cleanly.
+    detector.detect.side_effect = lambda frames: [[] for _ in frames]
+    empty = await (await http.post("/v1/extract-frame", json=body)).json()
+    assert empty["crop_source"] == "none"
+    assert empty["subject_crops"] == []
+    assert empty["thumbnail_region"] is None
+    assert "subject_crop_base64" not in empty
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_multi_crop_succeeds_when_detector_unavailable(tmp_path):
+    vision = VisionClient(VisionConfig())
+    service = PerceptionService(vision)  # No detectors configured
+    async with TestClient(TestServer(create_app(service, ServerSettings()))) as http:
+        path = tmp_path / "moving.mp4"
+        _make_moving_clip(path, duration=3)
+        body = {
+            "timestamp_sec": 1.0,
+            "video_base64": base64.b64encode(path.read_bytes()).decode(),
+            "max_crops": 2,
+        }
+        res = await http.post("/v1/extract-frame", json=body)
+        assert res.status == 200
+        data = await res.json()
+        assert data["crop_source"] == "motion"
+        assert len(data["subject_crops"]) >= 1
