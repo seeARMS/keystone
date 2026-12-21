@@ -150,22 +150,25 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
 
 
 async def media_duration(path):
-    code, out = await run_process(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-f",
-            "mov",
-            "-protocol_whitelist",
-            "file",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "csv=p=0",
-            str(path),
-        ]
-    )
+    try:
+        code, out = await run_process(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-f",
+                "mov",
+                "-protocol_whitelist",
+                "file",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "csv=p=0",
+                str(path),
+            ]
+        )
+    except FileNotFoundError:
+        return None
     if code != 0:
         return None
     try:
