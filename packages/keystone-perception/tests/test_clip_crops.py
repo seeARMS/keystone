@@ -14,9 +14,9 @@ def _blank_frames(count=8, width=320, height=180, value=40.0):
 def test_sample_fps_bounds():
     assert sample_fps(None) == 2.0
     assert sample_fps(5.0) == 2.0
-    assert sample_fps(12.0) == 2.0
-    assert sample_fps(24.0) == 1.0
-    assert sample_fps(60.0) == 0.5
+    assert sample_fps(24.0) == 2.0
+    assert sample_fps(40.0) == 1.2
+    assert sample_fps(60.0) == 1.0
 
 
 def test_find_motion_candidates_tracks_moving_blob_and_spreads_timestamps():

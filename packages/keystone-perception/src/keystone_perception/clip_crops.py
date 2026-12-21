@@ -12,7 +12,7 @@ from .geometry import iou_xyxy
 
 MOTION_GRID_WIDTH = 320
 MOTION_GRID_HEIGHT = 180
-MOTION_MAX_FRAMES = 24
+MOTION_MAX_FRAMES = 48
 MOTION_CELL_SIZE = 16
 MOTION_MIN_POINTS = 6
 MOTION_MIN_STRENGTH = 120.0
@@ -28,11 +28,9 @@ class MotionCandidate:
 
 
 def sample_fps(duration: float | None, max_frames: int = MOTION_MAX_FRAMES) -> float:
-    if duration is None or duration <= 0:
+    if duration is None or duration <= 0 or duration <= 24.0:
         return 2.0
-    if duration <= 12.0:
-        return 2.0
-    return max(0.5, min(2.0, max_frames / duration))
+    return max(1.0, min(2.0, max_frames / duration))
 
 
 def motion_grid_command(
@@ -155,16 +153,18 @@ def find_motion_candidates(
         return []
 
     scored.sort(key=lambda item: item.strength, reverse=True)
-    min_gap = max(1.0, (duration or 10.0) / max(4, max_crops * 4))
+    floor = scored[0].strength * 0.2
+    strong = [cand for cand in scored if cand.strength >= floor]
+    min_gap = min(1.5, max(0.8, (duration or 10.0) / max(4, max_crops * 4)))
     picked: list[MotionCandidate] = []
-    for cand in scored:
+    for cand in strong:
         if any(abs(cand.timestamp_sec - existing.timestamp_sec) < min_gap for existing in picked):
             continue
         picked.append(cand)
         if len(picked) == max_crops:
             break
     if len(picked) < max_crops:
-        for cand in scored:
+        for cand in strong:
             if any(abs(cand.timestamp_sec - existing.timestamp_sec) < 0.45 for existing in picked):
                 continue
             picked.append(cand)
