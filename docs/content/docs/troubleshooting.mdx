@@ -32,6 +32,10 @@ UniFi Protect 7.4 merged **Object Indexing**, **AI Summary**, and **Speech to Te
 
 See [Protect 7.4 Basic Understanding](/docs/after-adoption/#protect-7-4-basic-understanding) and [Event descriptions](/docs/features/event-descriptions/).
 
+### Only some events get descriptions on a UNVR G2 / G2 Pro [#built-in-ai-controller-descriptions]
+
+If an event has no `Admitted` line for `recognizeKeyFrames` in Keystone's log and opening it in Protect still lets you generate an **AI Summary**, Protect may have routed it to the Built-in AI Controller, which indexes the event without generating an automatic description. See [Event descriptions with a Built-in AI Controller](/docs/features/event-descriptions/#built-in-ai-controller) and [Find Anything with a Built-in AI Controller](/docs/features/find-anything/#built-in-ai-controller).
+
 ## On-demand AI Summary times out [#ai-summary-timeout]
 
 Protect enforces a hard **15-second** timeout on manual **AI Summary** requests (including queue time, frame extraction, model inference, and callback), compared to 120 seconds for automatic captions.
