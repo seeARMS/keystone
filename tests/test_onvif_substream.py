@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import re
 import urllib.parse
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_flv import FlvStreamRelay, MotionVideoBuffer, VaapiTranscode, build_flv_tag
@@ -354,6 +356,225 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
         await r2.cleanup()
 
 
+_PAIRED = "rtsp://admin:pw@127.0.0.1/a/main"
+
+
+def _onvif_profile(token: str, encoding: str, width: int, path: str, source: str = "srcA") -> tuple[str, str, str]:
+    """One profile of a dual-service camera: ``(token, path its stream URI has, Profiles element)``."""
+    video_source = f"<VideoSource><SourceToken>{source}</SourceToken></VideoSource>" if source else ""
+    return token, path, (
+        f'<Profiles token="{token}"><Configurations>{video_source}'
+        f"<VideoEncoder><Encoding>{encoding}</Encoding>"
+        f"<Resolution><Width>{width}</Width><Height>{width * 9 // 16}</Height></Resolution>"
+        "</VideoEncoder></Configurations></Profiles>"
+    )
+
+
+_A_MAIN = _onvif_profile("a_main", "H265", 2560, "a/main")
+_A_SUB_H264 = _onvif_profile("a_sub", "H264", 640, "a/sub")
+_A_SUB_H265 = _onvif_profile("a_sub_hevc", "H265", 1280, "a/sub_hevc")
+_B_MAIN = _onvif_profile("b_main", "H265", 2560, "b/main", "srcB")
+_B_SUB_H264 = _onvif_profile("b_sub", "H264", 1280, "b/sub", "srcB")
+_B_SUB_H265 = _onvif_profile("b_sub_hevc", "H265", 1280, "b/sub_hevc", "srcB")
+
+
+@contextlib.asynccontextmanager
+async def _dual_service_camera(media1, media2, status=lambda service, body: None):
+    """Serve ``media1`` and ``media2`` profiles over ONVIF; ``None`` makes that service fail.
+
+    ``status(service, body)`` can return an HTTP error for a request. Yields the port and a log
+    of ``(service, request body)``.
+    """
+    requests: list[tuple[str, str]] = []
+
+    def soap(body: str) -> web.Response:
+        xml = f'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>{body}</s:Body></s:Envelope>'
+        return web.Response(text=xml, content_type="application/soap+xml")
+
+    async def handle_device(request: web.Request) -> web.Response:
+        base = f"http://127.0.0.1:{request.url.port}/onvif"
+        return soap(
+            "<GetServicesResponse>"
+            f"<Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace><XAddr>{base}/media1</XAddr></Service>"
+            f"<Service><Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace><XAddr>{base}/media2</XAddr></Service>"
+            "</GetServicesResponse>"
+        )
+
+    def media_handler(service: str, profiles):
+        async def handle(request: web.Request) -> web.Response:
+            body = await request.text()
+            requests.append((service, body))
+            if error := 500 if profiles is None else status(service, body):
+                return web.Response(status=error)
+            if "GetProfiles" in body:
+                return soap(f"<GetProfilesResponse>{''.join(xml for _, _, xml in profiles)}</GetProfilesResponse>")
+            for token, path, _ in profiles:
+                if f"<ProfileToken>{token}</ProfileToken>" in body:
+                    return soap(f"<GetStreamUriResponse><Uri>rtsp://127.0.0.1/{path}</Uri></GetStreamUriResponse>")
+            return web.Response(status=400)
+
+        return handle
+
+    app = web.Application()
+    app.router.add_post("/onvif/device_service", handle_device)
+    app.router.add_post("/onvif/media1", media_handler("media1", media1))
+    app.router.add_post("/onvif/media2", media_handler("media2", media2))
+    async with TestServer(app) as server:
+        yield server.port, requests
+
+
+async def _discover_path(media1, media2, *, allow_h265: bool, main_width: int = 2560, **camera) -> str | None:
+    """Discover on a dual-service camera and return the path of the sub-stream found."""
+    async with _dual_service_camera(media1, media2, **camera) as (port, _):
+        sub = await discover_onvif_substream(_PAIRED, main_width=main_width, ports=(port,), allow_h265=allow_h265)
+    return sub and sub.url.removeprefix("rtsp://admin:pw@127.0.0.1/")
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+@pytest.mark.parametrize(
+    ("media1", "media2", "expected"),
+    [
+        pytest.param([_A_MAIN, _B_MAIN], [_B_SUB_H264], None, id="media2-lists-only-the-other-camera"),
+        pytest.param([_A_MAIN], [_B_SUB_H264], None, id="each-service-lists-one-camera"),
+        pytest.param([_A_MAIN, _B_MAIN], [_B_SUB_H264, _A_SUB_H264], "a/sub", id="media2-lists-both-cameras"),
+        pytest.param([_B_MAIN], [_A_MAIN, _A_SUB_H264, _B_SUB_H264], "a/sub", id="paired-camera-only-on-media2"),
+        pytest.param([_B_MAIN, _B_SUB_H265], [_A_MAIN], None, id="only-the-other-camera-has-a-substream"),
+        pytest.param([_B_MAIN], [_B_SUB_H264, _A_SUB_H264], None, id="paired-stream-on-neither-service"),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", "")], [_B_SUB_H264], None, id="media1-names-no-source"
+        ),
+        pytest.param(
+            [_A_MAIN, _onvif_profile("b_main", "H265", 2560, "a/main", "srcB")],
+            [_A_SUB_H264, _B_SUB_H264],
+            None,
+            id="paired-stream-on-two-sources",
+        ),
+        pytest.param([_A_MAIN], [_A_SUB_H264], "a/sub", id="one-camera-split-across-services"),
+        pytest.param([_B_MAIN], [_B_SUB_H264], None, id="both-services-list-only-the-other-camera"),
+        pytest.param(
+            [_B_MAIN, _B_SUB_H265], [_B_MAIN, _B_SUB_H264], None, id="other-camera-has-substreams-on-both-services"
+        ),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", "")],
+            [_onvif_profile("b_sub", "H264", 1280, "b/sub", "")],
+            None,
+            id="neither-service-names-a-source",
+        ),
+        pytest.param(
+            [_A_MAIN, _B_MAIN],
+            [_onvif_profile("b_alias", "H265", 2560, "a/main", "srcB"), _A_SUB_H264],
+            None,
+            id="services-disagree-on-the-paired-source",
+        ),
+        pytest.param([_B_MAIN, _B_SUB_H265], None, None, id="other-camera-h265-on-media1-alone"),
+        pytest.param(None, [_B_MAIN, _B_SUB_H265], None, id="other-camera-h265-on-media2-alone"),
+        pytest.param(
+            [_onvif_profile("main", "H265", 2560, "a/main", ""), _onvif_profile("sub", "H265", 1280, "a/sub", "")],
+            None,
+            None,
+            id="h265-substream-without-a-named-source",
+        ),
+    ],
+)
+async def test_discovery_keeps_the_paired_source_across_media_services(media1, media2, expected, allow_h265):
+    """A sub-stream from combined services needs exactly one named source serving the paired stream."""
+    assert await _discover_path(media1, media2, allow_h265=allow_h265) == expected
+
+
+@pytest.mark.parametrize(
+    ("media1", "media2", "h264_only", "with_h265"),
+    [
+        pytest.param([_A_MAIN, _A_SUB_H265], [_A_MAIN, _A_SUB_H264], "a/sub", "a/sub", id="h264-on-media2"),
+        pytest.param([_A_MAIN], [_A_MAIN, _A_SUB_H265], None, "a/sub_hevc", id="h265-on-media2"),
+        pytest.param([_A_MAIN, _A_SUB_H265], [_A_MAIN], None, "a/sub_hevc", id="h265-on-media1"),
+        pytest.param([_A_MAIN, _A_SUB_H265], None, None, "a/sub_hevc", id="media2-fails"),
+        pytest.param(None, [_A_MAIN, _A_SUB_H264], "a/sub", "a/sub", id="media1-fails"),
+        # A token can name one stream on Media1 and another on Media2.
+        pytest.param(
+            [_onvif_profile("p1", "H265", 2560, "a/main"), _onvif_profile("p2", "H264", 1280, "a/main")],
+            [_onvif_profile("p2", "H264", 640, "a/sub")],
+            "a/sub",
+            "a/sub",
+            id="token-reused-across-services",
+        ),
+    ],
+)
+async def test_discovery_checks_h264_on_every_media_service_before_h265(media1, media2, h264_only, with_h265):
+    assert await _discover_path(media1, media2, allow_h265=False) == h264_only
+    assert await _discover_path(media1, media2, allow_h265=True) == with_h265
+
+
+@pytest.mark.parametrize(("camera", "with_h265"), [("a", "a/wide"), ("b", None)])
+async def test_passthrough_adds_only_substreams_of_the_matched_camera(camera, with_h265):
+    """With no paired width, an H.265 main makes a wide H.264 profile a sub-stream: only for the paired camera."""
+    profiles = [
+        _onvif_profile("main", "H265", 2560, f"{camera}/main", f"src-{camera}"),
+        _onvif_profile("wide", "H264", 1920, f"{camera}/wide", f"src-{camera}"),
+    ]
+    assert await _discover_path(profiles, None, allow_h265=False, main_width=0) is None
+    assert await _discover_path(profiles, None, allow_h265=True, main_width=0) == with_h265
+
+
+async def test_discovery_keeps_digest_for_media1_after_media2_falls_back_to_wsse():
+    """A camera that rejects WSSE keeps its Media1 H.265 sub-stream when Media2 fails."""
+
+    def reject_wsse(service: str, body: str) -> int | None:
+        return 500 if service == "media2" else 400 if "UsernameToken" in body else None
+
+    async with _dual_service_camera([_A_MAIN, _A_SUB_H265], [], status=reject_wsse) as (port, requests):
+        sub = await discover_onvif_substream(_PAIRED, main_width=2560, ports=(port,), allow_h265=True)
+    assert any(service == "media2" and "UsernameToken" in body for service, body in requests)
+    assert sub is not None and sub.profile_token == "a_sub_hevc"
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_hands_wsse_on_from_a_media_service_that_lists_nothing(allow_h265):
+    """Media2 can answer only WSSE requests, without asking for them: Media1's failure already chose WSSE."""
+
+    def wsse_only(service: str, body: str) -> int | None:
+        return None if "UsernameToken" in body else 404
+
+    assert await _discover_path(None, [_A_MAIN, _A_SUB_H264], allow_h265=allow_h265, status=wsse_only) == "a/sub"
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_needs_the_streams_of_other_sources_to_be_readable(allow_h265):
+    """A stream that can't be read might be the paired one, served by a second source."""
+    b_alias = _onvif_profile("b_alias", "H265", 2560, "a/main", "srcB")
+
+    def fail_b_alias(service: str, body: str) -> int | None:
+        return 500 if "<ProfileToken>b_alias<" in body else None
+
+    media2 = [b_alias, _A_SUB_H264]
+    assert await _discover_path([_A_MAIN, _B_MAIN], media2, allow_h265=allow_h265, status=fail_b_alias) is None
+
+
+@pytest.mark.parametrize("allow_h265", [False, True])
+async def test_discovery_survives_an_unreadable_profile_of_the_paired_camera(allow_h265):
+    """A failed lookup on the matched source hides nothing: it can't be another camera's stream."""
+    broken = _onvif_profile("broken", "JPEG", 640, "a/mjpeg")
+
+    def fail_broken(service: str, body: str) -> int | None:
+        return 500 if "<ProfileToken>broken<" in body else None
+
+    media2 = [_A_MAIN, broken, _A_SUB_H264]
+    assert await _discover_path([_A_MAIN, _A_SUB_H265], media2, allow_h265=allow_h265, status=fail_broken) == "a/sub"
+
+
+async def test_discovery_stops_once_the_paired_source_is_ambiguous():
+    b_main_same_uri = _onvif_profile("b_main", "H265", 2560, "a/main", "srcB")
+    async with _dual_service_camera([_A_MAIN, b_main_same_uri, _B_SUB_H265], [_A_SUB_H264]) as (port, requests):
+        assert await discover_onvif_substream(_PAIRED, main_width=2560, ports=(port,), allow_h265=True) is None
+    assert [service for service, _ in requests] == ["media1"] * 3  # Profiles, then two matching URIs.
+
+
+async def test_discovery_skips_media2_when_media1_has_an_h264_substream():
+    async with _dual_service_camera([_A_MAIN, _A_SUB_H264], [_A_MAIN, _B_SUB_H264]) as (port, requests):
+        sub = await discover_onvif_substream(_PAIRED, main_width=2560, ports=(port,), allow_h265=True)
+    assert sub is not None and sub.profile_token == "a_sub"
+    assert {service for service, _ in requests} == {"media1"}
+
+
 async def test_discover_onvif_substream_multisource_matches_only_paired_camera():
     """Multi-channel ONVIF NVR/dual-lens camera must match source token and refuse ambiguous matches."""
     uris = {
@@ -539,7 +760,7 @@ async def test_aiport_routes_video2_video3_after_probe_and_falls_back_on_runtime
     """Substream only takes over after readiness probe; runtime unavailability restores cam.relay."""
     gate = asyncio.Event()
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         await gate.wait()
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
@@ -682,7 +903,7 @@ async def test_recreated_recording_relay_owns_motion_buffer_across_substream_fal
 async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path, monkeypatch):
     """If the discovered substream fails readiness probe, video2/video3 never leave cam.relay."""
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",
@@ -751,7 +972,7 @@ async def test_aiport_keeps_main_relay_when_substream_probe_fails(tmp_path: Path
 async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -785,7 +1006,7 @@ async def test_ui_stream_control_always_skips_onvif_substream_discovery(tmp_path
 async def test_substream_discovery_yaml_string_coercion(tmp_path: Path, monkeypatch):
     called = False
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0):
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False):
         nonlocal called
         called = True
         return None
@@ -836,7 +1057,7 @@ async def test_aiport_camera_substream_discovery_override(
 ):
     calls = []
 
-    async def fake_discover(stream_url: str, *, main_width: int):
+    async def fake_discover(stream_url: str, *, main_width: int, allow_h265: bool = False):
         calls.append(stream_url)
 
     monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
@@ -929,7 +1150,7 @@ async def test_substream_probe_handoff_survives_change_video_settings_and_banks_
     release_probe = asyncio.Event()
     seen_timeouts: list[float] = []
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         return OnvifSubstream(
             url=stream_url.replace("video1", "video2"),
             profile_token="media_profile2",
@@ -1104,7 +1325,7 @@ async def test_substream_recovers_after_coincident_outage(tmp_path: Path, monkey
 
     discover_calls = 0
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         nonlocal discover_calls
         discover_calls += 1
         return OnvifSubstream(
@@ -1212,7 +1433,7 @@ async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Pat
     sleep_delays: list[float] = []
     real_sleep = asyncio.sleep
 
-    async def fake_discover(stream_url: str, *, main_width: int = 0) -> OnvifSubstream | None:
+    async def fake_discover(stream_url: str, *, main_width: int = 0, allow_h265: bool = False) -> OnvifSubstream | None:
         nonlocal discover_calls
         discover_calls += 1
         return OnvifSubstream(

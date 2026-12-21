@@ -27,6 +27,8 @@ _TR2_NS = "http://www.onvif.org/ver20/media/wsdl"
 _TT_NS = "http://www.onvif.org/ver10/schema"
 
 _SUBSTREAM_PREFERRED_MAX_WIDTH = 1280
+_H264_ENCODINGS = ("H264", "H.264")
+_H265_ENCODINGS = ("H265", "H.265", "HEVC")
 # 2020 is where TP-Link Tapo cameras serve ONVIF.
 _DEFAULT_ONVIF_HTTP_PORTS = (80, 8000, 8080, 2020)
 _DEFAULT_ONVIF_HTTPS_PORTS = (443, 8443)
@@ -43,6 +45,7 @@ class OnvifProfile:
     fps: int
     bitrate_kbps: int
     source_token: str = ""
+    media_ns: str = _TRT_NS
 
 
 @dataclass(frozen=True)
@@ -227,7 +230,7 @@ def _parse_system_utc(xml_text: str) -> str | None:
     return None
 
 
-def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
+def _parse_profiles(xml_text: str, media_ns: str) -> list[OnvifProfile]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -309,6 +312,7 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                     fps=fps,
                     bitrate_kbps=bitrate,
                     source_token=source_token,
+                    media_ns=media_ns,
                 )
             )
     return profiles
@@ -326,30 +330,32 @@ def _parse_stream_uri(xml_text: str) -> str | None:
 
 
 def select_substream_profiles(
-    profiles: list[OnvifProfile], *, main_width: int = 0
+    profiles: list[OnvifProfile], *, main_width: int = 0, allow_h265: bool = False
 ) -> list[OnvifProfile]:
     """Return H.264 substream candidates ordered from best to fallback.
 
     Prefers the highest-resolution H.264 profile strictly smaller than ``main_width`` and
     at most 1280px wide (e.g. 1280x720 over 640x360 on a 4K camera). If all sub-profiles
     are wider than 1280px (e.g. 1080p substream on a 4K camera), falls back to the smallest
-    H.264 profile still strictly smaller than ``main_width``.
+    H.264 profile still strictly smaller than ``main_width``. With ``allow_h265``, H.265
+    profiles follow the H.264 ones in the same order.
     """
-    h264 = [p for p in profiles if p.encoding.upper() in ("H264", "H.264")]
-    if not h264:
+    encodings = (_H264_ENCODINGS, _H265_ENCODINGS) if allow_h265 else (_H264_ENCODINGS,)
+    by_codec = [[p for p in profiles if p.encoding.upper() in names] for names in encodings]
+    usable = [p for group in by_codec for p in group]
+    if not usable:
         return []
 
-    ceiling = main_width if main_width > 0 else max(p.width for p in h264)
-    smaller = [p for p in h264 if 0 < p.width < ceiling]
-    if not smaller:
-        return []
-
-    preferred = [p for p in smaller if p.width <= _SUBSTREAM_PREFERRED_MAX_WIDTH]
-    oversized = [p for p in smaller if p.width > _SUBSTREAM_PREFERRED_MAX_WIDTH]
-
-    preferred.sort(key=lambda p: (-p.width, -p.height, p.bitrate_kbps or 10**9))
-    oversized.sort(key=lambda p: (p.width, p.height, p.bitrate_kbps or 10**9))
-    return [*preferred, *oversized]
+    ceiling = main_width if main_width > 0 else max(p.width for p in usable)
+    candidates: list[OnvifProfile] = []
+    for group in by_codec:
+        smaller = [p for p in group if 0 < p.width < ceiling]
+        preferred = [p for p in smaller if p.width <= _SUBSTREAM_PREFERRED_MAX_WIDTH]
+        oversized = [p for p in smaller if p.width > _SUBSTREAM_PREFERRED_MAX_WIDTH]
+        preferred.sort(key=lambda p: (-p.width, -p.height, p.bitrate_kbps or 10**9))
+        oversized.sort(key=lambda p: (p.width, p.height, p.bitrate_kbps or 10**9))
+        candidates += [*preferred, *oversized]
+    return candidates
 
 
 def _normalize_endpoint_url(
@@ -582,47 +588,6 @@ def _get_stream_uri_body(media_ns: str, profile_token: str) -> str:
     )
 
 
-async def _fetch_profile_uri(
-    session: aiohttp.ClientSession,
-    *,
-    media_url: str,
-    media_ns: str,
-    profile_token: str,
-    main_parsed: urllib.parse.ParseResult,
-    device_url: str,
-    username: str,
-    password: str,
-    timeout: float,
-    nonce_counts: dict[str, int],
-    wsse_created: str | None,
-    uri_cache: dict[str, str | None],
-) -> tuple[str | None, str | None]:
-    if profile_token in uri_cache:
-        return uri_cache[profile_token], wsse_created
-    try:
-        status, uri_xml, wsse_created = await _authenticated_soap(
-            session,
-            media_url,
-            _get_stream_uri_body(media_ns, profile_token),
-            device_url=device_url,
-            username=username,
-            password=password,
-            timeout=timeout,
-            nonce_counts=nonce_counts,
-            wsse_created=wsse_created,
-        )
-    except (OSError, aiohttp.ClientError, TimeoutError):
-        uri_cache[profile_token] = None
-        return None, wsse_created
-    if status != 200:
-        uri_cache[profile_token] = None
-        return None, wsse_created
-    raw_uri = _parse_stream_uri(uri_xml)
-    sub_url = _build_rtsp_url(raw_uri, main_parsed) if raw_uri else None
-    uri_cache[profile_token] = sub_url
-    return sub_url, wsse_created
-
-
 async def _discover_on_port(
     session: aiohttp.ClientSession,
     *,
@@ -633,6 +598,7 @@ async def _discover_on_port(
     stream_url: str,
     main_parsed: urllib.parse.ParseResult,
     main_width: int,
+    allow_h265: bool,
     username: str,
     password: str,
     timeout: float,
@@ -641,7 +607,6 @@ async def _discover_on_port(
     """Probe one ONVIF port. Returns ``(found_onvif_profiles, substream)``."""
     require_https = scheme == "https"
     device_url = f"{scheme}://{host_fmt}:{port}/onvif/device_service"
-    wsse_created: str | None = None
 
     media_v1_url: str | None = None
     media_v2_url: str | None = None
@@ -713,104 +678,129 @@ async def _discover_on_port(
             )
         )
 
-    media_url: str | None = None
-    media_ns = _TRT_NS
+    media_urls = {media_ns: media_url for media_url, media_ns, _ in media_attempts}
+    # Services can accept different authentication, so each keeps its own WSSE state.
+    wsse_created: dict[str, str | None] = {}
+    uri_cache: dict[tuple[str, str], str | None] = {}
+
+    async def profile_url(profile: OnvifProfile) -> str | None:
+        media_ns = profile.media_ns
+        key = (media_ns, profile.token)
+        if key not in uri_cache:
+            uri_cache[key] = None
+            try:
+                status, uri_xml, wsse_created[media_ns] = await _authenticated_soap(
+                    session,
+                    media_urls[media_ns],
+                    _get_stream_uri_body(media_ns, profile.token),
+                    device_url=device_url,
+                    username=username,
+                    password=password,
+                    timeout=timeout,
+                    nonce_counts=nonce_counts,
+                    wsse_created=wsse_created.get(media_ns),
+                )
+            except (OSError, aiohttp.ClientError, TimeoutError):
+                return None
+            raw_uri = _parse_stream_uri(uri_xml) if status == 200 else None
+            if raw_uri:
+                uri_cache[key] = _build_rtsp_url(raw_uri, main_parsed)
+        return uri_cache[key]
+
+    async def match_sources(profiles: list[OnvifProfile]) -> tuple[set[str], set[str]]:
+        """Return the sources that serve the paired stream, and those with a stream that can't be read.
+
+        Stops once the paired stream's source is ambiguous.
+        """
+        matched: set[str] = set()
+        unread: set[str] = set()
+        for profile in profiles:
+            url = await profile_url(profile)
+            if url is None:
+                unread.add(profile.source_token)
+            elif _same_stream_target(url, stream_url):
+                matched.add(profile.source_token)
+                if "" in matched or len(matched) > 1:
+                    break
+        return matched, unread
+
+    async def first_substream(candidates: list[OnvifProfile]) -> OnvifSubstream | None:
+        for profile in candidates:
+            url = await profile_url(profile)
+            if url and not _same_stream_target(url, stream_url):
+                return OnvifSubstream(
+                    url=url,
+                    profile_token=profile.token,
+                    width=profile.width,
+                    height=profile.height,
+                    fps=profile.fps,
+                    bitrate_kbps=profile.bitrate_kbps,
+                )
+        return None
+
+    # The first service that lists profiles is trusted as before: the paired stream is matched to
+    # a source only when that service names several, and an H.264 sub-stream found there is
+    # returned at once. Any other sub-stream (H.265, or one that takes both services, since each
+    # can list a different camera) must come from the one named source that serves the paired
+    # stream across every profile listed, so another camera's stream is never attached.
     profiles: list[OnvifProfile] = []
-    for endpoint, ns, req_body in media_attempts:
+    for media_url, media_ns, req_body in media_attempts:
         try:
-            p_status, p_xml, wsse_created = await _authenticated_soap(
+            p_status, p_xml, wsse_created[media_ns] = await _authenticated_soap(
                 session,
-                endpoint,
+                media_url,
                 req_body,
                 device_url=device_url,
                 username=username,
                 password=password,
                 timeout=timeout,
                 nonce_counts=nonce_counts,
-                wsse_created=wsse_created,
+                wsse_created=wsse_created.get(media_ns),
             )
         except (OSError, aiohttp.ClientError, TimeoutError):
             continue
-        if p_status == 200:
-            found = _parse_profiles(p_xml)
-            if found:
-                profiles = found
-                media_url = endpoint
-                media_ns = ns
-                break
-
-    if not profiles or media_url is None:
-        return False, None
-
-    uri_cache: dict[str, str | None] = {}
-
-    # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
-    # stream_url to its video source token so we never attach another camera's substream.
-    distinct_sources = {p.source_token for p in profiles if p.source_token}
-    if len(distinct_sources) > 1 or (distinct_sources and any(not p.source_token for p in profiles)):
-        matched_sources: set[str] = set()
-        for profile in profiles:
-            prof_url, wsse_created = await _fetch_profile_uri(
-                session,
-                media_url=media_url,
-                media_ns=media_ns,
-                profile_token=profile.token,
-                main_parsed=main_parsed,
-                device_url=device_url,
-                username=username,
-                password=password,
-                timeout=timeout,
-                nonce_counts=nonce_counts,
-                wsse_created=wsse_created,
-                uri_cache=uri_cache,
-            )
-            if prof_url and _same_stream_target(prof_url, stream_url):
-                if not profile.source_token:
-                    return True, None
-                matched_sources.add(profile.source_token)
-        if len(matched_sources) != 1:
-            return True, None
-        target_source = next(iter(matched_sources))
-        profiles = [p for p in profiles if p.source_token == target_source]
-
-    candidates = select_substream_profiles(profiles, main_width=main_width)
-    for profile in candidates:
-        sub_url, wsse_created = await _fetch_profile_uri(
-            session,
-            media_url=media_url,
-            media_ns=media_ns,
-            profile_token=profile.token,
-            main_parsed=main_parsed,
-            device_url=device_url,
-            username=username,
-            password=password,
-            timeout=timeout,
-            nonce_counts=nonce_counts,
-            wsse_created=wsse_created,
-            uri_cache=uri_cache,
-        )
-        if not sub_url or _same_stream_target(sub_url, stream_url):
+        found = _parse_profiles(p_xml, media_ns) if p_status == 200 else []
+        if not found:
+            # As before, a service that lists nothing hands its WSSE state to the next one.
+            for later_ns in media_urls:
+                wsse_created.setdefault(later_ns, wsse_created[media_ns])
             continue
-        return True, OnvifSubstream(
-            url=sub_url,
-            profile_token=profile.token,
-            width=profile.width,
-            height=profile.height,
-            fps=profile.fps,
-            bitrate_kbps=profile.bitrate_kbps,
-        )
-    return True, None
+        first_service = not profiles
+        profiles += found
+        if not first_service:
+            break
+
+        eligible = found
+        if len({p.source_token for p in found}) > 1:
+            paired_sources, _ = await match_sources(found)
+            if "" in paired_sources or len(paired_sources) > 1:
+                return True, None
+            eligible = [p for p in found if p.source_token in paired_sources]
+        if substream := await first_substream(select_substream_profiles(eligible, main_width=main_width)):
+            return True, substream
+
+    # Skip the stream lookups when no listed profile could be a sub-stream.
+    if not select_substream_profiles(profiles, main_width=main_width, allow_h265=allow_h265):
+        return bool(profiles), None
+    # A stream that can't be read might be the paired one, so it has to be the matched source's.
+    paired_sources, unread = await match_sources(profiles)
+    if "" in paired_sources or len(paired_sources) != 1 or not unread <= paired_sources:
+        return True, None
+    eligible = [p for p in profiles if p.source_token in paired_sources]
+    candidates = select_substream_profiles(eligible, main_width=main_width, allow_h265=allow_h265)
+    return True, await first_substream(candidates)
 
 
 async def discover_onvif_substream(
     stream_url: str,
     *,
     main_width: int = 0,
+    allow_h265: bool = False,
     timeout: float = 3.0,
     ports: tuple[int, ...] | None = None,
     session: aiohttp.ClientSession | None = None,
 ) -> OnvifSubstream | None:
-    """Discover a lower-resolution H.264 RTSP sub-stream from an ONVIF camera.
+    """Discover a lower-resolution H.264 (or, with ``allow_h265``, H.265) RTSP sub-stream from an ONVIF camera.
 
     Returns ``None`` on any network, auth, or profile-selection miss so callers can fall
     back cleanly to fanning out the main stream.
@@ -850,6 +840,7 @@ async def discover_onvif_substream(
                 stream_url=stream_url,
                 main_parsed=parsed,
                 main_width=main_width,
+                allow_h265=allow_h265,
                 username=username,
                 password=password,
                 timeout=timeout,
