@@ -10,7 +10,7 @@ import aiohttp
 from yarl import URL
 
 from .config import Config, normalize_mac
-from .floodlight import Floodlight, FloodlightConfig
+from .floodlight import Floodlight, FloodlightDeviceConfig
 from .onvif_discovery import discover_services
 from .onvif_events import (
     DEVICEIO,
@@ -112,7 +112,7 @@ class Relay:
 
 
 async def run_floodlight(config: Config, camera_id: str, name: str, stream_url: str,
-                         expected_fingerprint: str, discovery_provider, occupied_ips: set[str],
+                         expected_fingerprint: str, discovery_provider, occupied_addresses: set[tuple[str, str]],
                          active: Callable[[], bool]) -> None:
     """Advertise a light only after verifying the paired camera's ONVIF relay."""
     try:
@@ -123,14 +123,22 @@ async def run_floodlight(config: Config, camera_id: str, name: str, stream_url: 
     except ValueError:
         return
 
-    settings = config.aiport
-    bind_ip = settings.floodlight_bind_ips.get(mac, config.effective_aiport_advertise_ip)
-    reserved = set(settings.floodlight_bind_ips.values()) - {settings.floodlight_bind_ips.get(mac)}
-    # Each light's HTTPS adoption endpoint occupies TCP 8080.
-    if (bind_ip in reserved or
-            (config.device.enabled and config.device.mgmt_port == 8080
-             and config.device.bind_host in ("0.0.0.0", "::", bind_ip))):
-        LOG.warning("Floodlight for %s requires a dedicated floodlight_bind_ips address", mac)
+    settings = config.floodlight
+    address = settings.addresses(mac, config.effective_aiport_advertise_ip)
+    bind_host, advertise_ip = address
+
+    def conflicts(other: tuple[str, str]) -> bool:
+        other_bind, other_ip = other
+        return (bind_host == other_bind or "0.0.0.0" in (bind_host, other_bind)
+                or advertise_ip == other_ip)
+
+    reserved = (settings.addresses(other_mac, config.effective_aiport_advertise_ip)
+                for other_mac in settings.cameras if other_mac != mac)
+    if (any(conflicts(other) for other in reserved)
+            or (config.device.enabled and config.device.mgmt_port == 8080
+                and (config.device.bind_host in ("0.0.0.0", "::", bind_host)
+                     or bind_host == "0.0.0.0"))):
+        LOG.warning("Floodlight for %s requires a dedicated floodlight address", mac)
         return
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6), auto_decompress=False) as session:
@@ -144,15 +152,15 @@ async def run_floodlight(config: Config, camera_id: str, name: str, stream_url: 
                 continue
             if not active():
                 return
-            if bind_ip in occupied_ips:
-                LOG.warning("Floodlight for %s requires a distinct floodlight_bind_ips address", mac)
+            if any(conflicts(other) for other in occupied_addresses):
+                LOG.warning("Floodlight for %s requires a distinct floodlight address", mac)
                 await asyncio.sleep(60)
                 continue
-            occupied_ips.add(bind_ip)
+            occupied_addresses.add(address)
             monitor = None
             try:
                 state_dir = config.state_dir / "floodlights" / mac
-                light = Floodlight(FloodlightConfig(f"{name} Floodlight", bind_ip, state_dir, config.controller))
+                light = Floodlight(FloodlightDeviceConfig(f"{name} Floodlight", bind_host, advertise_ip, state_dir, config.controller))
 
                 async def set_light(on, duration_ms):
                     return active() and await relay.set(stream_url, on, duration_ms)
@@ -168,5 +176,5 @@ async def run_floodlight(config: Config, camera_id: str, name: str, stream_url: 
                 if monitor is not None:
                     monitor.cancel()
                     await asyncio.gather(monitor, return_exceptions=True)
-                occupied_ips.discard(bind_ip)
+                occupied_addresses.discard(address)
             await asyncio.sleep(60)

@@ -34,9 +34,10 @@ FIRMWARE = "1.13.6"
 
 
 @dataclass
-class FloodlightConfig:
+class FloodlightDeviceConfig:
     name: str
-    bind_ip: str
+    bind_host: str
+    advertise_ip: str
     state_dir: Path
     controller: ControllerConfig
 
@@ -53,7 +54,7 @@ def _version_key(version: str):
 
 
 class Floodlight:
-    def __init__(self, config: FloodlightConfig):
+    def __init__(self, config: FloodlightDeviceConfig):
         self.config = config
         self.controller = config.controller
         state = config.state_dir
@@ -71,7 +72,7 @@ class Floodlight:
         if not (self.cert.is_file() and self.key.is_file()):
             if self.marker.exists():
                 raise ValueError("Existing adoption requires the original floodlight certificate")
-            self.cert, self.key = ensure_device_certificate(state, self.mac, config.bind_ip)
+            self.cert, self.key = ensure_device_certificate(state, self.mac, config.advertise_ip)
         self.fingerprint = _fingerprint(self.cert)
         self.changed = asyncio.Event()
         self.state = None
@@ -191,12 +192,12 @@ class Floodlight:
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         target = DiscoveryTarget(
-            self.mac, self.config.bind_ip, self.config.name,
+            self.mac, self.config.advertise_ip, self.config.name,
             lambda: {"mac": self.mac, "type": MODEL, "sku": MODEL, "version": self.version},
             lambda: self.marker.exists(), bind_source=True,
         )
         try:
-            await web.TCPSite(runner, self.config.bind_ip, 8080,
+            await web.TCPSite(runner, self.config.bind_host, 8080,
                               ssl_context=build_server_ssl_context(self.cert, self.key)).start()
             discovery.add_target(target)
             LOG.info("Waiting for Protect to adopt floodlight %s", self.mac)
@@ -209,7 +210,7 @@ class Floodlight:
         controller = self.controller
         connector = PinnedTCPConnector(
             ssl_context=build_client_ssl_context(self.cert, self.key), expected_fingerprint=expected_fingerprint,
-            local_addr=(self.config.bind_ip, 0),
+            local_addr=(self.config.advertise_ip, 0),
         )
         url = URL.build(scheme="wss", host=controller.host.strip("[]"), port=controller.control_port, path="/")
         token = None
@@ -225,7 +226,7 @@ class Floodlight:
                     headers = {"x-ident": self.mac, "x-mode": "0", "x-type": MODEL,
                                "x-version": self.version, "x-fingerprint": self.fingerprint,
                                "x-adopted": "false" if token else "true",
-                               "x-guid": str(uuid.uuid4()), "x-ip": self.config.bind_ip}
+                               "x-guid": str(uuid.uuid4()), "x-ip": self.config.advertise_ip}
                     if token:
                         headers["x-token"] = token
                     async with session.ws_connect(url, headers=headers, protocols=("ucp4",)) as ws:

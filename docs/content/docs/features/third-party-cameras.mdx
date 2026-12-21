@@ -68,20 +68,31 @@ Enable the smart detections you want on each camera. Package detection and all 9
 Enable Keystone to discover a paired ONVIF camera's relay and expose a Protect floodlight accessory:
 
 ```yaml
-aiport:
-  onvif_floodlights: true
+floodlight:
+  enabled: true
 ```
 
 Keystone uses the camera's existing ONVIF pairing to verify its identity and discover its DeviceIO and Events services. Cameras with exactly one relay output can advertise a separate Protect floodlight. Adopt the light and associate it with the corresponding camera in Protect. Keystone forwards light commands, including timed activation, and reports real relay state from ONVIF PullPoint notifications.
 
-Each floodlight needs an available local IPv4 address for HTTPS adoption on TCP 8080. The AI Port's advertised IP is the default. If you expose more than one floodlight, or port 8080 is already occupied on that address, configure distinct host-assigned addresses by paired camera MAC:
+Each floodlight needs an available local IPv4 address for HTTPS adoption on TCP 8080. Configure `floodlight.bind_host` to choose the listening address and `floodlight.advertise_ip` to choose the address Protect discovers and the source of the light's outbound connection. If only one concrete address is set, the other defaults to it. If neither is set, both default to the AI Port's advertised IP.
 
 ```yaml
-aiport:
-  onvif_floodlights: true
-  floodlight_bind_ips:
-    "02:00:00:00:00:01": 192.0.2.23
-    "02:00:00:00:00:02": 192.0.2.24
+floodlight:
+  enabled: true
+  bind_host: 192.0.2.23
+  advertise_ip: 192.0.2.23
+```
+
+For multiple floodlights, provide distinct host-assigned IPv4 addresses by paired camera MAC. Each camera entry follows the same address defaults:
+
+```yaml
+floodlight:
+  enabled: true
+  cameras:
+    "02:00:00:00:00:01":
+      advertise_ip: 192.0.2.23
+    "02:00:00:00:00:02":
+      advertise_ip: 192.0.2.24
 ```
 
 Identity and adoption state are persisted under `state_dir/floodlights/<camera MAC without separators>/`. Keystone manages each accessory's connection while the corresponding camera is paired.

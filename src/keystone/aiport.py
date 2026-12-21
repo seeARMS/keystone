@@ -955,7 +955,7 @@ class AiPortService:
         self.history = history
         self.on_reset = on_reset
         self.discovery_provider = discovery_provider
-        self._floodlight_ips: set[str] = set()
+        self._floodlight_addresses: set[tuple[str, str]] = set()
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
@@ -3292,14 +3292,14 @@ class AiPortService:
         LOG.debug("Uploaded snapshot %s (%d bytes) -> %s", filename, len(jpeg_bytes), parsed.path)
 
     def _start_floodlight(self, cam: PairedCameraState) -> None:
-        if not self.config.aiport.onvif_floodlights or (cam.floodlight_task and not cam.floodlight_task.done()):
+        if not self.config.floodlight.enabled or (cam.floodlight_task and not cam.floodlight_task.done()):
             return
         from .onvif_floodlight import run_floodlight
 
         async def serve():
             await run_floodlight(
                 self.config, cam.device_id, self._camera_name(cam.device_id), cam.stream_url,
-                self.expected_fingerprint, self.discovery_provider, self._floodlight_ips,
+                self.expected_fingerprint, self.discovery_provider, self._floodlight_addresses,
                 lambda: self._camera_active(cam) and not cam.stopping_pipelines and not self._stopping,
             )
 

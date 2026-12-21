@@ -560,8 +560,6 @@ class AiPortConfig:
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
-    onvif_floodlights: bool = False
-    floodlight_bind_ips: dict[str, str] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -638,6 +636,39 @@ class AiPortConfig:
     package_threads: int = 2
 
 
+@dataclass(frozen=True)
+class FloodlightAddress:
+    bind_host: str = ""
+    advertise_ip: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bind_host, str) or not isinstance(self.advertise_ip, str):
+            raise ValueError("Floodlight addresses must be strings")
+        if self.bind_host and IPv4Address(self.bind_host).is_multicast:
+            raise ValueError("Floodlight bind_host must be a local IPv4 address")
+        if self.advertise_ip:
+            address = IPv4Address(self.advertise_ip)
+            if address.is_unspecified or address.is_multicast:
+                raise ValueError("Floodlight advertise_ip must be a concrete IPv4 address")
+
+    def resolve(self, fallback_ip: str) -> tuple[str, str]:
+        advertise_ip = self.advertise_ip or (
+            self.bind_host if self.bind_host and self.bind_host != "0.0.0.0" else fallback_ip
+        )
+        return self.bind_host or advertise_ip, advertise_ip
+
+
+@dataclass
+class FloodlightConfig:
+    enabled: bool = False
+    bind_host: str = ""
+    advertise_ip: str = ""
+    cameras: dict[str, FloodlightAddress] = field(default_factory=dict)
+
+    def addresses(self, camera_mac: str, fallback_ip: str) -> tuple[str, str]:
+        return self.cameras.get(camera_mac, FloodlightAddress(self.bind_host, self.advertise_ip)).resolve(fallback_ip)
+
+
 @dataclass
 class Config:
     state_dir: Path = Path("./state")
@@ -646,6 +677,7 @@ class Config:
     controller: ControllerConfig = field(default_factory=ControllerConfig)
     device: DeviceConfig = field(default_factory=DeviceConfig)
     aiport: AiPortConfig = field(default_factory=AiPortConfig)
+    floodlight: FloodlightConfig = field(default_factory=FloodlightConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     acceleration: AccelerationConfig = field(default_factory=AccelerationConfig)
     embeddings: EmbeddingsConfig = field(default_factory=EmbeddingsConfig)
@@ -948,20 +980,25 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
-        if isinstance(self.aiport.onvif_floodlights, str):
-            self.aiport.onvif_floodlights = _as_bool(self.aiport.onvif_floodlights)
-        if not isinstance(self.aiport.onvif_floodlights, bool):
-            raise ValueError("aiport.onvif_floodlights must be a boolean")
-        if not isinstance(self.aiport.floodlight_bind_ips, dict):
-            raise ValueError("aiport.floodlight_bind_ips must map camera MACs to local IPv4 addresses")
-        addresses = {}
-        for mac, ip in self.aiport.floodlight_bind_ips.items():
-            mac = normalize_mac(mac)
-            address = IPv4Address(ip)
-            if address.is_unspecified or address.is_multicast or mac in addresses or str(address) in addresses.values():
-                raise ValueError("Floodlight bind IPs must be distinct, concrete IPv4 addresses")
-            addresses[mac] = str(address)
-        self.aiport.floodlight_bind_ips = addresses
+        if isinstance(self.floodlight.enabled, str):
+            self.floodlight.enabled = _as_bool(self.floodlight.enabled)
+        if not isinstance(self.floodlight.enabled, bool):
+            raise ValueError("floodlight.enabled must be a boolean")
+        FloodlightAddress(self.floodlight.bind_host, self.floodlight.advertise_ip)
+        if self.floodlight.enabled and not self.aiport.enabled:
+            raise ValueError("floodlight.enabled requires aiport.enabled")
+        if self.floodlight.enabled:
+            fallback_ip = self.effective_aiport_advertise_ip
+            FloodlightAddress(*self.floodlight.addresses("", fallback_ip))
+            binds, advertised = set(), set()
+            for camera_mac in self.floodlight.cameras:
+                bind_host, advertise_ip = self.floodlight.addresses(camera_mac, fallback_ip)
+                FloodlightAddress(bind_host, advertise_ip)
+                if (bind_host in binds or advertise_ip in advertised
+                        or (binds and (bind_host == "0.0.0.0" or "0.0.0.0" in binds))):
+                    raise ValueError("Configured floodlights require distinct listening and advertised addresses")
+                binds.add(bind_host)
+                advertised.add(advertise_ip)
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1437,17 +1474,18 @@ def _parse_vehicles(raw: dict[str, Any]) -> dict[str, str]:
 
 
 def _parse_onvif_sources[T](raw: Any, key: str, source_type: type[T]) -> dict[str, T]:
+    section = key if "." in key else f"aiport.{key}"
     if not isinstance(raw, dict):
-        raise ValueError(f"aiport.{key} must map paired camera MACs to source settings")
+        raise ValueError(f"{section} must map paired camera MACs to source settings")
     parsed: dict[str, T] = {}
     for mac, settings in raw.items():
         normalized = normalize_mac(str(mac))
         if normalized in parsed or not isinstance(settings, dict):
-            raise ValueError(f"Invalid or duplicate aiport.{key} source for {mac!r}")
+            raise ValueError(f"Invalid or duplicate {section} source for {mac!r}")
         try:
             parsed[normalized] = source_type(**settings)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid aiport.{key} entry for {mac!r}: {exc}") from exc
+            raise ValueError(f"Invalid {section} entry for {mac!r}: {exc}") from exc
     return parsed
 
 
@@ -1467,6 +1505,8 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             if mode not in ("auto", "off"):
                 raise ValueError("aiport.camera_motion_events must be auto or off")
             obj.camera_motion_events = mode
+        elif isinstance(obj, FloodlightConfig) and key == "cameras":
+            obj.cameras = _parse_onvif_sources(value, "floodlight.cameras", FloodlightAddress)
         elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
             obj.onvif_motion_sources = _parse_onvif_sources(value, key, OnvifMotionSource)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
@@ -1610,7 +1650,9 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
-        ("AIPORT_ONVIF_FLOODLIGHTS", cfg.aiport, "onvif_floodlights", _as_bool),
+        ("FLOODLIGHT_ENABLED", cfg.floodlight, "enabled", _as_bool),
+        ("FLOODLIGHT_BIND_HOST", cfg.floodlight, "bind_host", str),
+        ("FLOODLIGHT_ADVERTISE_IP", cfg.floodlight, "advertise_ip", str),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),

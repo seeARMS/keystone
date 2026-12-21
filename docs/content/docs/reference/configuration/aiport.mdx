@@ -50,8 +50,6 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `camera_motion_events` | `"off"` | — | `auto` uses a verified ONVIF camera's own motion alarm after its first active notification. `"off"` (or `false`) keeps frame-based detection and clears all saved choices on restart. Only `auto` and `off` are accepted. |
-| `onvif_floodlights` | `false` | `KEYSTONE_AIPORT_ONVIF_FLOODLIGHTS` | Discover paired ONVIF relay outputs and expose Protect floodlight accessories. |
-| `floodlight_bind_ips` | `{}` | — | Optional mapping of paired camera MACs to distinct local IPv4 addresses for light adoption. |
 | `onvif_motion_sources` | `{}` | — | Optional trusted Events URLs, keyed by paired camera MAC (any case, with colons or hyphens). Each MAC may appear once. |
 | `onvif_motion_sources.<mac>.events_url` | required | — | The camera's ONVIF Events service, `http://` or `https://`, with no credentials or fragment in the URL |
 | `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
@@ -70,6 +68,17 @@ aiport:
 ```
 
 See [Camera motion events](/docs/features/third-party-cameras/#camera-motion-events) and [Nest](/docs/features/third-party-cameras/#nest).
+
+## Camera relay floodlights [#floodlight]
+
+These settings use the top-level `floodlight` configuration. See [Camera relay floodlight](/docs/features/third-party-cameras/#onvif-floodlight).
+
+| Key | Default | Env var | Description |
+| --- | --- | --- | --- |
+| `floodlight.enabled` | `false` | `KEYSTONE_FLOODLIGHT_ENABLED` | Discover paired ONVIF relay outputs and expose Protect floodlight accessories. Requires the virtual AI Port. |
+| `floodlight.bind_host` | advertised IP | `KEYSTONE_FLOODLIGHT_BIND_HOST` | Local IPv4 listening address for TCP 8080 adoption. |
+| `floodlight.advertise_ip` | concrete bind host or AI Port advertised IP | `KEYSTONE_FLOODLIGHT_ADVERTISE_IP` | IPv4 address advertised to Protect and used for outbound light connections. |
+| `floodlight.cameras` | `{}` | — | Optional mapping of paired camera MACs to per-camera `bind_host` and `advertise_ip` settings for multiple lights. |
 
 ## Speech detection [#aiport-speech]
 
