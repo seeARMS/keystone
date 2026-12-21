@@ -319,6 +319,7 @@ class PairedCameraState:
     hwaccel_backend: str | None = None
     package_state: PackageCameraState | None = None
     packages_detected: int = 0
+    ui_stream: bool = False  # UiStreamControl may supply only a stream URL.
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
 
@@ -1235,10 +1236,8 @@ class AiPortService:
                         (cam.relay and cam.relay.running)
                         or (cam.substream_relay and cam.substream_relay.running)
                     ),
-                    "avcIncompatible": bool(cam.relay and cam.relay.avc_incompatible),
-                    "relayError": (
-                        cam.relay.last_error if cam.relay and cam.relay.avc_incompatible else None
-                    ),
+                    "avcIncompatible": bool(cam.relay and cam.relay.protect_avc_incompatible),
+                    "relayError": cam.relay.protect_avc_error if cam.relay else None,
                     "channels": {
                         **(cam.relay.channel_status() if cam.relay else {}),
                         **(cam.substream_relay.channel_status() if cam.substream_relay else {}),
@@ -2460,6 +2459,9 @@ class AiPortService:
             cam.motion_video = None
             cam.stopping_pipelines = False
 
+        cam.ui_stream = not onvif
+        if onvif:
+            cam.ui_source = None
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
@@ -2475,6 +2477,8 @@ class AiPortService:
             cam.motion_video.enabled = cam.camera_motion_selected
         if cam.relay is not None:
             cam.relay.motion_video = cam.motion_video
+            if isinstance(cam.relay, FlvStreamRelay):
+                cam.relay.local_only = cam.ui_stream
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
@@ -2558,6 +2562,7 @@ class AiPortService:
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
+            local_only=cam.ui_stream,
             vaapi_transcode=self._relay_vaapi_transcode(),
         )
         for channel, (destination, stream_name) in cam.channels.items():
