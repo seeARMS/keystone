@@ -4,14 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
-from pathlib import Path
-from types import SimpleNamespace
 from xml.sax.saxutils import escape, quoteattr
 
 import aiohttp
 from yarl import URL
 
-from .config import OnvifFloodlightSource
+from .config import Config, normalize_mac
+from .floodlight import Floodlight, FloodlightConfig
 from .onvif_discovery import discover_services
 from .onvif_events import (
     DEVICEIO,
@@ -76,7 +75,7 @@ class Relay:
                 LOG.warning("ONVIF floodlight command failed")
                 return False
 
-    async def monitor(self, get_stream: Callable[[], str], report: Callable[[bool], None]) -> None:
+    async def monitor(self, get_stream: Callable[[], str], report: Callable[[bool | None], None]) -> None:
         task = None
         stream_url = ""
         try:
@@ -95,7 +94,7 @@ class Relay:
                             stream = URL(current)
 
                             async def on_state(active, _stamp, stream_at_subscription=current):
-                                if active is not None and get_stream() == stream_at_subscription:
+                                if get_stream() == stream_at_subscription:
                                     report(active)
                                 return True
 
@@ -112,30 +111,62 @@ class Relay:
                 await asyncio.gather(task, return_exceptions=True)
 
 
-async def run_floodlight(settings: OnvifFloodlightSource, *, controller: str, camera_id: str,
-                         state_dir: Path, get_stream: Callable[[], str]) -> None:
-    # Optional UCP4 accessory implementation used by the existing floodlight installation.
-    from unifi.floodlight import Floodlight
+async def run_floodlight(config: Config, camera_id: str, name: str, stream_url: str,
+                         expected_fingerprint: str, discovery_provider, occupied_ips: set[str],
+                         active: Callable[[], bool]) -> None:
+    """Advertise a light only after verifying the paired camera's ONVIF relay."""
+    try:
+        mac = normalize_mac(camera_id)
+        stream = URL(stream_url)
+        if stream.scheme not in ("rtsp", "rtsps") or not stream.host:
+            return
+    except ValueError:
+        return
 
-    state = (state_dir / settings.state_dir).resolve()
-    args = SimpleNamespace(host=controller, ip=settings.bind_ip, name=settings.name,
-                           mac=camera_id, cert=state / settings.camera_certificate, bind_source=True)
-    light = Floodlight(args, cert=state / settings.light_certificate, state_dir=state,
-                       controller_cert=state / settings.controller_certificate,
-                       mac=(state / "floodlight-mac").read_text().strip())
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
-        relay = Relay(session, camera_id, settings.relay_token)
+    settings = config.aiport
+    bind_ip = settings.floodlight_bind_ips.get(mac, config.effective_aiport_advertise_ip)
+    reserved = set(settings.floodlight_bind_ips.values()) - {settings.floodlight_bind_ips.get(mac)}
+    # Each light's HTTPS adoption endpoint occupies TCP 8080.
+    if (bind_ip in reserved or
+            (config.device.enabled and config.device.mgmt_port == 8080
+             and config.device.bind_host in ("0.0.0.0", "::", bind_ip))):
+        LOG.warning("Floodlight for %s requires a dedicated floodlight_bind_ips address", mac)
+        return
 
-        async def set_light(on, duration_ms):
-            return await relay.set(get_stream(), on, duration_ms)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6), auto_decompress=False) as session:
+        relay = Relay(session, mac, "")
+        while active():
+            try:
+                await relay.resolve(stream_url)
+            except (aiohttp.ClientError, OSError, TimeoutError, _ProtocolError):
+                # An ordinary camera has no relay. Retry slowly for offline or reconfigured devices.
+                await asyncio.sleep(60)
+                continue
+            if not active():
+                return
+            if bind_ip in occupied_ips:
+                LOG.warning("Floodlight for %s requires a distinct floodlight_bind_ips address", mac)
+                await asyncio.sleep(60)
+                continue
+            occupied_ips.add(bind_ip)
+            monitor = None
+            try:
+                state_dir = config.state_dir / "floodlights" / mac
+                light = Floodlight(FloodlightConfig(f"{name} Floodlight", bind_ip, state_dir, config.controller))
 
-        def report(state):
-            if light.state != ("on" if state else "off"):
-                light.report(state)
+                async def set_light(on, duration_ms):
+                    return active() and await relay.set(stream_url, on, duration_ms)
 
-        monitor = asyncio.create_task(relay.monitor(get_stream, report), name="onvif-relay-events")
-        try:
-            await light.run(set_light)
-        finally:
-            monitor.cancel()
-            await asyncio.gather(monitor, return_exceptions=True)
+                monitor = asyncio.create_task(
+                    relay.monitor(lambda: stream_url if active() else "", light.report),
+                    name=f"keystone-relay-events-{mac}",
+                )
+                await light.run(set_light, expected_fingerprint, discovery_provider)
+            except (OSError, ValueError) as exc:
+                LOG.warning("Floodlight for %s could not start (%s)", mac, type(exc).__name__)
+            finally:
+                if monitor is not None:
+                    monitor.cancel()
+                    await asyncio.gather(monitor, return_exceptions=True)
+                occupied_ips.discard(bind_ip)
+            await asyncio.sleep(60)

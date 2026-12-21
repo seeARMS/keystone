@@ -535,26 +535,6 @@ class OnvifMotionSource:
             raise ValueError("password_env requires a username and an environment variable name")
 
 
-@dataclass(frozen=True)
-class OnvifFloodlightSource:
-    name: str
-    bind_ip: str
-    state_dir: str
-    camera_certificate: str
-    light_certificate: str
-    controller_certificate: str
-    relay_token: str = ""
-
-    def __post_init__(self) -> None:
-        for value in (self.name, self.bind_ip, self.state_dir, self.camera_certificate,
-                      self.light_certificate, self.controller_certificate):
-            if not isinstance(value, str) or not value:
-                raise ValueError("Floodlight configuration requires name, bind IP, state and certificates")
-        IPv4Address(self.bind_ip)
-        if not isinstance(self.relay_token, str):
-            raise ValueError("relay_token must be a string")
-
-
 @dataclass
 class AiPortConfig:
     enabled: bool = False
@@ -580,7 +560,8 @@ class AiPortConfig:
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
-    onvif_floodlights: dict[str, OnvifFloodlightSource] = field(default_factory=dict)
+    onvif_floodlights: bool = False
+    floodlight_bind_ips: dict[str, str] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -967,6 +948,20 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
+        if isinstance(self.aiport.onvif_floodlights, str):
+            self.aiport.onvif_floodlights = _as_bool(self.aiport.onvif_floodlights)
+        if not isinstance(self.aiport.onvif_floodlights, bool):
+            raise ValueError("aiport.onvif_floodlights must be a boolean")
+        if not isinstance(self.aiport.floodlight_bind_ips, dict):
+            raise ValueError("aiport.floodlight_bind_ips must map camera MACs to local IPv4 addresses")
+        addresses = {}
+        for mac, ip in self.aiport.floodlight_bind_ips.items():
+            mac = normalize_mac(mac)
+            address = IPv4Address(ip)
+            if address.is_unspecified or address.is_multicast or mac in addresses or str(address) in addresses.values():
+                raise ValueError("Floodlight bind IPs must be distinct, concrete IPv4 addresses")
+            addresses[mac] = str(address)
+        self.aiport.floodlight_bind_ips = addresses
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1472,8 +1467,6 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             if mode not in ("auto", "off"):
                 raise ValueError("aiport.camera_motion_events must be auto or off")
             obj.camera_motion_events = mode
-        elif isinstance(obj, AiPortConfig) and key == "onvif_floodlights":
-            obj.onvif_floodlights = _parse_onvif_sources(value, key, OnvifFloodlightSource)
         elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
             obj.onvif_motion_sources = _parse_onvif_sources(value, key, OnvifMotionSource)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
@@ -1617,6 +1610,7 @@ def load_config(
         ),
         ("AIPORT_AUDIO_ALARMS_MIN_DBFS", cfg.aiport, "audio_alarms_min_dbfs", float),
         ("AIPORT_FLV_AUDIO_HEADER_TIMEOUT", cfg.aiport, "flv_audio_header_timeout", float),
+        ("AIPORT_ONVIF_FLOODLIGHTS", cfg.aiport, "onvif_floodlights", _as_bool),
         ("AIPORT_SUBSTREAM_DISCOVERY", cfg.aiport, "substream_discovery", _as_bool),
         ("AIPORT_ANIMAL_CLIP_VERIFY", cfg.aiport, "animal_clip_verify", _as_bool),
         ("AIPORT_ANIMAL_CLIP_MIN_MARGIN", cfg.aiport, "animal_clip_min_margin", float),

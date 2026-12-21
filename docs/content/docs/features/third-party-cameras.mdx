@@ -65,22 +65,26 @@ Enable the smart detections you want on each camera. Package detection and all 9
 
 ## Camera relay floodlight [#onvif-floodlight]
 
-A camera with an ONVIF DeviceIO relay output can drive a separate Protect floodlight accessory. This optional integration uses the installed `unifi.floodlight` UCP4 accessory implementation, its existing certificate and adoption state, and the paired camera's ONVIF login. The paired camera must expose a relay output and relay state events.
+Enable Keystone to discover a paired ONVIF camera's relay and expose a Protect floodlight accessory:
 
 ```yaml
 aiport:
-  onvif_floodlights:
-    "02:00:00:00:00:01":
-      name: Garage
-      bind_ip: 192.0.2.23
-      state_dir: floodlight
-      camera_certificate: protect-client.pem
-      light_certificate: floodlight.pem
-      controller_certificate: protect-controller.crt
-      relay_token: light # optional if exactly one relay exists
+  onvif_floodlights: true
 ```
 
-The state directory is relative to Keystone's `state_dir` and must contain the configured certificates and the existing `floodlight-mac` file. ONVIF DeviceIO handles timed activation and the camera's PullPoint relay properties report actual state changes.
+Keystone uses the camera's existing ONVIF pairing to verify its identity and discover its DeviceIO and Events services. Cameras with exactly one relay output can advertise a separate Protect floodlight. Adopt the light and associate it with the corresponding camera in Protect. Keystone forwards light commands, including timed activation, and reports real relay state from ONVIF PullPoint notifications.
+
+Each floodlight needs an available local IPv4 address for HTTPS adoption on TCP 8080. The AI Port's advertised IP is the default. If you expose more than one floodlight, or port 8080 is already occupied on that address, configure distinct host-assigned addresses by paired camera MAC:
+
+```yaml
+aiport:
+  onvif_floodlights: true
+  floodlight_bind_ips:
+    "02:00:00:00:00:01": 192.0.2.23
+    "02:00:00:00:00:02": 192.0.2.24
+```
+
+Identity and adoption state are persisted under `state_dir/floodlights/<camera MAC without separators>/`. Keystone manages each accessory's connection while the corresponding camera is paired.
 
 ## Parked vehicles [#parked-vehicles]
 

@@ -67,8 +67,13 @@ def build_discovery_response(
         (0x0C, platform.encode("utf-8")[:63]),
         (0x17, struct.pack(">I", int(not adopted))),
         (0x03, version.encode("utf-8")[:127]),
-        (0x10, struct.pack("<H", sysid)),
     ]
+    if sku := info.get("sku"):
+        fields = [(kind, value) for kind, value in fields if kind != 0x17]
+        fields.extend([(0x0F, struct.pack("!HH", 1, 8080)), (0x14, platform.encode()),
+                       (0x15, str(sku).encode()), (0x3F, b"\x01"), (0x17, b"\x01")])
+    else:
+        fields.append((0x10, struct.pack("<H", sysid)))
     payload = b"".join(_TLV.pack(kind, len(val)) + val for kind, val in fields)
     return _HEADER.pack(1, command, len(payload)) + payload
 
@@ -82,6 +87,7 @@ class DiscoveryTarget:
     hostname: str
     info_provider: Callable[[], dict[str, Any]]
     adopted_provider: Callable[[], bool]
+    bind_source: bool = False
 
 
 def resolve_ipv4(host: str) -> str:
@@ -165,7 +171,12 @@ class DiscoveryProtocol(asyncio.DatagramProtocol):
                     command=cmd,
                 )
                 self.reply_attempts += 1
-                self._transport.sendto(reply, addr)
+                if target.bind_source:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                        sender.bind((target.advertise_ip, 0))
+                        sender.sendto(reply, addr)
+                else:
+                    self._transport.sendto(reply, addr)
                 LOG.debug(
                     "Attempted v1 discovery reply cmd=%d for %s (%s) from %s:%d",
                     cmd,
@@ -252,6 +263,21 @@ class DiscoveryService:
                 name="keystone-discovery-unicast",
             )
 
+    def add_target(self, target: DiscoveryTarget) -> None:
+        """Register an accessory while the shared discovery listener is running."""
+        self._targets.append(target)
+        if self._transport is not None:
+            sock = self._transport.get_extra_info("socket")
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                    socket.inet_aton(DISCOVERY_MCAST_GROUP) + socket.inet_aton(target.advertise_ip))
+            self.ensure_unicast_announce_loop()
+
+    def remove_target(self, target: DiscoveryTarget) -> None:
+        if target in self._targets:
+            self._targets.remove(target)
+
     def ensure_unicast_announce_loop(self) -> None:
         """Restart unicast discovery if configured and the previous loop exited."""
         if self._transport is None:
@@ -298,7 +324,12 @@ class DiscoveryService:
                         adopted=False,
                         command=0,
                     )
-                    self._transport.sendto(pkt, (dest_ip, self._unicast_port))
+                    if target.bind_source:
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                            sender.bind((target.advertise_ip, 0))
+                            sender.sendto(pkt, (dest_ip, self._unicast_port))
+                    else:
+                        self._transport.sendto(pkt, (dest_ip, self._unicast_port))
                     self._unicast_announces += 1
                     sent += 1
                 except Exception as exc:

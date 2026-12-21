@@ -145,6 +145,30 @@ def decode_message(
     return UCP4Message(header=records[0], body=records[1])
 
 
+class StreamDecoder:
+    """Decode complete UCP4 messages independently of WebSocket frame boundaries."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def feed(self, data: bytes):
+        self.buffer.extend(data)
+        while True:
+            offset = 0
+            for expected_type in (1, 2):
+                if len(self.buffer) < offset + _RECORD_HEADER.size:
+                    return
+                kind, _, _, _, length = _RECORD_HEADER.unpack_from(self.buffer, offset)
+                if kind != expected_type or length > MAX_RECORD_BYTES:
+                    raise UCP4Error("Invalid UCP4 record")
+                offset += _RECORD_HEADER.size + length
+                if len(self.buffer) < offset:
+                    return
+            message = decode_message(self.buffer[:offset])
+            del self.buffer[:offset]
+            yield message
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
