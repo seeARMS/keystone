@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from unittest.mock import AsyncMock, Mock
 
+import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -71,6 +72,9 @@ async def test_diff(client):
         ("extract-frame", {**VIDEO, "max_crops": 5}),
         ("extract-frame", {**VIDEO, "max_crops": 2.5}),
         ("extract-frame", {**VIDEO, "max_crops": True}),
+        ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": {}}),
+        ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": [{**HINT, "w": 0}]}),
+        ("extract-frame", {**VIDEO, "max_crops": 2, "exclude_regions": [HINT] * 9}),
     ],
 )
 async def test_invalid_media(client, path, body):
@@ -470,3 +474,69 @@ async def test_multi_crop_succeeds_when_detector_unavailable(tmp_path):
         data = await res.json()
         assert data["crop_source"] == "motion"
         assert len(data["subject_crops"]) >= 1
+
+
+def _encode(path, *args):
+    subprocess.run(["ffmpeg", "-loglevel", "error", *args, "-c:v", "mpeg4", str(path)], check=True)
+
+
+def _bright_pixels(item):
+    """Pixels of the white test subject in a crop (none in a blank crop)."""
+    with Image.open(io.BytesIO(base64.b64decode(item["image_base64"]))) as crop:
+        return int((np.asarray(crop.convert("L")) > 200).sum())
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_multi_crop_is_cut_from_the_frame_the_motion_came_from(client, tmp_path):
+    http, detector, _ = client
+    detector.detect.side_effect = lambda frames: [[] for _ in frames]
+    path = tmp_path / "transient.mp4"
+    # A white square visible in a single source frame (1.6 s) of a 5 fps clip.
+    _encode(
+        path,
+        "-f", "lavfi", "-i", "color=c=0x202020:size=640x360:duration=4:rate=5",
+        "-f", "lavfi", "-i", "color=c=white:size=80x80:duration=4:rate=5",
+        "-filter_complex", "overlay=x=280:y=140:enable='eq(n,8)'",
+    )
+    body = {
+        "timestamp_sec": 0.0,
+        "video_base64": base64.b64encode(path.read_bytes()).decode(),
+        "max_width": 640,
+        "max_crops": 1,
+    }
+    data = await (await http.post("/v1/extract-frame", json=body)).json()
+    assert data["crop_source"] == "motion"
+    (item,) = data["subject_crops"]
+    assert 1.2 <= item["timestamp_sec"] <= 2.0
+    assert _bright_pixels(item) >= 400
+    # The wide image is the same frame: the square is there, at the reported box.
+    box = data["thumbnail_region"]
+    with Image.open(io.BytesIO(base64.b64decode(data["image_base64"]))) as wide:
+        gray = np.asarray(wide.convert("L"))
+    h, w = gray.shape
+    cx, cy = int((box["x"] + box["w"] / 2) * w), int((box["y"] + box["h"] / 2) * h)
+    assert gray[cy, cx] > 200
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+async def test_multi_crop_scans_the_tail_of_long_clips(client, tmp_path):
+    http, detector, _ = client
+    detector.detect.side_effect = lambda frames: [[] for _ in frames]
+    path = tmp_path / "long.mp4"
+    _encode(
+        path,
+        "-f", "lavfi", "-i", "color=c=0x202020:size=320x180:duration=60:rate=2",
+        "-f", "lavfi", "-i", "color=c=white:size=30x30:duration=60:rate=2",
+        "-filter_complex", "overlay=x='20+(t-52)*30':y=70:enable='gte(t,52)'",
+    )
+    body = {
+        "timestamp_sec": 10.0,
+        "video_base64": base64.b64encode(path.read_bytes()).decode(),
+        "max_crops": 2,
+    }
+    data = await (await http.post("/v1/extract-frame", json=body)).json()
+    assert data["crop_source"] == "motion"
+    assert data["subject_crops"]
+    for item in data["subject_crops"]:
+        assert item["timestamp_sec"] >= 51
+        assert _bright_pixels(item) >= 400

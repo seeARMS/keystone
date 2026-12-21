@@ -1,62 +1,77 @@
-"""Class-agnostic temporal motion-intersection crop selection for video clips."""
+"""Class-agnostic multi-crop selection for a video clip from frame-indexed motion tracks.
+
+The clip is sampled once through an ffmpeg ``fps`` filter. Every candidate keeps the index of the
+sampled frame it came from, and its JPEG is decoded again through the same filter chain, so a box
+is always cropped from the frame it was found in. Moving regions come from the shared
+:mod:`.motion_detector` engine against the clip's median background and are linked into tracks;
+the crop budget goes to distinct tracks before any track gets a second view.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from .config import DetectorConfig
 from .geometry import iou_xyxy
+from .motion_detector import foreground_boxes, foreground_delta, link_tracks
 
 MOTION_GRID_WIDTH = 320
 MOTION_GRID_HEIGHT = 180
 MOTION_MAX_FRAMES = 48
-MOTION_CELL_SIZE = 16
-MOTION_MIN_POINTS = 6
-MOTION_MIN_STRENGTH = 120.0
+MOTION_MAX_FPS = 2.0
+MAX_CLIP_SEC = 600
+# A sample whose foreground covers more than this fraction is a global change (exposure, shake).
 MOTION_MAX_AREA = 0.60
 MIN_MULTI_CROP_EDGE = 260
+MOTION_CONFIG = DetectorConfig(kind="motion_diff")
+DECODE_TIMEOUT_SEC = 30
 
 
 @dataclass(frozen=True)
 class MotionCandidate:
+    frame_index: int
     timestamp_sec: float
     box: dict[str, float]
     strength: float
+    track_id: int
 
 
-def sample_fps(duration: float | None, max_frames: int = MOTION_MAX_FRAMES) -> float:
-    if duration is None or duration <= 0 or duration <= 24.0:
-        return 2.0
-    return max(1.0, min(2.0, max_frames / duration))
+def sample_fps(duration: float | None) -> float:
+    """Sampling rate that spreads at most ``MOTION_MAX_FRAMES`` samples across the whole clip.
+
+    With an unknown duration the clip is decoded at the full rate and thinned afterwards.
+    """
+    if duration is None or duration <= 0:
+        return MOTION_MAX_FPS
+    return min(MOTION_MAX_FPS, MOTION_MAX_FRAMES / duration)
 
 
-def motion_grid_command(
-    ffmpeg: str,
-    path: Path,
-    fps: float,
-    *,
-    width: int = MOTION_GRID_WIDTH,
-    height: int = MOTION_GRID_HEIGHT,
-    max_frames: int = MOTION_MAX_FRAMES,
-) -> list[str]:
+def _input_args(path: Path) -> list[str]:
+    return ["-f", "mov", "-protocol_whitelist", "file", "-i", str(path)]
+
+
+def _fps_filter(fps: float) -> str:
+    # Both decodes must use the identical filter so frame indices agree.
+    return f"fps={fps:.6f}"
+
+
+def motion_grid_command(ffmpeg: str, path: Path, fps: float) -> list[str]:
     return [
         ffmpeg,
         "-nostdin",
         "-loglevel",
         "error",
-        "-f",
-        "mov",
-        "-protocol_whitelist",
-        "file",
-        "-i",
-        str(path),
+        *_input_args(path),
         "-vf",
-        f"fps={fps:.4f},scale={width}:{height}",
+        f"{_fps_filter(fps)},scale={MOTION_GRID_WIDTH}:{MOTION_GRID_HEIGHT}",
         "-frames:v",
-        str(max_frames),
+        str(math.ceil(MAX_CLIP_SEC * fps) + 1),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -65,154 +80,138 @@ def motion_grid_command(
     ]
 
 
-def _delta(current: np.ndarray, other: np.ndarray) -> np.ndarray:
-    diff = current - other
-    diff -= float(np.median(diff))
-    return np.abs(diff)
+def sampled_frames_command(
+    ffmpeg: str, path: Path, fps: float, indices: Sequence[int], max_width: int
+) -> list[str]:
+    selected = "+".join(f"eq(n\\,{index})" for index in indices)
+    return [
+        ffmpeg,
+        "-nostdin",
+        "-loglevel",
+        "error",
+        *_input_args(path),
+        "-vf",
+        f"{_fps_filter(fps)},select={selected},scale='min({max_width},iw)':-2",
+        "-fps_mode",
+        "passthrough",
+        "-q:v",
+        "3",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ]
 
 
-def _cluster_box(
-    delta: np.ndarray,
-    width: int,
-    height: int,
-    cell: int = MOTION_CELL_SIZE,
-) -> tuple[float, dict[str, float]] | None:
-    thresh = max(14.0, float(np.percentile(delta, 99.4)))
-    ys, xs = np.where(delta >= thresh)
-    if len(xs) < MOTION_MIN_POINTS:
-        return None
-    cells: dict[tuple[int, int], list[tuple[int, int, float]]] = {}
-    for x, y in zip(xs.tolist(), ys.tolist(), strict=True):
-        cells.setdefault((x // cell, y // cell), []).append((x, y, float(delta[y, x])))
-    best_cx, best_cy = max(
-        cells.items(), key=lambda item: sum(point[2] for point in item[1])
-    )[0]
-    pts: list[tuple[int, int, float]] = []
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
-            pts.extend(cells.get((best_cx + dx, best_cy + dy), ()))
-    if len(pts) < MOTION_MIN_POINTS:
-        return None
-    strength = sum(point[2] for point in pts)
-    if strength < MOTION_MIN_STRENGTH:
-        return None
-    px = [point[0] for point in pts]
-    py = [point[1] for point in pts]
-    x1 = round(min(px) / width, 6)
-    x2 = round(min(width, max(px) + 1) / width, 6)
-    y1 = round(min(py) / height, 6)
-    y2 = round(min(height, max(py) + 1) / height, 6)
-    bw = round(x2 - x1, 6)
-    bh = round(y2 - y1, 6)
-    if bw <= 0 or bh <= 0 or bw * bh > MOTION_MAX_AREA:
-        return None
-    box_area = max(1, (max(px) - min(px) + 1) * (max(py) - min(py) + 1))
-    edge_penalty = 0.7 if (x1 < 0.02 or x2 > 0.98 or y1 < 0.02 or y2 > 0.98) else 1.0
-    return (strength / (box_area**0.5)) * edge_penalty, {"x": x1, "y": y1, "w": bw, "h": bh}
+def split_jpegs(data: bytes) -> list[bytes]:
+    """Split concatenated ffmpeg MJPEG output into its JPEG images."""
+    if not data:
+        return []
+    parts = data.split(b"\xff\xd9\xff\xd8")
+    return [
+        (b"" if i == 0 else b"\xff\xd8") + part + (b"" if i == len(parts) - 1 else b"\xff\xd9")
+        for i, part in enumerate(parts)
+    ]
+
+
+def decode_gray_grid(raw: bytes) -> np.ndarray:
+    frame_bytes = MOTION_GRID_WIDTH * MOTION_GRID_HEIGHT
+    count = len(raw) // frame_bytes
+    return (
+        np.frombuffer(raw[: count * frame_bytes], dtype=np.uint8)
+        .reshape(count, MOTION_GRID_HEIGHT, MOTION_GRID_WIDTH)
+        .astype(np.float32)
+    )
+
+
+def thin_indices(count: int, limit: int = MOTION_MAX_FRAMES) -> list[int]:
+    """At most ``limit`` sample indices spread evenly over ``count`` samples."""
+    if count <= limit:
+        return list(range(count))
+    return sorted({round(i * (count - 1) / (limit - 1)) for i in range(limit)})
+
+
+def _pixel_bounds(box, rows: int, cols: int) -> tuple[int, int, int, int]:
+    x1 = max(0, math.floor(box["x"] * cols))
+    y1 = max(0, math.floor(box["y"] * rows))
+    x2 = min(cols, math.ceil((box["x"] + box["w"]) * cols))
+    y2 = min(rows, math.ceil((box["y"] + box["h"]) * rows))
+    return x1, y1, x2, y2
 
 
 def find_motion_candidates(
     frames: np.ndarray,
-    timestamps: list[float],
+    timestamps: Sequence[float],
     *,
     max_crops: int = 3,
-    duration: float | None = None,
+    indices: Sequence[int] | None = None,
+    exclude: Sequence[dict[str, float]] = (),
 ) -> list[MotionCandidate]:
-    """Select up to ``max_crops`` diverse peak-motion boxes via 3-frame temporal intersection."""
+    """Pick up to ``max_crops`` views of what moved: one per track first, strongest track first.
+
+    ``frames`` are luma grids in clip order, ``timestamps`` their times in seconds and
+    ``indices`` the sample indices to report (default: positions in ``frames``). Regions in
+    ``exclude`` (normalized ``x``/``y``/``w``/``h``) are ignored. Returns candidates in time order.
+    """
     count = len(frames)
-    if count < 2 or max_crops < 1:
+    if count < 3 or max_crops < 1:
         return []
-    height, width = frames.shape[1], frames.shape[2]
-    step = 2 if count >= 6 else 1
-    deltas = np.empty((count, height, width), dtype=np.float32)
-    mask_h1 = max(1, height // 12)
-    mask_w1 = max(1, (width * 36) // 100)
-    mask_h2 = max(1, height // 9)
-    mask_x2 = max(0, width - (width * 19) // 100)
-    for i in range(count):
-        cur = frames[i]
-        if i == 0:
-            delta = _delta(cur, frames[min(count - 1, step)])
-        elif i == count - 1:
-            delta = _delta(cur, frames[max(0, i - step)])
-        else:
-            delta = np.minimum(
-                _delta(cur, frames[max(0, i - step)]),
-                _delta(cur, frames[min(count - 1, i + step)]),
+    indices = list(range(count)) if indices is None else list(indices)
+    rows, cols = frames.shape[1], frames.shape[2]
+    threshold = float(MOTION_CONFIG.diff_threshold)
+    background = np.median(frames, axis=0)
+    deltas = np.stack([foreground_delta(frame, background) for frame in frames])
+    for region in exclude:
+        x1, y1, x2, y2 = _pixel_bounds(region, rows, cols)
+        deltas[:, y1:y2, x1:x2] = 0.0
+    # Pixels that differ from the background in many samples (foliage, water, flicker) carry
+    # less evidence of a subject. This only weighs ranking; no region is removed.
+    weight = threshold / (threshold + np.percentile(deltas, 75, axis=0))
+
+    per_frame = [
+        [] if float(np.mean(delta > threshold)) > MOTION_MAX_AREA else foreground_boxes(delta, MOTION_CONFIG)
+        for delta in deltas
+    ]
+    views: dict[int, list[MotionCandidate]] = {}
+    for i, boxes in enumerate(link_tracks(per_frame, [t * 1000 for t in timestamps])):
+        for found in boxes:
+            box = {
+                "x": round(found.x1, 6),
+                "y": round(found.y1, 6),
+                "w": round(found.x2 - found.x1, 6),
+                "h": round(found.y2 - found.y1, 6),
+            }
+            x1, y1, x2, y2 = _pixel_bounds(box, rows, cols)
+            region = deltas[i, y1:y2, x1:x2] * weight[y1:y2, x1:x2]
+            # Matched-filter signal-to-noise ratio of a uniform blob.
+            strength = float(region.mean()) / threshold * math.sqrt(region.size)
+            views.setdefault(found.track_id, []).append(
+                MotionCandidate(indices[i], timestamps[i], box, round(strength, 4), found.track_id)
             )
-        # Mask top-left timestamp overlay and top-right camera watermark.
-        delta[:mask_h1, :mask_w1] = 0.0
-        delta[:mask_h2, mask_x2:] = 0.0
-        # Attenuate blown-out IR / motion-activated lamp flares.
-        delta = np.where(cur > 240.0, delta * 0.1, delta)
-        med = float(np.median(delta))
-        if med > 6.0:
-            delta = np.maximum(0.0, delta - med * 2.0)
-        deltas[i] = delta
 
-    # Suppress persistently oscillating background regions (e.g. swaying foliage).
-    if count >= 10:
-        bg_noise = np.percentile(deltas, 75, axis=0)
-        deltas = np.maximum(0.0, deltas - bg_noise * 1.5)
-
-    scored: list[MotionCandidate] = []
-    for i in range(count):
-        found = _cluster_box(deltas[i], width, height)
-        if found is None:
-            continue
-        score, box = found
-        scored.append(MotionCandidate(timestamps[i], box, score))
-
-    if not scored:
-        return []
-
-    scored.sort(key=lambda item: item.strength, reverse=True)
-    floor = scored[0].strength * 0.2
-    strong = [cand for cand in scored if cand.strength >= floor]
-    min_gap = min(1.5, max(0.8, (duration or 10.0) / max(4, max_crops * 4)))
-    picked: list[MotionCandidate] = []
-    for cand in strong:
-        if any(abs(cand.timestamp_sec - existing.timestamp_sec) < min_gap for existing in picked):
-            continue
-        picked.append(cand)
-        if len(picked) == max_crops:
-            break
-    if len(picked) < max_crops:
-        for cand in strong:
-            if any(abs(cand.timestamp_sec - existing.timestamp_sec) < 0.45 for existing in picked):
+    tracks = sorted(views.values(), key=lambda v: -max(c.strength for c in v))
+    picked = [max(track, key=lambda c: c.strength) for track in tracks[:max_crops]]
+    # Further views of each track, strongest track first, as far in time from its picked views.
+    while len(picked) < max_crops:
+        before = len(picked)
+        for track in tracks:
+            chosen = [c.timestamp_sec for c in picked if c.track_id == track[0].track_id]
+            remaining = [c for c in track if c.timestamp_sec not in chosen]
+            if not remaining:
                 continue
-            picked.append(cand)
+            picked.append(
+                max(
+                    remaining,
+                    key=lambda c: (min(abs(c.timestamp_sec - t) for t in chosen), c.strength),
+                )
+            )
             if len(picked) == max_crops:
                 break
-    picked.sort(key=lambda item: item.timestamp_sec)
+        if len(picked) == before:
+            break
+    picked.sort(key=lambda c: (c.timestamp_sec, -c.strength))
     return picked
-
-
-def decode_gray_grid(
-    raw: bytes,
-    fps: float,
-    duration: float | None,
-    *,
-    width: int = MOTION_GRID_WIDTH,
-    height: int = MOTION_GRID_HEIGHT,
-) -> tuple[np.ndarray, list[float]]:
-    frame_bytes = width * height
-    count = len(raw) // frame_bytes
-    if count == 0:
-        return np.empty((0, height, width), dtype=np.float32), []
-    arr = (
-        np.frombuffer(raw[: count * frame_bytes], dtype=np.uint8)
-        .reshape(count, height, width)
-        .astype(np.float32)
-    )
-    max_t = max(0.0, duration - 0.05) if duration is not None and duration > 0 else None
-    timestamps = []
-    for i in range(count):
-        t = (i + 0.5) / fps
-        if max_t is not None:
-            t = min(t, max_t)
-        timestamps.append(round(max(0.0, t), 2))
-    return arr, timestamps
 
 
 def match_detector_box(
@@ -264,18 +263,46 @@ async def scan_motion_candidates(
     duration: float | None,
     *,
     max_crops: int = 3,
-) -> list[MotionCandidate]:
+    exclude: Sequence[dict[str, float]] = (),
+) -> tuple[list[MotionCandidate], float]:
+    """Motion candidates across the whole clip, and the sampling rate their indices refer to."""
     fps = sample_fps(duration)
-    code, raw = await run_process(motion_grid_command(ffmpeg, path, fps), timeout=15)
+    code, raw = await run_process(motion_grid_command(ffmpeg, path, fps), timeout=DECODE_TIMEOUT_SEC)
     if code != 0 or not raw:
-        return []
-    return await asyncio.to_thread(
-        _candidates_from_raw, raw, fps, duration, max_crops
-    )
+        return [], fps
+    return await asyncio.to_thread(_candidates_from_raw, raw, fps, max_crops, exclude), fps
 
 
 def _candidates_from_raw(
-    raw: bytes, fps: float, duration: float | None, max_crops: int
+    raw: bytes, fps: float, max_crops: int, exclude: Sequence[dict[str, float]]
 ) -> list[MotionCandidate]:
-    frames, timestamps = decode_gray_grid(raw, fps, duration)
-    return find_motion_candidates(frames, timestamps, max_crops=max_crops, duration=duration)
+    frames = decode_gray_grid(raw)
+    indices = thin_indices(len(frames))
+    return find_motion_candidates(
+        frames[indices],
+        [round(index / fps, 2) for index in indices],
+        max_crops=max_crops,
+        indices=indices,
+        exclude=exclude,
+    )
+
+
+async def extract_sampled_frames(
+    run_process,
+    ffmpeg: str,
+    path: Path,
+    fps: float,
+    indices: Sequence[int],
+    max_width: int,
+) -> dict[int, bytes]:
+    """JPEGs of the given sample indices, decoded exactly; empty when they cannot be matched."""
+    wanted = sorted(set(indices))
+    if not wanted:
+        return {}
+    code, data = await run_process(
+        sampled_frames_command(ffmpeg, path, fps, wanted, max_width), timeout=DECODE_TIMEOUT_SEC
+    )
+    jpegs = split_jpegs(data) if code == 0 else []
+    if len(jpegs) != len(wanted):
+        return {}
+    return dict(zip(wanted, jpegs, strict=True))

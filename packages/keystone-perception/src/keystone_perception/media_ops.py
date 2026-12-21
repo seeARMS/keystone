@@ -15,7 +15,12 @@ import aiohttp
 from aiohttp import web
 from PIL import Image
 
-from .clip_crops import MIN_MULTI_CROP_EDGE, match_detector_box, scan_motion_candidates
+from .clip_crops import (
+    MIN_MULTI_CROP_EDGE,
+    extract_sampled_frames,
+    match_detector_box,
+    scan_motion_candidates,
+)
 from .geometry import iou_xyxy
 from .pipeline import UnsupportedAdapterError
 
@@ -196,13 +201,10 @@ def read_subject_kind(body):
     return kind
 
 
-def read_hint_box(body):
-    if "hint_box" not in body or body["hint_box"] is None:
-        return None
-    hint = body["hint_box"]
-    if not isinstance(hint, dict):
-        raise ValueError("Invalid hint")
-    box = {key: number(hint.get(key), 0, 1) for key in ("x", "y", "w", "h")}
+def read_box(value, error):
+    if not isinstance(value, dict):
+        raise ValueError(error)
+    box = {key: number(value.get(key), 0, 1) for key in ("x", "y", "w", "h")}
     if (
         box["x"] >= 1
         or box["y"] >= 1
@@ -211,8 +213,23 @@ def read_hint_box(body):
         or box["x"] + box["w"] > 1.0001
         or box["y"] + box["h"] > 1.0001
     ):
-        raise ValueError("Invalid hint")
+        raise ValueError(error)
     return box
+
+
+def read_hint_box(body):
+    if "hint_box" not in body or body["hint_box"] is None:
+        return None
+    return read_box(body["hint_box"], "Invalid hint")
+
+
+def read_exclude_regions(body):
+    regions = body.get("exclude_regions")
+    if regions is None:
+        return []
+    if not isinstance(regions, list) or len(regions) > 8:
+        raise ValueError("Invalid exclude_regions")
+    return [read_box(region, "Invalid exclude_regions") for region in regions]
 
 
 def read_max_crops(body):
@@ -347,29 +364,31 @@ async def select_frame(service, ffmpeg, video, timestamp, width, kind, hint):
         return jpeg, region
 
 
-async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_crops):
+async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_crops, exclude):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "clip.mp4"
         await asyncio.to_thread(path.write_bytes, video)
         duration = await media_duration(path)
-        candidates = await scan_motion_candidates(
-            run_process, ffmpeg, path, duration, max_crops=max_crops
+        candidates, fps = await scan_motion_candidates(
+            run_process, ffmpeg, path, duration, max_crops=max_crops, exclude=exclude
         )
-        cand_frames = []
-        for cand in candidates:
-            jpeg = await extract_jpeg_at(ffmpeg, path, cand.timestamp_sec, NATIVE_CROP_MAX_WIDTH)
-            if jpeg:
-                cand_frames.append((cand, jpeg))
-
-        if cand_frames:
-            all_dets = await detect_optional(service, [jpeg for _, jpeg in cand_frames])
+        jpegs = await extract_sampled_frames(
+            run_process,
+            ffmpeg,
+            path,
+            fps,
+            [cand.frame_index for cand in candidates],
+            NATIVE_CROP_MAX_WIDTH,
+        )
+        if jpegs:
+            all_dets = await detect_optional(service, [jpegs[cand.frame_index] for cand in candidates])
             detect_kind = kind if kind in DETECTABLE_KINDS else None
             items = []
-            for (cand, jpeg), dets in zip(cand_frames, all_dets, strict=True):
+            for cand, dets in zip(candidates, all_dets, strict=True):
                 matched = match_detector_box(list(subject_boxes(dets)), cand.box, detect_kind)
                 box = matched or cand.box
                 source = "detector" if matched is not None else "motion"
-                items.append((jpeg, box, cand.timestamp_sec, source, cand.strength))
+                items.append((jpegs[cand.frame_index], box, cand.timestamp_sec, source, cand.strength))
             return None, items
 
         fallback_jpeg = await extract_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
@@ -399,11 +418,12 @@ async def extract_frame(service, body, *, ffmpeg, extraction_slots):
         raise ValueError("Invalid crop flag")
     padding = number(body.get("crop_padding", 0.15), 0, 0.5)
     max_crops = read_max_crops(body)
+    exclude = read_exclude_regions(body)
     video = await read_media(service.session, body, "", VIDEO_LIMIT)
     if max_crops is not None:
         async with extraction_slots:
             fallback_jpeg, items = await select_multi_crops(
-                service, ffmpeg, video, timestamp, kind, hint, max_crops
+                service, ffmpeg, video, timestamp, kind, hint, max_crops, exclude
             )
         return await asyncio.to_thread(
             multi_crop_result, fallback_jpeg, items, padding, int(width)
@@ -479,10 +499,8 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
         result["crop_source"] = "none"
         return result
 
-    hero_index = max(
-        range(len(items)),
-        key=lambda i: (1 if items[i][3] == "detector" else 0, items[i][4]),
-    )
+    # The hero is the strongest evidence, whether or not a detector recognized it.
+    hero_index = max(range(len(items)), key=lambda i: items[i][4])
     hero_box = items[hero_index][1]
     result = None
     crops = []
@@ -511,18 +529,10 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
         )
 
     hero_crop = crops[hero_index]
-    sources = {item["source"] for item in crops}
-    crop_source = (
-        "detector"
-        if "detector" in sources
-        else "motion"
-        if "motion" in sources
-        else "hint"
-    )
     result.update(
         thumbnail_region=hero_box,
         subject_crops=crops,
-        crop_source=crop_source,
+        crop_source=hero_crop["source"],
         subject_crop_base64=hero_crop["image_base64"],
         subject_crop_mime_type="image/jpeg",
         subject_crop_width=hero_crop["width"],
