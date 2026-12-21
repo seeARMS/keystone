@@ -12,6 +12,17 @@ from functools import lru_cache
 from pathlib import Path
 
 DEFAULT_VAAPI_DEVICE = "/dev/dri/renderD128"
+VIDEO_DECODE_LABELS = {"vaapi": "VA-API", "videotoolbox": "VideoToolbox", "nvdec": "NVDEC"}
+NVDEC_INPUT_ARGS = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+# One black 128x128 H.264 IDR frame. Generated with FFmpeg color=black:s=128x128,
+# -frames:v 1 -c:v libx264 -profile:v baseline -bsf:v filter_units=remove_types=6 -f h264.
+_NVDEC_PROBE_FRAME = bytes.fromhex(
+    "000000016742c00bd902046c0440000003004000000c83c50a9200000001"
+    "68cb83cb200000016588840af2628000a7bc9c9c9c9c9c9c9d75d75d75d7"
+    "5d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d75d7"
+    "5d75d75d75d75e"
+)
+_NVDEC_LOCK = threading.Lock()
 KFD_DEVICE = Path("/dev/kfd")
 _DRI = Path("/dev/dri")
 _DRM_SYSFS = Path("/sys/class/drm")
@@ -174,6 +185,27 @@ def probe_videotoolbox(ffmpeg_path: str) -> bool:
     return "videotoolbox" in result.stdout.splitlines()
 
 
+@lru_cache(maxsize=8)
+def _probe_nvdec(ffmpeg_path: str) -> bool:
+    """Require a real CUDA frame and download, even if FFmpeg advertises CUDA."""
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg_path, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+                *NVDEC_INPUT_ARGS, "-f", "h264", "-i", "pipe:0",
+                "-vf", "hwdownload,format=nv12", "-frames:v", "1", "-f", "rawvideo", "pipe:1",
+            ],
+            input=_NVDEC_PROBE_FRAME,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return len(result.stdout) == 128 * 128 * 3 // 2
+
+
 def vaapi_candidates(mode: str, device: str) -> tuple[str, ...]:
     if sys.platform != "linux" or mode not in {"auto", "vaapi"}:
         return ()
@@ -184,6 +216,10 @@ def vaapi_candidates(mode: str, device: str) -> tuple[str, ...]:
 
 def probe_video_decode(ffmpeg_path: str, mode: str, device: str) -> tuple[str | None, str | None]:
     """Return the available backend and its selected device, if required."""
+    if mode == "nvdec":
+        # Serialize cold misses when camera streams and AI Key jobs start together.
+        with _NVDEC_LOCK:
+            return ("nvdec", None) if _probe_nvdec(ffmpeg_path) else (None, None)
     if sys.platform == "darwin" and mode in {"auto", "videotoolbox"}:
         if probe_videotoolbox(ffmpeg_path):
             return "videotoolbox", None

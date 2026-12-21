@@ -48,7 +48,7 @@ RUN --mount=type=bind,source=docker/cuda-requirements.txt,target=/tmp/cuda-requi
     && pip install --only-binary=:all: -r /tmp/cuda-requirements.txt \
     && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
     && ldconfig
-ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     NVIDIA_VISIBLE_DEVICES=all
 
 FROM runtime AS intel

@@ -102,8 +102,8 @@ from .control import DeviceStateStore, join_cancelled_task
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
+from .hw_probe import NVDEC_INPUT_ARGS, VIDEO_DECODE_LABELS, probe_video_decode
 from .hw_probe import probe_vaapi_device as probe_vaapi_device
-from .hw_probe import probe_video_decode
 from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .onvif_discovery import discover_events
@@ -482,12 +482,15 @@ _HARDWARE_FAILURE = re.compile(
     r"va-?api|hwaccel|hwdownload|hwframe download|failed to sync surface|renderd|\bihd|libva|"
     r"device creation failed|vaprofile|processing pipeline config|"
     r"videotoolbox|vtdecoder|cvpixelbuffer|scale_vt|hardware accelerator failed|"
+    r"nvdec|cuvid|cuda|no decoder surfaces left|"
     r"no such filter|impossible to convert between the formats",
     re.IGNORECASE,
 )
 _URI_CAMERA_SEGMENT_RE = re.compile(r"/camera/([^/]+)", re.IGNORECASE)
 _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 _LOCAL_FLV_INPUT = ("-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0")
+# These backends download sampled surfaces at their native bit depth before CPU scaling.
+_NATIVE_DOWNLOAD_BACKENDS = frozenset({"videotoolbox", "nvdec"})
 
 
 def _analyzer_scale(max_width: int, *, vaapi: bool) -> str:
@@ -526,9 +529,10 @@ def analyzer_video_filter(
     Intel's iHD driver (intel/media-driver#2033) while keeping 10-bit HEVC (``p010le``) conversion
     and 4K+ downscaling on the GPU. Keeping ``-hwaccel_output_format vaapi`` with an explicit VA-API filter also makes
     FFmpeg fail on software frames instead of silently falling back to software decode while
-    Keystone reports VA-API. When ``hwaccel="videotoolbox"``, frames stay on VideoToolbox surfaces
-    through ``fps`` before ``hwdownload`` and scaling; forcing ``videotoolbox_vld`` output provides
-    the same fail-fast behavior for VideoToolbox.
+    Keystone reports VA-API. NVDEC and VideoToolbox keep frames on hardware surfaces through
+    ``fps`` and download each sampled frame once before splitting and scaling. An explicit
+    hardware output format gives both backends the same fail-fast behavior. The existing
+    ``videotoolbox_format`` keyword selects the download format for both backends.
 
     With ``snapshot_max_width``, this is instead a -filter_complex graph that splits every sampled
     frame into ``[det]`` (``max_width``) and ``[snap]`` (``snapshot_max_width``) outputs, so the
@@ -544,7 +548,7 @@ def analyzer_video_filter(
         if not snapshot_max_width:
             return sample
         scale_on_vaapi = False
-    elif hwaccel == "videotoolbox":
+    elif hwaccel in _NATIVE_DOWNLOAD_BACKENDS:
         sample += f",hwdownload,format={videotoolbox_format}"
     detect = _analyzer_scale(max_width, vaapi=scale_on_vaapi)
     if not snapshot_max_width:
@@ -578,7 +582,7 @@ def build_analyzer_ffmpeg_args(
     # encoder, which costs hundreds of MB per camera on many-core hosts. The decoder still sees
     # every frame of the main stream, so software decode of streams above 1080p (1088 is the coded
     # H.264 height) keeps more threads to stay real time. Hardware decode gains nothing from them.
-    hw_decode = hwaccel_backend == "videotoolbox" or bool(vaapi_device)
+    hw_decode = hwaccel_backend in _NATIVE_DOWNLOAD_BACKENDS or bool(vaapi_device)
     decode_threads = 2 if hw_decode or stream_width * stream_height <= 1920 * 1088 else 4
     replay = stream_url == "pipe:0" and not stdin_flv
     args = [
@@ -601,7 +605,10 @@ def build_analyzer_ffmpeg_args(
     if replay:
         args.extend(["-f", "flv", "-probesize", "32", "-analyzeduration", "1"])
     filter_hwaccel: str | None = None
-    if hwaccel_backend == "videotoolbox":
+    if hwaccel_backend == "nvdec":
+        filter_hwaccel = "nvdec"
+        args.extend(NVDEC_INPUT_ARGS)
+    elif hwaccel_backend == "videotoolbox":
         filter_hwaccel = "videotoolbox"
         args.extend(
             [
@@ -4452,8 +4459,8 @@ class AiPortService:
         animal_decisions: list[AnimalDecision] = []
         schedule = MotionDecoderSchedule(time.monotonic())
         vaapi_sync_every_surface = False
-        videotoolbox_format = "nv12"
-        retrying_videotoolbox_format = False
+        download_format = "nv12"
+        retrying_download_format = False
         assert cam.tracker is not None
         use_camera_clock = self._uses_camera_clock(cam)
         camera_clock_retry_at = 0.0
@@ -4569,7 +4576,7 @@ class AiPortService:
                     vaapi_device=vaapi_device,
                     hwaccel_backend=hwaccel,
                     vaapi_sync_every_surface=vaapi_sync_every_surface,
-                    videotoolbox_format=videotoolbox_format,
+                    videotoolbox_format=download_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
                     stream_width=cam.width,
@@ -4680,7 +4687,7 @@ class AiPortService:
                         if frames_this_run == 0:
                             zero_frame_failures = 0
                             cam.hwaccel_backend = hwaccel
-                            retrying_videotoolbox_format = False
+                            retrying_download_format = False
                             if camera_clock is not None and camera_clock_retry_at:
                                 LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
                                 camera_clock_retry_at = 0.0
@@ -5137,19 +5144,19 @@ class AiPortService:
                 )
                 camera_clock_backoff = min(15.0, camera_clock_backoff * 2)
                 continue
-            # VideoToolbox may log errors without exiting, leaving stdout stalled.
-            stalled_hardware = hwaccel == "videotoolbox" and network_timeout and hardware_failure
+            # Hardware decoders may log errors without exiting, leaving stdout stalled.
+            stalled_hardware = hwaccel in _NATIVE_DOWNLOAD_BACKENDS and network_timeout and hardware_failure
             hardware_error = hwaccel and (
                 decoder_stalled or stalled_hardware or (local_error and (hardware_failure or not network_error))
             )
-            # Try the other VideoToolbox surface bit depth once before falling back.
+            # Try the other surface bit depth once before falling back.
             retry_with_other_format = (
-                hardware_error and hwaccel == "videotoolbox" and not retrying_videotoolbox_format
-                and f"invalid output format {videotoolbox_format} for hwframe download" in diagnostic.lower()
+                hardware_error and hwaccel in _NATIVE_DOWNLOAD_BACKENDS and not retrying_download_format
+                and f"invalid output format {download_format} for hwframe download" in diagnostic.lower()
             )
             if retry_with_other_format:
-                videotoolbox_format = "p010le" if videotoolbox_format == "nv12" else "nv12"
-                retrying_videotoolbox_format = True
+                download_format = "p010le" if download_format == "nv12" else "nv12"
+                retrying_download_format = True
                 continue
             excerpt = " ".join(diagnostic.split())[:240]
             if (
@@ -5170,7 +5177,7 @@ class AiPortService:
             if not hardware_error:
                 zero_frame_failures = 0
             else:
-                backend_label = "VA-API" if hwaccel == "vaapi" else "VideoToolbox"
+                backend_label = VIDEO_DECODE_LABELS[hwaccel]
                 disable_hwaccel = False
                 if frames_this_run == 0:
                     zero_frame_failures += 1

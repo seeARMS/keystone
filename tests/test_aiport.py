@@ -3560,6 +3560,60 @@ def _fake_ffmpeg_proc(
     )
 
 
+@pytest.mark.parametrize("stdin_flv", [False, True])
+def test_nvdec_samples_before_downloading_paired_frames(stdin_flv):
+    args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg",
+        stream_url="pipe:0" if stdin_flv else "rtsp://camera/live",
+        stdin_flv=stdin_flv,
+        hwaccel_backend="nvdec",
+        detect_fps=2.0,
+        analyze_max_width=960,
+        snapshot_max_width=1920,
+        snapshot_fd=7,
+        stream_width=3840,
+        stream_height=2160,
+    )
+    input_args = args[:args.index("-i")]
+    assert input_args[input_args.index("-hwaccel") + 1] == "cuda"
+    assert input_args[input_args.index("-hwaccel_output_format") + 1] == "cuda"
+    assert input_args[input_args.index("-threads") + 1] == "2"
+    assert args[args.index("-filter_complex") + 1] == (
+        "[0:v:0]fps=2.0,hwdownload,format=nv12,split=2[d][s];"
+        "[d]scale=w='trunc(min(iw,960)/2)*2':h=-2[det];"
+        "[s]scale=w='trunc(min(iw,1920)/2)*2':h=-2[snap]"
+    )
+    assert args.index("pipe:7") < args.index("pipe:1")
+
+
+@pytest.mark.parametrize("midstream", [False, True])
+async def test_nvdec_retries_network_errors_but_falls_back_on_decode_failure(tmp_path, monkeypatch, caplog, midstream):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.acceleration.ffmpeg_hwaccel = "nvdec"
+    monkeypatch.setattr(aiport, "probe_video_decode", lambda *_: ("nvdec", None))
+    launch = AsyncMock(side_effect=[
+        _fake_ffmpeg_proc(b"", b"rtsp://camera/nvdec: Connection refused\n", 1),
+        _fake_ffmpeg_proc(
+            _make_jpeg() if midstream else b"",
+            b"cuvidDecodePicture failed: CUDA_ERROR_NOT_SUPPORTED\nInput/output error\n",
+            1,
+        ),
+        asyncio.CancelledError,
+    ])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    initial, retry, software = (call.args for call in launch.await_args_list)
+    assert "cuda" in initial and retry == initial
+    assert "hwdownload,format=nv12" in initial[initial.index("-vf") + 1]
+    assert "-hwaccel" not in software and "hwdownload" not in software[software.index("-vf") + 1]
+    assert cam.frames_analyzed == int(midstream)
+    assert cam.hwaccel_disabled and "disabling NVDEC" in caplog.text
+
+
 def test_vaapi_analyzer_filter_modes():
     det_cpu = "scale=w='trunc(min(iw,1600)/2)*2':h=-2"
     snap_cpu = "scale=w='trunc(min(iw,1920)/2)*2':h=-2"
@@ -4275,14 +4329,14 @@ async def test_successful_replay_and_park_reset_vaapi_failures(vaapi_replay_came
     assert hardware == [True] * 6 + [False]  # Three fresh timeouts after parking switch to software.
 
 
+@pytest.mark.parametrize("backend", ["videotoolbox", "nvdec"])
 @pytest.mark.parametrize("alternate_works", [True, False])
-async def test_videotoolbox_retries_with_p010_before_using_software(
-    tmp_path, monkeypatch, caplog, alternate_works
+async def test_analyzer_retries_with_p010_before_using_software(
+    tmp_path, monkeypatch, caplog, alternate_works, backend
 ):
     svc, cam = _analyzer_camera(tmp_path)
-    svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
-    monkeypatch.setattr(aiport.sys, "platform", "darwin")
-    monkeypatch.setattr(hw_probe, "probe_videotoolbox", lambda _path: True)
+    svc.config.acceleration.ffmpeg_hwaccel = backend
+    monkeypatch.setattr(aiport, "probe_video_decode", lambda *_: (backend, None))
 
     def decoder(*, pixel_format=None):
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()

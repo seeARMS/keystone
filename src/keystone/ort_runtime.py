@@ -40,7 +40,7 @@ OPENVINO_ONNX_BACKENDS = ("auto", "onnxruntime", "openvino")
 COREML_COMPUTE_UNITS = ("CPUAndNeuralEngine", "ALL", "CPUAndGPU", "CPUOnly")
 COREML_MODEL_FORMATS = ("MLProgram", "NeuralNetwork")
 MIGRAPHX_PRECISIONS = ("FP16", "FP32")
-FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi", "videotoolbox")
+FFMPEG_HWACCEL_MODES = ("none", "auto", "vaapi", "videotoolbox", "nvdec")
 
 OPENVINO_EP = "OpenVINOExecutionProvider"
 COREML_EP = "CoreMLExecutionProvider"

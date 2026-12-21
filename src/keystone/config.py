@@ -191,7 +191,7 @@ class AccelerationConfig:
     coreml_cache_dir: str = ""  # Defaults to <state_dir>/coreml_cache
     migraphx_precision: str = "FP32"  # "FP16" | "FP32"
     migraphx_cache_dir: str = ""  # Defaults to <state_dir>/migraphx_cache
-    ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox"
+    ffmpeg_hwaccel: str = "auto"  # "none" | "auto" | "vaapi" | "videotoolbox" | "nvdec"
     ffmpeg_device: str = DEFAULT_VAAPI_DEVICE
     ffmpeg_transcode: str = "auto"
     ffmpeg_transcode_rc_mode: str = "bitrate"

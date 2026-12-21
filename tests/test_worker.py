@@ -197,10 +197,119 @@ async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
     assert seeks == ["0.000", "1.500", "2.000"]
 
 
-async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch):
+@pytest.fixture
+def nvdec_worker(worker, monkeypatch):
     del worker._extract_frame
+    worker.config.acceleration.ffmpeg_hwaccel = "nvdec"
+    monkeypatch.setattr("keystone.worker.probe_video_decode", Mock(return_value=("nvdec", None)))
+    return worker
+
+
+@pytest.mark.parametrize(
+    ("mode", "enabled", "available"),
+    [("nvdec", True, True), ("auto", True, True), ("nvdec", False, True), ("nvdec", True, False)],
+)
+async def test_nvdec_extract_frame_requires_opt_in_and_working_probe(
+    worker, monkeypatch, mode, enabled, available
+):
+    del worker._extract_frame
+    worker.config.acceleration.ffmpeg_hwaccel = mode
+    worker.config.acceleration.enabled = enabled
+    probe = Mock(return_value=("nvdec" if available else None, None))
+    monkeypatch.setattr("keystone.worker.probe_video_decode", probe)
+
+    async def ffmpeg(*args, **kwargs):
+        Path(args[-1]).write_bytes(b"jpeg")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    run = AsyncMock(side_effect=ffmpeg)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", run)
+    clip = MediaClip(b"mp4")
+    clip.lead_s = 1.5
+    assert await worker._extract_frame(clip, 0.5, max_side=4096) == b"jpeg"
+    run.assert_awaited_once()
+    args = run.await_args.args
+    assert args[args.index("-ss") + 1] == "2.000"
+    vf = args[args.index("-vf") + 1]
+    assert "4096" in vf
+    assert probe.called == (mode == "nvdec" and enabled)
+    if probe.called and available:
+        assert args.index("-hwaccel") < args.index("-i")
+        assert args[args.index("-hwaccel") + 1] == "cuda"
+        assert args[args.index("-hwaccel_output_format") + 1] == "cuda"
+        assert vf.startswith("hwdownload,format=nv12,scale=")
+        assert worker.status()["nvdecFrames"] == 1
+    else:
+        assert "-hwaccel" not in args
+        assert vf.startswith("scale=")
+        assert worker.status()["nvdecFrames"] == 0
+    assert worker.status()["nvdecFallbacks"] == 0
+
+
+async def test_nvdec_failure_retries_same_seek_and_only_disables_that_clip(nvdec_worker, monkeypatch):
+    calls = []
+
+    async def ffmpeg(*args, **kwargs):
+        gpu = "-hwaccel" in args
+        calls.append((gpu, args[args.index("-ss") + 1]))
+        fail = len(calls) == 1
+        Path(args[-1]).write_bytes(b"partial" if fail else b"jpeg")
+        return SimpleNamespace(returncode=int(fail), communicate=AsyncMock(return_value=(b"", b"")))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ffmpeg)
+    first = MediaClip(b"unsupported")
+    assert await nvdec_worker._extract_frame(first, 2) == b"jpeg"
+    assert await nvdec_worker._extract_frame(first, 3) == b"jpeg"
+    assert await nvdec_worker._extract_frame(MediaClip(b"supported"), 4) == b"jpeg"
+    assert calls == [(True, "2.000"), (False, "2.000"), (False, "3.000"), (True, "4.000")]
+    assert nvdec_worker.status()["nvdecFallbacks"] == 1
+    assert nvdec_worker.status()["nvdecFrames"] == 1
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_nvdec_reaps_stalled_decoder_and_respects_cancellation(nvdec_worker, monkeypatch, cancel):
+    started = asyncio.Event()
+
+    async def stall():
+        started.set()
+        await asyncio.Future()
+
+    proc = SimpleNamespace(returncode=None, communicate=stall, wait=AsyncMock())
+    proc.terminate = Mock(side_effect=lambda: setattr(proc, "returncode", -15))
+
+    async def ffmpeg(*args, **kwargs):
+        if "-hwaccel" in args:
+            return proc
+        Path(args[-1]).write_bytes(b"cpu")
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", ffmpeg)
+    if not cancel:
+        monkeypatch.setattr("keystone.worker._NVDEC_FRAME_TIMEOUT_S", 0)
+    task = asyncio.create_task(nvdec_worker._extract_frame(b"clip", 0))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    if cancel:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await task == b"cpu"
+    proc.terminate.assert_called_once()
+    proc.wait.assert_awaited_once()
+    assert nvdec_worker.status()["nvdecFallbacks"] == (0 if cancel else 1)
+
+
+@pytest.mark.parametrize("nvdec", [False, True])
+async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch, nvdec):
+    del worker._extract_frame
+    if nvdec:
+        worker.config.acceleration.ffmpeg_hwaccel = "nvdec"
+        monkeypatch.setattr("keystone.worker.probe_video_decode", lambda *_: ("nvdec", None))
 
     async def fake_ffmpeg(*args, **_kwargs):
+        if "-hwaccel" in args:
+            Path(args[-1]).write_bytes(b"incomplete")
+            return SimpleNamespace(returncode=1, communicate=AsyncMock(return_value=(b"", b"")))
         if "-sseof" in args:
             Path(args[-1]).write_bytes(b"fallback")
         return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))

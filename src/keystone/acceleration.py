@@ -34,12 +34,16 @@ _VAAPI_PLATFORM_HINT = (
 _VIDEOTOOLBOX_HINT = (
     "VideoToolbox requires macOS and an FFmpeg build that lists videotoolbox in ffmpeg -hwaccels."
 )
+_NVDEC_HINT = (
+    "FFmpeg could not decode the H.264 test frame with NVDEC. Check GPU access, the NVIDIA "
+    "driver and FFmpeg CUDA support. In Docker, include video in NVIDIA_DRIVER_CAPABILITIES."
+)
 
 
 def explicit_decode_warning(accel: AccelerationConfig, ffmpeg_path: str) -> str | None:
     """Explain why the AI Port cannot use an explicitly requested decode backend."""
     mode = accel.ffmpeg_hwaccel
-    if not accel.enabled or mode not in {"vaapi", "videotoolbox"}:
+    if not accel.enabled or mode not in hw_probe.VIDEO_DECODE_LABELS:
         return None
 
     device = accel.ffmpeg_device
@@ -47,7 +51,9 @@ def explicit_decode_warning(accel: AccelerationConfig, ffmpeg_path: str) -> str 
     if backend is not None:
         return None
 
-    if mode == "videotoolbox":
+    if mode == "nvdec":
+        hint = _NVDEC_HINT
+    elif mode == "videotoolbox":
         hint = _VIDEOTOOLBOX_HINT
     elif sys.platform != "linux":
         hint = _VAAPI_PLATFORM_HINT
@@ -160,6 +166,8 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
 
         if (mode == "videotoolbox" or (mode == "auto" and sys.platform == "darwin")) and not backend:
             hints.append(_VIDEOTOOLBOX_HINT)
+        if mode == "nvdec" and not backend:
+            hints.append(_NVDEC_HINT)
 
     return {
         "openvinoDevices": [{"id": device_id, "name": name} for device_id, name in devices or ()],

@@ -186,7 +186,7 @@ acceleration:
   # coreml_cache_dir: /state/coreml_cache  # Persistent .mlmodelc cache, defaults to <state_dir>/coreml_cache
   migraphx_precision: FP32          # FP32 | FP16 (AMD MIGraphX)
   # migraphx_cache_dir: /state/migraphx_cache  # Compiled MIGraphX programs, defaults to <state_dir>/migraphx_cache
-  ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
+  ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox | nvdec (NVDEC also decodes AI Key clips)
   # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
   ffmpeg_device: /dev/dri/renderD128 # VA-API decoding and encoding
   ffmpeg_transcode: auto            # auto | none | vaapi (AI Port H.265 relay)

@@ -165,6 +165,45 @@ def test_render_node_hint_blames_device_policy_when_permissions_allow(linux_devi
     assert report["diagnostics"] == [expected]
 
 
+@pytest.mark.parametrize("failure", [None, "no-frame", "driver", "timeout", "executable"])
+def test_nvdec_probes_a_hardware_frame_once(linux_devices, monkeypatch, failure, tmp_path):
+    ffmpeg = str(tmp_path / "ffmpeg")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert argv[0] == ffmpeg
+        assert argv[argv.index("-hwaccel") + 1] == "cuda"
+        assert argv[argv.index("-hwaccel_output_format") + 1] == "cuda"
+        assert "hwdownload,format=nv12" in argv
+        assert kwargs["input"].startswith(bytes.fromhex("0000000167"))
+        assert kwargs["check"] and kwargs["timeout"] == 5
+        if failure == "driver":
+            raise subprocess.CalledProcessError(1, argv)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        if failure == "executable":
+            raise FileNotFoundError
+        return SimpleNamespace(stdout=b"" if failure else bytes(128 * 128 * 3 // 2))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(acceleration, "available_providers", lambda: (CPU,))
+    config = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="nvdec")
+    assert hw_probe.probe_video_decode(ffmpeg, "auto", "") == (None, None)
+    assert not calls
+    report = acceleration_diagnostics(config, ffmpeg)
+    video = report["hardware"]["videoDecode"]
+    warning = acceleration.explicit_decode_warning(config, ffmpeg)
+    assert len(calls) == 1
+    if failure:
+        assert video == {"ready": False, "backend": "software", "device": None}
+        assert warning and "NVDEC" in warning and "software" in warning
+        assert any("NVIDIA_DRIVER_CAPABILITIES" in hint for hint in report["diagnostics"])
+    else:
+        assert video == {"ready": True, "backend": "nvdec", "device": None}
+        assert warning is None
+
+
 @pytest.mark.parametrize("failure", [None, "permission", "driver", "timeout", "executable"])
 def test_vaapi_ffmpeg_initializes_and_caches_result(linux_devices, monkeypatch, failure):
     dev, sysfs = linux_devices

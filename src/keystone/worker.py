@@ -69,6 +69,7 @@ from keystone_perception.wildlife import (
 )
 from PIL import Image, ImageColor
 
+from .aiport_flv import terminate_process
 from .animal_reid import AnimalShadow, Detection, Region
 from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
@@ -83,6 +84,7 @@ from .event_clips import EventClips
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
+from .hw_probe import NVDEC_INPUT_ARGS, probe_video_decode
 from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
@@ -125,6 +127,7 @@ _EXTRA_EXPORT_FETCH_TIMEOUT_S = 5.0
 _EXTRA_EXPORT_TOTAL_TIMEOUT_S = 10.0
 _EXTRA_EXPORT_HEADROOM_S = 20.0
 _EXTRA_FRAME_MAX_LATE_S = 0.1
+_NVDEC_FRAME_TIMEOUT_S = 5.0
 # Optional OpenAI plate reads keep the same headroom for the Protect callback.
 _PLATE_READER_HEADROOM_S = 20.0
 _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
@@ -1529,6 +1532,7 @@ class MediaClip(bytes):
     """A video export, with how far before the requested start its first frame is."""
 
     lead_s: float = 0.0
+    nvdec_failed: bool = False
 
 
 def export_lead_seconds(url: str, headers: Mapping[str, str]) -> float:
@@ -1660,6 +1664,8 @@ class WorkerService:
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
+        self.nvdec_frames = 0
+        self.nvdec_fallbacks = 0
 
         self.active = 0
         self.completed = 0
@@ -3098,6 +3104,8 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "nvdecFrames": self.nvdec_frames,
+            "nvdecFallbacks": self.nvdec_fallbacks,
             "captionConsecutiveFailed": self.caption_consecutive_failed,
             "captionLastError": self.caption_last_error,
             "captionLastErrorAt": self.caption_last_error_at,
@@ -3532,12 +3540,30 @@ class WorkerService:
         """Decode the frame ``offset_s`` after the clip's requested start."""
         # Callers measure from the requested start; the file's own clock starts at its first frame.
         offset_s += getattr(mp4_bytes, "lead_s", 0.0)
+        seek = ("-ss", f"{max(0.0, offset_s):.3f}")
+        # Retry the same timestamp in software before falling back to the end of the clip.
+        attempts = [(False, seek), (False, ("-sseof", "-0.5"))]
+        accel = self.config.acceleration
+        if (
+            accel.enabled
+            and accel.ffmpeg_hwaccel == "nvdec"
+            and not getattr(mp4_bytes, "nvdec_failed", False)
+        ):
+            backend, _ = await asyncio.to_thread(
+                probe_video_decode, self.config.ffmpeg_path, accel.ffmpeg_hwaccel, accel.ffmpeg_device
+            )
+            if backend == "nvdec":
+                attempts.insert(0, (True, seek))
+        scale = (
+            f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):force_original_aspect_ratio=decrease"
+            if max_side
+            else self._frame_scale_filter()
+        )
         with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
             src = Path(tmpdir) / "clip.mp4"
-            dst = Path(tmpdir) / "frame.jpg"
             src.write_bytes(mp4_bytes)
-            for attempt in range(2):
-                seek = ["-ss", f"{max(0.0, offset_s):.3f}"] if attempt == 0 else ["-sseof", "-0.5"]
+            for attempt, (nvdec, timestamp) in enumerate(attempts):
+                dst = Path(tmpdir) / f"frame-{attempt}.jpg"
                 args = [
                     self.config.ffmpeg_path,
                     "-nostdin",
@@ -3547,19 +3573,15 @@ class WorkerService:
                     "-y",
                     "-f",
                     "mp4",
-                    *seek,
+                    *timestamp,
+                    *(NVDEC_INPUT_ARGS if nvdec else ()),
                     "-i",
                     str(src),
                     "-an",
                     "-frames:v",
                     "1",
                     "-vf",
-                    (
-                        f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):"
-                        "force_original_aspect_ratio=decrease"
-                        if max_side
-                        else self._frame_scale_filter()
-                    ),
+                    f"hwdownload,format=nv12,{scale}" if nvdec else scale,
                     "-c:v",
                     "mjpeg",
                     "-pix_fmt",
@@ -3572,13 +3594,29 @@ class WorkerService:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                _, stderr = await proc.communicate()
-                if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+                try:
+                    async with asyncio.timeout(_NVDEC_FRAME_TIMEOUT_S if nvdec else None):
+                        _, stderr = await proc.communicate()
+                    failure = f"FFmpeg exit {proc.returncode}" if proc.returncode else None
+                except TimeoutError:
+                    if not nvdec:
+                        raise
+                    failure = "timeout"
+                finally:
+                    await terminate_process(proc)
+                if not failure and dst.is_file() and dst.stat().st_size > 0:
                     jpeg = dst.read_bytes()
-                    return _EndOfClipFrame(jpeg) if attempt else jpeg
-                if attempt == 1:
-                    raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
-        raise RuntimeError("ffmpeg produced no frame")
+                    if nvdec:
+                        self.nvdec_frames += 1
+                    return _EndOfClipFrame(jpeg) if timestamp[0] == "-sseof" else jpeg
+                if nvdec:
+                    self.nvdec_fallbacks += 1
+                    # A seek beyond the clip can succeed with no output on any backend.
+                    if failure:
+                        if isinstance(mp4_bytes, MediaClip):
+                            mp4_bytes.nvdec_failed = True
+                        LOG.warning("AI Key NVDEC failed (%s), retrying in software", failure)
+        raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
 
     def _rank_index_candidates(
         self, body: dict[str, Any], start_ms: int, end_ms: int
