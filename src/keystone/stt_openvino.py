@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+from keystone_perception.vlm import CameraNotAllowedError
 
 from .aiport_audio import WINDOW_SAMPLES, SileroVadDetector, SileroVadStreamState
 from .config import AccelerationConfig, SttConfig
@@ -161,7 +162,9 @@ class OpenVinoWhisperTranscriber:
                     output.append(SttSegment(begin, finish, cue.text.strip()))
         return output, not regions
 
-    async def transcribe(self, audio: np.ndarray) -> list[SttSegment]:
+    async def transcribe(self, audio: np.ndarray, *, camera_id: str | None = None) -> list[SttSegment]:
+        if not self.config.allows_camera(camera_id):
+            raise CameraNotAllowedError(f"Camera {camera_id!r} is not allowed for speech-to-text")
         audio = np.asarray(audio, dtype=np.float32)[:int(self.config.max_audio_seconds * SAMPLE_RATE)]
         if not audio.size:
             return []

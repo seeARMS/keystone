@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from keystone_perception.vlm import CameraNotAllowedError
 
 from keystone.config import Config, SttConfig
 from keystone.stt import (
@@ -75,6 +76,23 @@ def test_openvino_requires_explicit_directory_when_enabled():
     config.stt.model_dir = "/models/whisper"
     config.validate_stt()
     assert SttConfig().backend == "onnx"
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"camera_id": "cam-indoor"}])
+async def test_openvino_camera_allowlist_precedes_model_loading(tmp_path, kwargs):
+    transcriber = OpenVinoWhisperTranscriber(
+        SttConfig(model_dir=str(tmp_path), auto_download=False, allowed_cameras=["CAM-OUTDOOR"]),
+        None,
+        vad_model_dir=tmp_path,
+    )
+    try:
+        with pytest.raises(CameraNotAllowedError, match="speech-to-text"):
+            await transcriber.transcribe(np.zeros(SAMPLE_RATE), **kwargs)
+        assert transcriber.last_error is None
+        assert transcriber.transcriptions == 0
+        assert not transcriber.status()["ready"]
+    finally:
+        await transcriber.close()
 
 
 async def test_openvino_skips_isolated_noise_before_gpu(fake_runtime, monkeypatch):

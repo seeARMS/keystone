@@ -133,6 +133,7 @@ Native Protect **Face Image Enhancement** (`supportFaceEnhancement` / `enhanceIm
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_ENHANCE_ENABLED` | Answer Protect's **Enhance** button on face crops |
+| `allowed_cameras` | `[]` | `KEYSTONE_ENHANCE_ALLOWED_CAMERAS` | Protect camera IDs eligible for face enhancement. Accepts a list or comma-separated string. Empty allows all cameras. |
 | `backend` | `gfpgan` | `KEYSTONE_ENHANCE_BACKEND` | `gfpgan` (GFPGAN v1.4 ONNX, Apache-2.0, ~340 MB download, ~1 s per face on 2 CPU threads) or `pillow` (zero-download Lanczos + sharpen, for 2 GiB hosts). Falls back to `pillow` if the model can't load. |
 | `model_dir` | `<state_dir>/models/gfpgan` | `KEYSTONE_ENHANCE_MODEL_DIR` | Model folder |
 | `auto_download` | `true` | `KEYSTONE_ENHANCE_AUTO_DOWNLOAD` | Pinned Hugging Face commit, SHA-256 verified before loading |
@@ -149,6 +150,7 @@ Native Protect Speech-to-Text: event transcripts (Protect featureFlags `supportT
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `KEYSTONE_STT_ENABLED` | Turn transcripts on. Off by default to avoid surprise model downloads and RAM use. |
+| `allowed_cameras` | `[]` | `KEYSTONE_STT_ALLOWED_CAMERAS` | Protect camera IDs eligible for transcription. Accepts a list or comma-separated string. Empty allows all cameras. |
 | `backend` | `onnx` | `KEYSTONE_STT_BACKEND` | `onnx` (local Whisper), `openvino` (native OpenVINO GenAI on an Intel GPU), or `openai` (`POST /v1/audio/transcriptions`) |
 | `model` | `whisper-base` | `KEYSTONE_STT_MODEL` | `onnx`: `whisper-tiny`, `whisper-base` or `whisper-small` (`whisper-base.en` and `whisper-small.en` are also accepted). `openai`: the server's model ID. |
 | `quantization` | `int8` | `KEYSTONE_STT_QUANTIZATION` | `onnx` only: `int8` (base ~77 MB, ~0.3 GiB RAM) or `fp32` (about 278 MiB for base); `fp16` and `q4` are also accepted |

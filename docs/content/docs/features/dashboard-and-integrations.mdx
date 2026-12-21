@@ -179,6 +179,8 @@ In the Home Assistant app, the dashboard and `/metrics` are only reachable throu
 | `keystone_retroactive_images_total` | counter | `result` (`indexed`, `skipped`) | Images handled by retroactive backfill |
 | `keystone_stt_jobs_total` | counter | `result` | Speech-to-text jobs finished |
 | `keystone_enhance_jobs_total` | counter | `result` | Face enhancement jobs finished |
+| `keystone_enhance_skipped_total` | counter | `reason` (`camera`) | Face enhancement requests excluded by the camera allowlist |
+| `keystone_stt_skipped_total` | counter | `reason` (`camera`) | Speech-to-text requests excluded by the camera allowlist |
 | `keystone_caption_duration_seconds` | summary | | Time spent producing event captions (`_sum` and `_count`) |
 | `keystone_caption_last_duration_seconds` | gauge | | Duration of the most recent event caption |
 | `keystone_captions_skipped_total` | counter | `reason` | Event captions skipped by Keystone (for example `camera` or `object_type`) |

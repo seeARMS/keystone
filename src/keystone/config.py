@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import yaml
 from keystone_perception.config import (
     DEFAULT_VISION_MODEL,
+    camera_allowed,
     normalize_camera_id,
 )
 from keystone_perception.config import VisionConfig as PerceptionVisionConfig
@@ -31,6 +32,21 @@ from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 LOG = logging.getLogger(__name__)
+
+
+def _normalize_allowed_cameras(raw: Any, key: str) -> list[str]:
+    if isinstance(raw, str):
+        raw = raw.split(",")
+    if not isinstance(raw, list):
+        raise ValueError(f"{key} must be a list or comma-separated string (got {raw!r})")
+    cameras_by_id: dict[str, str] = {}
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ValueError(f"{key} has invalid camera ID {value!r}")
+        camera_id = str(value).strip()
+        if camera_id:
+            cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
+    return list(cameras_by_id.values())
 
 
 def detect_local_ip(target_host: str = "192.168.1.1") -> str:
@@ -435,6 +451,10 @@ class EnhanceConfig:
     max_output_side: int = 512  # Long side of the JPEG stored in Protect's enhancedImages
     jpeg_quality: int = 92
     idle_unload_seconds: int = 300  # 0 keeps the model resident once loaded
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -455,6 +475,10 @@ class SttConfig:
     max_audio_seconds: float = 120.0
     cuda_encoder: bool = False  # Requires fp32 and acceleration.provider: cuda
     window_seconds: float = 0.0  # openai only: JSON text with approximate window timestamps
+    allowed_cameras: list[str] = field(default_factory=list)
+
+    def allows_camera(self, camera_id: str | None) -> bool:
+        return camera_allowed(self.allowed_cameras, camera_id)
 
 
 @dataclass
@@ -815,6 +839,7 @@ class Config:
             raise ValueError(window_error) from exc
         if stt.window_seconds != 0 and not 1 <= stt.window_seconds <= 30:
             raise ValueError(window_error)
+        stt.allowed_cameras = _normalize_allowed_cameras(stt.allowed_cameras, "stt.allowed_cameras")
 
     def validate_lpr(self) -> None:
         """Normalize lpr.* settings (raises ValueError on invalid values)."""
@@ -1103,6 +1128,7 @@ class Config:
         enh.idle_unload_seconds = int(enh.idle_unload_seconds or 0)
         if enh.idle_unload_seconds < 0:
             raise ValueError("enhance.idle_unload_seconds must be >= 0")
+        enh.allowed_cameras = _normalize_allowed_cameras(enh.allowed_cameras, "enhance.allowed_cameras")
 
     def validate_acceleration(self) -> None:
         """Normalize and validate acceleration.* (raises ValueError on invalid values)."""
@@ -1276,21 +1302,9 @@ class Config:
             if kind not in normalized:
                 normalized.append(kind)
         self.vision.caption_object_types = normalized
-        allowed_cameras = self.vision.allowed_cameras
-        if isinstance(allowed_cameras, str):
-            allowed_cameras = allowed_cameras.split(",")
-        if not isinstance(allowed_cameras, list):
-            raise ValueError(
-                f"vision.allowed_cameras must be a list or comma-separated string (got {allowed_cameras!r})"
-            )
-        cameras_by_id: dict[str, str] = {}
-        for value in allowed_cameras:
-            if isinstance(value, bool) or not isinstance(value, (str, int)):
-                raise ValueError(f"vision.allowed_cameras has invalid camera ID {value!r}")
-            camera_id = str(value).strip()
-            if camera_id:
-                cameras_by_id.setdefault(normalize_camera_id(camera_id), camera_id)
-        self.vision.allowed_cameras = list(cameras_by_id.values())
+        self.vision.allowed_cameras = _normalize_allowed_cameras(
+            self.vision.allowed_cameras, "vision.allowed_cameras"
+        )
         self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
         if self.vision.provider == "openvino" and self.vision.frame_layout == "separate":
             # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
@@ -1726,6 +1740,7 @@ def load_config(
         ("ENHANCE_MAX_OUTPUT_SIDE", cfg.enhance, "max_output_side", int),
         ("ENHANCE_JPEG_QUALITY", cfg.enhance, "jpeg_quality", int),
         ("ENHANCE_IDLE_UNLOAD_SECONDS", cfg.enhance, "idle_unload_seconds", int),
+        ("ENHANCE_ALLOWED_CAMERAS", cfg.enhance, "allowed_cameras", str),
         ("STT_ENABLED", cfg.stt, "enabled", _as_bool),
         ("STT_BACKEND", cfg.stt, "backend", str),
         ("STT_MODEL", cfg.stt, "model", str),
@@ -1740,6 +1755,7 @@ def load_config(
         ("STT_TIMEOUT", cfg.stt, "timeout_seconds", float),
         ("STT_MAX_AUDIO_SECONDS", cfg.stt, "max_audio_seconds", float),
         ("STT_WINDOW_SECONDS", cfg.stt, "window_seconds", float),
+        ("STT_ALLOWED_CAMERAS", cfg.stt, "allowed_cameras", str),
         ("LPR_ENABLED", cfg.lpr, "enabled", _as_bool),
         ("LPR_NATIVE_PROTECT", cfg.lpr, "native_protect", _as_bool),
         ("LPR_DETECTOR", cfg.lpr, "detector", str),
