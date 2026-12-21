@@ -106,8 +106,9 @@ def _cluster_box(
     bh = round(y2 - y1, 6)
     if bw <= 0 or bh <= 0 or bw * bh > MOTION_MAX_AREA:
         return None
+    box_area = max(1, (max(px) - min(px) + 1) * (max(py) - min(py) + 1))
     edge_penalty = 0.7 if (x1 < 0.02 or x2 > 0.98 or y1 < 0.02 or y2 > 0.98) else 1.0
-    return strength * edge_penalty, {"x": x1, "y": y1, "w": bw, "h": bh}
+    return (strength / (box_area**0.5)) * edge_penalty, {"x": x1, "y": y1, "w": bw, "h": bh}
 
 
 def find_motion_candidates(
