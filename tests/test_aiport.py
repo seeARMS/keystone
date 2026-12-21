@@ -8553,3 +8553,71 @@ async def test_aiport_run_loop_resets_backoff_after_stable_connection(
     await svc._run_loop()
 
     assert sleeps == [1.0, 2.0, 1.0, 2.0]
+
+
+def test_aiport_smart_detect_settings_warns_once_on_empty_types_with_populated_zones(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc, cam = _analyzer_camera(tmp_path, device_id="CAM1")
+    zone = {"1": {"coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000], "objectTypes": ["person", "vehicle", "face"]}}
+    empty_payload = {"deviceID": "CAM1", "enableSmartDetect": [], "zones": zone}
+
+    def warnings() -> list[str]:
+        return [rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"]
+
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        # Transition to empty top-level types while zones carry types -> warns once, stays disabled
+        svc._handle_smart_detect_settings(empty_payload)
+        assert cam.enabled_types == set()
+        assert cam.tracker is not None and cam.tracker.allowed_types == set()
+        assert len(warnings()) == 1
+        msg = warnings()[0]
+        assert "CAM1" in msg
+        assert "face, person, vehicle" in msg
+        assert "Settings -> Intelligence -> Legal Permissions" in msg
+        assert "Remote Access" in msg
+        assert "pactsafe.io" in msg
+
+        # Repeated identical RPCs and unrelated partial RPCs do not spam
+        svc._handle_smart_detect_settings(empty_payload)
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "isLprCamera": 0})
+        assert len(warnings()) == 1
+        assert cam.enabled_types == set()
+
+        # Non-empty types re-arm the warning for a future transition
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": ["person"], "zones": zone})
+        assert cam.enabled_types == {"person"}
+        assert len(warnings()) == 1
+
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": [], "zones": zone})
+        assert cam.enabled_types == set()
+        assert cam.tracker.allowed_types == set()
+        assert len(warnings()) == 2
+
+        # Split updates: empty types arrive first, populated zones arrive in a later RPC
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": ["person"], "zones": {}})
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": []})
+        assert len(warnings()) == 2
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "zones": zone})
+        assert cam.enabled_types == set()
+        assert len(warnings()) == 3
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "zones": zone})
+        assert len(warnings()) == 3
+
+
+def test_aiport_smart_detect_settings_silent_when_zones_have_no_object_types(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+):
+    svc, cam = _analyzer_camera(tmp_path, device_id="CAM1")
+    with caplog.at_level(logging.WARNING, logger="keystone.aiport"):
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": []})
+        svc._handle_smart_detect_settings({"deviceID": "CAM1", "enableSmartDetect": [], "zones": {}})
+        svc._handle_smart_detect_settings(
+            {
+                "deviceID": "CAM1",
+                "enableSmartDetect": [],
+                "zones": {"1": {"coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000], "objectTypes": []}},
+            }
+        )
+    assert cam.enabled_types == set()
+    assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
