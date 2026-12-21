@@ -123,7 +123,11 @@ def find_motion_candidates(
         return []
     height, width = frames.shape[1], frames.shape[2]
     step = 2 if count >= 6 else 1
-    scored: list[MotionCandidate] = []
+    deltas = np.empty((count, height, width), dtype=np.float32)
+    mask_h1 = max(1, height // 12)
+    mask_w1 = max(1, (width * 36) // 100)
+    mask_h2 = max(1, height // 9)
+    mask_x2 = max(0, width - (width * 19) // 100)
     for i in range(count):
         cur = frames[i]
         if i == 0:
@@ -136,14 +140,23 @@ def find_motion_candidates(
                 _delta(cur, frames[min(count - 1, i + step)]),
             )
         # Mask top-left timestamp overlay and top-right camera watermark.
-        delta[: max(1, height // 12), : max(1, (width * 36) // 100)] = 0.0
-        delta[: max(1, height // 9), max(0, width - (width * 19) // 100) :] = 0.0
+        delta[:mask_h1, :mask_w1] = 0.0
+        delta[:mask_h2, mask_x2:] = 0.0
         # Attenuate blown-out IR / motion-activated lamp flares.
         delta = np.where(cur > 240.0, delta * 0.1, delta)
         med = float(np.median(delta))
         if med > 6.0:
             delta = np.maximum(0.0, delta - med * 2.0)
-        found = _cluster_box(delta, width, height)
+        deltas[i] = delta
+
+    # Suppress persistently oscillating background regions (e.g. swaying foliage).
+    if count >= 10:
+        bg_noise = np.percentile(deltas, 75, axis=0)
+        deltas = np.maximum(0.0, deltas - bg_noise * 1.5)
+
+    scored: list[MotionCandidate] = []
+    for i in range(count):
+        found = _cluster_box(deltas[i], width, height)
         if found is None:
             continue
         score, box = found

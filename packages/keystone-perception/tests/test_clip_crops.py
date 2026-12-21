@@ -85,3 +85,20 @@ def test_match_detector_box_refines_subject_without_hijacking_huge_background_ca
     }
     matched = match_detector_box([parked_car, fox], motion_box, kind=None)
     assert matched == {"x": 0.4, "y": 0.52, "w": 0.12, "h": 0.14}
+
+
+def test_find_motion_candidates_suppresses_persistent_background_oscillation():
+    frames = np.full((16, 180, 320), 60.0, dtype=np.float32)
+    timestamps = [round((i + 0.5) / 2.0, 2) for i in range(16)]
+    # Large wind-swaying patch oscillating throughout the whole clip.
+    for i in range(16):
+        frames[i, 30:70, 90:130] = 140.0 if (i % 3 == 0) else 60.0
+    # Smaller transient subject crossing briefly at frame 8.
+    frames[8, 120:136, 220:240] = 210.0
+
+    candidates = find_motion_candidates(frames, timestamps, max_crops=1, duration=8.0)
+    assert len(candidates) == 1
+    assert candidates[0].timestamp_sec == timestamps[8]
+    assert candidates[0].box["x"] > 0.6
+    assert candidates[0].box["y"] > 0.6
+
