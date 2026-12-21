@@ -84,7 +84,7 @@ async def test_diff(client):
         ("crop-frame", {**STILL, "image_base64": base64.b64encode(jpeg()[:-32]).decode()}),
         ("crop-frame", {**STILL, "hint_box": {**HINT, "w": 0}}),
         ("crop-frame", {**STILL, "hint_box": {**HINT, "x": -0.1}}),
-        ("crop-frame", {**STILL, "hint_box": {**HINT, "y": 0.75001}}),
+        ("crop-frame", {**STILL, "hint_box": {**HINT, "y": 0.75011}}),
         ("crop-frame", {**STILL, "hint_box": {**HINT, "h": True}}),
     ],
 )
@@ -168,6 +168,30 @@ async def test_still_crop_uses_supplied_pixels_with_clipped_context(client, monk
     run.assert_not_awaited()
 
 
+async def test_still_crop_accepts_shared_box_rounding_tolerance(client):
+    body = {**STILL, "hint_box": {**HINT, "x": 0.75005, "y": 0.7501}}
+    response = await client[0].post("/v1/crop-frame", json=body)
+    assert response.status == 200
+    result = await response.json()
+    assert (result["width"], result["height"]) == (128, 64)
+
+
+async def test_still_crop_scales_grayscale_png_samples(client):
+    pixels = np.repeat(np.array([0, 32768, 65535], dtype=np.uint16), 32)
+    output = io.BytesIO()
+    Image.fromarray(np.tile(pixels, (32, 1))).save(output, "PNG")
+    body = {
+        "image_base64": base64.b64encode(output.getvalue()).decode(),
+        "hint_box": {"x": 0, "y": 0, "w": 1, "h": 1},
+    }
+    response = await client[0].post("/v1/crop-frame", json=body)
+    assert response.status == 200
+    result = await response.json()
+    with Image.open(io.BytesIO(base64.b64decode(result["image_base64"]))) as crop:
+        samples = [crop.getpixel((x, 16))[0] for x in (16, 48, 80)]
+    assert samples == pytest.approx([0, 128, 255], abs=2)
+
+
 @pytest.mark.parametrize("size", [(4097, 1), (4096, 2161)])
 async def test_still_crop_rejects_oversized_raster_before_decode(client, monkeypatch, size):
     output = io.BytesIO()
@@ -223,7 +247,8 @@ async def test_still_crop_bounds_jpeg_size(client):
         assert image.width < 1800 and image.width / image.height == pytest.approx(4 / 3)
 
 
-async def test_still_crop_bounds_concurrent_work(client, monkeypatch):
+@pytest.mark.parametrize("queue_timeout", [False, True])
+async def test_still_crop_bounds_concurrent_work(client, monkeypatch, queue_timeout):
     loop = asyncio.get_running_loop()
     started = asyncio.Queue()
     done = threading.Event()
@@ -236,15 +261,21 @@ async def test_still_crop_bounds_concurrent_work(client, monkeypatch):
 
     http, _, _ = client
     monkeypatch.setattr(media_ops, "still_crop_result", wait_then_crop)
-    active = [asyncio.ensure_future(http.post("/v1/crop-frame", json=STILL)) for _ in range(2)]
+    if queue_timeout:
+        monkeypatch.setattr(media_ops, "CROP_QUEUE_TIMEOUT", 0.05)
+    count = 3 if queue_timeout else 7
+    active = [asyncio.ensure_future(http.post("/v1/crop-frame", json=STILL)) for _ in range(count)]
     try:
-        for _ in active:
+        for _ in range(2):
             await asyncio.wait_for(started.get(), timeout=5)
-        assert (await http.post("/v1/crop-frame", json=STILL)).status == 503
+        completed, _ = await asyncio.wait(active, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        (rejected,) = completed
+        assert rejected.result().status == 503
+        assert started.empty()
     finally:
         done.set()
         replies = await asyncio.gather(*active)
-    assert all(reply.status == 200 for reply in replies)
+    assert sorted(reply.status for reply in replies) == [200] * (count - 1) + [503]
     assert (await http.post("/v1/crop-frame", json=STILL)).status == 200
 
 

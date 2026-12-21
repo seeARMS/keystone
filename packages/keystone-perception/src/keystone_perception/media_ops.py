@@ -33,6 +33,7 @@ MULTI_CROP_MAX_EDGE = 1024
 STILL_MAX_EDGE = 4096
 STILL_MAX_PIXELS = 4096 * 2160
 STILL_CROP_LIMIT = 256 * 1024
+CROP_QUEUE_TIMEOUT = 2
 
 
 def map_subject_kind(label):
@@ -127,8 +128,8 @@ def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None):
         pre = ["-copyts", "-start_at_zero", *pre]
         filters = f"trim=start={trim_start:.6f},{filters}"
         output = [
-            "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
-            "-f", "image2", "-frame_pts", "1", str(path.with_name("frame-%d.jpg")),
+            "-enc_time_base", "1:1000000", "-f", "image2",
+            "-frame_pts", "1", str(path.with_name("frame-%d.jpg")),
         ]
     return [
         ffmpeg,
@@ -167,18 +168,31 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
     return None
 
 
+async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
+    code, _ = await run_process(frame_command(ffmpeg, path, max_width, seek, [], trim_start=start))
+    frame = next(path.parent.glob("frame-*.jpg"), None)
+    if frame is None:
+        return None
+    jpeg = await asyncio.to_thread(frame.read_bytes)
+    frame.unlink()
+    if code != 0 or not jpeg:
+        return None
+    return jpeg, int(frame.stem.removeprefix("frame-")) / 1_000_000
+
+
 async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
     pre, _ = seek_args(timestamp_sec)
-    for seek, start in ((pre, timestamp_sec), (["-sseof", "-0.5"], 0)):
-        code, _ = await run_process(frame_command(ffmpeg, path, max_width, seek, [], trim_start=start))
-        frame = next(path.parent.glob("frame-*.jpg"), None)
-        if frame is not None:
-            jpeg = await asyncio.to_thread(frame.read_bytes)
-            frame.unlink()
-            if code == 0 and jpeg:
-                timestamp = int(frame.stem.removeprefix("frame-")) / 1_000_000
-                return jpeg, timestamp
-    return None
+    selected = await _run_timed_frame(ffmpeg, path, max_width, pre, timestamp_sec)
+    if selected is not None:
+        return selected
+
+    duration = await media_duration(path)
+    if duration is None or not math.isfinite(duration):
+        return await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
+    # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
+    fallback = max(0.0, duration - 0.5)
+    pre, _ = seek_args(fallback)
+    return await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
 
 
 async def media_duration(path):
@@ -228,7 +242,7 @@ def read_subject_kind(body):
     return kind
 
 
-def read_box(value, error, *, max_end=1.0001):
+def read_box(value, error):
     if not isinstance(value, dict):
         raise ValueError(error)
     box = {key: number(value.get(key), 0, 1) for key in ("x", "y", "w", "h")}
@@ -237,8 +251,8 @@ def read_box(value, error, *, max_end=1.0001):
         or box["y"] >= 1
         or box["w"] <= 0
         or box["h"] <= 0
-        or box["x"] + box["w"] > max_end
-        or box["y"] + box["h"] > max_end
+        or box["x"] + box["w"] > 1.0001
+        or box["y"] + box["h"] > 1.0001
     ):
         raise ValueError(error)
     return box
@@ -635,6 +649,10 @@ def still_crop_result(encoded, box):
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc
 
+    if crop.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N"):
+        # A direct RGB conversion clips 16-bit samples instead of scaling them.
+        crop = crop.convert("I").point(lambda sample: sample * (1 / 257) + 0.5).convert("L")
+
     for max_edge in (CROP_MAX_EDGE, 1280, 960, 640, 480):
         jpeg, width, height = encode_jpeg(crop, max_edge)
         if len(jpeg) <= STILL_CROP_LIMIT:
@@ -642,14 +660,24 @@ def still_crop_result(encoded, box):
     raise ValueError("Cannot encode crop within size limit")
 
 
-async def crop_frame(_service, body, *, crop_slots):
-    box = read_box(body.get("hint_box"), "Invalid hint", max_end=1)
-    if crop_slots.locked():
+async def crop_frame(_service, body, *, crop_slots, crop_capacity):
+    box = read_box(body.get("hint_box"), "Invalid hint")
+    if crop_capacity.locked():
         raise web.HTTPServiceUnavailable()
-    await crop_slots.acquire()
+    await crop_capacity.acquire()
+    try:
+        async with asyncio.timeout(CROP_QUEUE_TIMEOUT):
+            await crop_slots.acquire()
+    except TimeoutError as exc:
+        crop_capacity.release()
+        raise web.HTTPServiceUnavailable() from exc
+    except asyncio.CancelledError:
+        crop_capacity.release()
+        raise
 
     def release_slot(work):
         crop_slots.release()
+        crop_capacity.release()
         work.exception()
 
     work = asyncio.get_running_loop().run_in_executor(
@@ -788,7 +816,7 @@ def register_routes(
 
     extract = partial(extract_frame, ffmpeg=ffmpeg, extraction_slots=asyncio.Semaphore(2))
     app.router.add_post("/v1/extract-frame", endpoint(extract, 15))
-    crop = partial(crop_frame, crop_slots=asyncio.Semaphore(2))
+    crop = partial(crop_frame, crop_slots=asyncio.Semaphore(2), crop_capacity=asyncio.Semaphore(6))
     app.router.add_post("/v1/crop-frame", endpoint(crop, 6, report_duration=False))
     app.router.add_post("/v1/detect-diff", endpoint(detect_diff, 12))
     app.router.add_post("/v1/vlm/json", endpoint(partial(vlm_json, vision_slot=vision_slot or nullcontext), 66))
