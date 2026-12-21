@@ -3275,8 +3275,10 @@ async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monke
     await rpc("ChangeSmartMotionSettings", {**settings, "enable": False})
     assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == []
     await episode()
+    svc.config.aiport.ordinary_motion_events = "auto"
     await rpc("ChangeSmartMotionSettings", {**settings, "zones": {"8": {"coord": partial}}})
     await episode()
+    assert svc._motion_policies[mac].requires_spatial_motion and cam.camera_motion_selected
     send.assert_not_awaited()
     await rpc("OnvifStreamControl", {**pair, "streaming": False})
     assert unsubscribed.is_set()
@@ -3309,9 +3311,11 @@ def ordinary_camera(tmp_path, monkeypatch):
     return svc, cam, settings, send, frame
 
 
+@pytest.mark.parametrize("mode", [None, True, "auto"])
 @pytest.mark.parametrize("change", ["repeat", "disable", "partial", "linger", "exclude", "lost", "epoch", "unpair"])
-async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change):
+async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change, mode):
     svc, cam, settings, send, frame = ordinary_camera
+    svc.config.aiport.ordinary_motion_events = mode
     rpc = svc._dispatch_rpc
     await rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))

@@ -647,19 +647,25 @@ class MotionGate:
         pixel_delta: float = 18.0,
         min_active_fraction: float = 0.04,
         min_mean: float = 3.0,
+        mask: MotionZoneMask | None = None,
     ) -> bool:
         """Return True if local (exposure-compensated) motion occurred inside box_norm."""
         if self.scene_transition:
             return False
         delta = self._last_local_delta
         if delta is None:
-            return True
+            return mask is None
         bounds = _roi_bounds(delta.shape, box_norm)
         x1, y1, x2, y2 = bounds
         shift = self._local_shift
-        if (x2 - x1) * (y2 - y1) >= delta.size * 0.5:
+        if mask is None and (x2 - x1) * (y2 - y1) >= delta.size * 0.5:
             shift = _outside_exposure_shift(delta, bounds)
         roi = np.abs(delta[y1:y2, x1:x2] - shift)
+        if mask is not None:
+            allowed = mask.allow if mask.allow is not None else np.ones(delta.shape, dtype=bool)
+            roi = roi[(allowed if mask.exclude is None else allowed & ~mask.exclude)[y1:y2, x1:x2]]
+        if not roi.size:
+            return False
         if float(np.mean(roi)) >= min_mean:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
