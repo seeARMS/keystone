@@ -13,7 +13,7 @@ from pathlib import Path
 
 import aiohttp
 from aiohttp import web
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .clip_crops import (
     MIN_MULTI_CROP_EDGE,
@@ -699,6 +699,7 @@ def prepare_inline_image(frame, *, jpeg_only=False, max_edge=None):
         with Image.open(io.BytesIO(frame)) as image:
             image.load()
             if max_edge is not None and max(image.size) > max_edge:
+                ImageOps.exif_transpose(image, in_place=True)
                 encoded, _, _ = encode_jpeg(image, max_edge)
                 return encoded
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:

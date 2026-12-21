@@ -11,18 +11,18 @@ import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from PIL import Image, features
+from PIL import ExifTags, Image, ImageColor, features
 
 from keystone_perception import BoundingBox, PerceptionService, media_ops
 from keystone_perception.server import ServerSettings, create_app
 from keystone_perception.vlm import VisionClient, VisionConfig
 
 
-def jpeg(image=None):
+def jpeg(image=None, **save_options):
     output = io.BytesIO()
     if image is None:
         image = Image.new("RGB", (320, 160))
-    image.save(output, "JPEG")
+    image.save(output, "JPEG", **save_options)
     return output.getvalue()
 
 
@@ -488,6 +488,41 @@ async def test_vlm_json_caps_model_images(client, max_edge):
         assert capped_wide.getpixel((15 * max_edge // 16, max_edge // 4))[2] > 200
     with Image.open(io.BytesIO(base64.b64decode(sent[1]))) as capped_detail:
         assert capped_detail.format == "JPEG" and capped_detail.size == (max_edge // 2, max_edge)
+
+
+@pytest.mark.parametrize(
+    "orientation,size,quadrants",
+    [
+        (6, (160, 320), ("blue", "red", "yellow", "lime")),
+        (2, (320, 160), ("lime", "red", "yellow", "blue")),
+    ],
+    ids=["rotated", "mirrored"],
+)
+async def test_vlm_json_preserves_display_orientation_when_resizing(client, orientation, size, quadrants):
+    http, _, vision = client
+    post = vision._post_json = AsyncMock(return_value={"message": {"content": "{}"}})
+    image = Image.new("RGB", (640, 320), "red")
+    image.paste("lime", (320, 0, 640, 160))
+    image.paste("blue", (0, 160, 320, 320))
+    image.paste("yellow", (320, 160, 640, 320))
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    original = base64.b64encode(jpeg(image, exif=exif)).decode("ascii")
+    body = {"prompt": "Check the visit", "images": [{"image_base64": original}]}
+
+    for options in ({}, {"max_image_edge": 640}, {"max_image_edge": 320}):
+        response = await http.post("/v1/vlm/json", json={**body, **options})
+        assert response.status == 200
+
+    uncapped, fits_cap, resized = [call.args[2]["messages"][-1]["images"][0] for call in post.await_args_list]
+    assert uncapped == fits_cap == original
+    with Image.open(io.BytesIO(base64.b64decode(resized))) as output:
+        assert output.format == "JPEG" and output.size == size
+        assert output.getexif().get(ExifTags.Base.Orientation, 1) == 1
+        width, height = size
+        positions = [(x * width // 4, y * height // 4) for y in (1, 3) for x in (1, 3)]
+        for position, color in zip(positions, quadrants, strict=True):
+            assert output.getpixel(position) == pytest.approx(ImageColor.getrgb(color), abs=5)
 
 
 @pytest.mark.parametrize("failure", [RuntimeError("private"), {"message": {"content": "bad"}}])
