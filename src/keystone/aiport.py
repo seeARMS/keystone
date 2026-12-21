@@ -1027,6 +1027,7 @@ class AiPortService:
         self._ws: aiohttp.ClientWebSocketResponse | None = None
         self._task: asyncio.Task[None] | None = None
         self._camera_names_task: asyncio.Task[None] | None = None
+        self._floodlight_tasks: list[asyncio.Task[None]] = []
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
         self._protect_camera_ids_by_mac: dict[str, str] = {}
@@ -1700,6 +1701,19 @@ class AiPortService:
             timeout=aiohttp.ClientTimeout(total=20, sock_connect=10),
         )
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
+        if self.config.aiport.onvif_floodlights:
+            from .onvif_floodlight import run_floodlight
+
+            for mac, settings in self.config.aiport.onvif_floodlights.items():
+                def get_stream(camera_id=mac):
+                    cam = next((item for item in self._cameras.values()
+                                if normalize_camera_id(item.device_id) == camera_id), None)
+                    return cam.stream_url if cam is not None and self._camera_active(cam) else ""
+
+                self._floodlight_tasks.append(asyncio.create_task(run_floodlight(
+                    settings, controller=self.config.controller.host, camera_id=mac,
+                    state_dir=self.config.state_dir, get_stream=get_stream,
+                ), name=f"keystone-floodlight-{mac}"))
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
                 poll_protect_camera_names(self.config, self._update_camera_names),
@@ -1719,6 +1733,10 @@ class AiPortService:
     async def stop(self) -> bool:
         first_ok = True
         await self.close_flv_sinks()
+        for task in self._floodlight_tasks:
+            task.cancel()
+        await asyncio.gather(*self._floodlight_tasks, return_exceptions=True)
+        self._floodlight_tasks.clear()
         if self._camera_names_task is not None:
             self._camera_names_task.cancel()
             await join_cancelled_task(self._camera_names_task)

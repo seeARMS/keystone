@@ -63,6 +63,25 @@ Enable the smart detections you want on each camera. Package detection and all 9
 </Step>
 </Steps>
 
+## Camera relay floodlight [#onvif-floodlight]
+
+A camera with an ONVIF DeviceIO relay output can drive a separate Protect floodlight accessory. This optional integration uses the installed `unifi.floodlight` UCP4 accessory implementation, its existing certificate and adoption state, and the paired camera's ONVIF login. The paired camera must expose a relay output and relay state events.
+
+```yaml
+aiport:
+  onvif_floodlights:
+    "02:00:00:00:00:01":
+      name: Garage
+      bind_ip: 192.0.2.23
+      state_dir: floodlight
+      camera_certificate: protect-client.pem
+      light_certificate: floodlight.pem
+      controller_certificate: protect-controller.crt
+      relay_token: light # optional if exactly one relay exists
+```
+
+The state directory is relative to Keystone's `state_dir` and must contain the configured certificates and the existing `floodlight-mac` file. ONVIF DeviceIO handles timed activation and the camera's PullPoint relay properties report actual state changes.
+
 ## Parked vehicles [#parked-vehicles]
 
 Keystone stops reporting a vehicle after it stays still for `aiport.stationary_timeout_seconds` (12 seconds by default). Rain, glare or a passing object can hide part of a parked vehicle. If a corner stays in place as the detection box changes size, Keystone treats that as a change in visibility. It also checks for background detail that remains visible through changes in lighting.
