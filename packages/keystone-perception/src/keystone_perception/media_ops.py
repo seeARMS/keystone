@@ -688,7 +688,8 @@ async def crop_frame(_service, body, *, crop_slots, crop_capacity):
     return await asyncio.shield(work)
 
 
-def verify_image(frame, *, jpeg_only=False):
+def prepare_inline_image(frame, *, jpeg_only=False, max_edge=None):
+    """Validate an inline image and return a smaller JPEG if its edge exceeds the cap."""
     try:
         with Image.open(io.BytesIO(frame)) as image:
             if jpeg_only and image.format != "JPEG":
@@ -697,8 +698,12 @@ def verify_image(frame, *, jpeg_only=False):
         # Pillow requires reopening after verify(), which does not decode JPEG pixels.
         with Image.open(io.BytesIO(frame)) as image:
             image.load()
+            if max_edge is not None and max(image.size) > max_edge:
+                encoded, _, _ = encode_jpeg(image, max_edge)
+                return encoded
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc
+    return frame
 
 
 async def detect_diff(service, body):
@@ -707,7 +712,7 @@ async def detect_diff(service, body):
     baseline = await read_media(service.session, body, "baseline_", IMAGE_LIMIT, optional=True)
     frames = [current] if baseline is None else [baseline, current]
     for frame in frames:
-        await asyncio.to_thread(verify_image, frame)
+        await asyncio.to_thread(prepare_inline_image, frame)
     boxes = await detect(service, frames)
     return classify_diff(boxes[0] if baseline is not None else [], boxes[-1], threshold)
 
@@ -720,6 +725,7 @@ async def vlm_json(service, body, *, vision_slot):
     tokens = number(body.get("max_tokens", 1200), 64, 8192)
     temperature = number(body.get("temperature", 0.1), 0, 2)
     images = body.get("images", [])
+    max_edge = number(body["max_image_edge"], 128, 1920) if "max_image_edge" in body else None
     if (
         not isinstance(prompt, str)
         or not prompt.strip()
@@ -729,6 +735,7 @@ async def vlm_json(service, body, *, vision_slot):
         or not name.strip()
         or ("schema" in body and not isinstance(schema, dict))
         or type(tokens) is not int
+        or (max_edge is not None and type(max_edge) is not int)
         or not isinstance(images, list)
         or len(images) > 12
     ):
@@ -743,8 +750,8 @@ async def vlm_json(service, body, *, vision_slot):
         if label.strip():
             labels.append(f"Image {index}: {label.strip()}")
         frame = decode_media(item.get("image_base64"), IMAGE_LIMIT)
-        await asyncio.to_thread(verify_image, frame, jpeg_only=True)
-        frames.append(frame)
+        prepared = await asyncio.to_thread(prepare_inline_image, frame, jpeg_only=True, max_edge=max_edge)
+        frames.append(prepared)
 
     client = service.vision_client
     if not getattr(client, "json_ready", False):
