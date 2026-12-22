@@ -342,3 +342,57 @@ async def test_relay_reconnects_when_video_stops_but_audio_continues(monkeypatch
         proc.terminate.assert_called_once()
     finally:
         await relay.stop()
+
+
+async def test_relay_retries_when_reconnect_never_gets_a_keyframe(monkeypatch, ffmpeg_launches):
+    now = 100.0
+    monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    relay = make_relay(local_consumers_wanted=lambda: True)
+    audio = relay.subscribe_local(video=False, audio=True)
+
+    async def reconnect():
+        proc = await ffmpeg_launches.get()
+        audio = relay.subscribe_local(video=False, audio=True)
+        proc.stdout.feed_data(_FLV_HEADER)
+        proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+        proc.tag(_AUDIO, b"\xaf\x00\x11\x88", 0)
+        assert await audio.read() is not None
+        return proc, audio
+
+    try:
+        async with asyncio.timeout(2):
+            first = await ffmpeg_launches.get()
+            first.stdout.feed_data(_FLV_HEADER)
+            first.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            first.tag(_VIDEO, _KEYFRAME, 0)
+            first.tag(_AUDIO, b"\xaf\x00\x11\x88", 0)
+            assert await audio.read() is not None
+            first.exit(1)
+
+            for extra_video in (None, _INTERFRAME):
+                proc, audio = await reconnect()
+                now += 25
+                if extra_video:
+                    proc.tag(_VIDEO, extra_video, 25_000)
+                proc.tag(_AUDIO, b"\xaf\x01\x01", 25_000)
+                assert await audio.read() is not None
+                now += 6
+                proc.tag(_AUDIO, b"\xaf\x01\x01", 31_000)
+                assert await audio.read() is None
+                proc.terminate.assert_called_once()
+                assert relay.last_error == "TimeoutError: no first video keyframe within 30s"
+
+            recovered, audio = await reconnect()
+            assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0, 4.0]
+            now += 25
+            recovered.tag(_VIDEO, _KEYFRAME, 25_000)
+            recovered.tag(_AUDIO, b"\xaf\x01\x01", 25_000)
+            assert await audio.read() is not None
+            now += 6
+            recovered.tag(_AUDIO, b"\xaf\x01\x01", 31_000)
+            assert await audio.read() is not None
+            recovered.terminate.assert_not_called()
+    finally:
+        await relay.stop()

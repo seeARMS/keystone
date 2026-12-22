@@ -575,6 +575,7 @@ _SINK_STABLE_SECONDS = 5.0
 _FORMAT_RESTART_MIN_INTERVAL_SECONDS = 60.0
 DEFAULT_AUDIO_HEADER_TIMEOUT = 15.0  # Tolerates slow Scrypted/WebRTC cold-boot audio startup
 DEFAULT_VIDEO_HEADER_TIMEOUT = 15.0
+_FIRST_KEYFRAME_TIMEOUT_SECONDS = 30.0  # Allow slow cameras to start before applying the video stall limit
 _VIDEO_STALL_TIMEOUT_SECONDS = 20.0  # Matches the stdout read timeout, which audio alone keeps from firing
 DEFAULT_AUDIO_RETRY_COOLDOWN = 60.0  # Retry audio on reconnect after a transient startup timeout
 DEFAULT_AUDIO_RETRY_MAX_COOLDOWN = 300.0
@@ -2051,11 +2052,25 @@ class FlvStreamRelay:
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
             last_video_mono = time.monotonic()
+            first_keyframe_deadline = last_video_mono + _FIRST_KEYFRAME_TIMEOUT_SECONDS
+
+            keyframe_error = f"no first video keyframe within {_FIRST_KEYFRAME_TIMEOUT_SECONDS:.0f}s"
+
+            async def read_tag_part(size: int) -> bytes:
+                timeout = _VIDEO_STALL_TIMEOUT_SECONDS
+                if not self._stream_established:
+                    timeout = min(timeout, first_keyframe_deadline - time.monotonic())
+                try:
+                    return await asyncio.wait_for(proc.stdout.readexactly(size), timeout=timeout)
+                except TimeoutError as exc:
+                    if timeout < _VIDEO_STALL_TIMEOUT_SECONDS:
+                        raise TimeoutError(keyframe_error) from exc
+                    raise
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
             ):
-                tag_hdr = await asyncio.wait_for(proc.stdout.readexactly(11), timeout=20.0)
+                tag_hdr = await read_tag_part(11)
                 tag_type = tag_hdr[0]
                 data_size = (tag_hdr[1] << 16) | (tag_hdr[2] << 8) | tag_hdr[3]
                 ts_ms = (
@@ -2064,14 +2079,15 @@ class FlvStreamRelay:
                     | (tag_hdr[5] << 8)
                     | tag_hdr[6]
                 )
-                body_and_prev = await asyncio.wait_for(
-                    proc.stdout.readexactly(data_size + 4), timeout=20.0
-                )
+                body_and_prev = await read_tag_part(data_size + 4)
                 data = body_and_prev[:-4]
 
+                now_mono = time.monotonic()
+                if not self._stream_established and now_mono >= first_keyframe_deadline:
+                    raise TimeoutError(keyframe_error)
                 if tag_type == _FLV_VIDEO:
-                    last_video_mono = time.monotonic()
-                elif self._stream_established and time.monotonic() - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
+                    last_video_mono = now_mono
+                elif self._stream_established and now_mono - last_video_mono > _VIDEO_STALL_TIMEOUT_SECONDS:
                     raise TimeoutError(f"no video for {_VIDEO_STALL_TIMEOUT_SECONDS:.0f}s while audio continues")
 
                 if tag_type == _FLV_SCRIPT:
@@ -2128,7 +2144,6 @@ class FlvStreamRelay:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
 
-                now_mono = time.monotonic()
                 is_keyframe = (
                     tag_type == _FLV_VIDEO
                     and data_size >= 2
