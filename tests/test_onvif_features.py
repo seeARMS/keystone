@@ -8,7 +8,7 @@ from yarl import URL
 
 from keystone import onvif_features as features
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_detector import SmartZone
+from keystone.aiport_detector import Detection, SmartDetectTracker, SmartZone, SnapshotRingBuffer
 from keystone.config import Config, load_config
 from keystone.onvif_events import ANALYTICS, MEDIA2, SCHEMA
 from keystone.onvif_metadata import MotionCells
@@ -271,7 +271,7 @@ async def test_sync_protect_object_rules(monkeypatch, supported):
         SmartZone(1, [(0, 0), (1000, 0), (1000, 1000)], {"vehicle", "person"}, sensitivity=50),
         SmartZone(3, [(100, 100), (900, 100), (900, 900)], {"vehicle"}, sensitivity=70),
     ]
-    await features.sync_onvif_object_rules(STREAM, caps, zones, {"vehicle"})
+    assert await features.sync_onvif_object_rules(STREAM, caps, zones, {"vehicle"}) is supported
     if not supported:
         assert set(requests) == {"GetSupportedRules"}
         return
@@ -285,6 +285,13 @@ async def test_sync_protect_object_rules(monkeypatch, supported):
     assert "external" not in requests["DeleteRules"]
     assert "motion" not in requests["DeleteRules"]
 
+    requests.clear()
+    zones[1].sensitivity = None
+    assert not await features.sync_onvif_object_rules(STREAM, caps, zones, {"vehicle"})
+    assert set(requests) == {"GetSupportedRules", "GetRules", "DeleteRules"}
+    assert "<rpc:RuleName>keystone-object-1</rpc:RuleName>" in requests["DeleteRules"]
+    assert "<rpc:RuleName>keystone-object-2</rpc:RuleName>" in requests["DeleteRules"]
+
 
 async def test_protect_sensitivity_is_synchronized_on_settings_and_metadata_connection(tmp_path, monkeypatch):
     cfg = Config(state_dir=tmp_path)
@@ -296,13 +303,14 @@ async def test_protect_sensitivity_is_synchronized_on_settings_and_metadata_conn
     )
     cam = PairedCameraState(device_id=CAMERA, stream_url=STREAM, onvif_capabilities=caps, onvif_auto_detector=True)
     svc._cameras[CAMERA] = cam
-    sync = AsyncMock()
+    sync = AsyncMock(return_value=True)
     monkeypatch.setattr("keystone.aiport.sync_onvif_object_rules", sync)
     await svc._dispatch_rpc("ChangeSmartDetectSettings", {
         "deviceID": CAMERA, "objectTypes": ["vehicle"],
         "zones": {"1": {"coord": [0, 0, 1000, 0, 1000, 1000], "sensitivity": 70}},
     })
     assert cam.zones[0].sensitivity == 70
+    assert svc._metadata_confidence_threshold(cam) is None
     sync.assert_awaited_once_with(STREAM, caps, cam.zones, {"vehicle"})
     from keystone.onvif_metadata import aligned_metadata_frames
 
@@ -321,3 +329,27 @@ async def test_protect_sensitivity_is_synchronized_on_settings_and_metadata_conn
     assert cam.onvif_auto_detector
     sync.assert_awaited_with(STREAM, caps, cam.zones, {"vehicle"})
     assert ensure.call_count == 2
+
+    sync.return_value = False
+    await svc._dispatch_rpc("ChangeSmartDetectSettings", {
+        "deviceID": CAMERA, "zones": {"1": {"coord": [0, 0, 1000, 0, 1000, 1000]}},
+    })
+    assert cam.onvif_auto_detector
+    assert svc._metadata_confidence_threshold(cam) == cfg.aiport.confidence_threshold
+    assert ensure.call_count == 2
+
+
+@pytest.mark.parametrize("delegated", [True, False])
+def test_camera_metadata_confidence_uses_protect_zones_when_not_delegated(delegated):
+    polygon = [(0, 0), (1000, 0), (1000, 1000), (0, 1000)]
+    tracker = SmartDetectTracker(
+        "CAM", SnapshotRingBuffer(), allowed_types={"vehicle"},
+        zones=[SmartZone(1, polygon, sensitivity=70), SmartZone(2, polygon)],
+    )
+    threshold = None if delegated else 0.55
+    det = Detection("vehicle", 0.4, (200, 200, 100, 100), (0.2, 0.2, 0.3, 0.3), source_object_id=1)
+    tracker.update([det], b"", wall_ms=1000, stream_ms=1000, confidence_threshold=threshold)
+    assert list(tracker._tracks.values())[0].zones == ([1, 2] if delegated else [1])
+    weak = Detection("vehicle", 0.3, (600, 600, 100, 100), (0.6, 0.6, 0.7, 0.7), source_object_id=2)
+    tracker.update([weak], b"", wall_ms=2000, stream_ms=2000, confidence_threshold=threshold)
+    assert any(track.source_object_id == 2 for track in tracker._tracks.values()) is delegated

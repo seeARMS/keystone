@@ -756,6 +756,7 @@ async def analyze_camera_metadata(service: AiPortService, cam: PairedCameraState
                     detections or [],
                     b"", wall_ms=wall, stream_ms=stream, clock_epoch=clock_epoch,
                     camera_source=cam.has_selected_motion_subscription,
+                    confidence_threshold=service._metadata_confidence_threshold(cam),
                 )
                 for event in events:
                     await service._emit_smart_event(cam, event)

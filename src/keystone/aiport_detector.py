@@ -918,6 +918,10 @@ class SmartZone:
     object_types: set[str] | None = None
     sensitivity: float | None = None
 
+    @property
+    def confidence(self) -> float | None:
+        return (1000 - 9 * self.sensitivity) / 1000 if self.sensitivity is not None else None
+
 
 def point_in_polygon(px: float, py: float, polygon: list[tuple[float, float]]) -> bool:
     """Ray-casting point-in-polygon test in 2D camera coordinates."""
@@ -1736,7 +1740,9 @@ class SmartDetectTracker:
                 stationary=True,
             )
 
-    def _matching_zones(self, det: Detection) -> list[int]:
+    def _matching_zones(
+        self, det: Detection, confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[int]:
         if det.object_type not in self.allowed_types:
             return []
         x, y, w, h = det.box_1000
@@ -1749,12 +1755,18 @@ class SmartDetectTracker:
             if len(ez.polygon) >= 3 and point_in_polygon(cx, cy, ez.polygon):
                 return []
 
+        fallback = (
+            confidence_threshold.get(det.object_type, 0.0)
+            if isinstance(confidence_threshold, Mapping) else confidence_threshold
+        )
         if self.zones is None:
-            return [1]
+            return [1] if fallback is None or det.confidence >= fallback else []
 
         matched: list[int] = []
         for z in self.zones:
             if z.object_types is not None and det.object_type not in z.object_types:
+                continue
+            if fallback is not None and det.confidence < (z.confidence if z.confidence is not None else fallback):
                 continue
             if len(z.polygon) < 3 or point_in_polygon(cx, cy, z.polygon) or point_in_polygon(bx, by, z.polygon):
                 matched.append(z.zone_id)
@@ -2164,6 +2176,7 @@ class SmartDetectTracker:
         box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
         camera_source: bool | None = None,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
 
@@ -2218,7 +2231,7 @@ class SmartDetectTracker:
         was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
-            zids = self._matching_zones(d)
+            zids = self._matching_zones(d, confidence_threshold)
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
         matched_tids: set[int] = set()

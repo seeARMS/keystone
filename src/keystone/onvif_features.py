@@ -193,7 +193,11 @@ def _object_rule_fields(zones: list[SmartZone] | None, enabled: set[str]) -> dic
         polygon = zone.polygon if len(zone.polygon) >= 3 else _FULL_FRAME
         if not all(math.isfinite(value) and 0 <= value <= 1000 for point in polygon for value in point):
             raise ValueError("Invalid Protect smart detection polygon")
-        confidence = (1000 - 9 * zone.sensitivity) / 1000 if zone.sensitivity is not None else 0.75
+        confidence = zone.confidence
+        if confidence is None:
+            # If any active zone lacks a confidence setting, leave the complete
+            # scene available to Keystone for its own per-zone filtering.
+            return {}
         points = "".join(f'<tt:Point x="{x / 500 - 1:.9g}" y="{1 - y / 500:.9g}"/>' for x, y in polygon)
         name = f"{_OBJECT_RULE_PREFIX}{zone.zone_id}"
         desired[name] = (
@@ -209,12 +213,12 @@ def _object_rule_fields(zones: list[SmartZone] | None, enabled: set[str]) -> dic
 async def sync_onvif_object_rules(
     stream_url: str, capabilities: OnvifCapabilities,
     zones: list[SmartZone] | None, enabled: set[str],
-) -> None:
-    """Synchronize Protect rules with a camera advertising standard configurable object rules."""
+) -> bool:
+    """Return whether the camera accepted all requested confidence rules."""
     profile = capabilities.profile
     endpoint_url = capabilities.services.get(ANALYTICS)
     if not profile or not profile.analytics_token or endpoint_url is None:
-        return
+        return False
     try:
         stream = URL(stream_url)
         desired = _object_rule_fields(zones, enabled & capabilities.object_types)
@@ -225,7 +229,7 @@ async def sync_onvif_object_rules(
             try:
                 supported = await client.call(endpoint, "GetSupportedRules", token, namespace=ANALYTICS, timeout=2)
             except _ProtocolError:
-                return
+                return False
             for description in supported.getElementsByTagNameNS(SCHEMA, "RuleDescription"):
                 if not _object_rule_type(description, "Name"):
                     continue
@@ -235,7 +239,7 @@ async def sync_onvif_object_rules(
                 if {"ClassFilter", "ConfidenceLevel"} <= simple and "Field" in fields:
                     break
             else:
-                return
+                return False
             current = await client.call(endpoint, "GetRules", token, namespace=ANALYTICS, timeout=2)
             owned = {
                 rule.getAttribute("Name") for rule in _children(current, "Rule", ANALYTICS)
@@ -253,5 +257,7 @@ async def sync_onvif_object_rules(
                     for name in names
                 )
                 await client.call(endpoint, operation, token + fields, namespace=ANALYTICS, timeout=2)
+            return bool(desired)
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
         LOG.warning("ONVIF object settings synchronization failed (%s)", type(exc).__name__)
+        return False

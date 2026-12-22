@@ -272,6 +272,7 @@ class PairedCameraState:
     onvif_capabilities: OnvifCapabilities | None = None
     onvif_auto_detector: bool = False
     onvif_object_settings_received: bool = False
+    onvif_object_rules_active: bool = False
     onvif_object_settings_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     onvif_images: MetadataImages | None = None
     onvif_motion_history: SmartMotionHistory | None = None
@@ -2582,6 +2583,7 @@ class AiPortService:
         ap = self.config.aiport
         cam.onvif_capabilities = None
         cam.onvif_auto_detector = False
+        cam.onvif_object_rules_active = False
         if not onvif or not ap.use_camera_onvif_capabilities:
             return
         capabilities = await discover_onvif_capabilities(cam.stream_url, cam.device_id)
@@ -2594,7 +2596,18 @@ class AiPortService:
         async with cam.onvif_object_settings_lock:
             capabilities = cam.onvif_capabilities
             if self._camera_active(cam) and capabilities and capabilities.feature_map["smart_detection"]:
-                await sync_onvif_object_rules(cam.stream_url, capabilities, cam.zones, cam.enabled_types)
+                cam.onvif_object_rules_active = await sync_onvif_object_rules(
+                    cam.stream_url, capabilities, cam.zones, cam.enabled_types,
+                )
+
+    def _metadata_confidence_threshold(self, cam: PairedCameraState) -> float | dict[str, float] | None:
+        if cam.onvif_object_rules_active:
+            return None
+        default = self.config.aiport.confidence_threshold
+        configured = self._camera_confidence_threshold(cam.device_id)
+        if isinstance(configured, dict):
+            return {kind: configured.get(kind, default) for kind in cam.enabled_types}
+        return default if configured is None else configured
 
     def _camera_object_detection_enabled(self, cam: PairedCameraState) -> bool:
         capabilities = cam.onvif_capabilities
