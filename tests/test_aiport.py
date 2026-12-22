@@ -2034,6 +2034,177 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
     assert baseline.call_args.args[0] == update.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
 
 
+async def test_onvif_motion_only_sampler_reuses_motion_gate_without_object_inference(
+    tmp_path, monkeypatch, exposure_scene,
+):
+    svc, cam = _analyzer_camera(tmp_path)
+    cam.onvif_auto_detector = True
+    cam.relay = Mock(avc_incompatible=True, restarts=0)
+    zones = {
+        "1": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000]},
+        "2": {"coord": [500, 0, 1000, 0, 1000, 1000, 500, 1000]},
+    }
+    svc._motion_policies[aiport.normalize_camera_id(cam.device_id)] = BasicMotionPolicy.from_settings(
+        {"enable": True, "zones": zones}, (), local=True,
+    )
+    arriving = exposure_scene.copy()
+    arriving[54:153, 192:256] = 210
+    frames = iter([_scene_jpeg(exposure_scene), _scene_jpeg(arriving)])
+    samples = Mock()
+    detect = AsyncMock()
+    update = Mock()
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(cam.tracker, "update", update)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+
+    async def read(_size):
+        frame = next(frames, None)
+        if frame is None:
+            svc._cameras.clear()
+        return frame or b""
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0,
+                           wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await svc._analyze_camera_loop(cam, polygon_samples=samples)
+
+    reports = [call.args[0] for call in samples.append.call_args_list if call.args[0] is not None]
+    assert [report[3] for report in reports] == [set(), {2}]
+    detect.assert_not_awaited()
+    update.assert_not_called()
+    assert cam.detector_frames == 0
+
+
+@pytest.mark.parametrize("ordinary_mode", [True, "auto"])
+@pytest.mark.parametrize("camera_objects", ["unsupported", "disabled"])
+async def test_onvif_cells_with_native_object_detector_and_motion_fallback(
+    tmp_path, monkeypatch, exposure_scene, ordinary_mode, camera_objects,
+):
+    from keystone import onvif_metadata
+    from keystone.onvif_events import MEDIA2
+    from keystone.onvif_features import OnvifCapabilities, OnvifProfile
+
+    svc, cam = _analyzer_camera(tmp_path, camera_motion_events="auto")
+    ap = svc.config.aiport
+    ap.use_camera_onvif_capabilities = True
+    ap.ordinary_motion_events = ordinary_mode
+    ap.detect_fps = 1.0
+    ap.motion_crops = 0
+    caps = OnvifCapabilities(
+        profile=OnvifProfile(MEDIA2, URL("http://192.0.2.10/media2"), "high", "analytics", True),
+        object_types=frozenset({"person", "vehicle", "animal"}) if camera_objects == "disabled" else frozenset(),
+        motion_cells=True,
+    )
+    if camera_objects == "disabled":
+        ap.use_camera_features = {"smart_detection": "off"}
+    monkeypatch.setattr(aiport, "discover_onvif_capabilities", AsyncMock(return_value=caps))
+    await svc._select_onvif_features(cam, onvif=True)
+    assert not cam.onvif_auto_detector
+    cam.relay = relay = svc._create_camera_relay(cam)
+    cam.motion_uses_relay_clock = True
+    svc._motion_policies[aiport.normalize_camera_id(cam.device_id)] = BasicMotionPolicy.from_settings(
+        {"enable": True, "zones": {"7": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000]}}}, (), local=True,
+    )
+    base = 1767225600000
+    mono_base = int(aiport.time.monotonic() * 1000)
+    relay.last_video_wall_clock_ms = base
+    relay.last_video_stream_clock_ms = 0
+
+    # Camera cells show motion in the left zone, while the first object moves in the right half.
+    right = exposure_scene.copy()
+    right[54:153, 192:256] = 210
+    left = exposure_scene.copy()
+    left[54:153, 40:104] = 210
+    images = [exposure_scene, right, right, exposure_scene, left, left, exposure_scene, exposure_scene, right, exposure_scene]
+    ticks = [1000 * index for index in range(len(images))]
+    grids = [False, True, True, False, None, None, None, None, True, False]
+    queue = asyncio.Queue()
+    processed = asyncio.Event()
+    source_states = []
+    detect_calls = []
+    metadata_connections = 0
+    monkeypatch.setattr(onvif_metadata, "MOTION_GRID_TIMEOUT_S", 0.05)
+
+    async def metadata_frames(uri, ffmpeg_path):
+        nonlocal metadata_connections
+        metadata_connections += 1
+        while True:
+            tick, active = await queue.get()
+            if active is None:
+                yield []
+            else:
+                grid = np.zeros((2, 4), dtype=bool)
+                grid[:, 0] = active
+                yield [((base + tick) * 1000, None, onvif_metadata.MotionCells(grid))]
+            processed.set()
+
+    frame_index = 0
+    async def read(_size):
+        nonlocal frame_index
+        if frame_index == len(images):
+            source_states.append(cam.motion_cells_active)
+            svc._cameras.clear()
+            return b""
+        source_states.append(cam.motion_cells_active)
+        tick = ticks[frame_index]
+        # A positive spatial report can wake the native analyzer even when the camera alarm is quiet.
+        if tick == 1000:
+            cam.tracker.camera_motion = False
+        elif tick == 4000:
+            cam.tracker.camera_motion = None
+        active = grids[frame_index]
+        relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms = base + tick, tick
+        processed.clear()
+        await queue.put((tick, active))
+        await processed.wait()
+        if active is None and frame_index == 4:
+            await asyncio.sleep(0.08)
+        frame = _scene_jpeg(images[frame_index])
+        frame_index += 1
+        return frame
+
+    async def detect(frame, **kwargs):
+        detect_calls.append(relay.last_video_stream_clock_ms)
+        with Image.open(BytesIO(frame)) as image:
+            if image.getpixel((220, 90)) > 180:
+                return [Detection("person", .99, (600, 300, 200, 550), (.6, .3, .8, .85))]
+        return []
+
+    monkeypatch.setattr(onvif_metadata, "metadata_frames", metadata_frames)
+    monkeypatch.setattr(svc, "_local_flv_relay", lambda cam: None)
+    monkeypatch.setattr(svc, "_motion_clocks", lambda cam, now_mono=None: (
+        relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms, mono_base + relay.last_video_stream_clock_ms,
+    ))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_lpr_ready_for", lambda cam: False)
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(svc, "_send_msg", send)
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0,
+                           wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._run_camera_analyzer(cam), 3)
+
+    assert not cam.onvif_auto_detector
+    assert any(source_states[1:4])
+    assert source_states[5:9] == [False] * 4
+    assert source_states[9:] == [True, True]
+    assert metadata_connections == 1
+    assert cam.detector_frames > 0
+    assert 1000 in detect_calls
+    assert any(tick >= 4000 for tick in detect_calls)
+    messages = [call.args for call in send.await_args_list]
+    assert any(name == "EventSmartDetect" and event["edgeType"] == "enter" for name, event in messages)
+    ordinary = [event for name, event in messages if name == "EventSmartMotion"]
+    if ordinary_mode is True:
+        assert any(e["edgeType"] == "start" and e["clockStream"] < 4000 and e["levels"] == {"7": 1} for e in ordinary)
+        assert any(e["edgeType"] == "start" and e["clockStream"] >= 4000 and e["levels"] == {"7": 1} for e in ordinary)
+    else:
+        assert not any(e["edgeType"] == "start" and e["clockStream"] < 4000 for e in ordinary)
+
+
 def test_motion_video_keeps_whole_keyframe_groups_and_rejects_clock_jumps(monkeypatch):
     from keystone import aiport_flv
 
@@ -3275,8 +3446,10 @@ async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monke
     await rpc("ChangeSmartMotionSettings", {**settings, "enable": False})
     assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == []
     await episode()
+    svc.config.aiport.ordinary_motion_events = "auto"
     await rpc("ChangeSmartMotionSettings", {**settings, "zones": {"8": {"coord": partial}}})
     await episode()
+    assert svc._motion_policies[mac].requires_spatial_motion and cam.camera_motion_selected
     send.assert_not_awaited()
     await rpc("OnvifStreamControl", {**pair, "streaming": False})
     assert unsubscribed.is_set()
@@ -3309,9 +3482,11 @@ def ordinary_camera(tmp_path, monkeypatch):
     return svc, cam, settings, send, frame
 
 
+@pytest.mark.parametrize("mode", [None, True, "auto"])
 @pytest.mark.parametrize("change", ["repeat", "disable", "partial", "linger", "exclude", "lost", "epoch", "unpair"])
-async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change):
+async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change, mode):
     svc, cam, settings, send, frame = ordinary_camera
+    svc.config.aiport.ordinary_motion_events = mode
     rpc = svc._dispatch_rpc
     await rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))
@@ -5359,7 +5534,7 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     svc.config.aiport.audio_vad_enabled = True
     cam.ui_source = {"ip": "192.0.2.10", "port": 7447, "uri": "stream"}
     relay = cam.relay = svc._create_camera_relay(cam)
-    assert not relay.active_channels and not relay._should_transcode_audio()
+    assert not relay.active_channels and not relay._should_include_audio()
     proc = SimpleNamespace(returncode=None, terminate=Mock())
     relay._proc = proc
     relay._stopped = False
@@ -5367,13 +5542,13 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     try:
         cam.enabled_audio_types.add("alrmSpeak")
         await svc._sync_audio_vad(cam)
-        assert relay._should_transcode_audio()
+        assert relay._should_include_audio()
         proc.terminate.assert_called_once()
         assert cam.audio_vad_task is not None
 
         cam.enabled_audio_types.clear()
         await svc._sync_audio_vad(cam)
-        assert not relay._should_transcode_audio() and cam.audio_vad_task is None
+        assert not relay._should_include_audio() and cam.audio_vad_task is None
         proc.terminate.assert_called_once()
     finally:
         await svc._stop_audio_vad(cam)
@@ -6017,6 +6192,9 @@ async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
         async with asyncio.timeout(3):
             if cqp_succeeds:
                 stdout = await cqp_outputs.get()
+                # Simulate an unavailable camera clock for the synthetic stream.
+                assert relay._camera_clock is not None
+                relay._camera_clock.failed = True
                 while relay._sinks["video1"].writer is None:
                     await asyncio.sleep(0.01)
                 stdout.feed_data(
@@ -6836,6 +7014,15 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     ]
     mp4_out = b"".join(mp4_chunks)
     prft_pts = []
+    clock = CameraClock()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(err)
+    stderr.feed_eof()
+    await clock.read_stderr(stderr)
+    stream = asyncio.StreamReader()
+    stream.feed_data(mp4_out)
+    stream.feed_eof()
+    await clock.read_probe(stream, "CAM_PROBE")
     offset = 0
     while offset + 8 <= len(mp4_out):
         size, kind = struct.unpack(">I4s", mp4_out[offset:offset + 8])
@@ -6847,6 +7034,10 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     assert flv_pts and prft_pts
     assert flv_pts[0] >= 1000
     assert abs(flv_pts[0] - prft_pts[0]) <= 2
+    # The synthetic input has no packet PRFT side data, even though
+    # the muxer emits a PRFT box for every video packet.
+    assert not clock.calibrated
+    assert not clock.rtcp_seen
 
 
 async def test_flv_relay_start_ignored_while_stop_in_progress():

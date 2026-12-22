@@ -27,6 +27,8 @@ LOG = logging.getLogger(__name__)
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 MEDIA = "http://www.onvif.org/ver10/media/wsdl"
+MEDIA2 = "http://www.onvif.org/ver20/media/wsdl"
+ANALYTICS = "http://www.onvif.org/ver20/analytics/wsdl"
 EVENTS = "http://www.onvif.org/ver10/events/wsdl"
 SCHEMA = "http://www.onvif.org/ver10/schema"
 TOPICS = "http://www.onvif.org/ver10/topics"
@@ -50,6 +52,7 @@ _ACTIONS = {
 _READ_SERVICES = {
     "GetNetworkInterfaces": DEVICE, "GetServices": DEVICE, "GetCapabilities": DEVICE,
     "GetVideoSources": MEDIA,
+    "GetSupportedMetadata": ANALYTICS,
 }
 _ACTIONS.update({name: f"{ns}/{name}" for name, ns in _READ_SERVICES.items()})
 _MOTION = ("VideoSource/MotionAlarm", "RuleEngine/CellMotionDetector/Motion")
@@ -336,26 +339,27 @@ class _Client:
                 f'<wsse:Nonce EncodingType="{_NONCE_ENCODING}">{base64.b64encode(nonce).decode()}</wsse:Nonce>'
                 f"<wsu:Created>{created}</wsu:Created></wsse:UsernameToken></wsse:Security>")
 
-    async def call(self, ep: _Endpoint, name: str, fields: str = "", *, timeout: float = 8) -> Element:
+    async def call(self, ep: _Endpoint, name: str, fields: str = "", *, timeout: float = 8,
+                   namespace: str | None = None) -> Element:
         try:
-            return await self._request(ep, name, fields, timeout)
+            return await self._request(ep, name, fields, timeout, namespace)
         except _DigestRequired:
             if not self.send_auth or not self.digest:
                 raise
             self.send_auth = False
-            return await self._request(ep, name, fields, timeout)
+            return await self._request(ep, name, fields, timeout, namespace)
         except _AuthenticationRequired:
             if not self.username or self.send_auth:
                 raise
             self.send_auth = True
-            return await self._request(ep, name, fields, timeout)
+            return await self._request(ep, name, fields, timeout, namespace)
 
-    async def _request(self, ep: _Endpoint, name: str, fields: str, timeout: float) -> Element:
-        action = _ACTIONS[name]
+    async def _request(self, ep: _Endpoint, name: str, fields: str, timeout: float, namespace: str | None = None) -> Element:
+        action = f"{namespace}/{name}" if namespace else _ACTIONS[name]
         manager = name in ("Renew", "Unsubscribe")
-        namespace = _READ_SERVICES.get(name, WSNT if manager else EVENTS)
+        namespace = namespace or _READ_SERVICES.get(name, WSNT if manager else EVENTS)
         anonymous = ep.addressing + ("/anonymous" if ep.addressing == WSA else "/role/anonymous")
-        request = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{ep.addressing}" xmlns:tev="{EVENTS}" xmlns:wsnt="{WSNT}" xmlns:tds="{DEVICE}" xmlns:rpc="{namespace}">'
+        request = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{ep.addressing}" xmlns:tev="{EVENTS}" xmlns:wsnt="{WSNT}" xmlns:tds="{DEVICE}" xmlns:rpc="{namespace}" xmlns:tt="{SCHEMA}">'
                    f'<s:Header><a:Action s:mustUnderstand="true">{action}</a:Action>'
                    f"<a:MessageID>urn:uuid:{uuid.uuid4()}</a:MessageID>"
                    f"<a:ReplyTo><a:Address>{anonymous}</a:Address></a:ReplyTo>"

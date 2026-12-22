@@ -107,6 +107,9 @@ class Detection:
     from_crop: bool = False
     clip_verified: bool = False
     subclass: str | None = None
+    image_ref: str | None = None
+    image_data: str | None = None
+    source_object_id: int | None = None  # camera-provided analytics identity
 
 
 def box_norm_to_1000(box: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
@@ -647,19 +650,25 @@ class MotionGate:
         pixel_delta: float = 18.0,
         min_active_fraction: float = 0.04,
         min_mean: float = 3.0,
+        mask: MotionZoneMask | None = None,
     ) -> bool:
         """Return True if local (exposure-compensated) motion occurred inside box_norm."""
         if self.scene_transition:
             return False
         delta = self._last_local_delta
         if delta is None:
-            return True
+            return mask is None
         bounds = _roi_bounds(delta.shape, box_norm)
         x1, y1, x2, y2 = bounds
         shift = self._local_shift
-        if (x2 - x1) * (y2 - y1) >= delta.size * 0.5:
+        if mask is None and (x2 - x1) * (y2 - y1) >= delta.size * 0.5:
             shift = _outside_exposure_shift(delta, bounds)
         roi = np.abs(delta[y1:y2, x1:x2] - shift)
+        if mask is not None:
+            allowed = mask.allow if mask.allow is not None else np.ones(delta.shape, dtype=bool)
+            roi = roi[(allowed if mask.exclude is None else allowed & ~mask.exclude)[y1:y2, x1:x2]]
+        if not roi.size:
+            return False
         if float(np.mean(roi)) >= min_mean:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
@@ -907,6 +916,11 @@ class SmartZone:
     zone_id: int
     polygon: list[tuple[float, float]]
     object_types: set[str] | None = None
+    sensitivity: float | None = None
+
+    @property
+    def confidence(self) -> float | None:
+        return (1000 - 9 * self.sensitivity) / 1000 if self.sensitivity is not None else None
 
 
 def point_in_polygon(px: float, py: float, polygon: list[tuple[float, float]]) -> bool:
@@ -951,7 +965,10 @@ def parse_protect_zones(raw_zones: Any) -> list[SmartZone]:
             if isinstance(raw_types, list)
             else None
         )
-        parsed.append(SmartZone(zone_id=zid, polygon=polygon, object_types=obj_types))
+        sensitivity = val.get("sensitivity")
+        if not isinstance(sensitivity, (int, float)) or not 0 <= sensitivity <= 100:
+            sensitivity = None
+        parsed.append(SmartZone(zone_id=zid, polygon=polygon, object_types=obj_types, sensitivity=sensitivity))
     return sorted(parsed, key=lambda z: z.zone_id)
 
 
@@ -1207,6 +1224,7 @@ class _Track:
     confidence: float
     first_seen_ms: int
     last_seen_ms: int
+    source_object_id: int | None = None
     zones: list[int] = field(default_factory=lambda: [1])
     hits: int = 1
     confirmed: bool = False
@@ -1217,6 +1235,7 @@ class _Track:
     best_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
     best_box_1000: tuple[int, int, int, int] = (0, 0, 1000, 1000)
     best_frame_bytes: bytes = b""
+    best_crop: tuple[bytes, int, int] | None = None
     color_wall_ms: int | None = None
     color: tuple[str, int] | None = None
     anchor_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
@@ -1285,6 +1304,7 @@ class _Track:
         self.best_wall_ms = 0
         self.best_stream_ms = 0
         self.best_frame_bytes = b""
+        self.best_crop = None
         self.reset_face()
         self.lines_active.clear()
         self.lines_crossed.clear()
@@ -1298,6 +1318,7 @@ class _Track:
         self.best_box_norm = self.box_norm
         self.best_box_1000 = self.box_1000
         self.best_frame_bytes = frame_bytes
+        self.best_crop = None
 
     def reset_face(self) -> None:
         # Keep in step with _FACE_FIELDS.
@@ -1719,7 +1740,9 @@ class SmartDetectTracker:
                 stationary=True,
             )
 
-    def _matching_zones(self, det: Detection) -> list[int]:
+    def _matching_zones(
+        self, det: Detection, confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> list[int]:
         if det.object_type not in self.allowed_types:
             return []
         x, y, w, h = det.box_1000
@@ -1732,12 +1755,18 @@ class SmartDetectTracker:
             if len(ez.polygon) >= 3 and point_in_polygon(cx, cy, ez.polygon):
                 return []
 
+        fallback = (
+            confidence_threshold.get(det.object_type, 0.0)
+            if isinstance(confidence_threshold, Mapping) else confidence_threshold
+        )
         if self.zones is None:
-            return [1]
+            return [1] if fallback is None or det.confidence >= fallback else []
 
         matched: list[int] = []
         for z in self.zones:
             if z.object_types is not None and det.object_type not in z.object_types:
+                continue
+            if fallback is not None and det.confidence < (z.confidence if z.confidence is not None else fallback):
                 continue
             if len(z.polygon) < 3 or point_in_polygon(cx, cy, z.polygon) or point_in_polygon(bx, by, z.polygon):
                 matched.append(z.zone_id)
@@ -1948,6 +1977,8 @@ class SmartDetectTracker:
         return [1] if self.zones is None else []
 
     def _motion_cost(self, tr: _Track, det: Detection, motion_ms: int) -> float | None:
+        if tr.source_object_id is not None or det.source_object_id is not None:
+            return 0.0 if tr.source_object_id == det.source_object_id else None
         if tr.stationary:
             # Parked objects keep their place: match on overlap with the latest or anchored box.
             overlap = max(_iou_norm(tr.box_norm, det.box_norm), _iou_norm(tr.anchor_box_norm, det.box_norm))
@@ -1961,7 +1992,7 @@ class SmartDetectTracker:
         return Kinematics(box, t_ms, prior_for(object_type), self.frame_aspect)
 
     def _associate(self, filtered: list[tuple[Detection, list[int]]], motion_ms: int) -> dict[int, int]:
-        """Assign detections to same-type tracks at the lowest total distance from where each was expected."""
+        """Associate camera objects by identity and local detections by predicted geometry."""
         costs: dict[tuple[int, int], float] = {}
         for index, (det, _) in enumerate(filtered):
             for tid, tr in self._tracks.items():
@@ -1974,11 +2005,12 @@ class SmartDetectTracker:
         matched_tids = set(matches.values())
         fallback: dict[tuple[int, int], float] = {}
         for index, (det, _) in enumerate(filtered):
-            if index in matches:
+            if index in matches or det.source_object_id is not None:
                 continue
             for tid, tr in self._tracks.items():
                 if (
-                    tid in matched_tids
+                    tr.source_object_id is not None
+                    or tid in matched_tids
                     or tr.object_type != det.object_type
                     or tr.stationary
                     or tr.missed_frames
@@ -2027,13 +2059,23 @@ class SmartDetectTracker:
     ) -> set[int]:
         """Restore returning IDs and return indexes of arrivals still under review."""
         waiting: set[int] = set()
-        if not (filtered and self.reentry_ms and self._event_open):
+        if not (filtered and self._event_open):
             return waiting
         holding = self._held_until_ms is not None
-        departed = {tr.tracker_id: tr for tr in self._departed() if wall_ms - tr.last_seen_ms <= self.reentry_ms}
-        types = {tr.object_type for tr in departed.values()}
+        departed = {
+            tr.tracker_id: tr for tr in self._departed()
+            if tr.source_object_id is not None or (self.reentry_ms and wall_ms - tr.last_seen_ms <= self.reentry_ms)
+        }
+        types = {tr.object_type for tr in departed.values() if tr.source_object_id is None}
         arrivals = []
+        costs: dict[tuple[int, int], float] = {}
         for index, (det, _) in enumerate(filtered):
+            if det.source_object_id is not None:
+                if index not in matches:
+                    for tid, tr in departed.items():
+                        if tr.object_type == det.object_type and tr.source_object_id == det.source_object_id:
+                            costs[index, tid] = 0.0
+                continue
             if det.object_type not in types:
                 continue
             arrival = self._tracks[matches[index]] if index in matches else None
@@ -2046,8 +2088,7 @@ class SmartDetectTracker:
                 arrivals.append((index, det, arrival))
         rgb = _decode_rgb(frame_bytes) if arrivals else None
         if rgb is None:
-            return waiting
-        costs: dict[tuple[int, int], float] = {}
+            arrivals.clear()
         for index, det, arrival in arrivals:
             first_box = det.box_norm if arrival is None else arrival.first_box_norm
             first_seen_ms = wall_ms if arrival is None else arrival.first_seen_ms
@@ -2059,7 +2100,7 @@ class SmartDetectTracker:
             clipped = min(x1, y1, 1 - x2, 1 - y2) <= _FRAME_BORDER
             seen = appearance_signature(rgb, det.box_norm, det.object_type)
             for tid, tr in departed.items():
-                if tr.object_type != det.object_type or first_seen_ms <= tr.last_seen_ms:
+                if tr.source_object_id is not None or tr.object_type != det.object_type or first_seen_ms <= tr.last_seen_ms:
                     continue  # the visits must not overlap
                 same_origin = self._returns_where_it_left(tr, first_box)
                 if not same_origin and (arrival is None or not self._returns_where_it_left(tr, det.box_norm)):
@@ -2135,6 +2176,7 @@ class SmartDetectTracker:
         box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
         faces: Sequence[DetectedFace] | None = None,
         camera_source: bool | None = None,
+        confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
 
@@ -2162,6 +2204,10 @@ class SmartDetectTracker:
             if frame_timeline_ms is not None and self._last_frame_timeline_ms is not None:
                 elapsed_ms = max(0, frame_timeline_ms - self._last_frame_timeline_ms)
             clock_offset_ms = wall_ms - previous_wall_ms - elapsed_ms
+            # Camera object IDs can be reused after the source restarts.
+            self._tracks = {
+                tid: tr for tid, tr in self._tracks.items() if tr.source_object_id is None
+            }
             for track in self._tracks.values():
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms, motion_ms=frame_timeline_ms)
                 if camera_source:
@@ -2185,7 +2231,7 @@ class SmartDetectTracker:
         was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
         for d in detections:
-            zids = self._matching_zones(d)
+            zids = self._matching_zones(d, confidence_threshold)
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
         matched_tids: set[int] = set()
@@ -2368,6 +2414,7 @@ class SmartDetectTracker:
                     confidence=det.confidence,
                     first_seen_ms=wall_ms,
                     last_seen_ms=wall_ms,
+                    source_object_id=det.source_object_id,
                     zones=zids,
                     hits=1 if has_fg else 0,
                     confirmed=confirmed,
@@ -2442,7 +2489,10 @@ class SmartDetectTracker:
             tr for tr in self._live_tracks()
             if not tr.needs_fresh_sighting and (tr.zones or tr.lines_active or tr.loitering)
         ]
-        for tr in confirmed_active:
+        def observed(tracks):
+            return [tr for tr in tracks if tr.source_object_id is None or tr.tracker_id in matched_tids]
+
+        for tr in observed(confirmed_active):
             if tr.tracker_id not in self._event_tracks and tr.tracker_id in matched_tids:
                 if self.reentry_ms and tr.best_wall_ms != wall_ms and tr.best_frame_bytes:
                     # Cache a usable color signature from the earlier frame before re-anchoring
@@ -2470,12 +2520,12 @@ class SmartDetectTracker:
                 survivors, matched_tids, frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms, motion_ms=motion_ms,
             )
             confirmed_active = [tr for tr in survivors if not tr.needs_fresh_sighting]
-            for tr in confirmed_active:
-                self._event_tracks[tr.tracker_id] = tr
+            self._event_tracks.update((tr.tracker_id, tr) for tr in observed(confirmed_active))
 
-        if confirmed_active and not self._event_open:
+        observed_active = observed(confirmed_active)
+        if observed_active and not self._event_open:
             self._event_open = True
-            enter = self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms)
+            enter = self._build_payload("enter", observed_active, wall_ms=wall_ms, stream_ms=stream_ms)
             interval = self._camera_interval
             if self.camera_motion is True and interval is not None:
                 # A line crossing/loiter trigger also uses this packet's clock. Keep its real time.
@@ -2490,7 +2540,7 @@ class SmartDetectTracker:
             self._event_started_ms = enter["clockWall"]
             events.append(enter)
         elif self._event_open:
-            moving = confirmed_active
+            moving = observed_active
             if self.camera_motion is True:
                 moving = [tr for tr in moving if tr.tracker_id in matched_tids]
             if (
@@ -2610,7 +2660,8 @@ class SmartDetectTracker:
                 if rgb is not None:
                     classify = classify_vehicle_color if tr.object_type == "vehicle" else classify_person_color
                     tr.color = classify(rgb, tr.best_box_norm)
-            out.append(self._descriptor(tr, tr.last_seen_ms if observed_durations else wall_ms, use_best=use_best))
+            last_observed = observed_durations or (use_best and tr.source_object_id is not None)
+            out.append(self._descriptor(tr, tr.last_seen_ms if last_observed else wall_ms, use_best=use_best))
             face_desc = self._face_descriptor(tr, tr.face_seen_ms if observed_durations else wall_ms, use_best=use_best)
             if face_desc is not None:
                 out.append(face_desc)
@@ -2681,6 +2732,8 @@ class SmartDetectTracker:
         """Whether ``later`` is plausibly ``earlier`` seen again after the tracker lost it."""
         if earlier.object_type != later.object_type or earlier.last_seen_ms >= later.first_seen_ms:
             return False  # different kinds of object, or both in view at once
+        if earlier.source_object_id is not None or later.source_object_id is not None:
+            return earlier.source_object_id == later.source_object_id
         gap_ms = later.first_seen_ms - earlier.last_seen_ms
         if gap_ms > max(_STITCH_GAP_MS, self.reentry_ms):
             return False
@@ -2768,6 +2821,7 @@ class SmartDetectTracker:
                 tr.best_wall_ms = wall_ms
                 tr.best_stream_ms = stream_ms
                 tr.best_frame_bytes = b""
+                tr.best_crop = None
 
     def _close_event(
         self, *, wall_ms: int, stream_ms: int, observed_durations: bool = False
@@ -2813,13 +2867,16 @@ class SmartDetectTracker:
         ranked = sorted(selected, key=lambda t: (_type_rank(t), _not_special(t), -t.best_conf))
         descriptors = self._descriptors(ranked, wall_ms, use_best=True, observed_durations=observed_durations)
         for tr in ranked:
-            if not tr.best_frame_bytes:
+            if tr.best_crop is not None:
+                crop_bytes, cw, ch = tr.best_crop
+            elif tr.best_frame_bytes:
+                crop_bytes, cw, ch = crop_detection_jpeg(tr.best_frame_bytes, tr.best_box_norm)
+            else:
                 continue
-            crop_bytes, cw, ch = crop_detection_jpeg(tr.best_frame_bytes, tr.best_box_norm)
             fname = f"smartdetectsnap_zone_{tr.tracker_id}_{tr.best_wall_ms}.jpg"
             self.snapshots.put(fname, crop_bytes)
 
-            if not full_fov_name:
+            if not full_fov_name and tr.best_frame_bytes:
                 full_fov_name = f"smartdetectsnap_zone_fullfov_{tr.tracker_id}_{tr.best_wall_ms}.jpg"
                 self.snapshots.put(full_fov_name, tr.best_frame_bytes)
                 with Image.open(BytesIO(tr.best_frame_bytes)) as full_img:

@@ -319,6 +319,7 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    aac_passthrough: bool | None = None
 
 
 def lookup_camera_config(
@@ -583,7 +584,10 @@ class AiPortConfig:
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
+    ordinary_motion_events: bool | str | None = None
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
+    use_camera_onvif_capabilities: bool = False
+    use_camera_features: dict[str, str] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -659,6 +663,9 @@ class AiPortConfig:
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
 
+    def camera_feature(self, name: str) -> bool:
+        return self.use_camera_onvif_capabilities and self.use_camera_features.get(name, "auto") == "auto"
+
 
 @dataclass
 class Config:
@@ -700,6 +707,25 @@ class Config:
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
             self.aiport.enabled = _as_bool(self.aiport.enabled)
+        motion_mode = self.aiport.ordinary_motion_events
+        if isinstance(motion_mode, str):
+            motion_mode = motion_mode.strip().lower()
+            motion_mode = _as_bool(motion_mode) if motion_mode in _BOOL_STRINGS else motion_mode
+        if motion_mode is not None and not isinstance(motion_mode, bool) and motion_mode != "auto":
+            raise ValueError("aiport.ordinary_motion_events must be true, false, or auto")
+        self.aiport.ordinary_motion_events = motion_mode
+        if not isinstance(self.aiport.use_camera_onvif_capabilities, bool):
+            raise ValueError("aiport.use_camera_onvif_capabilities must be boolean")
+        features = self.aiport.use_camera_features
+        if not isinstance(features, dict):
+            raise ValueError("aiport.use_camera_features must be a mapping")
+        for feature, value in features.items():
+            if feature not in {"smart_detection", "motion_cells", "detection_images", "snapshots"}:
+                raise ValueError("Unknown ONVIF camera feature")
+            if value is False:
+                features[feature] = "off"
+            elif value not in ("auto", "off"):
+                raise ValueError("aiport.use_camera_features values must be auto or off")
         if not self.device.enabled and not self.aiport.enabled:
             raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
@@ -784,6 +810,10 @@ class Config:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            if isinstance(entry.aac_passthrough, str) and entry.aac_passthrough.strip().lower() in _BOOL_STRINGS:
+                entry.aac_passthrough = _as_bool(entry.aac_passthrough)
+            if entry.aac_passthrough is not None and not isinstance(entry.aac_passthrough, bool):
+                raise ValueError(f"cameras.{key}.aac_passthrough must be a boolean")
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1420,6 +1450,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                aac_passthrough=entry.get("aac_passthrough"),
             )
     return parsed
 
@@ -1578,6 +1609,7 @@ def load_config(
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
+        ("AIPORT_ORDINARY_MOTION_EVENTS", cfg.aiport, "ordinary_motion_events", str),
         ("AIPORT_MOTION_CROPS", cfg.aiport, "motion_crops", int),
         ("AIPORT_MOTION_CROP_TYPES", cfg.aiport, "motion_crop_types", _as_str_list),
         ("AIPORT_MOTION_CROP_CLIP_ANIMALS", cfg.aiport, "motion_crop_clip_animals", _as_bool),

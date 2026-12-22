@@ -108,6 +108,14 @@ from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
+from .onvif_features import OnvifCapabilities, discover_onvif_capabilities, sync_onvif_object_rules
+from .onvif_metadata import (
+    MetadataImages,
+    MotionCellFeed,
+    SmartMotionHistory,
+    analyze_camera_metadata,
+    camera_motion_cells_enabled,
+)
 from .onvif_substream import discover_onvif_substream
 from .tls import (
     PinnedTCPConnector,
@@ -249,6 +257,7 @@ class PairedCameraState:
     height: int = 1080
     fps: int = 25
     audio: bool = True
+    aac_passthrough: bool = False
     destination: str = ""
     stream_name: str = ""
     relay_channel: str = "video1"
@@ -260,6 +269,13 @@ class PairedCameraState:
     lines: list[SmartLine] = field(default_factory=list)
     loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
     relay: FlvStreamRelay | None = None
+    onvif_capabilities: OnvifCapabilities | None = None
+    onvif_auto_detector: bool = False
+    onvif_object_settings_received: bool = False
+    onvif_object_rules_active: bool = False
+    onvif_object_settings_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    onvif_images: MetadataImages | None = None
+    onvif_motion_history: SmartMotionHistory | None = None
     substream_url: str = ""
     substream_ready: bool = False
     substream_width: int = 0
@@ -276,6 +292,7 @@ class PairedCameraState:
     motion_listener: asyncio.Task[None] | None = None
     motion_subscription: str = "inactive"
     motion_uses_relay_clock: bool = False
+    motion_cells_active: bool = False
     motion_resync: asyncio.Event = field(default_factory=asyncio.Event)
     detector_frames: int = 0
     # The listener queues occurrences in host monotonic time. Only the frame loop publishes them.
@@ -1260,7 +1277,11 @@ class AiPortService:
                     "analyzerDroppedRecent": cam.recent_analyzer_drops(now),
                     "eventsEmitted": cam.events_emitted,
                     "detectorFrames": cam.detector_frames,
-                    "motionSource": "camera" if cam.current_motion_level is not None else "frames",
+                    "motionSource": (
+                        "camera-cells" if cam.motion_cells_active
+                        else "camera" if cam.current_motion_level is not None else "frames"
+                    ),
+                    "onvifFeatures": cam.onvif_capabilities.feature_map if cam.onvif_capabilities else {},
                     "motionSubscription": cam.motion_subscription,
                     "onvifMotion": cam.tracker.camera_motion if cam.tracker else None,
                     "basicMotionEvents": cam.basic_motion_events,
@@ -1615,7 +1636,8 @@ class AiPortService:
             LOG.warning("%s", decode_warning)
 
         # Warm YOLOX detector upfront so pairing a camera emits smart events immediately
-        await self.detector.prepare()
+        if not self.config.aiport.camera_feature("smart_detection"):
+            await self.detector.prepare()
 
         # Scrub any legacy persisted paired_cameras (Protect re-sends fresh RTSP URLs via runAllStreams)
         if "paired_cameras" in self.store.state:
@@ -2187,8 +2209,9 @@ class AiPortService:
             if not self._is_current(epoch):
                 return {"status": "error", "description": "device reset"}
             key = normalize_camera_id(str(payload.get("deviceID") or ""))
-            if self.config.aiport.camera_motion_events == "auto" and key:
-                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload))
+            mode = self.config.aiport.ordinary_motion_events
+            if key and (mode is not None or self.config.aiport.camera_motion_events == "auto"):
+                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload), local=bool(mode)) if mode is not False else None
                 if self._motion_policies.get(key) != policy:
                     if policy is None:
                         self._motion_policies.pop(key, None)
@@ -2198,13 +2221,36 @@ class AiPortService:
                         if normalize_camera_id(cam.device_id) == key:
                             cam.basic_motion.clear()
                             cam.basic_policy_since_ms = int(time.monotonic() * 1000)
-                    LOG.info("ONVIF ordinary motion policy cam=%s policy=%s", key, policy)
+                            if policy and policy.requires_spatial_motion and cam.motion_video is not None:
+                                cam.motion_video.motion_changed.set()
+                    LOG.info("Ordinary motion policy cam=%s policy=%s", key, policy)
             return payload
 
         if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
             if not self._is_current(epoch):
                 return {"status": "error", "description": "device reset"}
-            return self._handle_smart_detect_settings(payload)
+            cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
+            was_eligible = cam is not None and self._camera_object_detection_enabled(cam)
+            reply = self._handle_smart_detect_settings(payload)
+            if cam is not None:
+                if any(isinstance(payload.get(key), expected) for key, expected in (
+                    ("objectTypes", list), ("enableSmartDetect", list), ("zones", dict),
+                )):
+                    cam.onvif_object_settings_received = True
+                await self._sync_camera_object_rules(cam)
+                eligible = self._camera_object_detection_enabled(cam)
+                if ((cam.onvif_auto_detector and not eligible)
+                        or (eligible and not was_eligible and not cam.onvif_auto_detector)):
+                    if self._camera_active(cam) and cam.analyzer_task is not None:
+                        cam.analyzer_task.cancel()
+                        await join_cancelled_task(cam.analyzer_task)
+                    if self._camera_active(cam):
+                        if eligible:
+                            cam.onvif_auto_detector = True
+                        else:
+                            self._release_onvif_detector(cam)
+                        self._ensure_analyzer(cam)
+            return reply
 
         if fn == "UpdateFaceDBRequest":
             # Protect pushes Known Faces DB changes to face-capable devices. Matching/naming lives
@@ -2438,19 +2484,26 @@ class AiPortService:
             return {"status": "error", "description": "missing streamUrl"}
 
         audio = bool(payload.get("audio", True))
+        aac_passthrough = next(
+            (entry.aac_passthrough for entry in self._camera_config_entries(dev_id)
+             if entry.aac_passthrough is not None), False,
+        )
         cam = self._cameras.get(dev_id)
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
+            await self._select_onvif_features(cam, onvif=onvif)
             self._cameras[dev_id] = cam
         elif (
             cam.stream_url != stream_url
             or cam.audio != audio
+            or cam.aac_passthrough != aac_passthrough
             or getattr(cam.relay, "avc_incompatible", False)
         ):
             await self._stop_camera_pipelines(cam)
             if self._stopping:
                 return {"status": "error", "description": "AI Port is stopping"}
             cam.stream_url = stream_url
+            await self._select_onvif_features(cam, onvif=onvif)
             self._clear_substream_state(cam)
             cam.substream_recovery_failures = 0
             cam.hwaccel_disabled = False
@@ -2468,7 +2521,10 @@ class AiPortService:
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
         # Replay uses packet receipt times. Keep the RTCP clock on the live reader.
-        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam)
+        use_buffer = (
+            cam.motion_uses_relay_clock and not cam.onvif_auto_detector and not self._uses_camera_clock(cam)
+            and not camera_motion_cells_enabled(self, cam)
+        )
         if cam.motion_video is not None and not use_buffer:
             cam.motion_video.reset()
             cam.motion_video = None
@@ -2484,6 +2540,7 @@ class AiPortService:
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
         cam.audio = audio
+        cam.aac_passthrough = aac_passthrough
 
         if cam.relay is None:
             cam.relay = self._create_camera_relay(cam)
@@ -2522,6 +2579,45 @@ class AiPortService:
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
 
+    async def _select_onvif_features(self, cam: PairedCameraState, *, onvif: bool) -> None:
+        ap = self.config.aiport
+        cam.onvif_capabilities = None
+        cam.onvif_auto_detector = False
+        cam.onvif_object_rules_active = False
+        if not onvif or not ap.use_camera_onvif_capabilities:
+            return
+        capabilities = await discover_onvif_capabilities(cam.stream_url, cam.device_id)
+        cam.onvif_capabilities = capabilities
+        cam.onvif_auto_detector = self._camera_object_detection_enabled(cam)
+
+    async def _sync_camera_object_rules(self, cam: PairedCameraState) -> None:
+        if not cam.onvif_object_settings_received or not self.config.aiport.camera_feature("smart_detection"):
+            return
+        async with cam.onvif_object_settings_lock:
+            capabilities = cam.onvif_capabilities
+            if self._camera_active(cam) and capabilities and capabilities.feature_map["smart_detection"]:
+                cam.onvif_object_rules_active = await sync_onvif_object_rules(
+                    cam.stream_url, capabilities, cam.zones, cam.enabled_types,
+                )
+
+    def _metadata_confidence_threshold(self, cam: PairedCameraState) -> float | dict[str, float] | None:
+        if cam.onvif_object_rules_active:
+            return None
+        default = self.config.aiport.confidence_threshold
+        configured = self._camera_confidence_threshold(cam.device_id)
+        if isinstance(configured, dict):
+            return {kind: configured.get(kind, default) for kind in cam.enabled_types}
+        return default if configured is None else configured
+
+    def _camera_object_detection_enabled(self, cam: PairedCameraState) -> bool:
+        capabilities = cam.onvif_capabilities
+        return bool(
+            capabilities and capabilities.feature_map["smart_detection"]
+            and self.config.aiport.camera_feature("smart_detection")
+            and cam.enabled_types and cam.enabled_types <= capabilities.object_types
+            and not cam.lines and not cam.loiter_zones
+        )
+
     def _camera_substream_discovery_enabled(self, cam: PairedCameraState) -> bool:
         global_enabled = self.config.aiport.substream_discovery
         override = next(
@@ -2556,6 +2652,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_wanted=lambda: self._audio_vad_wanted(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2592,11 +2689,12 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
             clock_offset_ms=lambda: self._clock_offset_ms,
-            camera_clock=False,
+            camera_clock=self._uses_camera_clock(cam),
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
         )
@@ -3135,7 +3233,7 @@ class AiPortService:
                     )
             if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
                 exclusions = parse_protect_zones(payload["excludeZones"])
-                if bool(exclusions) != bool(cam.exclude_zones):
+                if exclusions != cam.exclude_zones and (bool(exclusions) != bool(cam.exclude_zones) or self.config.aiport.ordinary_motion_events):
                     cam.basic_motion.clear()
                     cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                 cam.exclude_zones = exclusions
@@ -3206,7 +3304,7 @@ class AiPortService:
                     elif what == "smartDetectZoneSnapshot" and len(self._cameras) == 1:
                         cam = next(iter(self._cameras.values()))
             if cam is not None:
-                if what == "snapshot" and quality == "max":
+                if cam.onvif_auto_detector or (what == "snapshot" and quality == "max"):
                     jpeg_bytes = await self._max_snapshot(cam)
                 elif what in {"snapshot", "smartDetectZoneSnapshot"} and cam.camera_motion_selected and cam.motion_video is not None:
                     _, jpeg_bytes = self._live_analyzer_frames(cam)
@@ -3249,7 +3347,7 @@ class AiPortService:
         return (cam.snapshot_frames.latest if cam.snapshot_frames else b""), cam.latest_frame
 
     async def _source_snapshot(self, cam: PairedCameraState) -> bytes | None:
-        """Decode one unscaled JPEG, preferring a keyframe from the shared reader."""
+        """Capture one source-resolution JPEG using the camera or the shared video reader."""
         if cam.stopping_pipelines:
             return None
         task = asyncio.create_task(self._capture_source_snapshot(cam))
@@ -3266,6 +3364,10 @@ class AiPortService:
             cam.snapshot_tasks.discard(task)
 
     async def _capture_source_snapshot(self, cam: PairedCameraState) -> bytes | None:
+        images = cam.onvif_images
+        if images is not None:
+            if jpeg := await images.snapshot():
+                return jpeg
         proc = None
         try:
             relay = self._local_flv_relay(cam)
@@ -3437,6 +3539,8 @@ class AiPortService:
         leave = cam.tracker.interrupt_camera_motion()
         if leave is not None and self._camera_active(cam):
             await self._emit_smart_event(cam, leave)
+        if cam.onvif_motion_history is not None:
+            cam.onvif_motion_history.clear()
 
     async def _apply_motion_edges(
         self, cam: PairedCameraState, *, wall_ms: int, stream_ms: int,
@@ -3465,26 +3569,69 @@ class AiPortService:
             age = frame_mono_ms - occurrence_ms
             edge_wall, edge_stream = wall_ms - age, max(0, stream_ms - age)
             was_active = cam.tracker.camera_motion is True
+            interval = cam.tracker._camera_interval if self.config.aiport.ordinary_motion_events is True else None
             messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream)
-            policy = None if cam.exclude_zones else self._motion_policies.get(key)
-            if active is None:
+            policy = self._motion_policies.get(key)
+            spatial = bool(policy and policy.requires_spatial_motion)
+            policy = None if spatial or cam.exclude_zones else policy
+            if active is None and not spatial:
                 cam.basic_motion.discard_unconfirmed(edge_wall, edge_stream)
             elif not was_active and cam.tracker.camera_motion is True:
                 cam.basic_motion.begin(policy if occurrence_ms >= cam.basic_policy_since_ms else None)
+            if (policy and interval and interval.published_smart and active is False and cam.tracker.camera_motion is False
+                    and edge_wall > interval.start_wall_ms and edge_stream >= interval.start_stream_ms):
+                messages[:0] = [
+                    ("EventSmartMotion", cam.tracker._motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
+                    ("EventSmartMotion", cam.tracker._motion_edge("stop", edge_wall, edge_stream)),
+                ]
             if messages and messages[0][0] == "EventSmartMotion":
-                (_, start), (_, stop) = messages
+                (_, start), (_, stop), *messages = messages
                 last_edge = not cam.motion_edges or cam.motion_edges[0][1] > frame_mono_ms
                 current = sample if last_edge and frame_mono_ms >= cam.basic_policy_since_ms else None
                 cam.basic_motion.enqueue(start, stop, policy, current)
-            else:
-                if active is False and cam.tracker.camera_motion is False:
-                    cam.basic_motion.begin(None)
-                for _, payload in messages:
-                    await self._emit_smart_event(cam, payload)
+            elif active is False and cam.tracker.camera_motion is False:
+                cam.basic_motion.begin(None)
+            for _, payload in messages:
+                await self._emit_smart_event(cam, payload)
         if (sample and not cam.exclude_zones and key in self._motion_policies
                 and frame_mono_ms >= cam.basic_policy_since_ms
                 and (cam.tracker.camera_motion is not None or cam.motion_subscription == "subscribed")):
             cam.basic_motion.observe(sample)
+        await self._publish_basic_motion(cam, wall_ms, stream_ms)
+        return False
+
+    async def _observe_polygon_motion(
+        self, cam: PairedCameraState, policy: BasicMotionPolicy, sample: MotionSample,
+        gate: MotionGate, camera_motion: bool | None, *, idle: bool = False, smart: bool = False,
+        cells: MotionCellFeed | None = None,
+    ) -> None:
+        if idle and policy.requires_spatial_motion:
+            gate.has_motion(sample.jpeg)
+        use_cells = bool(cells is not None and cells.fresh(cam) and (
+            cam.motion_cells_active or cells.due(sample.stream_ms)
+        ))
+        if cam.motion_cells_active != use_cells:
+            cam.basic_motion.end_local()
+            cam.motion_cells_active = use_cells
+        ordinary_auto = self.config.aiport.ordinary_motion_events == "auto"
+        if use_cells:
+            assert cells is not None and cam.relay is not None
+            cam.basic_motion.observe(sample)
+            history = cam.onvif_motion_history
+            for cell_sample, zones in cells.drain(cam, sample.stream_ms, cam.relay.restarts):
+                overlapping = history.overlaps(cell_sample, cam.tracker) if history is not None else smart
+                cam.basic_motion.observe_local(
+                    cell_sample, policy, zones, cam.tracker._motion_edge, smart=ordinary_auto and overlapping,
+                )
+        else:
+            cam.basic_motion.observe_polygons(
+                sample, policy, gate if policy.requires_spatial_motion or camera_motion is not False else None,
+                cam.exclude_zones, cam.tracker._motion_edge,
+                smart=ordinary_auto and (smart or cam.tracker._event_open),
+            )
+        await self._publish_basic_motion(cam, sample.wall_ms, sample.stream_ms)
+
+    async def _publish_basic_motion(self, cam: PairedCameraState, wall_ms: int, stream_ms: int) -> None:
         for start, stop in cam.basic_motion.ready(wall_ms, stream_ms, self.snapshots.put):
             ws = self._ws
             if not self._camera_active(cam) or not await self._send_msg("EventSmartMotion", start):
@@ -3496,7 +3643,72 @@ class AiPortService:
                 cam.basic_motion.clear()
                 break
             cam.basic_motion_events += 1
-        return False
+
+    async def _run_camera_analyzer(self, cam: PairedCameraState) -> None:
+        cells = camera_motion_cells_enabled(self, cam)
+        if cam.onvif_auto_detector or cells or self._camera_object_detection_enabled(cam):
+            cam.onvif_motion_history = SmartMotionHistory()
+            if cam.tracker is not None and cam.tracker._event_open:
+                cam.onvif_motion_history.started = cam.tracker._event_started_ms
+        try:
+            if cam.onvif_auto_detector:
+                if (await analyze_camera_metadata(self, cam)) is not True or not self._camera_active(cam):
+                    return
+                self._release_onvif_detector(cam)
+            while self._camera_active(cam):
+                async with contextlib.AsyncExitStack() as recovery:
+                    can_recover = self._camera_object_detection_enabled(cam)
+                    if not cells and not can_recover:
+                        await self._analyze_camera_loop(cam)
+                        return
+                    feed = MotionCellFeed()
+                    if can_recover:
+                        reader = asyncio.create_task(feed.read(self, cam, recovery=recovery))
+                    else:
+                        reader = asyncio.create_task(feed.read(self, cam))
+                    local = asyncio.create_task(
+                        self._analyze_camera_loop(cam, motion_cells=feed) if cells
+                        else self._analyze_camera_loop(cam)
+                    )
+                    try:
+                        done, _ = await asyncio.wait((local, reader), return_when=asyncio.FIRST_COMPLETED)
+                        if local in done:
+                            await local
+                            return
+                        try:
+                            recovered = reader.result()
+                        except Exception as exc:
+                            LOG.warning("ONVIF metadata reader for %s failed (%s)", cam.device_id, type(exc).__name__)
+                            await local
+                            return
+                        if recovered is None:
+                            await local
+                            return
+                    finally:
+                        local.cancel()
+                        reader.cancel()
+                        await asyncio.gather(local, reader, return_exceptions=True)
+                        cam.motion_cells_active = False
+                        cam.basic_motion.end_local()
+                    if not self._camera_active(cam):
+                        return
+                    if not self._camera_object_detection_enabled(cam):
+                        continue
+                    cam.onvif_auto_detector = True
+                    LOG.info("Resuming ONVIF object detection for %s", cam.device_id)
+                    # The recovery stack owns the live metadata stream until it ends.
+                    if (await analyze_camera_metadata(self, cam, recovered=recovered)) is not True:
+                        return
+                    if not self._camera_active(cam):
+                        return
+                    self._release_onvif_detector(cam)
+        finally:
+            cam.onvif_motion_history = None
+
+    def _release_onvif_detector(self, cam: PairedCameraState) -> None:
+        LOG.info("Using Keystone detection for %s; camera analytics cannot supply the requested features", cam.device_id)
+        cam.onvif_auto_detector = False
+        cam.basic_motion.clear()
 
     def _ensure_analyzer(self, cam: PairedCameraState) -> None:
         if cam.tracker is None:
@@ -3516,7 +3728,7 @@ class AiPortService:
             )
         if cam.analyzer_task is None or cam.analyzer_task.done():
             cam.analyzer_task = asyncio.create_task(
-                self._analyze_camera_loop(cam),
+                self._run_camera_analyzer(cam),
                 name=f"keystone-detect-{cam.device_id}",
             )
 
@@ -4322,6 +4534,8 @@ class AiPortService:
         return arrivals
 
     async def _emit_smart_event(self, cam: PairedCameraState, payload: dict[str, Any]) -> None:
+        if cam.onvif_motion_history is not None:
+            cam.onvif_motion_history.observe(payload)
         if not await self._send_msg("EventSmartDetect", payload):
             return
         cam.events_emitted += 1
@@ -4473,8 +4687,11 @@ class AiPortService:
         self.motion_crop_hits += len(extra)
         return extra
 
-    async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
-        """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
+    async def _analyze_camera_loop(
+        self, cam: PairedCameraState, *, polygon_samples: deque | None = None,
+        motion_cells: MotionCellFeed | None = None,
+    ) -> None:
+        """Sample frames for local detection or motion polygons accompanying ONVIF analytics."""
         backoff = 1.0
         motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
         zero_frame_failures = 0
@@ -4495,6 +4712,7 @@ class AiPortService:
         read_clock_offset_ms = None
         recording = None
         recording_epoch = None
+        polygon_epoch = None
         last_frame_mono_ms = None
         timeline_origin_ms = None
         seen_video_epoch = None
@@ -4525,16 +4743,17 @@ class AiPortService:
             return recording_epoch
 
         arrival_clocks = partial(self._motion_clocks, cam)
+        motion_key = normalize_camera_id(cam.device_id)
 
         detect_fps = self.config.aiport.detect_fps
         analyze_width = self.config.aiport.analyze_max_width
-        snapshot_width = self.config.aiport.snapshot_max_width
+        snapshot_width = 0 if polygon_samples is not None else self.config.aiport.snapshot_max_width
         if snapshot_width <= analyze_width:
             snapshot_width = 0
         configured_crop_types = frozenset(self.config.aiport.motion_crop_types)
 
         while self._cameras.get(cam.device_id) is cam:
-            video = cam.motion_video if cam.camera_motion_selected else None
+            video = cam.motion_video if cam.camera_motion_selected and polygon_samples is None else None
             replay = None
             if video is not None:
                 video.motion_changed.clear()
@@ -4552,7 +4771,7 @@ class AiPortService:
                     ):
                         await self._emit_smart_event(cam, event)
                 seen_video_epoch = video.epoch
-                if cam.waiting_for_motion:
+                if cam.waiting_for_motion and not ((policy := self._motion_policies.get(motion_key)) and policy.requires_spatial_motion):
                     if cam.motion_edges:
                         # The next ON may already be in the packet cache. Advancing the idle
                         # tracker to receipt time would make those earlier frames look like a reset.
@@ -4757,7 +4976,11 @@ class AiPortService:
                                 )
                             else:
                                 wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, read_mono_ms)
-                            stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                            if local is not None and media_clock.utc_trusted and camera_clock.last_frame_pts_ms is not None:
+                                # The JPEG sampler retains the recording's PTS.
+                                stream_ms = max(0, camera_clock.last_frame_pts_ms)
+                            else:
+                                stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
                             if frames_this_run == 10:
                                 LOG.info(
                                     "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
@@ -4784,7 +5007,7 @@ class AiPortService:
                         if timing is not None or clock_epoch is not None:
                             cam.record_analyzer_lag(current_lag_ms, analysis_mono)
                         if clock_epoch is None:
-                            last_wall_ms = cam.tracker.last_frame_wall_ms
+                            last_wall_ms = cam.tracker.last_frame_wall_ms if polygon_samples is None else None
                             behind_ms = 0
                             if timing is not None:
                                 anchored_wall_ms = sample.relay_wall_ms
@@ -4835,14 +5058,45 @@ class AiPortService:
                         cam.latest_frame = frame
                         cam.latest_frame_at = now_mono
                         cam.frames_analyzed += 1
+                        policy = self._motion_policies.get(motion_key)
+                        if polygon_samples is not None:
+                            if polygon_epoch is not None and polygon_epoch is not clock_epoch:
+                                polygon_samples.clear()
+                                polygon_samples.append(None)
+                            polygon_epoch = clock_epoch
+                            if local is not None and relay.restarts != local_generation:
+                                continue
+                            if (policy is not None and policy.polygons and cam.relay is not None):
+                                motion_gate.has_motion(frame)
+                                camera_motion = cam.tracker.camera_motion
+                                local_policy = policy if policy.requires_spatial_motion or camera_motion is None or cam.exclude_zones else None
+                                zones = cam.basic_motion.polygon_zone_ids(
+                                    local_policy, motion_gate if policy.requires_spatial_motion or camera_motion is not False else None, cam.exclude_zones,
+                                ) if local_policy else ()
+                                polygon_samples.append((
+                                    cam.relay.restarts, frame_mono_ms,
+                                    MotionSample(frame, wall_ms, stream_ms, 1000 / detect_fps), zones,
+                                ))
+                            continue
                         motion_clock_changed = False
-                        if cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
+                        if (policy and policy.polygons) or cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
                             motion_clock_changed = await self._apply_motion_edges(
                                 cam, wall_ms=wall_ms, stream_ms=stream_ms, clock_epoch=clock_epoch,
                                 frame_mono_ms=frame_mono_ms, read_mono_ms=read_mono_ms,
                             )
+                            policy = self._motion_policies.get(motion_key)
+                        if motion_clock_changed and motion_cells is not None:
+                            motion_cells.reset()
                         camera_motion = cam.tracker.camera_motion
-                        camera_idle = cam.current_motion_level is not None and camera_motion is False
+                        local_sample = MotionSample(frame, wall_ms, stream_ms, 1000 / detect_fps) if (
+                            policy and policy.polygons and not motion_clock_changed
+                            and (policy.requires_spatial_motion or camera_motion is None or cam.exclude_zones)
+                        ) else None
+                        if local_sample is None and motion_cells is not None and cam.motion_cells_active:
+                            cam.basic_motion.end_local()
+                            cam.motion_cells_active = False
+                        cell_motion = bool(local_sample and motion_cells is not None and motion_cells.motion_at(cam, stream_ms))
+                        camera_idle = cam.current_motion_level is not None and camera_motion is False and not cell_motion
                         package_followup_due = self._package_followup_due(cam, now_mono)
                         tracking = cam.tracker.needs_inference
                         if camera_idle and not schedule.scan_while_idle(now_mono, tracking=tracking, package_due=package_followup_due):
@@ -4856,7 +5110,10 @@ class AiPortService:
                                     await self._emit_smart_event(cam, event)
                             if cam.package_state and cam.package_state.person_present:
                                 cam.package_state.note_person_state(cam.tracker.has_active_person(), now_mono)
-                            if cam.waiting_for_motion and read_mono_ms / 1000 < schedule.next_check:
+                            if local_sample and frame_mono_ms >= cam.basic_policy_since_ms:
+                                await self._observe_polygon_motion(cam, policy, local_sample, motion_gate, camera_motion, idle=True, cells=motion_cells)
+                            if (cam.waiting_for_motion and read_mono_ms / 1000 < schedule.next_check
+                                    and not ((policy := self._motion_policies.get(motion_key)) and policy.requires_spatial_motion)):
                                 park = True
                                 break
                             continue
@@ -4865,7 +5122,7 @@ class AiPortService:
                             motion_gate.has_motion(idle_reference)
                             idle_reference = None
                         frame_motion = motion_gate.has_motion(frame)
-                        has_motion = camera_motion is True or frame_motion
+                        has_motion = camera_motion is True or frame_motion or cell_motion
                         if not baseline_seeded:
                             baseline_seeded = True
                             last_forced_infer = now_mono
@@ -4945,6 +5202,8 @@ class AiPortService:
                                 quiet_hi = await snapshot_frames.frame(frame_index) if snapshot_frames else None
                                 quiet_ref = quiet_hi or frame
                                 quiet_ref_at = now_mono
+                            if local_sample and frame_mono_ms >= cam.basic_policy_since_ms:
+                                await self._observe_polygon_motion(cam, policy, local_sample, motion_gate, camera_motion, cells=motion_cells)
                             continue
 
                         with self._live_detection() if should_infer else contextlib.nullcontext():
@@ -5048,6 +5307,8 @@ class AiPortService:
                                         media_clock.calibrated and not (camera_clock is not None and camera_clock.failed),
                                     )
                                 await self._emit_smart_event(cam, ev_payload)
+                            if local_sample and frame_mono_ms >= cam.basic_policy_since_ms:
+                                await self._observe_polygon_motion(cam, policy, local_sample, motion_gate, camera_motion, smart=bool(events), cells=motion_cells)
                             if (
                                 now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
                                 and has_vehicle
@@ -5131,7 +5392,10 @@ class AiPortService:
                     cam.motion_uses_relay_clock and cam.relay is not None and
                     (same_local_reader or cam.relay.running or (cam.camera_motion_selected and cam.motion_video is not None))
                 )
-                if not park and not recording_owns_clock and (cam.motion_listener is not None or cam.motion_edges or cam.motion_frame_clocks is not None):
+                if polygon_samples is not None:
+                    polygon_samples.clear()
+                    polygon_samples.append(None)
+                elif not park and not recording_owns_clock and (cam.motion_listener is not None or cam.motion_edges or cam.motion_frame_clocks is not None):
                     read_clock_epoch = object()
                     await self._interrupt_motion_timeline(cam, int(time.monotonic() * 1000))
 

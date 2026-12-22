@@ -63,6 +63,38 @@ Enable the smart detections you want on each camera. Package detection and all 9
 </Step>
 </Steps>
 
+## On-camera analytics (ONVIF Profile M) [#onvif-analytics]
+
+Set `aiport.use_camera_onvif_capabilities: true` to opt in. Keystone verifies the paired camera identity and matches the ONVIF media profile to the RTSP stream from Protect. The existing detector remains the fallback when the camera cannot provide the requested analytics.
+
+```yaml
+aiport:
+  camera_motion_events: auto
+  ordinary_motion_events: auto
+  use_camera_onvif_capabilities: true
+  use_camera_features:
+    smart_detection: auto
+    motion_cells: auto
+    detection_images: auto
+    snapshots: auto
+```
+
+| ONVIF capability | Keystone feature | Selection |
+|---|---|---|
+| Camera motion alarm | `camera_motion_events` | Existing full-frame alarm path |
+| Object classifications and boxes | `smart_detection` | Camera metadata when it covers the requested types; built-in detector otherwise |
+| MotionInCells | `motion_cells` | Filter valid capture-timestamped cells against Protect polygons; sample video if cells disappear |
+| ImageRef / Image | `detection_images` | Optional exact-frame object thumbnails from verified camera origins |
+| GetSnapshotUri | `snapshots` | Request an ordinary motion preview from the paired camera on demand |
+
+When capability discovery is enabled, supported features default to `auto`; individual features may be set to `off` (also YAML `false`). With camera motion enabled, the ordinary motion preference is the camera-wide alarm for a full-frame zone, valid motion cells, then Keystone's local MotionGate. Ordinary motion event delivery remains controlled by `ordinary_motion_events`. Smart-detection polygons and exclusions continue to use the existing tracker. Object detection and spatial motion are selected independently. If the built-in object detector is required, supported camera motion cells still drive ordinary-motion polygons. If camera motion cells become unavailable, Keystone's MotionGate supplies spatial motion while compatible camera-provided object detections continue.
+
+For cameras advertising configurable ONVIF ObjectDetection rules with a class filter, confidence level, and field polygon, Keystone synchronizes Protect's smart-detection zones whenever their settings change and when the metadata connection starts. Protect sensitivity is converted to confidence (50 corresponds to 0.55 and 70 to 0.37). The existing tracker still applies Protect's exclusions and event rules. When confidence rules cannot be configured on the camera, Keystone applies the Protect zone sensitivity to scene metadata, using its camera-specific or global confidence setting where Protect supplied no sensitivity.
+
+When both camera object metadata and motion cells are available, ordinary and smart detection can run without continuous video decoding. Keystone requests a JPEG asynchronously using the paired profile's ONVIF snapshot URI. The preview is best-effort because a snapshot request does not identify an exact historical frame; event clocks continue to use the source capture timestamps.
+
+Use a compatible camera clock so object metadata and motion cells align to the recording.
+
 ## Parked vehicles [#parked-vehicles]
 
 Keystone stops reporting a vehicle after it stays still for `aiport.stationary_timeout_seconds` (12 seconds by default). Rain, glare or a passing object can hide part of a parked vehicle. If a corner stays in place as the detection box changes size, Keystone treats that as a change in visibility. It also checks for background detail that remains visible through changes in lighting.
@@ -282,9 +314,13 @@ aiport:
   snapshot_max_width: 0
 ```
 
-### Camera clock (experimental) [#camera-clock]
+### Camera clock synchronization [#camera-clock]
 
-To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
+Enable camera-based timing for recording and detections with `aiport.camera_clock: ALL` in `config.yaml` or `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit it to that camera. Leave the setting empty to use default timing.
+
+UTC timestamps are used for recording and detections when the RTSP connection supplies producer reference times and they fall within 250 ms of the earliest observed frame arrival. Main and substream recordings share capture time when both provide valid UTC. Otherwise, recording uses receipt time and the existing camera-clock calibration can synchronize detections.
+
+Recording starts at a keyframe after calibration, or falls back to receipt timing for the connection if calibration takes more than 15 seconds or the calibrated clock becomes unstable. Keystone confirms that the connection supplies producer-reference-time side data using FFmpeg framecrc output. Relative camera clocks remain supported without these side-data names.
 
 Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame. During catch-up it skips intermediate frames that lack a calibrated timestamp. The newest frame can fall back to the default timing.
 
