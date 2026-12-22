@@ -108,7 +108,7 @@ from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
-from .onvif_features import OnvifCapabilities, discover_onvif_capabilities
+from .onvif_features import OnvifCapabilities, discover_onvif_capabilities, sync_onvif_object_rules
 from .onvif_metadata import (
     MetadataImages,
     MotionCellFeed,
@@ -271,6 +271,8 @@ class PairedCameraState:
     relay: FlvStreamRelay | None = None
     onvif_capabilities: OnvifCapabilities | None = None
     onvif_auto_detector: bool = False
+    onvif_object_settings_received: bool = False
+    onvif_object_settings_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     onvif_images: MetadataImages | None = None
     onvif_motion_history: SmartMotionHistory | None = None
     substream_url: str = ""
@@ -2226,16 +2228,27 @@ class AiPortService:
         if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
             if not self._is_current(epoch):
                 return {"status": "error", "description": "device reset"}
-            reply = self._handle_smart_detect_settings(payload)
             cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
-            if (cam is not None and cam.onvif_auto_detector
-                    and not self._camera_object_detection_enabled(cam)):
-                if cam.analyzer_task is not None:
-                    cam.analyzer_task.cancel()
-                    await join_cancelled_task(cam.analyzer_task)
-                if self._camera_active(cam):
-                    self._release_onvif_detector(cam)
-                    self._ensure_analyzer(cam)
+            was_eligible = cam is not None and self._camera_object_detection_enabled(cam)
+            reply = self._handle_smart_detect_settings(payload)
+            if cam is not None:
+                if any(isinstance(payload.get(key), expected) for key, expected in (
+                    ("objectTypes", list), ("enableSmartDetect", list), ("zones", dict),
+                )):
+                    cam.onvif_object_settings_received = True
+                await self._sync_camera_object_rules(cam)
+                eligible = self._camera_object_detection_enabled(cam)
+                if ((cam.onvif_auto_detector and not eligible)
+                        or (eligible and not was_eligible and not cam.onvif_auto_detector)):
+                    if self._camera_active(cam) and cam.analyzer_task is not None:
+                        cam.analyzer_task.cancel()
+                        await join_cancelled_task(cam.analyzer_task)
+                    if self._camera_active(cam):
+                        if eligible:
+                            cam.onvif_auto_detector = True
+                        else:
+                            self._release_onvif_detector(cam)
+                        self._ensure_analyzer(cam)
             return reply
 
         if fn == "UpdateFaceDBRequest":
@@ -2574,6 +2587,14 @@ class AiPortService:
         capabilities = await discover_onvif_capabilities(cam.stream_url, cam.device_id)
         cam.onvif_capabilities = capabilities
         cam.onvif_auto_detector = self._camera_object_detection_enabled(cam)
+
+    async def _sync_camera_object_rules(self, cam: PairedCameraState) -> None:
+        if not cam.onvif_object_settings_received or not self.config.aiport.camera_feature("smart_detection"):
+            return
+        async with cam.onvif_object_settings_lock:
+            capabilities = cam.onvif_capabilities
+            if self._camera_active(cam) and capabilities and capabilities.feature_map["smart_detection"]:
+                await sync_onvif_object_rules(cam.stream_url, capabilities, cam.zones, cam.enabled_types)
 
     def _camera_object_detection_enabled(self, cam: PairedCameraState) -> bool:
         capabilities = cam.onvif_capabilities

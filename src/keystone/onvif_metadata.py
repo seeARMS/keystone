@@ -403,6 +403,7 @@ def needs_spatial_motion(cam: PairedCameraState, policy: BasicMotionPolicy | Non
 
 async def aligned_metadata_frames(service: AiPortService, cam: PairedCameraState, *, motion_only: bool = False):
     """Read metadata once and align capture timestamps to the current recording."""
+    await service._sync_camera_object_rules(cam)
     async with contextlib.aclosing(metadata_frames(cam.stream_url, service.config.ffmpeg_path)) as source:
         async for frames in source:
             if frames is None:

@@ -89,6 +89,8 @@ aiport:
 
 When capability discovery is enabled, supported features default to `auto`; individual features may be set to `off` (also YAML `false`). With camera motion enabled, the ordinary motion preference is the camera-wide alarm for a full-frame zone, valid motion cells, then Keystone's local MotionGate. Ordinary motion event delivery remains controlled by `ordinary_motion_events`. Smart-detection polygons and exclusions continue to use the existing tracker. Object detection and spatial motion are selected independently. If the built-in object detector is required, supported camera motion cells still drive ordinary-motion polygons. If camera motion cells become unavailable, Keystone's MotionGate supplies spatial motion while compatible camera-provided object detections continue.
 
+For cameras advertising configurable ONVIF ObjectDetection rules with a class filter, confidence level, and field polygon, Keystone synchronizes Protect's smart-detection zones whenever their settings change and when the metadata connection starts. Protect sensitivity is converted to confidence (50 corresponds to 0.55 and 70 to 0.37). The existing tracker still applies Protect's exclusions and event rules.
+
 When both camera object metadata and motion cells are available, ordinary and smart detection can run without continuous video decoding. Keystone requests a JPEG asynchronously using the paired profile's ONVIF snapshot URI. The preview is best-effort because a snapshot request does not identify an exact historical frame; event clocks continue to use the source capture timestamps.
 
 Use a compatible camera clock so object metadata and motion cells align to the recording.

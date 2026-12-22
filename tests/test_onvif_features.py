@@ -234,3 +234,90 @@ def test_feature_modes_validate(tmp_path):
     path.write_text("aiport:\n  use_camera_features:\n    motion_cells: force\n")
     with pytest.raises(ValueError, match="auto or off"):
         load_config(path)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+async def test_sync_protect_object_rules(monkeypatch, supported):
+    profile = features.OnvifProfile(MEDIA2, URL("http://192.0.2.20/media2"), "high", "analytics", True)
+    caps = features.OnvifCapabilities(
+        services={ANALYTICS: URL("http://192.0.2.20/analytics")},
+        profile=profile, object_types=frozenset({"person", "vehicle", "animal"}),
+    )
+    description = (
+        '<tt:RuleDescription Name="tt:ObjectDetection"><tt:Parameters>'
+        '<tt:SimpleItemDescription Name="ClassFilter"/><tt:SimpleItemDescription Name="ConfidenceLevel"/>'
+        '<tt:ElementItemDescription Name="Field"/></tt:Parameters></tt:RuleDescription>'
+        if supported else '<tt:RuleDescription Name="tt:MotionRegionDetector"/>'
+    )
+    requests = {}
+
+    async def call(endpoint, name, fields="", **kwargs):
+        requests[name] = fields
+        assert endpoint.url == caps.services[ANALYTICS]
+        assert "<rpc:ConfigurationToken>analytics</rpc:ConfigurationToken>" in fields
+        if name == "GetSupportedRules":
+            return xml(ANALYTICS, "GetSupportedRulesResponse", f"<r:SupportedRules>{description}</r:SupportedRules>")
+        if name == "GetRules":
+            return xml(ANALYTICS, "GetRulesResponse", (
+                '<r:Rule Name="keystone-object-1" Type="tt:ObjectDetection"/>'
+                '<r:Rule Name="keystone-object-2" Type="tt:ObjectDetection"/>'
+                '<r:Rule Name="external" Type="tt:ObjectDetection"/>'
+                '<r:Rule Name="motion" Type="tt:MotionRegionDetector"/>'
+            ))
+        return xml(ANALYTICS, name + "Response", "")
+
+    monkeypatch.setattr(features, "_Client", Mock(return_value=Mock(call=AsyncMock(side_effect=call))))
+    zones = [
+        SmartZone(1, [(0, 0), (1000, 0), (1000, 1000)], {"vehicle", "person"}, sensitivity=50),
+        SmartZone(3, [(100, 100), (900, 100), (900, 900)], {"vehicle"}, sensitivity=70),
+    ]
+    await features.sync_onvif_object_rules(STREAM, caps, zones, {"vehicle"})
+    if not supported:
+        assert set(requests) == {"GetSupportedRules"}
+        return
+    assert 'Name="keystone-object-1" Type="tt:ObjectDetection"' in requests["ModifyRules"]
+    assert 'Name="ConfidenceLevel" Value="0.55"' in requests["ModifyRules"]
+    assert 'Name="ClassFilter" Value="Vehicle"' in requests["ModifyRules"]
+    assert '<tt:Point x="-1" y="1"/>' in requests["ModifyRules"]
+    assert 'Name="keystone-object-3" Type="tt:ObjectDetection"' in requests["CreateRules"]
+    assert 'Name="ConfidenceLevel" Value="0.37"' in requests["CreateRules"]
+    assert requests["DeleteRules"].endswith("<rpc:RuleName>keystone-object-2</rpc:RuleName>")
+    assert "external" not in requests["DeleteRules"]
+    assert "motion" not in requests["DeleteRules"]
+
+
+async def test_protect_sensitivity_is_synchronized_on_settings_and_metadata_connection(tmp_path, monkeypatch):
+    cfg = Config(state_dir=tmp_path)
+    cfg.aiport.use_camera_onvif_capabilities = True
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=Mock())
+    profile = features.OnvifProfile(MEDIA2, URL("http://192.0.2.20/media2"), "high", "analytics", True)
+    caps = features.OnvifCapabilities(
+        profile=profile, object_types=frozenset({"person", "vehicle", "animal"}),
+    )
+    cam = PairedCameraState(device_id=CAMERA, stream_url=STREAM, onvif_capabilities=caps, onvif_auto_detector=True)
+    svc._cameras[CAMERA] = cam
+    sync = AsyncMock()
+    monkeypatch.setattr("keystone.aiport.sync_onvif_object_rules", sync)
+    await svc._dispatch_rpc("ChangeSmartDetectSettings", {
+        "deviceID": CAMERA, "objectTypes": ["vehicle"],
+        "zones": {"1": {"coord": [0, 0, 1000, 0, 1000, 1000], "sensitivity": 70}},
+    })
+    assert cam.zones[0].sensitivity == 70
+    sync.assert_awaited_once_with(STREAM, caps, cam.zones, {"vehicle"})
+    from keystone.onvif_metadata import aligned_metadata_frames
+
+    async def disconnected_metadata(*args):
+        yield None
+
+    monkeypatch.setattr("keystone.onvif_metadata.metadata_frames", disconnected_metadata)
+    assert [batch async for batch in aligned_metadata_frames(svc, cam)] == [None]
+    assert sync.await_count == 2
+    ensure = Mock()
+    monkeypatch.setattr(svc, "_ensure_analyzer", ensure)
+    await svc._dispatch_rpc("ChangeSmartDetectSettings", {"deviceID": CAMERA, "objectTypes": []})
+    assert not cam.onvif_auto_detector
+    sync.assert_awaited_with(STREAM, caps, cam.zones, set())
+    await svc._dispatch_rpc("ChangeSmartDetectSettings", {"deviceID": CAMERA, "objectTypes": ["vehicle"]})
+    assert cam.onvif_auto_detector
+    sync.assert_awaited_with(STREAM, caps, cam.zones, {"vehicle"})
+    assert ensure.call_count == 2

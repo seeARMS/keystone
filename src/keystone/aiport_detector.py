@@ -916,6 +916,7 @@ class SmartZone:
     zone_id: int
     polygon: list[tuple[float, float]]
     object_types: set[str] | None = None
+    sensitivity: float | None = None
 
 
 def point_in_polygon(px: float, py: float, polygon: list[tuple[float, float]]) -> bool:
@@ -960,7 +961,10 @@ def parse_protect_zones(raw_zones: Any) -> list[SmartZone]:
             if isinstance(raw_types, list)
             else None
         )
-        parsed.append(SmartZone(zone_id=zid, polygon=polygon, object_types=obj_types))
+        sensitivity = val.get("sensitivity")
+        if not isinstance(sensitivity, (int, float)) or not 0 <= sensitivity <= 100:
+            sensitivity = None
+        parsed.append(SmartZone(zone_id=zid, polygon=polygon, object_types=obj_types, sensitivity=sensitivity))
     return sorted(parsed, key=lambda z: z.zone_id)
 
 

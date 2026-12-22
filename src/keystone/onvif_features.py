@@ -2,20 +2,24 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 from contextlib import suppress
 from dataclasses import dataclass, field
 from xml.dom.minidom import Element
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 import aiohttp
 from yarl import URL
 
+from .aiport_detector import SmartZone
 from .onvif_discovery import discover_services
 from .onvif_events import (
     ANALYTICS,
     MEDIA,
     MEDIA2,
     SCHEMA,
+    _bindings,
     _camera_session,
     _child,
     _children,
@@ -26,6 +30,8 @@ from .onvif_events import (
     onvif_endpoint_url,
 )
 from .onvif_substream import _get_stream_uri_fields, _same_stream_target
+
+LOG = logging.getLogger(__name__)
 
 OBJECT_TYPES = {
     "human": "person", "person": "person", "vehicle": "vehicle", "car": "vehicle",
@@ -162,3 +168,90 @@ async def discover_onvif_capabilities(stream_url: str, mac: str) -> OnvifCapabil
                 return OnvifCapabilities(services, profile, object_types, cells, images, preview)
     except (aiohttp.ClientError, OSError, TimeoutError, ValueError):
         return OnvifCapabilities()
+
+
+# Rule names identify only those managed by this client; other camera rules
+# remain independently configurable.
+_OBJECT_RULE_PREFIX = "keystone-object-"
+_OBJECT_CLASSES = {"person": "Human", "vehicle": "Vehicle", "animal": "Animal"}
+_FULL_FRAME = [(0, 0), (1000, 0), (1000, 1000), (0, 1000)]
+
+
+def _object_rule_type(node: Element, attribute: str) -> bool:
+    prefix, _, local = node.getAttribute(attribute).rpartition(":")
+    binding = f"xmlns:{prefix}" if prefix else "xmlns"
+    return local == "ObjectDetection" and _bindings(node).get(binding) == SCHEMA
+
+
+def _object_rule_fields(zones: list[SmartZone] | None, enabled: set[str]) -> dict[str, str]:
+    desired = {}
+    for zone in zones if zones is not None else [SmartZone(1, _FULL_FRAME)]:
+        types = enabled if zone.object_types is None else enabled & zone.object_types
+        classes = " ".join(sorted(_OBJECT_CLASSES[kind] for kind in types if kind in _OBJECT_CLASSES))
+        if not classes:
+            continue
+        polygon = zone.polygon if len(zone.polygon) >= 3 else _FULL_FRAME
+        if not all(math.isfinite(value) and 0 <= value <= 1000 for point in polygon for value in point):
+            raise ValueError("Invalid Protect smart detection polygon")
+        confidence = (1000 - 9 * zone.sensitivity) / 1000 if zone.sensitivity is not None else 0.75
+        points = "".join(f'<tt:Point x="{x / 500 - 1:.9g}" y="{1 - y / 500:.9g}"/>' for x, y in polygon)
+        name = f"{_OBJECT_RULE_PREFIX}{zone.zone_id}"
+        desired[name] = (
+            f'<rpc:Rule Name={quoteattr(name)} Type="tt:ObjectDetection"><tt:Parameters>'
+            f'<tt:SimpleItem Name="ClassFilter" Value={quoteattr(classes)}/>'
+            f'<tt:SimpleItem Name="ConfidenceLevel" Value="{confidence:.9g}"/>'
+            f'<tt:ElementItem Name="Field"><tt:Polygon>{points}</tt:Polygon></tt:ElementItem>'
+            '</tt:Parameters></rpc:Rule>'
+        )
+    return desired
+
+
+async def sync_onvif_object_rules(
+    stream_url: str, capabilities: OnvifCapabilities,
+    zones: list[SmartZone] | None, enabled: set[str],
+) -> None:
+    """Synchronize Protect rules with a camera advertising standard configurable object rules."""
+    profile = capabilities.profile
+    endpoint_url = capabilities.services.get(ANALYTICS)
+    if not profile or not profile.analytics_token or endpoint_url is None:
+        return
+    try:
+        stream = URL(stream_url)
+        desired = _object_rule_fields(zones, enabled & capabilities.object_types)
+        token = f"<rpc:ConfigurationToken>{escape(profile.analytics_token)}</rpc:ConfigurationToken>"
+        endpoint = _Endpoint(endpoint_url)
+        async with _camera_session() as session, asyncio.timeout(8):
+            client = _Client(session, stream.user or "", stream.password or "", challenge=True)
+            try:
+                supported = await client.call(endpoint, "GetSupportedRules", token, namespace=ANALYTICS, timeout=2)
+            except _ProtocolError:
+                return
+            for description in supported.getElementsByTagNameNS(SCHEMA, "RuleDescription"):
+                if not _object_rule_type(description, "Name"):
+                    continue
+                parameters = _child(description, "Parameters", SCHEMA)
+                simple = {item.getAttribute("Name") for item in _children(parameters, "SimpleItemDescription", SCHEMA)}
+                fields = {item.getAttribute("Name") for item in _children(parameters, "ElementItemDescription", SCHEMA)}
+                if {"ClassFilter", "ConfidenceLevel"} <= simple and "Field" in fields:
+                    break
+            else:
+                return
+            current = await client.call(endpoint, "GetRules", token, namespace=ANALYTICS, timeout=2)
+            owned = {
+                rule.getAttribute("Name") for rule in _children(current, "Rule", ANALYTICS)
+                if _object_rule_type(rule, "Type") and rule.getAttribute("Name").startswith(_OBJECT_RULE_PREFIX)
+            }
+            for operation, names in (
+                ("ModifyRules", sorted(owned & desired.keys())),
+                ("DeleteRules", sorted(owned - desired.keys())),
+                ("CreateRules", sorted(desired.keys() - owned)),
+            ):
+                if not names:
+                    continue
+                fields = "".join(
+                    desired[name] if operation != "DeleteRules" else f"<rpc:RuleName>{escape(name)}</rpc:RuleName>"
+                    for name in names
+                )
+                await client.call(endpoint, operation, token + fields, namespace=ANALYTICS, timeout=2)
+    except (aiohttp.ClientError, OSError, TimeoutError, ValueError) as exc:
+        LOG.warning("ONVIF object settings synchronization failed (%s)", type(exc).__name__)
