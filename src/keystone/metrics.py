@@ -246,6 +246,23 @@ def render_metrics(status: Mapping[str, Any]) -> str:
         "Unix time of the last failed caption.",
         _seconds(worker.get("captionLastErrorAt")),
     )
+    failover = [
+        ({"backend": role}, backend)
+        for role, backend in _sub(_sub(status, "vision"), "failover").items()
+        if isinstance(backend, Mapping)
+    ]
+    out.family(
+        "keystone_vision_answers_total",
+        "counter",
+        "Vision requests answered with vision.fallback configured, by backend.",
+        [(labels, backend.get("captions")) for labels, backend in failover],
+    )
+    out.family(
+        "keystone_vision_backend_up",
+        "gauge",
+        "0 while a vision backend is marked down, with vision.fallback configured.",
+        [(labels, not backend.get("down")) for labels, backend in failover],
+    )
     out.counter("keystone_stt_segments_total", "Speech segments transcribed.", worker.get("sttSegments"))
     out.counter("keystone_stt_empty_total", "Speech jobs that found no speech.", worker.get("sttEmpty"))
     out.family(

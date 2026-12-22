@@ -266,16 +266,16 @@ class OpenVinoCaptioner:
         self._waiting: set[asyncio.Future[str]] = set()  # captions submitted to the thread, not yet done
         self._closing = threading.Event()
         self._publish_lock = threading.Lock()  # close() and a finishing load never both win
-        self._prepare_lock = asyncio.Lock()
+        self._load: asyncio.Future[None] | None = None  # shared, so a cancelled caller never queues a second load
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keystone-vlm")
 
     # -- loading -------------------------------------------------------------------------------
     async def prepare(self) -> None:
-        async with self._prepare_lock:
-            if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
-                return
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(self._executor, self._load_sync)
+        if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
+            return
+        if self._load is None or self._load.done():
+            self._load = asyncio.get_running_loop().run_in_executor(self._executor, self._load_sync)
+        await asyncio.shield(self._load)
 
     def _check_closing(self) -> None:
         if self._closing.is_set():

@@ -170,6 +170,16 @@ vision:
   cross_camera_min_similarity: 0.62 # Strong CLIP cosine similarity match across cameras
   cross_camera_relaxed_similarity: 0.35 # Lower same-class floor for angle/lighting shifts (e.g. front->rear, outdoor->indoor/IR)
   cross_camera_max_sightings: 3     # Max chronological other-camera sightings included in the prompt
+  # Optional second backend that captions while the one above is down. timeout_seconds above then covers
+  # both attempts. A backend that is down is checked again after 60 s, then less often, up to every
+  # 15 minutes. Nothing is inherited: set the fallback's own api_key and extra_body if it needs them.
+  # fallback:
+  #   provider: openvino              # Any provider above. openvino needs no server; the others need base_url and model.
+  #   model: qwen3-vl-2b
+  #   # provider: ollama
+  #   # base_url: http://192.0.2.21:11434
+  #   # model: qwen3.5:4b
+  #   # api_key: "${MY_FALLBACK_KEY}"
 
 # Hardware acceleration for ONNX Runtime and AI Port FFmpeg decode.
 # Install OpenVINO support with: pip install -e ".[openvino]" (or replace onnxruntime with onnxruntime-openvino).

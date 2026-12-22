@@ -415,6 +415,41 @@ describe("services", () => {
     })
   })
 
+  it("shows which vision backend answers when a fallback is configured", () => {
+    const backend = { provider: "ollama", down: false, lastError: null, captions: 40 }
+    const withBackends = (primary: object, fallback: object, vision: object = {}) =>
+      service("vision", {
+        vision: {
+          provider: "ollama", model: "remote", ready: true, ...vision,
+          failover: {
+            primary: { ...backend, model: "remote", ...primary },
+            fallback: { ...backend, model: "backup", captions: 2, ...fallback },
+          },
+        },
+        worker: {},
+      }, [])
+
+    const healthy = withBackends({}, {})
+    expect(healthy).toMatchObject({ tone: "ok", state: "Ready" })
+    expect(healthy.error).toBeUndefined()
+    expect(healthy.rows.slice(1).map((r) => r.value)).toEqual(["backup · standby", "40 primary · 2 fallback"])
+
+    const down = { down: true, lastError: "HTTP 500" }
+    const onFallback = withBackends(down, {})
+    expect(onFallback).toMatchObject({
+      tone: "warn", state: "On fallback", error: "HTTP 500", errorLabel: "Primary vision backend is down",
+    })
+    expect(onFallback.rows[1].value).toBe("backup · answering")
+
+    const noFallback = withBackends({}, down)
+    expect(noFallback).toMatchObject({ tone: "ok", errorLabel: "Fallback vision backend is down" })
+    expect(noFallback.rows[1]).toMatchObject({ value: "backup · down", title: "HTTP 500" })
+
+    expect(withBackends(down, down, { ready: false, lastError: "HTTP 500" })).toMatchObject({
+      tone: "error", state: "Failing", error: "HTTP 500",
+    })
+  })
+
   it("shows the built-in OpenVINO caption model, its device and download progress", () => {
     const base = { provider: "openvino", model: "qwen3-vl-4b", baseUrl: "", frameLayout: "strip" }
     const local = {

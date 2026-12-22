@@ -16,13 +16,15 @@ from .config import AccelerationConfig, VisionConfig
 class VisionClient(_vlm.VisionClient):
     """Adds ``vision.provider: openvino`` (the built-in caption model) and Keystone's User-Agent."""
 
-    def __init__(self, config: VisionConfig, *, acceleration: AccelerationConfig | None = None) -> None:
+    def __init__(
+        self, config: VisionConfig, *, acceleration: AccelerationConfig | None = None, has_fallback: bool = False
+    ) -> None:
         transport = None
         if config.captions_enabled and config.provider.lower() == "openvino":
             from .vlm_openvino import OpenVinoCaptioner
 
             transport = OpenVinoCaptioner(config, acceleration)
-        super().__init__(config, transport=transport, user_agent=USER_AGENT)
+        super().__init__(config, transport=transport, user_agent=USER_AGENT, has_fallback=has_fallback)
 
 
 def __getattr__(name: str) -> Any:
