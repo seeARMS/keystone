@@ -105,12 +105,28 @@ class BasicMotionDelivery:
         self, sample: MotionSample, policy: BasicMotionPolicy, gate: aiport_detector.MotionGate | None,
         exclude_zones: list[aiport_detector.SmartZone], edge: Callable[..., dict[str, Any]], *, smart: bool,
     ) -> None:
-        active = {
+        self.observe_local(sample, policy, self.polygon_zone_ids(policy, gate, exclude_zones), edge, smart=smart)
+
+    @staticmethod
+    def polygon_zone_ids(
+        policy: BasicMotionPolicy, gate: aiport_detector.MotionGate | None,
+        exclude_zones: list[aiport_detector.SmartZone],
+    ) -> set[int]:
+        return {
             zone.zone_id for zone in policy.polygons if gate is not None and gate.box_has_motion(
                 (0, 0, 1, 1), mask=aiport_detector.build_motion_zone_mask(aiport_detector.MOTION_GRID_SHAPE, [zone], exclude_zones, frozenset()),
                 pixel_delta=gate.pixel_delta, min_active_fraction=gate.active_fraction, min_mean=gate.threshold,
             )
         }
+
+    def end_local(self) -> None:
+        self._local.clear()
+
+    def observe_local(
+        self, sample: MotionSample, policy: BasicMotionPolicy, zones: tuple[int, ...] | set[int],
+        edge: Callable[..., dict[str, Any]], *, smart: bool,
+    ) -> None:
+        active = set(zones)
         for zone in self._local.keys() | active:
             delivery = self._local.get(zone)
             if delivery is None:
@@ -130,6 +146,9 @@ class BasicMotionDelivery:
             if (first := delivery._first) is not None:
                 # Complete the zone's interval on the camera's existing delivery queue.
                 delivery._pending = self._pending
+                preview = next((item for item in self._recent if item.jpeg and first.wall_ms <= item.wall_ms <= end_wall), None)
+                if preview is not None:
+                    delivery._recent.append(preview)
                 delivery.enqueue(edge("start", first.wall_ms, first.stream_ms), edge("stop", end_wall, end_stream),
                                  delivery._started_under, sample)
 
@@ -175,10 +194,10 @@ class BasicMotionDelivery:
         if len(self._pending) >= 64:
             return
         lo, hi = start["clockWall"], stop["clockWall"]
-        sample = next((f for f in (first, *self._recent, current) if f and lo <= f.wall_ms <= hi), None)
+        sample = next((f for f in (first, *self._recent, current) if f and f.jpeg and lo <= f.wall_ms <= hi), None)
         # For a pulse entirely between samples, the first scene just after its
         # clear is useful only on the same uninterrupted stream and policy.
-        if sample is None and current and 0 <= current.wall_ms - hi <= current.period_ms:
+        if sample is None and current and current.jpeg and 0 <= current.wall_ms - hi <= current.period_ms:
             sample = current
         preview = None
         if sample is not None:

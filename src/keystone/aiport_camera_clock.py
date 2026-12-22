@@ -19,6 +19,7 @@ VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
 MAX_CAPTURE_CLOCK_SKEW_MS = 250
+RELATIVE_REFERENCE_LIMIT_MS = 10 * 365 * 86_400_000
 
 
 def frame_clock_changed(
@@ -99,7 +100,7 @@ class CameraClock:
         if version_flags >> 24 != 1:
             return
         reference_ms = (ntp * 1000 >> 32) - NTP_UNIX_SECONDS * 1000
-        relative = reference_ms < 10 * 365 * 86_400_000
+        relative = reference_ms < RELATIVE_REFERENCE_LIMIT_MS
         if reference_ms <= 0 or (not relative and arrival_wall_ms is None):
             return
         pts_ms = pts * 1000 // VIDEO_TIMESCALE
@@ -151,6 +152,10 @@ class CameraClock:
             if abs(self._offset_minima[0][1] + wall_offset_ms) <= MAX_CAPTURE_CLOCK_SKEW_MS:
                 self._utc_trusted = True
                 self.origin_mono_ms = -wall_offset_ms
+
+    @property
+    def reference_is_utc(self) -> bool:
+        return self.last_reference_ms is not None and self.last_reference_ms >= RELATIVE_REFERENCE_LIMIT_MS
 
     @property
     def utc_trusted(self) -> bool:

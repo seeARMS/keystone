@@ -586,6 +586,8 @@ class AiPortConfig:
     camera_motion_events: str = "off"
     ordinary_motion_events: bool | str | None = None
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
+    use_camera_onvif_capabilities: bool = False
+    use_camera_features: dict[str, str] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
     # analyze_max_width, ffmpeg also emits frames at this width; at or below it (or 0), snapshots
@@ -661,6 +663,9 @@ class AiPortConfig:
     package_scan_interval_seconds: float = 2.0
     package_threads: int = 2
 
+    def camera_feature(self, name: str) -> bool:
+        return self.use_camera_onvif_capabilities and self.use_camera_features.get(name, "auto") == "auto"
+
 
 @dataclass
 class Config:
@@ -709,6 +714,18 @@ class Config:
         if motion_mode is not None and not isinstance(motion_mode, bool) and motion_mode != "auto":
             raise ValueError("aiport.ordinary_motion_events must be true, false, or auto")
         self.aiport.ordinary_motion_events = motion_mode
+        if not isinstance(self.aiport.use_camera_onvif_capabilities, bool):
+            raise ValueError("aiport.use_camera_onvif_capabilities must be boolean")
+        features = self.aiport.use_camera_features
+        if not isinstance(features, dict):
+            raise ValueError("aiport.use_camera_features must be a mapping")
+        for feature, value in features.items():
+            if feature not in {"smart_detection", "motion_cells", "detection_images", "snapshots"}:
+                raise ValueError("Unknown ONVIF camera feature")
+            if value is False:
+                features[feature] = "off"
+            elif value not in ("auto", "off"):
+                raise ValueError("aiport.use_camera_features values must be auto or off")
         if not self.device.enabled and not self.aiport.enabled:
             raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
