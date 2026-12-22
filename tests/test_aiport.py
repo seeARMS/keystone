@@ -3309,9 +3309,11 @@ def ordinary_camera(tmp_path, monkeypatch):
     return svc, cam, settings, send, frame
 
 
+@pytest.mark.parametrize("mode", [None, True, "auto"])
 @pytest.mark.parametrize("change", ["repeat", "disable", "partial", "linger", "exclude", "lost", "epoch", "unpair"])
-async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change):
+async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change, mode):
     svc, cam, settings, send, frame = ordinary_camera
+    svc.config.aiport.ordinary_motion_events = mode
     rpc = svc._dispatch_rpc
     await rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))
