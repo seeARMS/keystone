@@ -1,4 +1,4 @@
-"""Opt-in experiment for timing native Protect camera detections."""
+"""Synchronize camera frames, recordings and detections."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
 MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
+MAX_CAPTURE_CLOCK_SKEW_MS = 250
 
 
 def frame_clock_changed(
@@ -32,13 +33,15 @@ def frame_clock_changed(
 
 
 class CameraClock:
-    """Estimate a monotonic-clock origin from a stream-copy output."""
+    """Map the camera reference clock and media PTS onto the recording clock."""
 
     def __init__(self) -> None:
+        self.rtcp_seen = False
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
         self._next_frame_index = 1
         self._discard_before = 1
         self._retained_index: int | None = None
+        self.last_frame_pts_ms: int | None = None
         self.origin_mono_ms: float | None = None
         self._offset_minima: deque[tuple[int, int]] = deque()
         self.reference_at_zero_ms: int | None = None
@@ -49,6 +52,8 @@ class CameraClock:
         self._output_wall_offset_ms = 0
         self._output_wall_ms = 0
         self.failed = False
+        self.recording_disabled = False
+        self._utc_trusted = False
         self.samples = 0
         self.last_reference_ms: int | None = None
         self.last_pts_ms: int | None = None
@@ -76,6 +81,9 @@ class CameraClock:
             "-movflags", "+empty_moov+frag_every_frame",
             "-video_track_timescale", str(VIDEO_TIMESCALE), "-write_prft", "wallclock",
             "-flush_packets", "1", "-f", "mp4", f"pipe:{probe_fd}",
+            # Confirm the camera supplies producer reference times on this connection.
+            "-map", "0:v:0", "-c:v", "copy",
+            "-flush_packets", "1", "-f", "framecrc", "pipe:2",
         ]
 
     @staticmethod
@@ -84,16 +92,15 @@ class CameraClock:
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
-    def observe(self, payload: bytes, arrival_mono_ms: int) -> None:
+    def observe(self, payload: bytes, arrival_mono_ms: int, arrival_wall_ms: int | None = None) -> None:
         if self.failed:
             return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
         if version_flags >> 24 != 1:
             return
         reference_ms = (ntp * 1000 >> 32) - NTP_UNIX_SECONDS * 1000
-        # This experiment targets relative clocks. The muxer can synthesize
-        # an absolute reference from its local clock when RTCP is missing.
-        if not 0 < reference_ms < 10 * 365 * 86_400_000:
+        relative = reference_ms < 10 * 365 * 86_400_000
+        if reference_ms <= 0 or (not relative and arrival_wall_ms is None):
             return
         pts_ms = pts * 1000 // VIDEO_TIMESCALE
         at_zero = reference_ms - pts_ms
@@ -114,6 +121,10 @@ class CameraClock:
         if reference_shift or (
             self.last_reference_ms is not None and reference_ms < self.last_reference_ms
         ):
+            if self._utc_trusted:
+                self.failed = True
+                LOG.warning("AI Port camera capture clock changed; using receipt timestamps until reconnect")
+                return
             if self.calibrated:
                 assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None
                 self.calibration_history.append((
@@ -132,8 +143,18 @@ class CameraClock:
         if self.reference_at_zero_ms is None:
             self.reference_at_zero_ms = at_zero
             self.calibration_pts_ms = pts_ms
-        self._update_origin(pts_ms, arrival_mono_ms - reference_ms, elapsed_pts_ms)
+        if not self._utc_trusted:
+            self._update_origin(pts_ms, arrival_mono_ms - reference_ms, elapsed_pts_ms)
         self.samples += 1
+        if self.samples == MIN_CALIBRATION_SAMPLES and not relative and arrival_wall_ms is not None:
+            wall_offset_ms = arrival_wall_ms - arrival_mono_ms
+            if abs(self._offset_minima[0][1] + wall_offset_ms) <= MAX_CAPTURE_CLOCK_SKEW_MS:
+                self._utc_trusted = True
+                self.origin_mono_ms = -wall_offset_ms
+
+    @property
+    def utc_trusted(self) -> bool:
+        return not self.recording_disabled and self.calibrated and self._utc_trusted
 
     def _update_origin(self, pts_ms: int, offset_ms: int, elapsed_pts_ms: int) -> None:
         # Keep only candidates that can still become the minimum as older samples expire.
@@ -170,7 +191,8 @@ class CameraClock:
                 if kind == b"prft" and remaining == 24:
                     resets = self.resets
                     samples = self.samples
-                    self.observe(await stream.readexactly(24), time.monotonic_ns() // 1_000_000)
+                    self.observe(await stream.readexactly(24), time.monotonic_ns() // 1_000_000,
+                                 time.time_ns() // 1_000_000 if self.rtcp_seen else None)
                     if self.resets != resets:
                         LOG.info("AI Port camera clock reset cam=%s; recalibrating", device_id)
                     if self.samples == MIN_CALIBRATION_SAMPLES and samples != self.samples:
@@ -207,7 +229,9 @@ class CameraClock:
     async def read_stderr(self, stream: asyncio.StreamReader) -> bytes:
         tail = bytearray()
         while line := await stream.readline():
-            if line.startswith(b"keystone_frame "):
+            if line.startswith((b"#", b"0,")):
+                self.rtcp_seen |= b"Producer Reference Time" in line
+            elif line.startswith(b"keystone_frame "):
                 if not self.failed:
                     try:
                         _, ticks, time_base = line.split()
@@ -228,6 +252,7 @@ class CameraClock:
         """Return the timestamp and its calibration identity, or None for read time."""
         source = self if pts_source is None else pts_source
         target = source._retained_index
+        source.last_frame_pts_ms = None
         try:
             if not source.failed:
                 if target is not None and source._next_frame_index > target:
@@ -245,13 +270,16 @@ class CameraClock:
                         # Losing one PTS makes the remaining FIFO association unsafe.
                         source.failed = True
                     else:
-                        calibration = None if self.failed else self._calibration_for_pts(pts_ms)
+                        calibration = None if self.failed or (self.recording_disabled and self._utc_trusted) else self._calibration_for_pts(pts_ms)
                         if calibration is not None:
+                            source.last_frame_pts_ms = pts_ms
                             pts_origin_ms, epoch = calibration
                             # Arrival calibration stays on the monotonic clock. Apply host
                             # and Protect wall-clock corrections only when stamping the frame.
                             wall_offset_ms = read_wall_ms - read_mono_ms
-                            wall_ms = min(pts_origin_ms + pts_ms + wall_offset_ms, read_wall_ms)
+                            wall_ms = pts_origin_ms + pts_ms + wall_offset_ms
+                            if not self._utc_trusted:
+                                wall_ms = min(wall_ms, read_wall_ms)
                             return self._timestamp_in_protect_clock(wall_ms, epoch, wall_offset_ms)
             # Read timestamps can be far ahead of the camera timeline during a backlog.
             return read_wall_ms, None

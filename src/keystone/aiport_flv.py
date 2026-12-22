@@ -38,7 +38,7 @@ _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 _STDERR_DRAIN_TIMEOUT = 0.2
 _SINK_CLOSE_TIMEOUT_SECONDS = 2.0
-_CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
+_CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4|framecrc)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
 _LOCAL_GAP_MS = 1000  # A longer jump between video tags is a gap in the camera's video
 
@@ -591,9 +591,9 @@ class VideoPacket:
     wire: bytes  # shares the recording relay's extended FLV tag
     has_picture: bool
 
-    @property
-    def composition_ms(self) -> int:
-        return int.from_bytes(self.wire[13:16], "big", signed=True)
+    @staticmethod
+    def composition_ms(wire: bytes) -> int:
+        return int.from_bytes(wire[13:16], "big", signed=True)
 
 
 def _avc_packet_content(config: bytes, wire: bytes) -> tuple[bool, bool]:
@@ -714,7 +714,7 @@ class MotionVideoReplay:
         self._next_timing_number = first.number
         self._opened_ms = int(time.monotonic() * 1000)
         self._sample_ms = _fps_time_base(detect_fps)
-        self._origin_pts_ms = first.stream_ms + first.composition_ms
+        self._origin_pts_ms = first.stream_ms + VideoPacket.composition_ms(first.wire)
         self._samples: dict[int, _ReplaySample] = {}
         self._selected = _ReplaySample(self._origin_pts_ms, first.mono_ms, first.mono_ms)
         self.overflowed = False
@@ -725,7 +725,7 @@ class MotionVideoReplay:
             return
         # Replay feeds setpts=PTS-STARTPTS,fps. FFmpeg rounds each picture's PTS to a
         # sample index and keeps the last picture in presentation order for that index.
-        pts = packet.stream_ms + packet.composition_ms
+        pts = packet.stream_ms + VideoPacket.composition_ms(packet.wire)
         ticks = (pts - self._origin_pts_ms) * self._sample_ms.denominator
         unit = self._sample_ms.numerator
         index = (abs(ticks) + unit // 2) // unit  # AV_ROUND_NEAR_INF rounds ties away from zero.
@@ -1178,6 +1178,8 @@ class FlvStreamRelay:
             sequence = build_flv_tag(tag_type, self._avc_sequence, video[0][0], extended=False)
             tags = [wire[:-_EXTENDED_TRAILER.size] for _, wire in video]
             subscription.first_ts_ms = video[0][0]
+            if self._camera_clock is not None and self._camera_clock.utc_trusted:
+                subscription.first_ts_ms += VideoPacket.composition_ms(video[0][1])
             if self._gop_anchors and self._gop_anchors[0][0] == video[0][0]:
                 for ts_ms, wall_ms in self._gop_anchors:
                     subscription.record_wall_anchor(ts_ms, wall_ms)
@@ -1808,7 +1810,8 @@ class FlvStreamRelay:
         last_audio_dts: int | None = None,
     ) -> bool:
         bootstrap_ts = gop_tags[0][0] if gop_tags else ts_ms
-        wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+        wall_ms = self.last_wall_clock_ms if self._camera_clock is not None and self._camera_clock.utc_trusted else 0
+        wall_ms = wall_ms or (int(time.time() * 1000) + self._clock_offset_ms())
         bootstrap_wall_ms = max(0, wall_ms - max(0, ts_ms - bootstrap_ts))
 
         meta_data = (
@@ -2051,6 +2054,8 @@ class FlvStreamRelay:
             local_gop_tags: list[tuple[int, bytes]] = []
             local_gop_bytes = 0
             last_video_mono = time.monotonic()
+            recording_clock = self._camera_clock
+            clock_deadline = last_video_mono + header_timeout
 
             while not (self._stopped or self._audio_upgrade_pending) and (
                 self._sinks or self.has_local_consumers
@@ -2136,6 +2141,20 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
+                std_wire = tag_hdr + body_and_prev
+                wall_ms = None
+                composition_ms = None
+                if (recording_clock is not None and recording_clock.utc_trusted
+                        and (self._stream_established or is_keyframe)):
+                    composition_ms = (VideoPacket.composition_ms(std_wire)
+                                      if tag_type == _FLV_VIDEO and data_size >= 5 and data[1] == 0x01 else 0)
+                    if ts_ms + composition_ms < recording_clock.calibration_pts_ms:
+                        if self._stream_established:
+                            continue  # A packet predates the calibrated capture clock.
+                        composition_ms = None
+                    else:
+                        assert recording_clock.reference_at_zero_ms is not None
+                        wall_ms = recording_clock.reference_at_zero_ms + ts_ms
                 # Swap in audio at a GOP boundary once Protect has the video-only stream.
                 if is_keyframe and self._stream_established and self._live_audio_retry_due(now_mono):
                     LOG.info(
@@ -2159,7 +2178,6 @@ class FlvStreamRelay:
                             raise _VideoFormatChange(
                                 "video size changed from {}x{} to {}x{}".format(*sequence_dims, *inband_dims)
                             )
-                std_wire = tag_hdr + body_and_prev
                 clockrate = _FLV_CLOCKRATES.get(tag_type, _FLV_SCRIPT_CLOCKRATE)
                 dts = (audio_clock.advance(ts_ms) if tag_type == _FLV_AUDIO
                        else ts_ms * clockrate // _FLV_SCRIPT_CLOCKRATE)
@@ -2167,10 +2185,16 @@ class FlvStreamRelay:
                 if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
                         and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
                     self.motion_video.append(self._avc_sequence, raw_wire, is_keyframe, ts_ms, int(now_mono * 1000))
-                wall_ms = int(time.time() * 1000) + self._clock_offset_ms()
+                wall_ms = (int(time.time() * 1000) if wall_ms is None else wall_ms) + self._clock_offset_ms()
 
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established and cached_avc_seq is not None and is_keyframe:
+                        if self._requires_protect_avc and recording_clock is not None and composition_ms is None:
+                            if now_mono < clock_deadline and not recording_clock.failed and (
+                                not recording_clock.calibrated or recording_clock.utc_trusted
+                            ):
+                                continue
+                            recording_clock.recording_disabled = True
                         self._stream_established = True
                         self._transcode_verified |= self.transcoding
                         if self._consecutive_failures > 0:
@@ -2184,8 +2208,8 @@ class FlvStreamRelay:
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
                 if tag_type == _FLV_VIDEO:
-                    self.last_video_stream_clock_ms = ts_ms
-                    self.last_video_wall_clock_ms = wall_ms
+                    self.last_video_stream_clock_ms = ts_ms + (composition_ms or 0)
+                    self.last_video_wall_clock_ms = wall_ms + (composition_ms or 0)
 
                 # Keep raw video tags (including recovery-point SEI on open-GOP streams) for local decoders.
                 local_gop_tags, local_gop_bytes = _update_gop_cache(
@@ -2275,6 +2299,9 @@ class FlvStreamRelay:
             line = await proc.stderr.readline()
             if not line:
                 return
+            if self._camera_clock is not None and line.startswith((b"#", b"0,")):
+                self._camera_clock.rtcp_seen |= b"Producer Reference Time" in line
+                continue
             text = redact_stream_urls(
                 line.decode("utf-8", errors="replace").strip(),
                 stream_url=self.rtsp_url,
