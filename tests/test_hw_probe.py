@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,10 +42,12 @@ def linux_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(hw_probe, "permissions_allow_rw", lambda _path: False)
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
+    hw_probe._probe_nvdec.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
     yield dev, sysfs
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
+    hw_probe._probe_nvdec.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
 
 
@@ -166,8 +169,8 @@ def test_render_node_hint_blames_device_policy_when_permissions_allow(linux_devi
 
 
 @pytest.mark.parametrize("failure", [None, "no-frame", "driver", "timeout", "executable"])
-def test_nvdec_probes_a_hardware_frame_once(linux_devices, monkeypatch, failure, tmp_path):
-    ffmpeg = str(tmp_path / "ffmpeg")
+def test_nvdec_probes_a_hardware_frame_once(linux_devices, monkeypatch, failure):
+    ffmpeg = "ffmpeg"
     calls = []
 
     def run(argv, **kwargs):
@@ -202,6 +205,36 @@ def test_nvdec_probes_a_hardware_frame_once(linux_devices, monkeypatch, failure,
     else:
         assert video == {"ready": True, "backend": "nvdec", "device": None}
         assert warning is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(subprocess.TimeoutExpired(["ffmpeg"], 5), id="timeout"),
+        pytest.param(subprocess.CalledProcessError(1, ["ffmpeg"]), id="driver"),
+        pytest.param(FileNotFoundError(), id="executable"),
+        pytest.param(SimpleNamespace(stdout=b"short"), id="truncated-frame"),
+    ],
+)
+def test_nvdec_retries_only_failed_probes_after_one_minute(linux_devices, monkeypatch, failure):
+    now = 100.0
+    monkeypatch.setattr(hw_probe.time, "monotonic", lambda: now)
+    run = Mock(side_effect=[failure, SimpleNamespace(stdout=bytes(128 * 128 * 3 // 2)), FileNotFoundError()])
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    now += 59
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    assert run.call_count == 1
+    now += 1
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == ("nvdec", None)
+    now += 3600
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == ("nvdec", None)
+    assert run.call_count == 2
+
+    hw_probe._probe_nvdec.cache_clear()
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    assert run.call_count == 3
 
 
 @pytest.mark.parametrize("failure", [None, "permission", "driver", "timeout", "executable"])

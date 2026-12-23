@@ -127,6 +127,8 @@ KEYSTONE_ACCEL=cuda bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeA
 
 This requires a CUDA 13.0-compatible NVIDIA driver and GPU access for the `keystone` service user. The installer sets the service's library path and selects CUDA in new configurations. When switching an existing installation, set `provider: cuda` under `acceleration` in `/etc/keystone/config.yaml` and restart the service. See the [current native installer](https://github.com/seeARMS/keystone/blob/main/scripts/install.sh).
 
+For a Pascal or Volta GPU (for example a Tesla P100), add `KEYSTONE_CUDA_LEGACY=1` to install the legacy CUDA 12.8 stack instead; see [Older GPUs](/docs/hardware/nvidia/#older-gpus).
+
 ### Upgrades keep your backend [#upgrades-keep-your-backend]
 
 Upgrades with `KEYSTONE_ACCEL` unset or set to `auto` preserve an installed CUDA or OpenVINO backend, including the existing CUDA package versions. If both are installed, the installer defaults to OpenVINO. Set `KEYSTONE_ACCEL=cpu` to install the CPU wheel.

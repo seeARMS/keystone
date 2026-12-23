@@ -9,7 +9,7 @@ from keystone_perception.vlm import VisionClient, VisionConfig
 from keystone.event_clips import EventClips
 from keystone.web_ui import create_status_app
 
-PATHS = ["/v1/detect-diff", "/v1/extract-frame", "/v1/vlm/json"]
+PATHS = ["/v1/detect-diff", "/v1/extract-frame", "/v1/crop-frame", "/v1/vlm/json"]
 
 
 @pytest.mark.parametrize("path", PATHS)

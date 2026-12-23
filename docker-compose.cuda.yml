@@ -5,6 +5,9 @@ services:
     image: ghcr.io/seearms/keystone:${KEYSTONE_IMAGE_TAG:-latest}-cuda
     # For ARM64 or a local build, run docker build --target cuda -t keystone-cuda:local .
     # and set image: keystone-cuda:local above.
+    # For pre-Turing GPUs (Pascal, Volta — e.g. Tesla P100), build the
+    # legacy CUDA 12.8 stack instead (x86-64 only):
+    #   docker build --target cuda --build-arg KEYSTONE_CUDA_REQUIREMENTS=cuda-legacy-requirements.txt -t keystone-cuda-legacy:local .
     gpus: all
     environment:
       KEYSTONE_ACCEL_PROVIDER: ${KEYSTONE_ACCEL_PROVIDER:-cuda}

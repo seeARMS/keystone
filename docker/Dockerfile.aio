@@ -41,13 +41,18 @@ EXPOSE 443 5432 8080 8088 10001/udp
 ENTRYPOINT ["tini", "--", "/app/docker/aio-entrypoint.sh"]
 
 FROM runtime AS cuda
+# KEYSTONE_CUDA_REQUIREMENTS selects the dependency set: the default CUDA 13 stack
+# needs a Turing or newer GPU; cuda-legacy-requirements.txt (CUDA 12.8) also covers
+# Pascal and Volta GPUs such as the Tesla P100 (x86-64 only).
+ARG KEYSTONE_CUDA_REQUIREMENTS=cuda-requirements.txt
 # The CPU and GPU wheels install the same onnxruntime module.
-RUN --mount=type=bind,source=docker/cuda-requirements.txt,target=/tmp/cuda-requirements.txt \
-    --mount=type=cache,target=/root/.cache/pip \
+COPY docker/cuda-requirements.txt docker/cuda-legacy-requirements.txt /tmp/
+RUN --mount=type=cache,target=/root/.cache/pip \
     pip uninstall -y onnxruntime \
-    && pip install --only-binary=:all: -r /tmp/cuda-requirements.txt \
+    && pip install --only-binary=:all: -r "/tmp/${KEYSTONE_CUDA_REQUIREMENTS}" \
     && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
-    && ldconfig
+    && ldconfig \
+    && rm -f /tmp/cuda-requirements.txt /tmp/cuda-legacy-requirements.txt
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     NVIDIA_VISIBLE_DEVICES=all
 

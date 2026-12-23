@@ -205,25 +205,6 @@ const DECODE_LABELS: Record<VideoDecodeBackend, string> = {
   nvdec: "NVDEC",
 }
 
-function videoDecodeStatus(status: KeystoneStatus, accel: AccelerationStatus) {
-  const video = accel.hardware?.videoDecode
-  if (!video) return undefined
-  if (!video.ready || video.backend === "software") {
-    return accel.enabled === false || accel.ffmpegHwaccel === "none" ? "Software · hardware decode disabled" : "Software"
-  }
-  const active = status.aiport?.pairedCameras?.filter((cam) => cam.hwaccelBackend === video.backend).length ?? 0
-  const details = [DECODE_LABELS[video.backend]]
-  if (active) details.push(`active on ${active} ${active === 1 ? "camera" : "cameras"}`)
-  if (video.backend === "nvdec") {
-    const frames = num(status.worker?.nvdecFrames)
-    const retries = num(status.worker?.nvdecFallbacks)
-    if (frames) details.push(`${fmtInt(frames)} AI Key ${frames === 1 ? "frame" : "frames"}`)
-    if (retries) details.push(`${fmtInt(retries)} CPU ${retries === 1 ? "retry" : "retries"}`)
-  }
-  if (details.length === 1) details.push("available")
-  return details.join(" · ")
-}
-
 function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus) {
   const accelerators = accel.openvinoDevices?.filter(({ id }) => /^(?:GPU|NPU)(?:\.|$)/i.test(id)) ?? []
   const openvinoGpuCount = accelerators.filter(({ id }) => /^GPU(?:\.|$)/i.test(id)).length
@@ -238,9 +219,18 @@ function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus)
     const vendor = path === "/dev/kfd" ? "AMD" : "NVIDIA"
     if (!accel.hardware?.renderNodes.some((node) => node.vendor === vendor)) devices.add(vendor)
   }
+  const video = accel.hardware?.videoDecode
+  let videoDecode
+  if (video?.ready && video.backend !== "software") {
+    const backend = DECODE_LABELS[video.backend]
+    const active = status.aiport?.pairedCameras?.filter((cam) => cam.hwaccelBackend === video.backend).length ?? 0
+    videoDecode = active > 0 ? `${backend} · active on ${active} ${active === 1 ? "camera" : "cameras"}` : `${backend} · available`
+  } else if (video) {
+    videoDecode = accel.enabled === false || accel.ffmpegHwaccel === "none" ? "Software · hardware decode disabled" : "Software"
+  }
   return {
     devices: [...devices],
-    videoDecode: videoDecodeStatus(status, accel),
+    videoDecode,
     fallbacks: Object.entries(accel.fallbacks ?? {}).map(([model, fallback]) => ({
       model,
       requestedProvider: providerLabel(fallback.requestedProvider),

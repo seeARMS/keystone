@@ -61,8 +61,6 @@ export interface WorkerStatus {
   retroactiveFailed?: number
   retroactiveImagesIndexed?: number
   enhanceCompleted?: number
-  nvdecFrames?: number
-  nvdecFallbacks?: number
   [key: string]: unknown
 }
 

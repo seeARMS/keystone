@@ -1,0 +1,12 @@
+# CUDA 12.8 stack for pre-Turing GPUs: Pascal and Volta (for example the Tesla
+# P100, compute capability 6.0). CUDA 13.0 and onnxruntime-gpu 1.27+ dropped
+# those architectures, so this track stays on 1.26.0, the last PyPI release
+# whose CUDA provider embeds sm_60/sm_70 kernels (verified with cuobjdump:
+# 230 sm_60 cubins). Maxwell (compute capability 5.x) stays unsupported: the
+# provider's kernels start at sm_60. cuDNN is pinned because its 9.x engine
+# kernels for pre-Turing GPUs can disappear in a future 9.x release; 9.29.0.40
+# still ships sm_60/61 kernels. The remaining CUDA 12 libraries come from
+# onnxruntime-gpu's [cuda,cudnn] extra.
+# x86-64 only: this onnxruntime-gpu release has no ARM64 wheels.
+onnxruntime-gpu[cuda,cudnn]==1.26.0
+nvidia-cudnn-cu12==9.29.0.40

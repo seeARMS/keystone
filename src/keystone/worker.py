@@ -69,7 +69,6 @@ from keystone_perception.wildlife import (
 )
 from PIL import Image, ImageColor
 
-from .aiport_flv import terminate_process
 from .animal_reid import AnimalShadow, Detection, Region
 from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
@@ -84,7 +83,6 @@ from .event_clips import EventClips
 from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
-from .hw_probe import NVDEC_INPUT_ARGS, probe_video_decode
 from .lpr import (
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
@@ -127,7 +125,6 @@ _EXTRA_EXPORT_FETCH_TIMEOUT_S = 5.0
 _EXTRA_EXPORT_TOTAL_TIMEOUT_S = 10.0
 _EXTRA_EXPORT_HEADROOM_S = 20.0
 _EXTRA_FRAME_MAX_LATE_S = 0.1
-_NVDEC_FRAME_TIMEOUT_S = 5.0
 # Optional OpenAI plate reads keep the same headroom for the Protect callback.
 _PLATE_READER_HEADROOM_S = 20.0
 _CLASS_ATTR_KEYS: dict[str, frozenset[str]] = {
@@ -492,6 +489,7 @@ class _QueuedJob:
     deadline: float = field(compare=False)
     timings: dict[str, float] = field(default_factory=dict, compare=False)
     caption_skipped: bool = field(default=False, compare=False)
+    camera_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
     frame_write: asyncio.Task[None] | None = field(default=None, compare=False)
 
@@ -1267,6 +1265,20 @@ def event_detection_types(body: dict[str, Any]) -> set[str]:
     return {_DETECTION_ALIASES.get(k, k) for k in kinds} & _SNAPSHOT_TYPES
 
 
+def _disallowed_camera(
+    allows_camera: Callable[[str | None], bool],
+    *candidates: Any,
+) -> tuple[bool, str]:
+    """Return ``(False, primary)`` when allowed, or ``(True, bad_camera)`` when excluded."""
+    seen = [s for value in candidates if (s := str(value or "").strip())]
+    if not seen:
+        return (not allows_camera(""), "")
+    for candidate in seen:
+        if not allows_camera(candidate):
+            return (True, candidate)
+    return (False, seen[0])
+
+
 def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
     cam = (
@@ -1532,7 +1544,6 @@ class MediaClip(bytes):
     """A video export, with how far before the requested start its first frame is."""
 
     lead_s: float = 0.0
-    nvdec_failed: bool = False
 
 
 def export_lead_seconds(url: str, headers: Mapping[str, str]) -> float:
@@ -1664,8 +1675,6 @@ class WorkerService:
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
         self._export_retry_delays: tuple[float, ...] = (0.0, 3.0, 6.0)
-        self.nvdec_frames = 0
-        self.nvdec_fallbacks = 0
 
         self.active = 0
         self.completed = 0
@@ -1679,12 +1688,14 @@ class WorkerService:
         self._op_counts: Counter[str] = Counter()  # queued + active jobs per operation
         self.enhance_completed = 0
         self.enhance_failed = 0
+        self._enhance_skipped: Counter[str] = Counter({"camera": 0})
         self._queued_by_category: dict[str, int] = {"ram": 0, "stt": 0}
         self._active_by_category: dict[str, int] = {"ram": 0, "stt": 0}
         self.stt_completed = 0
         self.stt_failed = 0
         self.stt_segments = 0
         self.stt_empty = 0
+        self._stt_skipped: Counter[str] = Counter({"camera": 0})
         self.lpr_events = 0
         self.lpr_plates = 0
         self.lpr_uploads = 0
@@ -3104,8 +3115,6 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
-            "nvdecFrames": self.nvdec_frames,
-            "nvdecFallbacks": self.nvdec_fallbacks,
             "captionConsecutiveFailed": self.caption_consecutive_failed,
             "captionLastError": self.caption_last_error,
             "captionLastErrorAt": self.caption_last_error_at,
@@ -3122,6 +3131,7 @@ class WorkerService:
             "enhance": self._op_counts.get("enhanceImage", 0),
             "enhanceCompleted": self.enhance_completed,
             "enhanceFailed": self.enhance_failed,
+            "enhanceSkipped": dict(self._enhance_skipped),
             "stt": stt_queued + stt_active,
             "sttQueued": stt_queued,
             "sttActive": stt_active,
@@ -3129,6 +3139,7 @@ class WorkerService:
             "sttFailed": self.stt_failed,
             "sttSegments": self.stt_segments,
             "sttEmpty": self.stt_empty,
+            "sttSkipped": dict(self._stt_skipped),
             "lprEvents": self.lpr_events,
             "lprPlates": self.lpr_plates,
             "lprUploads": self.lpr_uploads,
@@ -3247,7 +3258,7 @@ class WorkerService:
         elif cmd == "speechToText":
             if self.stt is None:
                 raise ValueError("Speech-to-text is disabled (stt.enabled=false)")
-            missing = [k for k in _STT_REQUIRED_FIELDS if not body.get(k)]
+            missing = [k for k in _STT_REQUIRED_FIELDS if not str(body.get(k) or "").strip()]
             if missing:
                 raise ValueError(f"speechToText missing required field(s): {', '.join(missing)}")
             res_url = self._resolve_controller_url(
@@ -3313,18 +3324,22 @@ class WorkerService:
             raise CommandError(22, "enhanceImage requires smartDetectObject")
         if not req_url:
             raise CommandError(22, "enhanceImage requires reqUrl")
-        camera = str(
-            body.get("camera")
-            or body.get("cameraId")
-            or query.get("camera")
-            or query.get("cameraId")
-            or ""
-        ).strip()
         try:
             res_url = self._resolve_controller_url(str(body.get("resUrl") or ENHANCE_RES_PATH))
             self._resolve_controller_url(req_url)
         except ValueError as exc:
             raise CommandError(22, str(exc)) from exc
+        disallowed, camera = _disallowed_camera(
+            self.config.enhance.allows_camera,
+            body.get("camera"),
+            body.get("cameraId"),
+            query.get("camera"),
+            query.get("cameraId"),
+        )
+        if disallowed:
+            self._record_enhance_camera_skip(obj_id, camera)
+            # Protect's enhancement callback requires a JPEG, so decline before queueing.
+            raise CommandError(95, "Face enhancement is disabled for this camera in Keystone", log_level=logging.DEBUG)
         if LOG.isEnabledFor(logging.DEBUG):
             LOG.debug(
                 "enhanceImage payload keys=%s camera=%r object=%r req=%s res=%s",
@@ -3424,9 +3439,10 @@ class WorkerService:
                     continue
                 async with asyncio.timeout(remaining):
                     await self._execute(job)
-                self.completed += 1
-                if not job.caption_skipped:
-                    self._record_job_success(job.operation)
+                if not job.camera_skipped:
+                    self.completed += 1
+                    if not job.caption_skipped:
+                        self._record_job_success(job.operation)
                 ok = True
             except asyncio.CancelledError:
                 raise
@@ -3540,30 +3556,12 @@ class WorkerService:
         """Decode the frame ``offset_s`` after the clip's requested start."""
         # Callers measure from the requested start; the file's own clock starts at its first frame.
         offset_s += getattr(mp4_bytes, "lead_s", 0.0)
-        seek = ("-ss", f"{max(0.0, offset_s):.3f}")
-        # Retry the same timestamp in software before falling back to the end of the clip.
-        attempts = [(False, seek), (False, ("-sseof", "-0.5"))]
-        accel = self.config.acceleration
-        if (
-            accel.enabled
-            and accel.ffmpeg_hwaccel == "nvdec"
-            and not getattr(mp4_bytes, "nvdec_failed", False)
-        ):
-            backend, _ = await asyncio.to_thread(
-                probe_video_decode, self.config.ffmpeg_path, accel.ffmpeg_hwaccel, accel.ffmpeg_device
-            )
-            if backend == "nvdec":
-                attempts.insert(0, (True, seek))
-        scale = (
-            f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):force_original_aspect_ratio=decrease"
-            if max_side
-            else self._frame_scale_filter()
-        )
         with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
             src = Path(tmpdir) / "clip.mp4"
+            dst = Path(tmpdir) / "frame.jpg"
             src.write_bytes(mp4_bytes)
-            for attempt, (nvdec, timestamp) in enumerate(attempts):
-                dst = Path(tmpdir) / f"frame-{attempt}.jpg"
+            for attempt in range(2):
+                seek = ["-ss", f"{max(0.0, offset_s):.3f}"] if attempt == 0 else ["-sseof", "-0.5"]
                 args = [
                     self.config.ffmpeg_path,
                     "-nostdin",
@@ -3573,15 +3571,19 @@ class WorkerService:
                     "-y",
                     "-f",
                     "mp4",
-                    *timestamp,
-                    *(NVDEC_INPUT_ARGS if nvdec else ()),
+                    *seek,
                     "-i",
                     str(src),
                     "-an",
                     "-frames:v",
                     "1",
                     "-vf",
-                    f"hwdownload,format=nv12,{scale}" if nvdec else scale,
+                    (
+                        f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):"
+                        "force_original_aspect_ratio=decrease"
+                        if max_side
+                        else self._frame_scale_filter()
+                    ),
                     "-c:v",
                     "mjpeg",
                     "-pix_fmt",
@@ -3594,29 +3596,13 @@ class WorkerService:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                try:
-                    async with asyncio.timeout(_NVDEC_FRAME_TIMEOUT_S if nvdec else None):
-                        _, stderr = await proc.communicate()
-                    failure = f"FFmpeg exit {proc.returncode}" if proc.returncode else None
-                except TimeoutError:
-                    if not nvdec:
-                        raise
-                    failure = "timeout"
-                finally:
-                    await terminate_process(proc)
-                if not failure and dst.is_file() and dst.stat().st_size > 0:
+                _, stderr = await proc.communicate()
+                if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
                     jpeg = dst.read_bytes()
-                    if nvdec:
-                        self.nvdec_frames += 1
-                    return _EndOfClipFrame(jpeg) if timestamp[0] == "-sseof" else jpeg
-                if nvdec:
-                    self.nvdec_fallbacks += 1
-                    # A seek beyond the clip can succeed with no output on any backend.
-                    if failure:
-                        if isinstance(mp4_bytes, MediaClip):
-                            mp4_bytes.nvdec_failed = True
-                        LOG.warning("AI Key NVDEC failed (%s), retrying in software", failure)
-        raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
+                    return _EndOfClipFrame(jpeg) if attempt else jpeg
+                if attempt == 1:
+                    raise RuntimeError(f"ffmpeg frame extract failed: {stderr.decode('utf-8', 'ignore')[:200]}")
+        raise RuntimeError("ffmpeg produced no frame")
 
     def _rank_index_candidates(
         self, body: dict[str, Any], start_ms: int, end_ms: int
@@ -3931,30 +3917,41 @@ class WorkerService:
         assert last_err is not None
         raise last_err
 
+    def _record_enhance_camera_skip(self, obj_id: str, camera_id: str) -> None:
+        self._enhance_skipped["camera"] += 1
+        LOG.info("Skipping enhanceImage object=%s cam=%s reason=camera", obj_id, camera_id or "?")
+
     async def _run_enhance_image(self, job: _QueuedJob) -> None:
         if self.enhancer is None:
             raise RuntimeError("Face enhancement is disabled")
         body = job.payload
+        obj_id = str(body["smartDetectObject"])
+        req_query = dict(parse_qsl(urlsplit(str(body.get("reqUrl") or "")).query))
+        disallowed, cam_id = _disallowed_camera(
+            self.config.enhance.allows_camera,
+            body.get("camera"),
+            body.get("cameraId"),
+            req_query.get("camera"),
+            req_query.get("cameraId"),
+        )
+        if disallowed:
+            job.camera_skipped = True
+            self._record_enhance_camera_skip(obj_id, cam_id)
+            return
         started = time.monotonic()
         try:
             src = await self._fetch_bytes(self._resolve_controller_url(str(body["reqUrl"])))
-            jpeg = await self.enhancer.enhance(src)
-            await self._post_enhanced_callback(
-                job.res_url,
-                camera=str(body.get("camera") or ""),
-                obj_id=str(body["smartDetectObject"]),
-                jpeg=jpeg,
-            )
+            jpeg = await self.enhancer.enhance(src, camera_id=cam_id)
+            await self._post_enhanced_callback(job.res_url, camera=cam_id, obj_id=obj_id, jpeg=jpeg)
         except Exception:
             self.enhance_failed += 1
             raise
         self.enhance_completed += 1
         elapsed_ms = round((time.monotonic() - started) * 1000)
-        cam_id = str(body.get("camera") or "")
         LOG.info(
             "Enhanced face (camera=%s object=%s image=%s backend=%s %d->%d bytes) in %.2fs",
             cam_id or "?",
-            body["smartDetectObject"],
+            obj_id,
             body.get("imageId") or "?",
             self.enhancer.last_backend,
             len(src),
@@ -3966,7 +3963,7 @@ class WorkerService:
                 "kind": "enhance",
                 "cameraId": cam_id,
                 "cameraName": self._camera_label(cam_id) if cam_id else "",
-                "smartDetectObject": str(body["smartDetectObject"]),
+                "smartDetectObject": obj_id,
                 "backend": self.enhancer.last_backend,
                 "description": f"Enhanced face crop via {self.enhancer.last_backend}",
                 "elapsedMs": elapsed_ms,
@@ -4031,14 +4028,27 @@ class WorkerService:
     async def _run_speech_to_text(self, job: _QueuedJob) -> None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
 
-        Always answers Protect (with ``stt: []`` when the clip has no audio track, no speech, or
-        transcription fails) so the event's AI task completes instead of waiting for a timeout.
+        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a
+        transcription failure so Protect can finish the event's AI task.
         """
         started = time.monotonic()
         body = job.payload
-        camera_id = str(body["camera"])
-        event_id = str(body["event"])
+        camera_id = str(body["camera"]).strip()
+        event_id = str(body["event"]).strip()
         assert self.stt is not None
+        req_query = dict(parse_qsl(urlsplit(str(body["reqUrl"])).query))
+        disallowed, bad_camera = _disallowed_camera(
+            self.config.stt.allows_camera,
+            camera_id,
+            req_query.get("camera"),
+            req_query.get("cameraId"),
+        )
+        if disallowed:
+            job.camera_skipped = True
+            self._stt_skipped["camera"] += 1
+            LOG.info("Skipping speechToText event=%s cam=%s reason=camera", event_id, bad_camera or "?")
+            await self._post_json_callback(job.res_url, build_stt_payload(camera_id, event_id, []))
+            return
 
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
         # legacy format=ubv is rewritten).
@@ -4058,7 +4068,7 @@ class WorkerService:
             audio_seconds = audio.size / 16_000
             if audio.size:
                 raw = await asyncio.wait_for(
-                    self.stt.transcribe(audio), timeout=self.config.stt.timeout_seconds
+                    self.stt.transcribe(audio, camera_id=camera_id), timeout=self.config.stt.timeout_seconds
                 )
                 query = dict(parse_qsl(urlsplit(media_url).query))
                 segments = event_stt_segments(
@@ -4432,6 +4442,7 @@ class WorkerService:
                 clip_embed_ms = round((time.monotonic() - t_clip_start) * 1000)
 
         animal_results = []
+        animal_absent = False
         defer_animals = self.animal_reid and (self.animal_reid.cold or (snapshot_mode and not clip_backend))
         if self.animal_reid and not defer_animals:
             # A late clip can put a different frame at the requested time in frame_cache.
@@ -4755,6 +4766,9 @@ class WorkerService:
                     )
                     LOG.info("Animal detail review crops=%d outcome=%s", len(regions), outcome)
                     if outcome == "absent":
+                        animal_absent = True
+                        if animal_results:
+                            await self.animal_reid.mark_absent(animal_results)
                         animal_results = []
                     if outcome in ("uncertain", "conflict", "absent"):
                         # Keep one consistent answer for captions, search, sightings and callbacks.
@@ -5135,7 +5149,9 @@ class WorkerService:
         )
 
         if defer_animals:
-            self._shadow_animals(body, cached_frames | extra_frames)
+            results = self._shadow_animals(body, cached_frames | extra_frames)
+            if animal_absent:
+                await self.animal_reid.mark_absent(results)
 
     async def _post_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],

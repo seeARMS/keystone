@@ -120,11 +120,24 @@ def test_cuda_stage_installs_gpu_wheels_and_leaves_provider_choice_to_the_user(d
     contents = (ROOT / dockerfile).read_text()
     cuda = contents.split("FROM runtime AS cuda\n", 1)[1].partition("\nFROM ")[0]
     assert "pip uninstall -y onnxruntime" in cuda
-    assert "-r /tmp/cuda-requirements.txt" in cuda
+    # The legacy CUDA 12.8 stack (pre-Turing GPUs) shares this stage via the build arg.
+    assert "ARG KEYSTONE_CUDA_REQUIREMENTS=cuda-requirements.txt" in cuda
+    assert 'pip install --only-binary=:all: -r "/tmp/${KEYSTONE_CUDA_REQUIREMENTS}"' in cuda
+    assert "COPY docker/cuda-requirements.txt docker/cuda-legacy-requirements.txt /tmp/" in cuda
     assert "ldconfig" in cuda
     assert "NVIDIA_VISIBLE_DEVICES=all" in cuda
     # Unraid passes blank template fields, which would hide an image default.
     assert "KEYSTONE_ACCEL_PROVIDER" not in contents
+
+
+def test_cuda_legacy_requirements_pin_the_verified_pre_turing_stack():
+    # ORT 1.27+ and CUDA 13 dropped Pascal and Volta (compute capability 6.0/7.0);
+    # 1.26.0 is the last PyPI release whose CUDA provider embeds sm_60 kernels,
+    # and cuDNN 9.29 still ships pre-Turing engine kernels. Bumping either pin
+    # needs a re-verify.
+    reqs = (ROOT / "docker/cuda-legacy-requirements.txt").read_text()
+    assert "onnxruntime-gpu[cuda,cudnn]==1.26.0" in reqs
+    assert "nvidia-cudnn-cu12==9.29.0.40" in reqs
 
 
 def test_cuda_compose_override_pulls_prebuilt_image():

@@ -181,6 +181,8 @@ async def test_standalone_aiport_runtime_skips_aikey_and_uses_aiport_ip(
         assert [str(ip) for ip in san.get_values_for_type(x509.IPAddress)] == ["192.0.2.61"]
         _, headers = runtime.aiport._ws_url_and_headers()
         assert headers["camera-ip"] == "192.0.2.61"
+        # Protect finds the AI Port icon by this GUID alone: the fingerprint database lists no sysid for it.
+        assert headers["x-guid"] == "5c2659d4-48f3-16c4-ed83-2fefbad37066"
 
         # Discovery advertises only the AI Port at its dedicated IP.
         assert len(captured_targets) == 1

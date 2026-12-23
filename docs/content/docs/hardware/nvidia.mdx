@@ -16,11 +16,37 @@ It was tested on a DGX Spark (Linux ARM64) and on an RTX 3070 (Linux x86-64) wit
 
 ## Requirements [#requirements]
 
-- A Turing or newer NVIDIA GPU (compute capability 7.5 or higher), such as a GTX 16 or RTX 20 series card or later. [CUDA 13.0 removed support](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html) for Maxwell, Pascal and Volta GPUs (for example GTX 10 series, Quadro P series and Tesla V100), so the CUDA build can't use them, even with a driver that installs and loads.
-- A CUDA 13.0-compatible NVIDIA driver.
+- A Turing or newer NVIDIA GPU (compute capability 7.5 or higher), such as a GTX 16 or RTX 20 series card or later. [CUDA 13.0 removed support](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html) for Maxwell, Pascal and Volta GPUs (for example GTX 10 series, Quadro P series and Tesla V100). Pascal and Volta GPUs can use the [legacy CUDA 12.8 build](#older-gpus); Maxwell GPUs (compute capability 5.x) stay unsupported.
+- A CUDA 13.0-compatible NVIDIA driver, or a CUDA 12.8-compatible one (525.60.13 or newer) for the [legacy build](#older-gpus).
 - For Docker: Docker Compose 2.30 or newer and the [NVIDIA Container Toolkit configured for Docker](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html#configuring-docker).
 
 CUDA needs an explicit `acceleration.provider: cuda` (or `KEYSTONE_ACCEL_PROVIDER=cuda`). With `provider: auto`, every model stays on the CPU.
+
+## Older GPUs: Pascal and Volta [#older-gpus]
+
+The default CUDA build can't run on Tesla P100, GTX 10 series, Quadro P series or Tesla V100 GPUs: CUDA 13.0 and ONNX Runtime 1.27 and newer dropped their compute capabilities. A legacy build keeps the same models running on them:
+
+- It installs `onnxruntime-gpu==1.26.0`, the last release whose CUDA provider embeds Pascal (sm_60) and Volta (sm_70) kernels, with the CUDA 12.8 libraries and cuDNN 9, pinned in `docker/cuda-legacy-requirements.txt`.
+- It works on Linux x86-64 with Pascal through Hopper GPUs. That ONNX Runtime release has no ARM64 wheels, so Linux ARM64 hosts can't use it.
+- Maxwell GPUs (compute capability 5.x, for example GTX 900 series) stay unsupported: the provider's kernels start at compute capability 6.0.
+
+### Docker [#older-gpus-docker]
+
+Build the `cuda` target with the legacy requirements instead of pulling a prebuilt image, then set `image: keystone-cuda-legacy:local` in `docker-compose.cuda.yml`:
+
+```bash
+docker build --target cuda \
+  --build-arg KEYSTONE_CUDA_REQUIREMENTS=cuda-legacy-requirements.txt \
+  -t keystone-cuda-legacy:local .
+```
+
+### Native installs [#older-gpus-native]
+
+Set `KEYSTONE_CUDA_LEGACY=1` together with `KEYSTONE_ACCEL=cuda`:
+
+```bash
+KEYSTONE_CUDA_LEGACY=1 KEYSTONE_ACCEL=cuda bash -c "$(curl -fsSL https://raw.githubusercontent.com/seeARMS/keystone/main/scripts/install.sh)"
+```
 
 ## Docker Compose [#docker-compose]
 
@@ -57,7 +83,8 @@ On Unraid, install the **Nvidia-Driver** plugin, use the `ghcr.io/seearms/keysto
 For native CUDA installs and upgrades, use the installer from `main`. It selects the newest Keystone release by default.
 
 - On Linux x86-64 or ARM64, set `KEYSTONE_ACCEL=cuda` to install the same pinned CUDA packages as the Docker images.
-- This requires a CUDA 13.0-compatible NVIDIA driver and GPU access for the `keystone` service user.
+- On Linux x86-64 with a Pascal or Volta GPU, add `KEYSTONE_CUDA_LEGACY=1` for the [legacy CUDA 12.8 stack](#older-gpus).
+- This requires a CUDA 13.0-compatible NVIDIA driver (or 525.60.13 or newer for the legacy build) and GPU access for the `keystone` service user.
 - The installer sets the service's library path and selects CUDA in new configurations.
 - When switching an existing installation, set `provider: cuda` under `acceleration` in `/etc/keystone/config.yaml` and restart the service.
 
@@ -72,7 +99,7 @@ acceleration:
 
 ## NVDEC video decoding [#nvdec]
 
-Set `acceleration.ffmpeg_hwaccel: nvdec` (or `KEYSTONE_ACCEL_FFMPEG_HWACCEL=nvdec`) to decode AI Key event clips and AI Port analyzer video on the NVIDIA GPU. This setting is independent of the model provider. The default `auto` setting keeps its existing VA-API and VideoToolbox behavior.
+Set `acceleration.ffmpeg_hwaccel: nvdec` (or `KEYSTONE_ACCEL_FFMPEG_HWACCEL=nvdec`) to decode **AI Port analyzer streams** on the NVIDIA GPU. This setting leaves AI Key clip extraction and the inference provider unchanged. The default `auto` mode only tries VA-API or VideoToolbox.
 
 ```yaml title="config.yaml"
 acceleration:
@@ -82,10 +109,9 @@ acceleration:
 
 Use a GPU with NVDEC support for your camera codec and an FFmpeg build with CUDA hardware acceleration. Keystone’s CUDA images request the NVIDIA `video` driver capability. If you override `NVIDIA_DRIVER_CAPABILITIES`, include `compute,utility,video` and recreate the container.
 
-Run `keystone doctor` to check that FFmpeg can decode and download a small H.264 frame. If the probe fails, Keystone uses software decoding. Restart Keystone after fixing a driver or device issue.
+Run `keystone doctor` to check that FFmpeg can decode and download a small H.264 frame. If this check fails at AI Port startup, Keystone logs a warning and uses software decoding. Keystone caches failures for 60 seconds, then retries on the next check.
 
-- **AI Key** retries a failed frame in software at the same timestamp. The dashboard counts frames decoded with NVDEC and CPU retries since startup. Events that arrive as JPEGs need no video decoding. Each clip seek starts a new FFmpeg process, so GPU setup can make individual frame requests slower than software decoding.
-- **AI Port** samples on the GPU before downloading frames for resizing and JPEG encoding. A decoder failure switches the affected camera to software. The dashboard shows the active backend per camera.
+AI Port samples frames on the GPU, then downloads the sampled frames for resizing and JPEG encoding. If the decoder fails during analysis, AI Port switches the affected camera to software. The dashboard shows the active decoder for each camera.
 
 ## Fallback and status [#fallback]
 

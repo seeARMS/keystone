@@ -188,7 +188,7 @@ describe("acceleration", () => {
     })
   })
 
-  it("distinguishes NVDEC availability, active AI Port cameras and AI Key frame counts", () => {
+  it("distinguishes NVDEC availability from active AI Port cameras", () => {
     const acceleration = {
       ffmpegHwaccel: "nvdec",
       hardware: {
@@ -200,9 +200,8 @@ describe("acceleration", () => {
     expect(detectAcceleration({ acceleration }).videoDecode).toBe("NVDEC · available")
     expect(detectAcceleration({
       acceleration,
-      worker: { nvdecFrames: 12, nvdecFallbacks: 1 },
       aiport: { pairedCameras: [{ hwaccelBackend: "nvdec" }, { hwaccelBackend: null }] },
-    }).videoDecode).toBe("NVDEC · active on 1 camera · 12 AI Key frames · 1 CPU retry")
+    }).videoDecode).toBe("NVDEC · active on 1 camera")
     acceleration.hardware.videoDecode.ready = false
     expect(detectAcceleration({ acceleration }).videoDecode).toBe("Software")
   })

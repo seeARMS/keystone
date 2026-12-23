@@ -23,6 +23,8 @@ _NVDEC_PROBE_FRAME = bytes.fromhex(
     "5d75d75d75d75e"
 )
 _NVDEC_LOCK = threading.Lock()
+_NVDEC_FAILURE_TTL_S = 60.0
+_NVDEC_CACHE: dict[str, tuple[bool, float]] = {}
 KFD_DEVICE = Path("/dev/kfd")
 _DRI = Path("/dev/dri")
 _DRM_SYSFS = Path("/sys/class/drm")
@@ -185,9 +187,13 @@ def probe_videotoolbox(ffmpeg_path: str) -> bool:
     return "videotoolbox" in result.stdout.splitlines()
 
 
-@lru_cache(maxsize=8)
 def _probe_nvdec(ffmpeg_path: str) -> bool:
     """Require a real CUDA frame and download, even if FFmpeg advertises CUDA."""
+    cached = _NVDEC_CACHE.get(ffmpeg_path)
+    if cached is not None:
+        ok, expires_at = cached
+        if ok or time.monotonic() < expires_at:
+            return ok
     try:
         result = subprocess.run(
             [
@@ -201,9 +207,22 @@ def _probe_nvdec(ffmpeg_path: str) -> bool:
             timeout=5,
             check=True,
         )
+        ok = len(result.stdout) == 128 * 128 * 3 // 2
     except (OSError, subprocess.SubprocessError):
-        return False
-    return len(result.stdout) == 128 * 128 * 3 // 2
+        ok = False
+    if cached is None and len(_NVDEC_CACHE) >= 8:
+        _NVDEC_CACHE.pop(next(iter(_NVDEC_CACHE)))
+    expires_at = float("inf") if ok else time.monotonic() + _NVDEC_FAILURE_TTL_S
+    _NVDEC_CACHE[ffmpeg_path] = (ok, expires_at)
+    return ok
+
+
+def _clear_nvdec_cache() -> None:
+    with _NVDEC_LOCK:
+        _NVDEC_CACHE.clear()
+
+
+_probe_nvdec.cache_clear = _clear_nvdec_cache  # type: ignore[attr-defined]
 
 
 def vaapi_candidates(mode: str, device: str) -> tuple[str, ...]:
@@ -217,7 +236,7 @@ def vaapi_candidates(mode: str, device: str) -> tuple[str, ...]:
 def probe_video_decode(ffmpeg_path: str, mode: str, device: str) -> tuple[str | None, str | None]:
     """Return the available backend and its selected device, if required."""
     if mode == "nvdec":
-        # Serialize cold misses when camera streams and AI Key jobs start together.
+        # Serialize concurrent probes when several cameras start together.
         with _NVDEC_LOCK:
             return ("nvdec", None) if _probe_nvdec(ffmpeg_path) else (None, None)
     if sys.platform == "darwin" and mode in {"auto", "videotoolbox"}:

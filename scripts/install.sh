@@ -27,6 +27,9 @@
 #   KEYSTONE_ACCEL            cpu | intel | openvino (alias for intel) | cuda | auto (detect Intel GPU)
 #                             Unset: preserve CUDA or OpenVINO on upgrades, offer Intel on interactive installs,
 #                             or use CPU packages for new non-interactive installs.
+#   KEYSTONE_CUDA_LEGACY      1 — with KEYSTONE_ACCEL=cuda, install the CUDA 12.8 wheels for
+#                             pre-Turing GPUs (Pascal, Volta; x86-64 only) instead of
+#                             the CUDA 13 stack, which cannot run on those GPUs.
 #   KEYSTONE_REF              Git tag or branch to install (default: the newest release)
 #   KEYSTONE_SRC              Install from this local checkout instead of GitHub
 set -euo pipefail
@@ -120,7 +123,12 @@ keystone_resolve_accel() {
   esac
   if [ "$requested" = cuda ]; then
     case "$(uname -sm)" in
-      "Linux x86_64" | "Linux aarch64") accel_mode=cuda ;;
+      "Linux x86_64") accel_mode=cuda ;;
+      "Linux aarch64")
+        # The legacy CUDA 12.8 wheels exist for x86-64 only.
+        [ "${KEYSTONE_CUDA_LEGACY:-}" != 1 ] ||
+          die "KEYSTONE_CUDA_LEGACY=1 requires Linux x86-64; the legacy CUDA wheels have no ARM64 build."
+        accel_mode=cuda ;;
       *) die "CUDA installation requires Linux x86-64 or ARM64." ;;
     esac
     return 0
@@ -525,7 +533,12 @@ install_keystone_cuda() (
   while IFS= read -r requirement; do app_args+=("$requirement"); done <<<"$requirements"
 
   if [ "${KEYSTONE_ACCEL:-}" = cuda ]; then
-    [ -f "$cuda_requirements" ] || die "The selected Keystone ref has no docker/cuda-requirements.txt. Select a ref with CUDA support."
+    if [ "${KEYSTONE_CUDA_LEGACY:-}" = 1 ]; then
+      # Pascal and Volta GPUs need the CUDA 12.8 stack: CUDA 13 and
+      # onnxruntime-gpu 1.27+ dropped their compute capabilities.
+      cuda_requirements="$SRC_DIR/docker/cuda-legacy-requirements.txt"
+    fi
+    [ -f "$cuda_requirements" ] || die "The selected Keystone ref has no ${cuda_requirements#"$SRC_DIR/"}. Select a ref with CUDA support."
     cuda_args=(-r "$cuda_requirements")
     conflicts+=(onnxruntime-openvino openvino openvino-telemetry openvino-genai openvino-tokenizers)
   elif "$pip" show onnxruntime >/dev/null 2>&1; then
