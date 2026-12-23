@@ -369,7 +369,7 @@ class OnvifCameraSupport:
         # Late descriptors may extend an open event, but cannot open or close one.
         if not self.objects or self.object_clocks is None:
             return []
-        live_wall, live_stream, epoch = self.object_clocks
+        _, live_stream, epoch = self.object_clocks
         if epoch is not clock_epoch or not 0 < live_stream - stream_ms <= BACKFILL_MS:
             return []
         if self.object_closed_clock is not None:
@@ -396,12 +396,9 @@ class OnvifCameraSupport:
             return []
         published_boxes, last_moving_ms = tracker._published_boxes, tracker._last_moving_ms
         try:
-            payload = tracker._build_payload("moving", samples, wall_ms=live_wall, stream_ms=live_stream)
+            payload = tracker._build_payload("moving", samples, wall_ms=wall_ms, stream_ms=stream_ms)
         finally:
             tracker._published_boxes, tracker._last_moving_ms = published_boxes, last_moving_ms
-        for descriptor in payload["descriptors"]:
-            descriptor["timestamp"] = wall_ms
-            descriptor["duration"] = max(500, wall_ms - descriptor["firstShownTimeMs"])
         return [payload]
 
     def mark_motion_overlap(self, tracker):

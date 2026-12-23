@@ -616,7 +616,7 @@ def test_camera_backfill_preserves_live_event_and_native_id():
     historic = replace(_camera_vehicle(18, 850), confidence=0.35)
     (backfill,) = support.historical_reports(tracker, [historic], wall_ms=9530, stream_ms=4530, clock_epoch=epoch)
     assert backfill["edgeType"] == "moving"
-    assert (backfill["clockWall"], backfill["clockStream"]) == (10000, 5000)
+    assert (backfill["clockWall"], backfill["clockStream"]) == (9530, 4530)
     (descriptor,) = backfill["descriptors"]
     assert descriptor["trackerID"] == 18
     assert descriptor["timestamp"] == 9530 and descriptor["firstShownTimeMs"] == 9530
@@ -706,8 +706,8 @@ async def test_late_camera_metadata_is_delivered_in_existing_protect_event(tmp_p
         await asyncio.wait_for(received.wait(), timeout=2)
         enter, historical = messages
         assert [enter["edgeType"], historical["edgeType"]] == ["enter", "moving"]
-        assert historical["clockWall"] == enter["clockWall"]
-        assert historical["clockStream"] == enter["clockStream"]
+        assert historical["clockWall"] == enter["clockWall"] - 470
+        assert historical["clockStream"] == enter["clockStream"] - 470
         assert historical["descriptors"][0]["trackerID"] == enter["descriptors"][0]["trackerID"] == 18
         assert historical["descriptors"][0]["timestamp"] == enter["descriptors"][0]["timestamp"] - 470
         assert historical["descriptors"][0]["confidenceLevel"] == 35
