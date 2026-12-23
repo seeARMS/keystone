@@ -51,6 +51,42 @@ def test_profile_m_metadata_and_empty_frame():
     assert empty == []
 
 
+@pytest.mark.parametrize(("kind", "vehicle_info", "expected"), [
+    ("Vehicle", "Bus", "bus"),
+    ("Vehicle", "Truck", "truck"),
+    ("Bus", "", "bus"),
+    ("Truck", "", "truck"),
+    ("Vehicle", "Car", None),
+    ("Vehicle", "SUV", None),
+    ("Motorcycle", "", None),
+    ("Vehicle", "", None),
+])
+def test_native_vehicle_subtypes_in_protect_reports(kind, vehicle_info, expected):
+    vehicle_xml = f'<tt:VehicleInfo><tt:Type Likelihood="0.9">{vehicle_info}</tt:Type></tt:VehicleInfo>' if vehicle_info else ""
+    document = f"""<tt:MetadataStream xmlns:tt="http://www.onvif.org/ver10/schema">
+      <tt:VideoAnalytics><tt:Frame UtcTime="2026-01-01T00:00:00Z">
+        <tt:Object ObjectId="17"><tt:Appearance>
+          <tt:Shape><tt:BoundingBox left="-0.6" top="0.8" right="0.2" bottom="0.0"/></tt:Shape>
+          <tt:Class><tt:Type Likelihood="0.9">{kind}</tt:Type></tt:Class>
+          {vehicle_xml}
+        </tt:Appearance></tt:Object>
+      </tt:Frame></tt:VideoAnalytics></tt:MetadataStream>""".encode()
+    [(_, detections)] = parse_metadata(next(MetadataDocuments().feed(document)))
+    assert detections[0].vehicle_type == expected
+    tracker = SmartDetectTracker(CAMERA, SnapshotRingBuffer())
+    support = OnvifCameraSupport(enabled=True, object_rules_active=True)
+    support.object_classes[1] = frozenset({"vehicle"})
+    (enter,) = support.object_reports(tracker, detections, wall_ms=10000, stream_ms=5000)
+    (history,) = support.historical_reports(tracker, detections, wall_ms=7000, stream_ms=2000)
+    expected_attr = {"val": expected, "confidence": 90} if expected else None
+    for report in (enter, history):
+        assert report["descriptors"][0]["trackerID"] == 17
+        assert report["descriptors"][0]["attributes"]["vehicleType"] == expected_attr
+    support.objects[17].best_crop = (b"jpeg", 32, 32)
+    (leave,) = support.finish_objects(tracker)
+    assert leave["trackerIDAttrMap"]["17"].get("vehicleType") == expected_attr
+
+
 @pytest.mark.parametrize(("encoded", "expected"), [
     ("AAD8AA==", None),  # malformed literal sequence for a 2x4 bitmap
     ("AKA=", [[True, False, True, False], [False, False, False, False]]),

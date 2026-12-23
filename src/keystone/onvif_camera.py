@@ -381,7 +381,7 @@ class OnvifCameraSupport:
             track.reported_streams.add(stream_ms)
             track.first_seen_ms = min(track.first_seen_ms, wall_ms)
             sample = replace(track, box_norm=det.box_norm, box_1000=det.box_1000,
-                             confidence=det.confidence, zones=zones)
+                             confidence=det.confidence, vehicle_type=det.vehicle_type, zones=zones)
             if det.confidence > track.best_conf:
                 track.best_conf = det.confidence
                 track.best_wall_ms, track.best_stream_ms = wall_ms, stream_ms

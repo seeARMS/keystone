@@ -163,15 +163,17 @@ def parse_metadata(root: ET.Element):
                     for item in classification.findall(f"{{{SCHEMA}}}Type"):
                         kind = (item.text or "").strip().lower()
                         if kind in OBJECT_TYPES:
-                            candidates.append((OBJECT_TYPES[kind], float(item.get("Likelihood") or "1")))
+                            candidates.append((OBJECT_TYPES[kind], float(item.get("Likelihood") or "1"), kind))
                     for candidate in classification.findall(f"{{{SCHEMA}}}ClassCandidate"):
                         kind = candidate.findtext(f"{{{SCHEMA}}}Type", "").strip().lower()
                         if kind in OBJECT_TYPES:
-                            candidates.append((OBJECT_TYPES[kind], float(candidate.findtext(f"{{{SCHEMA}}}Likelihood") or "1")))
+                            candidates.append((OBJECT_TYPES[kind], float(candidate.findtext(f"{{{SCHEMA}}}Likelihood") or "1"), kind))
                 bounds = appearance.find(f"{{{SCHEMA}}}Shape/{{{SCHEMA}}}BoundingBox")
                 if not candidates or bounds is None:
                     continue
-                category, confidence = max(candidates, key=lambda item: item[1])
+                category, confidence, kind = max(candidates, key=lambda item: item[1])
+                vehicle_type = appearance.findtext(f"{{{SCHEMA}}}VehicleInfo/{{{SCHEMA}}}Type", kind).strip().lower()
+                vehicle_type = vehicle_type if category == "vehicle" and vehicle_type in {"bus", "truck"} else None
                 sx, sy, tx, ty = coordinate_transform(appearance, transformation)
                 left, top, right, bottom = [float(bounds.get(key)) for key in ("left", "top", "right", "bottom")]
                 if not all(math.isfinite(v) for v in (left, top, right, bottom, sx, sy, tx, ty, confidence)):
@@ -187,7 +189,7 @@ def parse_metadata(root: ET.Element):
                     continue
                 box = (x / 1000, y / 1000, right / 1000, bottom / 1000)
                 detections.append(OnvifDetection(
-                    category, confidence, box_norm_to_1000(box), box,
+                    category, confidence, box_norm_to_1000(box), box, vehicle_type=vehicle_type,
                     image_ref=appearance.findtext(f"{{{SCHEMA}}}ImageRef"),
                     image_data=appearance.findtext(f"{{{SCHEMA}}}Image"), source_object_id=identifier,
                 ))
