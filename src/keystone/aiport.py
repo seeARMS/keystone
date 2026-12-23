@@ -123,6 +123,10 @@ LOG = logging.getLogger(__name__)
 # Protect's RTSPS restream port (same stream tokens as its plain RTSP restream on 7447).
 PROTECT_RTSPS_PORT = 7441
 CAMERA_NAME_REFRESH_SECONDS = 300
+# The GUID Ubiquiti's public fingerprint database lists for the AI Port
+# (static.ui.com/fingerprint/ui/public.json). It has no sysid, so Protect finds
+# the device icon by this GUID alone.
+AIPORT_GUID = "5c2659d4-48f3-16c4-ed83-2fefbad37066"
 _AIPORT_INITIAL_BACKOFF_S = 1.0
 _AIPORT_MAX_BACKOFF_S = 30.0
 _AIPORT_STABLE_SECONDS = 10.0
@@ -1776,6 +1780,7 @@ class AiPortService:
             "camera-firmware": self.config.aiport.firmware_version,
             "adopted": "true" if self.adopted else "false",
             "device-id": self.device_id,
+            "x-guid": AIPORT_GUID,
         }
         return url, headers
 
