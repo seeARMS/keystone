@@ -878,9 +878,12 @@ async def test_aiport_camera_substream_discovery_override(
         await svc.stop()
 
 
-@pytest.mark.parametrize("field_name", ["substream_discovery", "aac_passthrough"])
-@pytest.mark.parametrize("invalid_value", ['"maybe"', "3"])
-def test_camera_boolean_override_rejects_invalid_yaml_value(tmp_path: Path, field_name, invalid_value):
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value"),
+    [("substream_discovery", '"maybe"'), ("substream_discovery", "3"),
+     ("aac_passthrough", '"maybe"'), ("aac_passthrough", "3"), ("aac_passthrough", "true")],
+)
+def test_camera_override_rejects_invalid_yaml_value(tmp_path: Path, field_name, invalid_value):
     path = tmp_path / "config.yaml"
     path.write_text(
         "device: {advertise_ip: 127.0.0.1}\n"

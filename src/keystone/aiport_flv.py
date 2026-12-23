@@ -88,6 +88,7 @@ _H264_REQUIRED_MESSAGE = (
 _AUDIO_OUTPUT_INIT_ERROR_RE = re.compile(
     r"^Error initializing output stream 0:1\b"
     r"|^\[aost#0:1(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+    r"|^\[flv @ [^]]+\] Audio codec .*? not compatible with [Ff][Ll][Vv]\b"
 )
 _CQP_FALLBACK_ERROR_RE = re.compile(
     r"Driver does not support any RC mode compatible with selected options"
@@ -2039,16 +2040,16 @@ class FlvStreamRelay:
                         raise _TranscodeSwitch from exc
                     self.avc_incompatible = True
                     raise RuntimeError("FFmpeg rejected the camera codec for AVC FLV") from exc
-                if self._stream_has_audio and (self._copy_audio or _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr)):
+                if (self._stream_has_audio and not self._cqp_fallback_needed
+                        and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr)):
                     raise _AudioHeaderError(
                         "FFmpeg could not initialize audio before writing the FLV header"
                     ) from exc
                 raise
             if not flv_head.startswith(b"FLV"):
                 raise RuntimeError(f"FFmpeg did not emit FLV header: {flv_head[:4]!r}")
-            if self._stream_has_audio and self._copy_audio and not flv_head[4] & 0x04:
-                raise _AudioHeaderError("AAC passthrough source has no audio")
-            if self._stream_has_audio and not self._copy_audio:
+            has_audio = bool(flv_head[4] & 0x04)
+            if self._stream_has_audio and (not self._copy_audio or not has_audio):
                 self._audio_header_failures = 0
                 self._next_audio_retry_mono = 0.0
             ext_head = bytes([*flv_head[:4], (flv_head[4] & 0x05) | 0x02, *flv_head[5:]])
@@ -2185,7 +2186,7 @@ class FlvStreamRelay:
                     and data[1] == 0x01
                     and protect_data is not None
                 )
-                if self._stream_has_audio and self._copy_audio and cached_aac_seq is None and (
+                if has_audio and self._stream_has_audio and self._copy_audio and cached_aac_seq is None and (
                     is_keyframe or tag_type == _FLV_AUDIO
                 ):
                     raise _AudioHeaderError("AAC sequence header is unavailable")
