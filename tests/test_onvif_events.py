@@ -759,3 +759,39 @@ async def test_deletion_uses_last_accepted_idle_level(uncalibrated_camera, dupli
     assert cam.waiting_for_motion == (expected is False)
     assert await receive(111, _notice(value="false", stamp=_utc(99))) is expected
     assert await receive(112, _notice(value="true", stamp="")) is True
+
+
+async def test_standard_multi_rule_subscription_delivers_object_and_motion_properties():
+    from keystone.onvif_camera import OnvifCameraSupport
+
+    support = OnvifCameraSupport(enabled=True, region_ids={7}, listened_topics=(ev.OBJECT_TOPIC, ev.REGION_TOPIC))
+    camera = SimpleNamespace(motion_video=None)
+    notified = asyncio.Event()
+
+    async def receive(reply):
+        await support.observe_rule_messages(reply, camera)
+        notified.set()
+
+    async def respond(op, request, header, body):
+        if op == "GetEventProperties":
+            return _soap('<tev:GetEventPropertiesResponse><tev:TopicSet><tns1:RuleEngine>'
+                         '<ObjectDetection><Object wstop:topic="true"/></ObjectDetection>'
+                         '<MotionRegionDetector><Motion wstop:topic="true"/></MotionRegionDetector>'
+                         '</tns1:RuleEngine></tev:TopicSet></tev:GetEventPropertiesResponse>')
+        if op == "CreatePullPointSubscription":
+            return _soap(_subscription("/sub"))
+        if op == "PullMessages":
+            return _pull(_notice("tns1:" + ev.OBJECT_TOPIC, "Vehicle", field="ClassTypes", source_field="Rule", source="keystone-object-3")
+                         + _notice("tns1:" + ev.REGION_TOPIC, "true", source_field="RuleName", source="keystone-motion-7"))
+        return _soap(f"<tev:{op}Response/>")
+
+    async with _device(respond) as device:
+        task = asyncio.create_task(ev.listen_motion(str(device.make_url("/events")), support.reset_rules,
+                                   property_topics=(ev.OBJECT_TOPIC, ev.REGION_TOPIC), on_messages=receive))
+        try:
+            await asyncio.wait_for(notified.wait(), 3)
+            assert support.object_classes == {3: frozenset({"vehicle"})}
+            assert support.regions_ready and support.region_levels == {7: True}
+        finally:
+            await _stop(task)
+    assert not support.regions_ready and not support.object_classes

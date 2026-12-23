@@ -8,11 +8,13 @@ from PIL import Image
 from yarl import URL as CameraURL
 
 from keystone.aiport import AiPortService, PairedCameraState
-from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
+from keystone.aiport_detector import SmartDetectTracker, SnapshotRingBuffer
 from keystone.config import Config
+from keystone.onvif_camera import OnvifCameraSupport
 from keystone.onvif_events import MEDIA2
 from keystone.onvif_features import OnvifCapabilities, OnvifProfile
 from keystone.onvif_metadata import MetadataDocuments, parse_metadata
+from keystone.onvif_metadata import OnvifDetection as Detection
 
 CAMERA = "020000000001"
 OTHER = "020000000002"
@@ -25,7 +27,7 @@ def enable_camera_analytics(cfg, monkeypatch, **capabilities):
     caps = OnvifCapabilities(
         profile=profile, object_types=frozenset({"person", "vehicle", "animal"}), **capabilities,
     )
-    monkeypatch.setattr("keystone.aiport.discover_onvif_capabilities", AsyncMock(return_value=caps))
+    monkeypatch.setattr("keystone.onvif_camera.discover_onvif_capabilities", AsyncMock(return_value=caps))
 
 
 def test_profile_m_metadata_and_empty_frame():
@@ -85,27 +87,28 @@ def _camera_vehicle(object_id, x):
 @pytest.mark.parametrize("camera_motion", [False, True])
 def test_camera_object_ids_survive_occlusion_without_stale_boxes(camera_motion):
     tracker = SmartDetectTracker(device_id=CAMERA, snapshots=SnapshotRingBuffer())
+    support = OnvifCameraSupport()
     if camera_motion:
         tracker.set_camera_motion(True, wall_ms=900, stream_ms=0)
 
-    (enter,) = tracker.update([_camera_vehicle(17, 780)], b"", wall_ms=1000, stream_ms=100)
+    (enter,) = support.object_reports(tracker,[_camera_vehicle(17, 780)], wall_ms=1000, stream_ms=100)
     tracker_id = enter["descriptors"][0]["trackerID"]
     # The same object reappears well beyond the geometric tracker’s match gate.
-    (moving,) = tracker.update([_camera_vehicle(17, 100)], b"", wall_ms=1200, stream_ms=300)
+    (moving,) = support.object_reports(tracker,[_camera_vehicle(17, 100)], wall_ms=1200, stream_ms=300)
     assert [(d["trackerID"], d["coord"]) for d in moving["descriptors"]] == [
         (tracker_id, [100, 100, 50, 50]),
     ]
 
     # A different camera object at exactly the last location must get its own identity.
-    (moving,) = tracker.update([_camera_vehicle(18, 100)], b"", wall_ms=1400, stream_ms=500)
+    (moving,) = support.object_reports(tracker,[_camera_vehicle(18, 100)], wall_ms=1400, stream_ms=500)
     (descriptor,) = moving["descriptors"]
     assert descriptor["trackerID"] != tracker_id
     second_id = descriptor["trackerID"]
-    (moving,) = tracker.update([_camera_vehicle(18, 200)], b"", wall_ms=1600, stream_ms=700)
+    (moving,) = support.object_reports(tracker,[_camera_vehicle(18, 200)], wall_ms=1600, stream_ms=700)
     assert [d["trackerID"] for d in moving["descriptors"]] == [second_id]
 
     # A returning camera object keeps its original track and both objects remain distinct.
-    (moving,) = tracker.update([_camera_vehicle(17, 500), _camera_vehicle(18, 300)], b"",
+    (moving,) = support.object_reports(tracker,[_camera_vehicle(17, 500), _camera_vehicle(18, 300)],
                                wall_ms=1800, stream_ms=900)
     assert {d["trackerID"]: d["coord"][0] for d in moving["descriptors"]} == {
         tracker_id: 500, second_id: 300,
@@ -114,33 +117,41 @@ def test_camera_object_ids_survive_occlusion_without_stale_boxes(camera_motion):
 
 def test_camera_object_leave_uses_last_observed_duration():
     tracker = SmartDetectTracker(device_id=CAMERA, snapshots=SnapshotRingBuffer())
-    tracker.update([_camera_vehicle(17, 780)], b"", wall_ms=1000, stream_ms=100)
-    tracker.update([_camera_vehicle(17, 500)], b"", wall_ms=2000, stream_ms=1100)
-    (leave,) = tracker.update([], b"", wall_ms=6000, stream_ms=5100)
+    support = OnvifCameraSupport()
+    support.object_reports(tracker,[_camera_vehicle(17, 780)], wall_ms=1000, stream_ms=100)
+    support.object_reports(tracker,[_camera_vehicle(17, 500)], wall_ms=2000, stream_ms=1100)
+    (leave,) = support.object_reports(tracker,[], wall_ms=6000, stream_ms=5100)
     assert leave["edgeType"] == "leave"
     assert leave["descriptors"][0]["duration"] == 1000
 
 
-def test_camera_object_returns_after_grace_inside_camera_motion_event():
+def test_camera_object_survives_ordinary_motion_clear_and_short_empty_frame(monkeypatch):
     tracker = SmartDetectTracker(device_id=CAMERA, snapshots=SnapshotRingBuffer())
+    support = OnvifCameraSupport()
+    monkeypatch.setattr(tracker, "_associate", Mock(side_effect=AssertionError("local association called")))
     tracker.set_camera_motion(True, wall_ms=900, stream_ms=0)
-    (enter,) = tracker.update([_camera_vehicle(17, 780)], b"", wall_ms=1000, stream_ms=100)
+    (enter,) = support.object_reports(tracker,[_camera_vehicle(17, 780)], wall_ms=1000, stream_ms=100)
     tracker_id = enter["descriptors"][0]["trackerID"]
-    assert tracker.update([], b"", wall_ms=5000, stream_ms=4100) == []
-    (moving,) = tracker.update([_camera_vehicle(17, 100)], b"", wall_ms=5100, stream_ms=4200)
+    assert tracker.set_camera_motion(False, wall_ms=1050, stream_ms=150) == []
+    assert support.object_reports(tracker,[], wall_ms=1070, stream_ms=170) == []
+    from dataclasses import replace
+
+    (moving,) = support.object_reports(tracker,[replace(_camera_vehicle(17, 100), confidence=0.33)], wall_ms=1140, stream_ms=240)
     assert [d["trackerID"] for d in moving["descriptors"]] == [tracker_id]
+    assert tracker_id == 17 and moving["descriptors"][0]["confidenceLevel"] == 33
 
 
 def test_camera_object_id_reuse_after_clock_epoch_creates_new_track():
     tracker = SmartDetectTracker(device_id=CAMERA, snapshots=SnapshotRingBuffer())
+    support = OnvifCameraSupport()
     epoch = object()
-    (enter,) = tracker.update([_camera_vehicle(17, 780)], b"", wall_ms=1000, stream_ms=100,
+    (enter,) = support.object_reports(tracker,[_camera_vehicle(17, 780)], wall_ms=1000, stream_ms=100,
                               clock_epoch=epoch)
-    leave, reenter = tracker.update([_camera_vehicle(17, 100)], b"", wall_ms=1200, stream_ms=0,
+    leave, reenter = support.object_reports(tracker,[_camera_vehicle(17, 100)], wall_ms=1200, stream_ms=0,
                                     clock_epoch=object())
     assert leave["edgeType"] == "leave"
     assert reenter["edgeType"] == "enter"
-    assert reenter["descriptors"][0]["trackerID"] != enter["descriptors"][0]["trackerID"]
+    assert reenter["descriptors"][0]["trackerID"] == enter["descriptors"][0]["trackerID"] == 17
 
 
 @pytest.mark.parametrize("chunk_size", [1, 7, 65536])
@@ -190,7 +201,7 @@ async def test_mixed_cameras_use_independent_analytics_and_capabilities(tmp_path
     svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=Mock())
     metadata = AsyncMock()
     builtin = AsyncMock()
-    monkeypatch.setattr("keystone.aiport.analyze_camera_metadata", metadata)
+    monkeypatch.setattr("keystone.onvif_camera.OnvifCameraSupport._analyze_metadata", metadata)
     monkeypatch.setattr(svc, "_analyze_camera_loop", builtin)
     monkeypatch.setattr(svc, "_create_camera_relay", lambda cam: Mock())
     monkeypatch.setattr(svc, "_start_motion_listener", Mock())
@@ -207,7 +218,8 @@ async def test_mixed_cameras_use_independent_analytics_and_capabilities(tmp_path
         assert result["status"] == "started"
     await asyncio.sleep(0)
     onvif, local = svc._cameras[CAMERA], svc._cameras[OTHER]
-    metadata.assert_awaited_once_with(svc, onvif)
+    assert metadata.await_count == 1
+    assert metadata.call_args.args[:2] == (svc, onvif)
     builtin.assert_awaited_once_with(local)
     send = AsyncMock()
     monkeypatch.setattr(svc, "_send_msg", send)
@@ -229,7 +241,7 @@ async def test_mixed_cameras_use_independent_analytics_and_capabilities(tmp_path
         camera_flags = [payload for name, payload in (call.args for call in send.await_args_list)
                         if name == "EventFeatureFlagsUpdated" and payload["deviceID"] == device]
         assert camera_flags == [flags[device], flags[device]]
-    assert onvif.onvif_auto_detector and not local.onvif_auto_detector
+    assert onvif.onvif.inference_active and not local.onvif.inference_active
     svc._handle_smart_detect_settings({"deviceID": CAMERA, "objectTypes": ["person", "vehicle"]})
     assert onvif.enabled_types == {"person", "vehicle"}
     assert onvif.motion_uses_relay_clock
@@ -384,7 +396,8 @@ async def test_profile_m_ordinary_motion_reuses_frame_sampler(tmp_path, monkeypa
     if fallback:
         monkeypatch.setattr(onvif_metadata, "MOTION_GRID_TIMEOUT_S", 0.01)
 
-    async def sampler(cam, *, polygon_samples):
+    async def sampler(cam):
+        polygon_samples = cam.onvif.polygon_samples
         for tick in (1000, 2000, 3000, 4000):
             polygon_samples.append((
                 relay.restarts, int(onvif_metadata.time.monotonic() * 1000),
@@ -488,23 +501,101 @@ async def test_metadata_images_accept_only_verified_camera_origin():
         images = metadata.MetadataImages(
             session, f"rtsp://{origin.host}/high", OnvifCapabilities(services={MEDIA: origin}),
         )
-        track = SimpleNamespace(object_type="person", source_object_id=1, best_box_1000=(1, 2, 3, 4), best_wall_ms=500, best_crop=None)
-        cam = SimpleNamespace(tracker=SimpleNamespace(_tracks={1: track}))
+        track = SimpleNamespace(object_type="person", tracker_id=1, best_box_1000=(1, 2, 3, 4), best_wall_ms=500, best_crop=None)
+        tracks = [track]
         detection = SimpleNamespace(object_type="person", source_object_id=1, box_1000=track.best_box_1000, image_ref="http://192.0.2.20/image", image_data=None)
-        await images.cache(cam, [detection], 500)
+        await images.cache(tracks, [detection], 500)
         assert track.best_crop is None
         detection.image_ref = str(server.make_url("/image"))
-        await images.cache(cam, [detection], 500)
+        await images.cache(tracks, [detection], 500)
         assert track.best_crop == (jpeg, 32, 32)
         assert requested == ["/image"]
         track.best_crop = None
         detection.image_ref = None
         images.origins.clear()
         detection.image_data = base64.b64encode(jpeg).decode()
-        await images.cache(cam, [detection], 500)
+        await images.cache(tracks, [detection], 500)
         assert track.best_crop == (jpeg, 32, 32)
         assert requested == ["/image"]
         track.best_crop = None
         detection.image_data = "invalid!"
-        await images.cache(cam, [detection], 500)
+        await images.cache(tracks, [detection], 500)
         assert track.best_crop is None
+
+
+async def test_camera_rule_clear_uses_camera_ids_and_preserves_short_occlusions():
+    from dataclasses import replace
+    from xml.dom.minidom import parseString
+
+    from keystone.aiport_detector import SmartZone
+    from keystone.onvif_events import OBJECT_TOPIC, SCHEMA, WSNT
+
+    support = OnvifCameraSupport(enabled=True, object_rules_active=True, listened_topics=(OBJECT_TOPIC,))
+    tracker = SmartDetectTracker(CAMERA, SnapshotRingBuffer(), zones=[SmartZone(3, [])])
+    cam = PairedCameraState(CAMERA, URL)
+
+    async def notice(classes, stamp):
+        xml = f'''<r xmlns:wsnt="{WSNT}" xmlns:tt="{SCHEMA}"><wsnt:NotificationMessage>
+          <wsnt:Topic>tns1:RuleEngine/ObjectDetection/Object</wsnt:Topic><wsnt:Message>
+          <tt:Message UtcTime="{stamp}" PropertyOperation="Changed"><tt:Source>
+          <tt:SimpleItem Name="Rule" Value="keystone-object-3"/></tt:Source>
+          <tt:Data><tt:SimpleItem Name="ClassTypes" Value="{classes}"/></tt:Data>
+          </tt:Message></wsnt:Message></wsnt:NotificationMessage></r>'''
+        await support.observe_rule_messages(parseString(xml).documentElement, cam)
+
+    vehicle = _camera_vehicle(7, 200)
+    await notice("Vehicle", "2026-01-01T00:00:01Z")
+    (enter,) = support.object_reports(tracker, [vehicle], wall_ms=1000, stream_ms=1000)
+    assert enter["descriptors"][0]["trackerID"] == 7
+    assert not tracker._event_open  # ordinary motion and local association own no camera objects
+    assert support.object_reports(tracker, [], wall_ms=1400, stream_ms=1400) == []
+    await notice("", "2026-01-01T00:00:01.450Z")
+    (moving,) = support.object_reports(tracker, [replace(vehicle, confidence=0.33)], wall_ms=1470, stream_ms=1470)
+    assert moving["edgeType"] == "moving" and moving["descriptors"][0]["trackerID"] == 7
+    assert moving["descriptors"][0]["confidenceLevel"] == 33
+    (leave,) = support.object_reports(tracker, [], wall_ms=1800, stream_ms=1800)
+    assert leave["edgeType"] == "leave" and leave["descriptors"][0]["trackerID"] == 7
+
+
+async def test_native_motion_region_interval_reuses_protect_delivery(tmp_path):
+    from types import SimpleNamespace
+    from xml.dom.minidom import parseString
+
+    from keystone.aiport_basic_motion import BasicMotionPolicy, MotionSample
+    from keystone.onvif_camera import MotionIntervalReport
+    from keystone.onvif_events import REGION_TOPIC, SCHEMA, WSNT
+
+    cfg = Config(state_dir=tmp_path)
+    cfg.aiport.ordinary_motion_events = True
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=Mock())
+    cam = PairedCameraState(CAMERA, URL)
+    cam.tracker = SmartDetectTracker(CAMERA, svc.snapshots)
+    cam.onvif = support = OnvifCameraSupport(enabled=True, region_ids={7}, listened_topics=(REGION_TOPIC,))
+    cam.relay = SimpleNamespace(last_video_stream_clock_ms=5000, last_video_wall_clock_ms=1767225605000)
+    svc._cameras[CAMERA] = cam
+    policy = BasicMotionPolicy((7,), start_ms=100, stop_ms=200)
+    assert support.motion_reports(svc, cam, policy, MotionSample(b"", 1767225605000, 5000, 250)) is None
+
+    def notice(state, stamp):
+        return f'''<wsnt:NotificationMessage><wsnt:Topic>tns1:RuleEngine/MotionRegionDetector/Motion</wsnt:Topic>
+          <wsnt:Message><tt:Message UtcTime="{stamp}" PropertyOperation="Changed"><tt:Source>
+          <tt:SimpleItem Name="RuleName" Value="keystone-motion-7"/></tt:Source>
+          <tt:Data><tt:SimpleItem Name="State" Value="{state}"/></tt:Data></tt:Message></wsnt:Message></wsnt:NotificationMessage>'''
+
+    reply = parseString(f'<r xmlns:wsnt="{WSNT}" xmlns:tt="{SCHEMA}">'
+                        + notice("true", "2026-01-01T00:00:01Z") + notice("false", "2026-01-01T00:00:04Z") + '</r>').documentElement
+    await support.observe_rule_messages(reply, cam)
+    reports = support.motion_reports(svc, cam, policy, MotionSample(b"", 1767225605000, 5000, 250))
+    (report,) = reports
+    assert isinstance(report, MotionIntervalReport)
+    assert report.start["clockStream"] == 1000 and report.stop["clockStream"] == 4000
+    send = AsyncMock(return_value=True)
+    svc._send_msg = send
+    await svc._send_onvif_report(cam, report)
+    await svc._publish_basic_motion(cam, 1767225605000, 5000)
+    assert [call.args[0] for call in send.call_args_list] == ["EventSmartMotion", "EventSmartMotion"]
+    assert send.call_args_list[0].args[1]["levels"] == {"7": 1}
+    assert send.call_args_list[0].args[1]["clockStream"] == 1100
+    assert send.call_args_list[1].args[1]["clockStream"] == 4200
+    await support.reset_rules(None, None)
+    assert support.motion_reports(svc, cam, policy, MotionSample(b"", 1767225605000, 5000, 250)) is None

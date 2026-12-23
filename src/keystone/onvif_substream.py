@@ -425,7 +425,7 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     )
 
 
-def _same_stream_target(url_a: str, url_b: str, *, match_port: bool = True) -> bool:
+def _same_stream_target(url_a: str, url_b: str) -> bool:
     a = urllib.parse.urlparse(url_a)
     b = urllib.parse.urlparse(url_b)
     _, port_a_raw = _parse_port(a)
@@ -434,7 +434,7 @@ def _same_stream_target(url_a: str, url_b: str, *, match_port: bool = True) -> b
     port_b = port_b_raw or _default_port_for_scheme(b.scheme)
     return (
         a.scheme.lower() == b.scheme.lower()
-        and (not match_port or port_a == port_b)
+        and port_a == port_b
         and (a.path or "/") == (b.path or "/")
         and a.params == b.params
         and a.query == b.query
@@ -563,22 +563,23 @@ async def _authenticated_soap(
     return status, text, wsse_created
 
 
-def _get_stream_uri_fields(media_ns: str, profile_token: str, *, prefix: str = "") -> str:
-    tok = _xml_escape(profile_token)
-    fields = f"<{prefix}ProfileToken>{tok}</{prefix}ProfileToken>"
-    if media_ns == _TRT_NS:
-        setup = (
-            f'<{prefix}StreamSetup><Stream xmlns="{_TT_NS}">RTP-Unicast</Stream>'
-            f'<Transport xmlns="{_TT_NS}"><Protocol>RTSP</Protocol></Transport>'
-            f"</{prefix}StreamSetup>"
-        )
-    else:
-        setup = f"<{prefix}Protocol>RTSP</{prefix}Protocol>"
-    return setup + fields
-
-
 def _get_stream_uri_body(media_ns: str, profile_token: str) -> str:
-    return f'<GetStreamUri xmlns="{media_ns}">{_get_stream_uri_fields(media_ns, profile_token)}</GetStreamUri>'
+    tok = _xml_escape(profile_token)
+    if media_ns == _TRT_NS:
+        return (
+            f'<GetStreamUri xmlns="{_TRT_NS}">'
+            f'<StreamSetup><Stream xmlns="{_TT_NS}">RTP-Unicast</Stream>'
+            f'<Transport xmlns="{_TT_NS}"><Protocol>RTSP</Protocol></Transport>'
+            f"</StreamSetup>"
+            f"<ProfileToken>{tok}</ProfileToken>"
+            f"</GetStreamUri>"
+        )
+    return (
+        f'<GetStreamUri xmlns="{_TR2_NS}">'
+        "<Protocol>RTSP</Protocol>"
+        f"<ProfileToken>{tok}</ProfileToken>"
+        "</GetStreamUri>"
+    )
 
 
 async def _fetch_profile_uri(

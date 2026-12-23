@@ -2038,7 +2038,8 @@ async def test_onvif_motion_only_sampler_reuses_motion_gate_without_object_infer
     tmp_path, monkeypatch, exposure_scene,
 ):
     svc, cam = _analyzer_camera(tmp_path)
-    cam.onvif_auto_detector = True
+    cam.onvif.enabled = True
+    cam.onvif.inference_active = True
     cam.relay = Mock(avc_incompatible=True, restarts=0)
     zones = {
         "1": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000]},
@@ -2066,7 +2067,8 @@ async def test_onvif_motion_only_sampler_reuses_motion_gate_without_object_infer
     proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0,
                            wait=AsyncMock(return_value=0))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-    await svc._analyze_camera_loop(cam, polygon_samples=samples)
+    cam.onvif.polygon_samples = samples
+    await svc._analyze_camera_loop(cam)
 
     reports = [call.args[0] for call in samples.append.call_args_list if call.args[0] is not None]
     assert [report[3] for report in reports] == [set(), {2}]
@@ -2097,9 +2099,9 @@ async def test_onvif_cells_with_native_object_detector_and_motion_fallback(
     )
     if camera_objects == "disabled":
         ap.use_camera_features = {"smart_detection": "off"}
-    monkeypatch.setattr(aiport, "discover_onvif_capabilities", AsyncMock(return_value=caps))
-    await svc._select_onvif_features(cam, onvif=True)
-    assert not cam.onvif_auto_detector
+    monkeypatch.setattr("keystone.onvif_camera.discover_onvif_capabilities", AsyncMock(return_value=caps))
+    await cam.onvif.select(svc, cam, onvif=True)
+    assert not cam.onvif.inference_active
     cam.relay = relay = svc._create_camera_relay(cam)
     cam.motion_uses_relay_clock = True
     svc._motion_policies[aiport.normalize_camera_id(cam.device_id)] = BasicMotionPolicy.from_settings(
@@ -2142,10 +2144,10 @@ async def test_onvif_cells_with_native_object_detector_and_motion_fallback(
     async def read(_size):
         nonlocal frame_index
         if frame_index == len(images):
-            source_states.append(cam.motion_cells_active)
+            source_states.append(cam.onvif.motion_cells_active)
             svc._cameras.clear()
             return b""
-        source_states.append(cam.motion_cells_active)
+        source_states.append(cam.onvif.motion_cells_active)
         tick = ticks[frame_index]
         # A positive spatial report can wake the native analyzer even when the camera alarm is quiet.
         if tick == 1000:
@@ -2187,7 +2189,7 @@ async def test_onvif_cells_with_native_object_detector_and_motion_fallback(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
     await asyncio.wait_for(svc._run_camera_analyzer(cam), 3)
 
-    assert not cam.onvif_auto_detector
+    assert not cam.onvif.inference_active
     assert any(source_states[1:4])
     assert source_states[5:9] == [False] * 4
     assert source_states[9:] == [True, True]

@@ -87,8 +87,6 @@ def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():
     assert not _same_stream_target("rtsp://192.0.2.10/cam;mode=main", "rtsp://192.0.2.10/cam;mode=sub")
     assert not _same_stream_target("rtsp://192.0.2.10:554/cam", "rtsp://192.0.2.10:8554/cam")
     assert _same_stream_target("rtsp://192.0.2.10/cam", "rtsp://192.0.2.10:554/cam")
-    assert _same_stream_target("rtsp://192.0.2.10/cam", "rtsp://192.0.2.10:8554/cam", match_port=False)
-    assert not _same_stream_target("rtsp://192.0.2.10/cam", "rtsp://192.0.2.10:8554/other", match_port=False)
 
 
 async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite():

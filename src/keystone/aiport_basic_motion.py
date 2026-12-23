@@ -119,6 +119,13 @@ class BasicMotionDelivery:
             )
         }
 
+    def enqueue_region(self, start, stop, policy: BasicMotionPolicy) -> None:
+        delivery = BasicMotionDelivery()
+        delivery.begin(policy)
+        delivery._recent.extend(self._recent)
+        delivery._pending = self._pending
+        delivery.enqueue(start, stop, policy)
+
     def end_local(self) -> None:
         self._local.clear()
 

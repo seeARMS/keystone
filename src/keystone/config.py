@@ -720,7 +720,7 @@ class Config:
         if not isinstance(features, dict):
             raise ValueError("aiport.use_camera_features must be a mapping")
         for feature, value in features.items():
-            if feature not in {"smart_detection", "motion_cells", "detection_images", "snapshots"}:
+            if feature not in {"smart_detection", "motion_cells", "detection_images", "snapshots", "object_events", "motion_region_events"}:
                 raise ValueError("Unknown ONVIF camera feature")
             if value is False:
                 features[feature] = "off"

@@ -24,10 +24,8 @@ from .aiport_basic_motion import BasicMotionPolicy, MotionSample
 from .aiport_detector import Detection, SmartDetectTracker, box_norm_to_1000, build_motion_zone_mask
 from .aiport_flv import terminate_process
 from .config import normalize_camera_id
-from .control import join_cancelled_task
 from .onvif_events import (
     SCHEMA,
-    _camera_session,
     _Client,
     _datetime,
     onvif_endpoint_url,
@@ -39,6 +37,14 @@ if TYPE_CHECKING:
     from .aiport_flv import FlvStreamRelay
 
 LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class OnvifDetection(Detection):
+    image_ref: str | None = None
+    image_data: str | None = None
+    source_object_id: int | None = None
+
 MAX_METADATA = 256 * 1024
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MOTION_GRID_TIMEOUT_S = 2.0
@@ -180,7 +186,7 @@ def parse_metadata(root: ET.Element):
                 if not 0 <= confidence <= 1 or right <= x or bottom <= y:
                     continue
                 box = (x / 1000, y / 1000, right / 1000, bottom / 1000)
-                detections.append(Detection(
+                detections.append(OnvifDetection(
                     category, confidence, box_norm_to_1000(box), box,
                     image_ref=appearance.findtext(f"{{{SCHEMA}}}ImageRef"),
                     image_data=appearance.findtext(f"{{{SCHEMA}}}Image"), source_object_id=identifier,
@@ -364,11 +370,11 @@ class MetadataImages:
         self.snapshot_uri = None
         return None
 
-    async def cache(self, cam: PairedCameraState, detections, wall_ms: int) -> None:
+    async def cache(self, tracks, detections, wall_ms: int) -> None:
         refs = {(det.object_type, det.source_object_id, det.box_1000): det
                 for det in detections if det.image_ref or det.image_data}
-        tracks = [(track, refs.get((track.object_type, track.source_object_id, track.best_box_1000)))
-                  for track in cam.tracker._tracks.values()
+        tracks = [(track, refs.get((track.object_type, track.tracker_id, track.best_box_1000)))
+                  for track in tracks
                   if track.best_wall_ms == wall_ms and track.best_crop is None]
         for track, detection in tracks:
             if detection is None:
@@ -386,24 +392,25 @@ class MetadataImages:
                 LOG.debug("ONVIF analytics image unavailable")
 
 
-def camera_motion_cells_enabled(service: AiPortService, cam: PairedCameraState) -> bool:
-    ap = service.config.aiport
-    capabilities = cam.onvif_capabilities
-    return bool(
-        capabilities and capabilities.feature_map["motion_cells"] and ap.camera_feature("motion_cells")
-        and ap.camera_motion_events == "auto" and ap.ordinary_motion_events in (True, "auto")
-    )
-
-
 def needs_spatial_motion(cam: PairedCameraState, policy: BasicMotionPolicy | None) -> bool:
     return bool(policy and policy.polygons and (
         policy.requires_spatial_motion or cam.current_motion_level is None or cam.exclude_zones
     ))
 
 
+def metadata_stream_time(service: AiPortService, relay: FlvStreamRelay, capture_ms: int) -> int | None:
+    clock = getattr(relay, "_camera_clock", None)
+    if clock is not None and not clock.failed and clock.reference_is_utc:
+        if not clock.calibrated or clock.reference_at_zero_ms is None:
+            return None
+        pts_ms = capture_ms - clock.reference_at_zero_ms
+        return pts_ms if pts_ms >= clock.calibration_pts_ms else None
+    return relay.last_video_stream_clock_ms + capture_ms + service._clock_offset_ms - relay.last_video_wall_clock_ms
+
+
 async def aligned_metadata_frames(service: AiPortService, cam: PairedCameraState, *, motion_only: bool = False):
     """Read metadata once and align capture timestamps to the current recording."""
-    await service._sync_camera_object_rules(cam)
+    await cam.onvif.sync_object_rules(service, cam)
     async with contextlib.aclosing(metadata_frames(cam.stream_url, service.config.ffmpeg_path)) as source:
         async for frames in source:
             if frames is None:
@@ -416,28 +423,19 @@ async def aligned_metadata_frames(service: AiPortService, cam: PairedCameraState
                 continue
             generation = relay.restarts
 
-            def stream_time(capture_ms: int, relay=relay) -> int | None:
-                clock = getattr(relay, "_camera_clock", None)
-                if clock is not None and not clock.failed and clock.reference_is_utc:
-                    if not clock.calibrated or clock.reference_at_zero_ms is None:
-                        return None
-                    pts_ms = capture_ms - clock.reference_at_zero_ms
-                    return pts_ms if pts_ms >= clock.calibration_pts_ms else None
-                return relay.last_video_stream_clock_ms + capture_ms + service._clock_offset_ms - relay.last_video_wall_clock_ms
-
             observations = []
             for capture, detections, *motion in frames:
                 if motion_only and not motion:
                     continue
                 capture_ms = capture // 1000
                 deadline = time.monotonic() + 0.75
-                stream_ms = stream_time(capture_ms)
+                stream_ms = metadata_stream_time(service, relay, capture_ms)
                 while (
                     (stream_ms is None or relay.last_video_stream_clock_ms < stream_ms)
                     and cam.relay is relay and relay.restarts == generation and time.monotonic() < deadline
                 ):
                     await asyncio.sleep(0.025)
-                    stream_ms = stream_time(capture_ms)
+                    stream_ms = metadata_stream_time(service, relay, capture_ms)
                 if stream_ms is None or cam.relay is not relay or relay.restarts != generation:
                     continue
                 age = relay.last_video_stream_clock_ms - stream_ms
@@ -569,7 +567,7 @@ class MotionCellFeed:
         recovery: contextlib.AsyncExitStack | None = None,
     ):
         """Collect motion cells and hand off live metadata when camera objects return."""
-        cells = camera_motion_cells_enabled(service, cam)
+        cells = cam.onvif.supports(service.config.aiport, "motion_cells") and cam.onvif.motion_enabled(service.config.aiport)
         while service._camera_active(cam):
             async with contextlib.AsyncExitStack() as connection:
                 source = await connection.enter_async_context(contextlib.aclosing(
@@ -579,7 +577,7 @@ class MotionCellFeed:
                     if batch is None:
                         break
                     relay, generation, observations = batch
-                    if (recovery is not None and service._camera_object_detection_enabled(cam)
+                    if (recovery is not None and cam.onvif.can_infer(service.config.aiport, cam)
                             and any(detections is not None for _, _, detections, _ in observations)):
                         recovery.push_async_callback(connection.pop_all().aclose)
                         return source, batch
@@ -593,175 +591,3 @@ class MotionCellFeed:
             self.reset()
             if service._camera_active(cam):
                 await asyncio.sleep(2)
-
-
-async def analyze_camera_metadata(service: AiPortService, cam: PairedCameraState, *, recovered=None) -> bool:
-    """Use camera metadata with the existing motion and smart detection tracker."""
-    assert cam.tracker is not None
-    last_metadata = 0.0
-    last_stream = -1
-    generation = None
-    recording_relay = None
-    clock_epoch = object()
-    ap = service.config.aiport
-    assert cam.onvif_capabilities is not None
-    features = cam.onvif_capabilities.feature_map
-    image_refs = ap.camera_feature("detection_images") and features["detection_images"]
-    snapshots = ap.camera_feature("snapshots") and features["snapshots"]
-    motion_cells = camera_motion_cells_enabled(service, cam)
-    async with contextlib.AsyncExitStack() as stack:
-        polygon_samples = deque(maxlen=32)
-        cell_feed = MotionCellFeed()
-        history = cam.onvif_motion_history
-        assert history is not None
-        use_local_polygons = service.config.aiport.ordinary_motion_events in (True, "auto")
-        sampler_task = None
-        snapshot_task = None
-        alarm_preview = False
-
-        stack.callback(setattr, cam, "motion_cells_active", False)
-
-        async def stop_sampler() -> None:
-            nonlocal sampler_task
-            if sampler_task is not None:
-                sampler_task.cancel()
-                await join_cancelled_task(sampler_task)
-                sampler_task = None
-
-        async def stop_snapshot() -> None:
-            nonlocal snapshot_task
-            if snapshot_task is not None:
-                snapshot_task.cancel()
-                await join_cancelled_task(snapshot_task)
-                snapshot_task = None
-
-        async def reset_spatial_motion() -> None:
-            cam.motion_cells_active = False
-            cell_feed.reset()
-            await stop_snapshot()
-            polygon_samples.clear()
-            cam.basic_motion.end_local()
-
-        async def request_preview(sample: MotionSample, policy_since: int, generation: int) -> None:
-            jpeg = await service._capture_source_snapshot(cam)
-            if (jpeg and (cam.motion_cells_active or alarm_preview) and cam.relay is not None and cam.relay.restarts == generation
-                    and cam.basic_policy_since_ms == policy_since and service._camera_active(cam)):
-                # ONVIF snapshots have no capture clock. Use the request's recording
-                # timestamp as an estimate while keeping motion event clocks unchanged.
-                cam.basic_motion.observe(replace(sample, jpeg=jpeg))
-
-        async def drain_polygons(wall: int, stream: int, generation: int) -> None:
-            nonlocal snapshot_task
-            policy = service._motion_policies.get(normalize_camera_id(cam.device_id))
-            if policy is None:
-                return
-            samples = (
-                cell_feed.drain(cam, stream, generation) if cam.motion_cells_active
-                else due_polygon_samples(polygon_samples, cam, stream, generation)
-            )
-            for sample, zones in samples:
-                if ((cam.motion_cells_active) and snapshots and zones and not cam.basic_motion.pending
-                        and (snapshot_task is None or snapshot_task.done())):
-                    snapshot_task = asyncio.create_task(request_preview(sample, cam.basic_policy_since_ms, generation))
-                cam.basic_motion.observe_local(
-                    sample, policy, zones, cam.tracker._motion_edge,
-                    smart=ap.ordinary_motion_events == "auto" and history.overlaps(sample, cam.tracker),
-                )
-                await service._publish_basic_motion(cam, sample.wall_ms, sample.stream_ms)
-
-        async def metadata_batches():
-            if recovered is not None:
-                source, first = recovered
-                yield first
-                async for batch in source:
-                    yield batch
-            else:
-                async with contextlib.aclosing(aligned_metadata_frames(service, cam)) as source:
-                    async for batch in source:
-                        yield batch
-
-        source = await stack.enter_async_context(contextlib.aclosing(metadata_batches()))
-        images = None
-        if image_refs or snapshots:
-            session = await stack.enter_async_context(_camera_session())
-            images = MetadataImages(session, cam.stream_url, cam.onvif_capabilities)
-            if snapshots:
-                cam.onvif_images = images
-                stack.callback(setattr, cam, "onvif_images", None)
-        stack.push_async_callback(stop_sampler)
-        stack.push_async_callback(stop_snapshot)
-        async for batch in source:
-            if batch is None:
-                return True
-            relay, relay_generation, aligned = batch
-            if recording_relay is not relay or generation != relay_generation:
-                recording_relay = relay
-                generation = relay_generation
-                clock_epoch = object()
-                last_stream = -1
-                last_metadata = 0.0
-                history.clear()
-                polygon_samples.clear()
-                await reset_spatial_motion()
-            policy = service._motion_policies.get(normalize_camera_id(cam.device_id))
-            needs_grid = use_local_polygons and needs_spatial_motion(cam, policy)
-            alarm_preview = bool(
-                use_local_polygons and policy and not needs_grid and cam.current_motion_level is not None and snapshots
-            )
-            wants_grid = needs_grid and motion_cells
-            observations = []
-            for wall_ms, stream_ms, detections, grid in aligned:
-                if wants_grid and grid is not None and cell_feed.add(service, cam, relay, generation, wall_ms, stream_ms, grid, policy):
-                    if not cam.motion_cells_active:
-                        await stop_sampler()
-                        polygon_samples.clear()
-                        cam.basic_motion.end_local()
-                        cam.motion_cells_active = True
-                        LOG.info("Using ONVIF motion cells for %s", cam.device_id)
-                if detections is not None and stream_ms > last_stream:
-                    last_stream = stream_ms
-                    observations.append((wall_ms, stream_ms, detections))
-            if not needs_grid:
-                await stop_sampler()
-                if cam.motion_cells_active:
-                    await reset_spatial_motion()
-            elif not wants_grid or cell_feed.expired or (cam.motion_cells_active and not cell_feed.fresh(cam)):
-                if cam.motion_cells_active:
-                    await reset_spatial_motion()
-                    LOG.info("ONVIF motion cells unavailable for %s; sampling video", cam.device_id)
-                if sampler_task is None or sampler_task.done():
-                    sampler_task = asyncio.create_task(service._analyze_camera_loop(cam, polygon_samples=polygon_samples))
-            if not observations and relay.last_video_wall_clock_ms:
-                observations.append((relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms, None))
-            for wall, stream, detections in observations:
-                read_wall, _, now_mono = service._motion_clocks(cam)
-                delay_ms = max(0, read_wall - wall)
-                was_active = cam.tracker.camera_motion is True
-                await service._apply_motion_edges(
-                    cam, wall_ms=wall, stream_ms=stream, frame_mono_ms=now_mono - delay_ms,
-                    read_mono_ms=now_mono, clock_epoch=clock_epoch, observe_frame=False,
-                )
-                if (alarm_preview and not was_active and cam.tracker.camera_motion is True
-                        and (snapshot_task is None or snapshot_task.done())):
-                    snapshot_task = asyncio.create_task(request_preview(
-                        MotionSample(b"", wall, stream, 250), cam.basic_policy_since_ms, generation,
-                    ))
-                if detections is not None:
-                    last_metadata = time.monotonic()
-                elif not last_metadata or time.monotonic() - last_metadata <= 2.5:
-                    if use_local_polygons:
-                        await drain_polygons(wall, stream, generation)
-                    continue
-                events = cam.tracker.update(
-                    detections or [],
-                    b"", wall_ms=wall, stream_ms=stream, clock_epoch=clock_epoch,
-                    camera_source=cam.has_selected_motion_subscription,
-                    confidence_threshold=service._metadata_confidence_threshold(cam),
-                )
-                for event in events:
-                    await service._emit_smart_event(cam, event)
-                if use_local_polygons:
-                    await drain_polygons(wall, stream, generation)
-                if images is not None and image_refs and detections:
-                    await images.cache(cam, detections, wall)
-    return False

@@ -56,6 +56,8 @@ _READ_SERVICES = {
 }
 _ACTIONS.update({name: f"{ns}/{name}" for name, ns in _READ_SERVICES.items()})
 _MOTION = ("VideoSource/MotionAlarm", "RuleEngine/CellMotionDetector/Motion")
+OBJECT_TOPIC = "RuleEngine/ObjectDetection/Object"
+REGION_TOPIC = "RuleEngine/MotionRegionDetector/Motion"
 _SOURCE_FIELDS = {"Source", "SourceToken", "VideoSource", "VideoSourceToken", "VideoSourceConfigurationToken", "Channel"}
 _BOOL = {"true": True, "1": True, "false": False, "0": False}
 _LEASE_S = 120
@@ -147,13 +149,13 @@ def _has_auth_fault_code(fault: Element) -> bool:
     return False
 
 
-def _advertised(response: Element) -> set[str]:
+def _advertised(response: Element, candidates: tuple[str, ...] = _MOTION) -> set[str]:
     # Some bridges use the schema namespace inside their Events-namespace TopicSet.
     topic_set = _child(response, "TopicSet", WSTOP, EVENTS)
     if topic_set is None:
         return set()
     found = set()
-    for topic in _MOTION:
+    for topic in candidates:
         nodes = [topic_set]
         for part in topic.split("/"):
             nodes = [child for node in nodes for child in _children(node, part, TOPICS, SCHEMA, None)]
@@ -177,7 +179,8 @@ type _PropertyKey = tuple[tuple[str, str, str], ...]
 
 def _notifications(
     response: Element, selected_topic: str, source_token: str,
-) -> Iterator[tuple[_PropertyKey | None, bool | None, int | None]]:
+    *, decode_state: Callable[[Element], frozenset[str] | None] | None = None,
+) -> Iterator[tuple[_PropertyKey | None, bool | frozenset[str] | None, int | None]]:
     for notification in _children(response, "NotificationMessage", WSNT):
         topic = _child(notification, "Topic", WSNT)
         if topic is None:
@@ -215,6 +218,9 @@ def _notifications(
         if operation == "Deleted":
             yield identity, None, stamp
         elif operation in ("", "Initialized", "Changed"):
+            if decode_state is not None:
+                yield identity, decode_state(msg), stamp
+                continue
             states = {
                 _BOOL.get(item.getAttribute("Value").strip().lower())
                 for data in _children(msg, "Data", SCHEMA) for item in _children(data, "SimpleItem", SCHEMA)
@@ -423,6 +429,7 @@ async def listen_motion(
     on_state: Callable[[bool | None, int | None], Awaitable[bool | None]], *,
     username: str = "", password: str = "", source_token: str = "",
     on_status: Callable[[str], None] | None = None, resync: asyncio.Event | None = None,
+    property_topics: tuple[str, ...] = _MOTION, on_messages: Callable[[Element], Awaitable[None]] | None = None,
 ) -> None:
     """Maintain one PullPoint until cancelled. An unknown level tells the consumer to use its fallback.
 
@@ -446,15 +453,15 @@ async def listen_motion(
                 assert url is not None
                 service = _Endpoint(url)
                 try:
-                    topics = _advertised(await client.call(service, "GetEventProperties"))
+                    topics = _advertised(await client.call(service, "GetEventProperties"), property_topics)
                 except _MalformedReply:
                     # Scrypted's ONVIF Rebroadcast sends a malformed TopicSet when it also lists
                     # object detection. Take the motion topic from its first notification instead.
                     topic = None
                 else:
-                    topic = next((name for name in _MOTION if name in topics), None)
+                    topic = next((name for name in property_topics if name in topics), None)
                     if not topic:
-                        raise _ProtocolError("No supported motion topic")
+                        raise _ProtocolError("No supported event topic")
                 property_key = None
                 created = await client.call(service, "CreatePullPointSubscription",
                                             f"<tev:InitialTerminationTime>PT{_LEASE_S}S</tev:InitialTerminationTime>")
@@ -487,7 +494,13 @@ async def listen_motion(
                     renewal = client.renew_at(reply, renewal)
                     delay = 1
                     if topic is None:
-                        topic = next((name for name in _MOTION if any(_notifications(reply, name, source_token))), None)
+                        topic = next((name for name in property_topics if any(_notifications(reply, name, source_token))), None)
+                    if on_messages is not None:
+                        # Each rule has a distinct property key. Its consumer validates and stores the rules.
+                        invalidate_on_exit = True
+                        await on_messages(reply)
+                        await asyncio.sleep(max(0, _MIN_POLL_S - (time.monotonic() - started)))
+                        continue
                     batch = list(_notifications(reply, topic, source_token)) if topic else []
                     # Each ONVIF property (topic, Source, Key) has its own state. Validate the
                     # whole pull before applying any edge to the one paired camera.

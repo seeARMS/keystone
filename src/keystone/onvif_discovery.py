@@ -133,8 +133,8 @@ async def _device_urls(host: str) -> set[DeviceAddress]:
     return found
 
 
-async def discover_services(session: aiohttp.ClientSession, stream: URL, mac: str) -> dict[str, URL]:
-    """Resolve ONVIF services after verifying the paired camera identity."""
+async def discover_events(session: aiohttp.ClientSession, stream: URL, mac: str, *, services_only: bool = False) -> URL | dict[str, URL]:
+    """Check device identity before using the stream login, including on shared-IP bridges."""
     try:
         mac = normalize_mac(mac)
     except ValueError:
@@ -177,24 +177,26 @@ async def discover_services(session: aiohttp.ClientSession, stream: URL, mac: st
             if value := _text(_child(_child(caps, name, SCHEMA), "XAddr", SCHEMA)):
                 services[namespace] = value
 
-    verified = {DEVICE: device.url}
-    for namespace, address in services.items():
-        if namespace == DEVICE:
-            continue
-        with suppress(_ProtocolError):
-            verified[namespace] = onvif_endpoint_url(address, device.url, allow_port_change=True)
-    return verified
+    if services_only:
+        verified = {DEVICE: device.url}
+        for namespace, address in services.items():
+            if namespace != DEVICE:
+                with suppress(_ProtocolError):
+                    verified[namespace] = onvif_endpoint_url(address, device.url, allow_port_change=True)
+        return verified
 
+    def service_url(namespace: str) -> URL:
+        url = onvif_endpoint_url(services.get(namespace, ""))
+        # The service port may differ on the device (ONVIF Core 8.1.2).
+        if (url.scheme, url.host) != (device.url.scheme, device.url.host):
+            raise _ProtocolError("Service outside paired device")
+        return url
 
-async def discover_events(session: aiohttp.ClientSession, stream: URL, mac: str) -> URL:
-    services = await discover_services(session, stream, mac)
-    if EVENTS not in services or MEDIA not in services:
-        raise _ProtocolError("Camera Events or Media service unavailable")
-    client = _Client(session, stream.user or "", stream.password or "", challenge=True)
+    events = service_url(EVENTS)
     # A MAC identifies an encoder, not an RTSP input. Prove there is a single
     # input before accepting its anonymous motion property on behalf of this stream.
-    sources = await client.call(_Endpoint(services[MEDIA]), "GetVideoSources")
+    sources = await client.call(_Endpoint(service_url(MEDIA)), "GetVideoSources")
     inputs = {source.getAttribute("token") for source in _children(sources, "VideoSources", MEDIA)}
     if len(inputs) != 1 or "" in inputs:
         raise _ProtocolError("A single camera video input could not be verified")
-    return services[EVENTS]
+    return events
