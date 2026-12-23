@@ -599,3 +599,118 @@ async def test_native_motion_region_interval_reuses_protect_delivery(tmp_path):
     assert send.call_args_list[1].args[1]["clockStream"] == 4200
     await support.reset_rules(None, None)
     assert support.motion_reports(svc, cam, policy, MotionSample(b"", 1767225605000, 5000, 250)) is None
+
+
+def test_camera_backfill_preserves_live_event_and_native_id():
+    from dataclasses import replace
+
+    tracker = SmartDetectTracker(CAMERA, SnapshotRingBuffer())
+    support = OnvifCameraSupport(enabled=True, object_rules_active=True)
+    support.object_classes[1] = frozenset({"vehicle"})
+    epoch = object()
+    live = _camera_vehicle(18, 800)
+    (enter,) = support.object_reports(tracker, [live], wall_ms=10000, stream_ms=5000, clock_epoch=epoch)
+    assert enter["edgeType"] == "enter"
+    original_clocks = support.object_clocks
+    original_boxes = tracker._published_boxes.copy()
+    historic = replace(_camera_vehicle(18, 850), confidence=0.35)
+    (backfill,) = support.historical_reports(tracker, [historic], wall_ms=9530, stream_ms=4530, clock_epoch=epoch)
+    assert backfill["edgeType"] == "moving"
+    assert (backfill["clockWall"], backfill["clockStream"]) == (10000, 5000)
+    (descriptor,) = backfill["descriptors"]
+    assert descriptor["trackerID"] == 18
+    assert descriptor["timestamp"] == 9530 and descriptor["firstShownTimeMs"] == 9530
+    assert descriptor["confidenceLevel"] == 35 and descriptor["coord"] == list(historic.box_1000)
+    assert support.object_clocks == original_clocks and tracker._published_boxes == original_boxes
+    track = support.objects[18]
+    assert track.last_seen_ms == 10000 and track.box_1000 == live.box_1000
+    assert not support.historical_reports(tracker, [historic], wall_ms=9530, stream_ms=4530, clock_epoch=epoch)
+    assert not support.historical_reports(tracker, [_camera_vehicle(19, 850)], wall_ms=9600, stream_ms=4600, clock_epoch=epoch)
+    assert not support.historical_reports(tracker, [historic], wall_ms=7900, stream_ms=2900, clock_epoch=epoch)
+    assert not support.historical_reports(tracker, [historic], wall_ms=9600, stream_ms=4600, clock_epoch=object())
+
+    # A camera still qualifying the same ID survives missing scene frames.
+    assert support.object_reports(tracker, [], wall_ms=10400, stream_ms=5400, clock_epoch=epoch) == []
+    (moving,) = support.object_reports(tracker, [live], wall_ms=10467, stream_ms=5467, clock_epoch=epoch)
+    assert moving["edgeType"] == "moving" and moving["descriptors"][0]["trackerID"] == 18
+    support.object_classes[1] = frozenset()
+    (leave,) = support.object_reports(tracker, [], wall_ms=10800, stream_ms=5800, clock_epoch=epoch)
+    assert leave["edgeType"] == "leave"
+    support.object_classes[1] = frozenset({"vehicle"})
+    support.object_reports(tracker, [live], wall_ms=11000, stream_ms=6000, clock_epoch=epoch)
+    assert not support.historical_reports(tracker, [historic], wall_ms=10700, stream_ms=5700, clock_epoch=epoch)
+
+
+def test_delegated_camera_rules_bypass_keystone_box_filter(monkeypatch):
+    from dataclasses import replace
+
+    from keystone.aiport_detector import SmartZone
+
+    tracker = SmartDetectTracker(CAMERA, SnapshotRingBuffer(), zones=[
+        SmartZone(7, [(0, 0), (100, 0), (100, 100)], object_types={"vehicle"}, sensitivity=50),
+    ])
+    monkeypatch.setattr(tracker, "_matching_zones", Mock(side_effect=AssertionError("Keystone filter called")))
+    support = OnvifCameraSupport(enabled=True, object_rules_active=True)
+    # A qualified camera frame can arrive before its class notification or
+    # lie just outside the recorder's polygon due to camera-side hysteresis.
+    support.object_classes[7] = frozenset()
+    detected = replace(_camera_vehicle(18, 800), confidence=0.35)
+    (enter,) = support.object_reports(tracker, [detected], wall_ms=10000, stream_ms=5000)
+    descriptor = enter["descriptors"][0]
+    assert descriptor["trackerID"] == 18
+    assert descriptor["confidenceLevel"] == 35 and descriptor["zones"] == [7]
+
+
+async def test_late_camera_metadata_is_delivered_in_existing_protect_event(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from keystone import onvif_metadata
+
+    cfg = Config(state_dir=tmp_path)
+    enable_camera_analytics(cfg, monkeypatch)
+    cfg.aiport.substream_discovery = False
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=Mock())
+    svc._clock_offset_ms = 0
+    wall = 1767225600400
+    capture = wall - 100
+    relay = svc._create_camera_relay(PairedCameraState(device_id=CAMERA, stream_url=URL))
+    relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms = wall, 5000
+    relay.start = Mock()
+
+    async def frames(uri, ffmpeg_path):
+        cam = svc._cameras[CAMERA]
+        cam.onvif.object_rules_active = True
+        cam.onvif.object_classes[1] = frozenset({"vehicle"})
+        yield [(capture * 1000, [_camera_vehicle(18, 800)])]
+        yield [((capture - 470) * 1000, [replace(_camera_vehicle(18, 850), confidence=0.35)])]
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(onvif_metadata, "metadata_frames", frames)
+    monkeypatch.setattr(svc, "_create_camera_relay", lambda cam: relay)
+    monkeypatch.setattr(svc, "_start_motion_listener", Mock())
+    monkeypatch.setattr(svc, "_sync_audio_vad", AsyncMock())
+    monkeypatch.setattr(svc, "_emit_camera_ready", AsyncMock())
+    monkeypatch.setattr(svc, "_send_msg", AsyncMock(return_value=True))
+    messages = []
+    received = asyncio.Event()
+
+    async def emit(cam, payload):
+        messages.append(payload)
+        if len(messages) == 2:
+            received.set()
+
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+    await svc._handle_onvif_stream_control({"deviceID": CAMERA, "streamUrl": URL})
+    cam = svc._cameras[CAMERA]
+    try:
+        await asyncio.wait_for(received.wait(), timeout=2)
+        enter, historical = messages
+        assert [enter["edgeType"], historical["edgeType"]] == ["enter", "moving"]
+        assert historical["clockWall"] == enter["clockWall"]
+        assert historical["clockStream"] == enter["clockStream"]
+        assert historical["descriptors"][0]["trackerID"] == enter["descriptors"][0]["trackerID"] == 18
+        assert historical["descriptors"][0]["timestamp"] == enter["descriptors"][0]["timestamp"] - 470
+        assert historical["descriptors"][0]["confidenceLevel"] == 35
+    finally:
+        cam.analyzer_task.cancel()
+        await asyncio.gather(cam.analyzer_task, return_exceptions=True)

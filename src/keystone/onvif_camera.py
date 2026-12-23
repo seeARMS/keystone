@@ -15,7 +15,7 @@ from yarl import URL
 
 from .aiport_basic_motion import BasicMotionPolicy, MotionSample
 from .aiport_camera_clock import frame_clock_changed
-from .aiport_detector import SmartDetectTracker, _Track
+from .aiport_detector import SmartDetectTracker, _Track, point_in_polygon
 from .config import AiPortConfig, normalize_camera_id
 from .control import join_cancelled_task
 from .onvif_events import (
@@ -54,6 +54,8 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
+BACKFILL_MS = 2000
+
 
 @dataclass(frozen=True)
 class MotionReport:
@@ -72,6 +74,7 @@ class MotionIntervalReport:
 @dataclass
 class OnvifTrack(_Track):
     best_crop: tuple[bytes, int, int] | None = None
+    reported_streams: set[int] = field(default_factory=set)
 
     def capture_best(self, frame_bytes, *, wall_ms, stream_ms):
         super().capture_best(frame_bytes, wall_ms=wall_ms, stream_ms=stream_ms)
@@ -97,6 +100,7 @@ class OnvifCameraSupport:
     objects: dict[int, OnvifTrack] = field(default_factory=dict)
     object_clocks: tuple[int, int, object | None] | None = None
     object_empty_until: int | None = None
+    object_closed_clock: tuple[int, object | None] | None = None
     object_classes: dict[int, frozenset[str]] = field(default_factory=dict)
     region_ids: set[int] = field(default_factory=set)
     region_levels: dict[int, bool] = field(default_factory=dict)
@@ -287,12 +291,32 @@ class OnvifCameraSupport:
         payload = tracker._build_leave_payload(wall_ms=wall, stream_ms=stream, observed_durations=True,
                                                event_tracks=list(self.objects.values()),
                                                crop_source=lambda track: track.best_crop)
+        self.object_closed_clock = (stream, self.object_clocks[2])
         self.objects.clear()
         self.object_empty_until = self.object_clocks = None
         return [payload]
 
-    @staticmethod
-    def object_zones(tracker, det, threshold):
+    def object_zones(self, tracker, det, threshold):
+        if self.object_rules_active:
+            # The camera has qualified this observation. Only assign Protect's
+            # rule IDs, preserving local exclusions which cannot be delegated.
+            if tracker.exclude_zones and tracker._excluded(det):
+                return []
+            if tracker.zones is None:
+                return [1]
+            candidates = [zone for zone in tracker.zones
+                          if zone.object_types is None or det.object_type in zone.object_types]
+            if len(candidates) <= 1:
+                return [zone.zone_id for zone in candidates]
+            active = {zone.zone_id for zone in candidates if det.object_type in self.object_classes.get(zone.zone_id, ())}
+            x, y, w, h = det.box_1000
+            cx, cy, by = x + w * 0.5, y + h * 0.5, min(1000.0, float(y + h))
+            attributed = [zone.zone_id for zone in candidates if len(zone.polygon) < 3
+                          or point_in_polygon(cx, cy, zone.polygon) or point_in_polygon(cx, by, zone.polygon)]
+            return ([zone for zone in attributed if zone in active] or attributed
+                    or [zone.zone_id for zone in candidates if zone.zone_id in active]
+                    or [zone.zone_id for zone in candidates])
+
         zones = tracker._matching_zones(det)
         if threshold is None:
             return zones
@@ -313,16 +337,14 @@ class OnvifCameraSupport:
         for det in detections:
             if (tid := det.source_object_id) is None or not (zones := self.object_zones(tracker, det, confidence_threshold)):
                 continue
-            # Native rule events qualify class presence. Scene metadata supplies the actual ObjectId and box.
-            if self.object_rules_active and self.object_classes and tid not in self.objects:
-                if all(zone in self.object_classes for zone in zones) and not any(det.object_type in self.object_classes[zone] for zone in zones):
-                    continue
             tr = self.objects.get(tid) or OnvifTrack(tid, det.object_type, det.vehicle_type, det.box_norm,
                                                   det.box_1000, det.confidence, wall, wall, confirmed=True)
             changed_class = tr.object_type != det.object_type
             tr.object_type, tr.vehicle_type = det.object_type, det.vehicle_type
             tr.box_norm, tr.box_1000, tr.confidence, tr.zones = det.box_norm, det.box_1000, det.confidence, zones
             tr.last_seen_ms = wall
+            tr.reported_streams = {stamp for stamp in tr.reported_streams if stream - stamp <= BACKFILL_MS}
+            tr.reported_streams.add(stream)
             if changed_class or not tr.best_wall_ms or tr.confidence > tr.best_conf:
                 tr.capture_best(b"", wall_ms=wall, stream_ms=stream)
             self.objects[tid] = tr
@@ -338,6 +360,49 @@ class OnvifCameraSupport:
             if not active and wall >= self.object_empty_until:
                 reports.extend(self.finish_objects(tracker, (wall, stream)))
         return reports
+
+    def historical_reports(
+        self, tracker: SmartDetectTracker, detections: list[OnvifDetection], *,
+        wall_ms: int, stream_ms: int, clock_epoch=None,
+    ):
+        # A camera can qualify a vehicle after observing its earlier boxes.
+        # Late descriptors may extend an open event, but cannot open or close one.
+        if not self.objects or self.object_clocks is None:
+            return []
+        live_wall, live_stream, epoch = self.object_clocks
+        if epoch is not clock_epoch or not 0 < live_stream - stream_ms <= BACKFILL_MS:
+            return []
+        if self.object_closed_clock is not None:
+            closed_stream, closed_epoch = self.object_closed_clock
+            if closed_epoch is epoch and stream_ms <= closed_stream:
+                return []
+        samples = []
+        for det in detections:
+            track = self.objects.get(det.source_object_id)
+            if (track is None or track.object_type != det.object_type or stream_ms in track.reported_streams
+                    or not (zones := self.object_zones(tracker, det, None))):
+                continue
+            track.reported_streams.add(stream_ms)
+            track.first_seen_ms = min(track.first_seen_ms, wall_ms)
+            sample = replace(track, box_norm=det.box_norm, box_1000=det.box_1000,
+                             confidence=det.confidence, zones=zones)
+            if det.confidence > track.best_conf:
+                track.best_conf = det.confidence
+                track.best_wall_ms, track.best_stream_ms = wall_ms, stream_ms
+                track.best_box_norm, track.best_box_1000 = det.box_norm, det.box_1000
+                track.best_frame_bytes, track.best_crop = b"", None
+            samples.append(sample)
+        if not samples:
+            return []
+        published_boxes, last_moving_ms = tracker._published_boxes, tracker._last_moving_ms
+        try:
+            payload = tracker._build_payload("moving", samples, wall_ms=live_wall, stream_ms=live_stream)
+        finally:
+            tracker._published_boxes, tracker._last_moving_ms = published_boxes, last_moving_ms
+        for descriptor in payload["descriptors"]:
+            descriptor["timestamp"] = wall_ms
+            descriptor["duration"] = max(500, wall_ms - descriptor["firstShownTimeMs"])
+        return [payload]
 
     def mark_motion_overlap(self, tracker):
         if self.objects and tracker._camera_interval is not None:
@@ -686,7 +751,9 @@ class OnvifCameraSupport:
                             LOG.info("Using ONVIF motion cells for %s", cam.device_id)
                     if detections is not None and stream_ms > last_stream:
                         last_stream = stream_ms
-                        observations.append((wall_ms, stream_ms, detections))
+                        observations.append((wall_ms, stream_ms, detections, False))
+                    elif detections and 0 < last_stream - stream_ms <= BACKFILL_MS:
+                        observations.append((wall_ms, stream_ms, detections, True))
                 if not needs_grid or self.regions_ready:
                     await stop_sampler()
                     if self.motion_cells_active:
@@ -699,8 +766,15 @@ class OnvifCameraSupport:
                         self.polygon_samples = polygon_samples
                         sampler_task = asyncio.create_task(service._analyze_camera_loop(cam))
                 if not observations and relay.last_video_wall_clock_ms:
-                    observations.append((relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms, None))
-                for wall, stream, detections in observations:
+                    observations.append((relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms, None, False))
+                for wall, stream, detections, historical in observations:
+                    if historical:
+                        for report in self.historical_reports(cam.tracker, detections, wall_ms=wall, stream_ms=stream,
+                                                              clock_epoch=clock_epoch):
+                            await emit(report)
+                        if images is not None and image_refs:
+                            await images.cache(self.objects.values(), detections, wall)
+                        continue
                     read_wall, _, now_mono = service._motion_clocks(cam)
                     delay_ms = max(0, read_wall - wall)
                     was_active = cam.tracker.camera_motion is True
@@ -715,7 +789,9 @@ class OnvifCameraSupport:
                         ))
                     if detections is not None:
                         last_metadata = time.monotonic()
-                    elif (not last_metadata or time.monotonic() - last_metadata <= 2.5) and not self.object_hold_due(wall, stream, clock_epoch):
+                    elif ((self.object_rules_active and any(self.object_classes.values()))
+                          or ((not last_metadata or time.monotonic() - last_metadata <= 2.5)
+                              and not self.object_hold_due(wall, stream, clock_epoch))):
                         if use_local_polygons:
                             await drain_polygons(wall, stream, generation)
                         continue
