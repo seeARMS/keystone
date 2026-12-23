@@ -439,6 +439,10 @@ async def aligned_metadata_frames(service: AiPortService, cam: PairedCameraState
                 if stream_ms is None or cam.relay is not relay or relay.restarts != generation:
                     continue
                 age = relay.last_video_stream_clock_ms - stream_ms
+                if relay.last_video_wall_clock_ms and age > 5000 and stream_ms >= 0:
+                    if not motion_only and detections and cam.onvif.objects:
+                        observations.append((relay.last_video_wall_clock_ms - age, stream_ms, detections, None))
+                    continue
                 if relay.last_video_wall_clock_ms and 0 <= age <= 5000 and stream_ms >= 0:
                     observations.append((relay.last_video_wall_clock_ms - age, stream_ms, detections, motion[0] if motion else None))
             if cam.relay is relay and relay.restarts == generation:

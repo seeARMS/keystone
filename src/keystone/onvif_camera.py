@@ -54,9 +54,6 @@ if TYPE_CHECKING:
 
 LOG = logging.getLogger(__name__)
 
-BACKFILL_MS = 2000
-
-
 @dataclass(frozen=True)
 class MotionReport:
     policy: BasicMotionPolicy
@@ -343,7 +340,6 @@ class OnvifCameraSupport:
             tr.object_type, tr.vehicle_type = det.object_type, det.vehicle_type
             tr.box_norm, tr.box_1000, tr.confidence, tr.zones = det.box_norm, det.box_1000, det.confidence, zones
             tr.last_seen_ms = wall
-            tr.reported_streams = {stamp for stamp in tr.reported_streams if stream - stamp <= BACKFILL_MS}
             tr.reported_streams.add(stream)
             if changed_class or not tr.best_wall_ms or tr.confidence > tr.best_conf:
                 tr.capture_best(b"", wall_ms=wall, stream_ms=stream)
@@ -370,7 +366,7 @@ class OnvifCameraSupport:
         if not self.objects or self.object_clocks is None:
             return []
         _, live_stream, epoch = self.object_clocks
-        if epoch is not clock_epoch or not 0 < live_stream - stream_ms <= BACKFILL_MS:
+        if epoch is not clock_epoch or stream_ms >= live_stream:
             return []
         if self.object_closed_clock is not None:
             closed_stream, closed_epoch = self.object_closed_clock
@@ -749,7 +745,7 @@ class OnvifCameraSupport:
                     if detections is not None and stream_ms > last_stream:
                         last_stream = stream_ms
                         observations.append((wall_ms, stream_ms, detections, False))
-                    elif detections and 0 < last_stream - stream_ms <= BACKFILL_MS:
+                    elif detections and stream_ms < last_stream:
                         observations.append((wall_ms, stream_ms, detections, True))
                 if not needs_grid or self.regions_ready:
                     await stop_sampler()

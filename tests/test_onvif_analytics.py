@@ -626,6 +626,8 @@ def test_camera_backfill_preserves_live_event_and_native_id():
     assert track.last_seen_ms == 10000 and track.box_1000 == live.box_1000
     assert not support.historical_reports(tracker, [historic], wall_ms=9530, stream_ms=4530, clock_epoch=epoch)
     assert not support.historical_reports(tracker, [_camera_vehicle(19, 850)], wall_ms=9600, stream_ms=4600, clock_epoch=epoch)
+    (older,) = support.historical_reports(tracker, [historic], wall_ms=7900, stream_ms=2900, clock_epoch=epoch)
+    assert older["clockWall"] == 7900 and older["clockStream"] == 2900
     assert not support.historical_reports(tracker, [historic], wall_ms=7900, stream_ms=2900, clock_epoch=epoch)
     assert not support.historical_reports(tracker, [historic], wall_ms=9600, stream_ms=4600, clock_epoch=object())
 
@@ -674,7 +676,7 @@ async def test_late_camera_metadata_is_delivered_in_existing_protect_event(tmp_p
     wall = 1767225600400
     capture = wall - 100
     relay = svc._create_camera_relay(PairedCameraState(device_id=CAMERA, stream_url=URL))
-    relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms = wall, 5000
+    relay.last_video_wall_clock_ms, relay.last_video_stream_clock_ms = wall, 15000
     relay.start = Mock()
 
     async def frames(uri, ffmpeg_path):
@@ -682,7 +684,7 @@ async def test_late_camera_metadata_is_delivered_in_existing_protect_event(tmp_p
         cam.onvif.object_rules_active = True
         cam.onvif.object_classes[1] = frozenset({"vehicle"})
         yield [(capture * 1000, [_camera_vehicle(18, 800)])]
-        yield [((capture - 470) * 1000, [replace(_camera_vehicle(18, 850), confidence=0.35)])]
+        yield [((capture - 6470) * 1000, [replace(_camera_vehicle(18, 850), confidence=0.35)])]
         await asyncio.Event().wait()
 
     monkeypatch.setattr(onvif_metadata, "metadata_frames", frames)
@@ -706,10 +708,10 @@ async def test_late_camera_metadata_is_delivered_in_existing_protect_event(tmp_p
         await asyncio.wait_for(received.wait(), timeout=2)
         enter, historical = messages
         assert [enter["edgeType"], historical["edgeType"]] == ["enter", "moving"]
-        assert historical["clockWall"] == enter["clockWall"] - 470
-        assert historical["clockStream"] == enter["clockStream"] - 470
+        assert historical["clockWall"] == enter["clockWall"] - 6470
+        assert historical["clockStream"] == enter["clockStream"] - 6470
         assert historical["descriptors"][0]["trackerID"] == enter["descriptors"][0]["trackerID"] == 18
-        assert historical["descriptors"][0]["timestamp"] == enter["descriptors"][0]["timestamp"] - 470
+        assert historical["descriptors"][0]["timestamp"] == enter["descriptors"][0]["timestamp"] - 6470
         assert historical["descriptors"][0]["confidenceLevel"] == 35
     finally:
         cam.analyzer_task.cancel()
