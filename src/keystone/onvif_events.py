@@ -27,6 +27,7 @@ LOG = logging.getLogger(__name__)
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
 DEVICE = "http://www.onvif.org/ver10/device/wsdl"
 MEDIA = "http://www.onvif.org/ver10/media/wsdl"
+DEVICEIO = "http://www.onvif.org/ver10/deviceIO/wsdl"
 EVENTS = "http://www.onvif.org/ver10/events/wsdl"
 SCHEMA = "http://www.onvif.org/ver10/schema"
 TOPICS = "http://www.onvif.org/ver10/topics"
@@ -50,9 +51,11 @@ _ACTIONS = {
 _READ_SERVICES = {
     "GetNetworkInterfaces": DEVICE, "GetServices": DEVICE, "GetCapabilities": DEVICE,
     "GetVideoSources": MEDIA,
+    **{name: DEVICEIO for name in ("GetRelayOutputs", "SetRelayOutputSettings", "SetRelayOutputState")},
 }
 _ACTIONS.update({name: f"{ns}/{name}" for name, ns in _READ_SERVICES.items()})
 _MOTION = ("VideoSource/MotionAlarm", "RuleEngine/CellMotionDetector/Motion")
+RELAY_TOPIC = "Device/Trigger/Relay"
 _SOURCE_FIELDS = {"Source", "SourceToken", "VideoSource", "VideoSourceToken", "VideoSourceConfigurationToken", "Channel"}
 _BOOL = {"true": True, "1": True, "false": False, "0": False}
 _LEASE_S = 120
@@ -144,13 +147,13 @@ def _has_auth_fault_code(fault: Element) -> bool:
     return False
 
 
-def _advertised(response: Element) -> set[str]:
+def _advertised(response: Element, candidates: tuple[str, ...] = _MOTION) -> set[str]:
     # Some bridges use the schema namespace inside their Events-namespace TopicSet.
     topic_set = _child(response, "TopicSet", WSTOP, EVENTS)
     if topic_set is None:
         return set()
     found = set()
-    for topic in _MOTION:
+    for topic in candidates:
         nodes = [topic_set]
         for part in topic.split("/"):
             nodes = [child for node in nodes for child in _children(node, part, TOPICS, SCHEMA, None)]
@@ -198,8 +201,9 @@ def _notifications(
             for part in ("Source", "Key") for contents in _children(msg, part, SCHEMA)
             for item in _children(contents, "SimpleItem", SCHEMA)
         ))
+        source_fields = {"RelayToken"} if selected_topic == RELAY_TOPIC else _SOURCE_FIELDS
         if source_token and not any(
-            part == "Source" and name in _SOURCE_FIELDS and value == source_token
+            part == "Source" and name in source_fields and value == source_token
             for part, name, value in identity
         ):
             continue
@@ -212,10 +216,13 @@ def _notifications(
         if operation == "Deleted":
             yield identity, None, stamp
         elif operation in ("", "Initialized", "Changed"):
+            relay = selected_topic == RELAY_TOPIC
+            values = {"active": True, "inactive": False} if relay else _BOOL
+            fields = ("logicalstate",) if relay else ("state", "ismotion")
             states = {
-                _BOOL.get(item.getAttribute("Value").strip().lower())
+                values.get(item.getAttribute("Value").strip().lower())
                 for data in _children(msg, "Data", SCHEMA) for item in _children(data, "SimpleItem", SCHEMA)
-                if item.getAttribute("Name").lower() in ("state", "ismotion")
+                if item.getAttribute("Name").lower() in fields
             }
             yield identity, states.pop() if len(states) == 1 else None, stamp
 
@@ -355,7 +362,7 @@ class _Client:
         manager = name in ("Renew", "Unsubscribe")
         namespace = _READ_SERVICES.get(name, WSNT if manager else EVENTS)
         anonymous = ep.addressing + ("/anonymous" if ep.addressing == WSA else "/role/anonymous")
-        request = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{ep.addressing}" xmlns:tev="{EVENTS}" xmlns:wsnt="{WSNT}" xmlns:tds="{DEVICE}" xmlns:rpc="{namespace}">'
+        request = (f'<s:Envelope xmlns:s="{SOAP}" xmlns:a="{ep.addressing}" xmlns:tev="{EVENTS}" xmlns:wsnt="{WSNT}" xmlns:tds="{DEVICE}" xmlns:rpc="{namespace}" xmlns:tt="{SCHEMA}" xmlns:axt="http://www.onvif.org/ver20/analytics">'
                    f'<s:Header><a:Action s:mustUnderstand="true">{action}</a:Action>'
                    f"<a:MessageID>urn:uuid:{uuid.uuid4()}</a:MessageID>"
                    f"<a:ReplyTo><a:Address>{anonymous}</a:Address></a:ReplyTo>"
@@ -419,11 +426,13 @@ async def listen_motion(
     on_state: Callable[[bool | None, int | None], Awaitable[bool | None]], *,
     username: str = "", password: str = "", source_token: str = "",
     on_status: Callable[[str], None] | None = None, resync: asyncio.Event | None = None,
+    property_topic: str | None = None,
 ) -> None:
     """Maintain one PullPoint until cancelled. An unknown level tells the consumer to use its fallback.
 
     The consumer can return False to reject a notification. Returning True or None accepts it.
     """
+    candidates = (property_topic,) if property_topic else _MOTION
     await on_state(None, None)
     fixed = onvif_endpoint_url(events_url) if isinstance(events_url, str) else None
     failures = (aiohttp.ClientError, OSError, _ProtocolError)
@@ -442,15 +451,15 @@ async def listen_motion(
                 assert url is not None
                 service = _Endpoint(url)
                 try:
-                    topics = _advertised(await client.call(service, "GetEventProperties"))
+                    topics = _advertised(await client.call(service, "GetEventProperties"), candidates)
                 except _MalformedReply:
                     # Scrypted's ONVIF Rebroadcast sends a malformed TopicSet when it also lists
                     # object detection. Take the motion topic from its first notification instead.
                     topic = None
                 else:
-                    topic = next((name for name in _MOTION if name in topics), None)
+                    topic = next((name for name in candidates if name in topics), None)
                     if not topic:
-                        raise _ProtocolError("No supported motion topic")
+                        raise _ProtocolError("No supported event topic")
                 property_key = None
                 created = await client.call(service, "CreatePullPointSubscription",
                                             f"<tev:InitialTerminationTime>PT{_LEASE_S}S</tev:InitialTerminationTime>")
@@ -483,7 +492,7 @@ async def listen_motion(
                     renewal = client.renew_at(reply, renewal)
                     delay = 1
                     if topic is None:
-                        topic = next((name for name in _MOTION if any(_notifications(reply, name, source_token))), None)
+                        topic = next((name for name in candidates if any(_notifications(reply, name, source_token))), None)
                     batch = list(_notifications(reply, topic, source_token)) if topic else []
                     # Each ONVIF property (topic, Source, Key) has its own state. Validate the
                     # whole pull before applying any edge to the one paired camera.

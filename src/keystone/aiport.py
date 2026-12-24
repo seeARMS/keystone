@@ -99,6 +99,7 @@ from .config import (
     normalize_camera_id,
 )
 from .control import DeviceStateStore, join_cancelled_task
+from .discovery import DiscoveryService
 from .embedder import Embedder
 from .face import DetectedFace, FaceRecognizer
 from .history import HistoryStore
@@ -277,6 +278,7 @@ class PairedCameraState:
     substream_recovery_failures: int = 0
     substream_skip_logged: bool = False
     analyzer_task: asyncio.Task[None] | None = None
+    floodlight_task: asyncio.Task[None] | None = None
     motion_listener: asyncio.Task[None] | None = None
     motion_subscription: str = "inactive"
     motion_uses_relay_clock: bool = False
@@ -953,10 +955,13 @@ class AiPortService:
         package_detector: DFinePackageDetector | None = None,
         history: HistoryStore | None = None,
         on_reset: Callable[[], None] | None = None,
+        discovery_provider: Callable[[], DiscoveryService | None] = lambda: None,
     ) -> None:
         self.config = config
         self.history = history
         self.on_reset = on_reset
+        self.discovery_provider = discovery_provider
+        self._floodlight_addresses: set[tuple[str, str]] = set()
         # Shared with the AI Key worker (no duplicate model weights in RAM).
         self.face_recognizer = face_recognizer
         self.lpr = lpr
@@ -2511,6 +2516,9 @@ class AiPortService:
         self._ensure_analyzer(cam)
         if onvif:
             self._start_motion_listener(cam)
+            self._start_floodlight(cam)
+        elif cam.floodlight_task is not None:
+            await self._stop_floodlight(cam)
         await self._sync_audio_vad(cam)
         used_points = len(self._cameras) * 3
         LOG.info(
@@ -3321,6 +3329,26 @@ class AiPortService:
                 raise RuntimeError(f"Snapshot upload HTTP {resp.status}: {text}")
         LOG.debug("Uploaded snapshot %s (%d bytes) -> %s", filename, len(jpeg_bytes), parsed.path)
 
+    def _start_floodlight(self, cam: PairedCameraState) -> None:
+        if not self.config.floodlight.enabled or (cam.floodlight_task and not cam.floodlight_task.done()):
+            return
+        from .onvif_floodlight import run_floodlight
+
+        async def serve():
+            await run_floodlight(
+                self.config, cam.device_id, self._camera_name(cam.device_id), cam.stream_url,
+                self.expected_fingerprint, self.discovery_provider, self._floodlight_addresses,
+                lambda: self._camera_active(cam) and not cam.stopping_pipelines and not self._stopping,
+            )
+
+        cam.floodlight_task = asyncio.create_task(serve(), name=f"keystone-floodlight-{cam.device_id}")
+
+    async def _stop_floodlight(self, cam: PairedCameraState) -> None:
+        if cam.floodlight_task is not None:
+            cam.floodlight_task.cancel()
+            await join_cancelled_task(cam.floodlight_task)
+            cam.floodlight_task = None
+
     def _start_motion_listener(self, cam: PairedCameraState) -> None:
         if (self.config.aiport.camera_motion_events == "off" or cam.motion_subscription == "ambiguous-source"
                 or (cam.motion_listener and not cam.motion_listener.done())):
@@ -4026,6 +4054,7 @@ class AiPortService:
         cam.stopping_pipelines = True
         await self._close_camera_flv_sinks(cam)
         await self._stop_motion_listener(cam)
+        await self._stop_floodlight(cam)
         await self._stop_audio_vad(cam)
         task = cam.analyzer_task
         cam.analyzer_task = None
