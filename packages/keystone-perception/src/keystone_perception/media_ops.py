@@ -119,14 +119,15 @@ def seek_args(timestamp_sec):
     return ["-ss", f"{fast:.6f}"], ["-ss", "1"]
 
 
-def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None):
+def frame_command(ffmpeg, path, max_width, pre, post, *, trim_start=None, timed=False):
     filters = f"scale='min({max_width},iw)':-2"
     output = ["-f", "image2pipe", "pipe:1"]
-    if trim_start is not None:
+    if timed or trim_start is not None:
         # Keep clip-relative PTS through seeking and write the selected frame's PTS
         # in its filename, in microseconds. trim preserves PTS while output -ss does not.
         pre = ["-copyts", "-start_at_zero", *pre]
-        filters = f"trim=start={trim_start:.6f},{filters}"
+        if trim_start is not None:
+            filters = f"trim=start={trim_start:.6f},{filters}"
         output = [
             "-enc_time_base", "1:1000000", "-f", "image2",
             "-frame_pts", "1", str(path.with_name("frame-%d.jpg")),
@@ -170,7 +171,9 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
 
 
 async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
-    code, _ = await run_process(frame_command(ffmpeg, path, max_width, seek, [], trim_start=start))
+    code, _ = await run_process(
+        frame_command(ffmpeg, path, max_width, seek, [], trim_start=start, timed=True)
+    )
     frame = next(path.parent.glob("frame-*.jpg"), None)
     if frame is None:
         return None
@@ -178,7 +181,7 @@ async def _run_timed_frame(ffmpeg, path, max_width, seek, start):
     frame.unlink()
     if code != 0 or not jpeg:
         return None
-    return jpeg, int(frame.stem.removeprefix("frame-")) / 1_000_000
+    return jpeg, max(0.0, int(frame.stem.removeprefix("frame-")) / 1_000_000)
 
 
 async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
@@ -190,20 +193,14 @@ async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
     duration = await media_duration(path)
     if duration is None or not math.isfinite(duration):
         selected = await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
-    else:
+    elif duration > 0.5:
         # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
-        fallback = max(0.0, duration - 0.5)
+        fallback = duration - 0.5
         pre, _ = seek_args(fallback)
         selected = await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
     if selected is not None:
         return selected
-    selected = await _run_timed_frame(ffmpeg, path, max_width, [], 0)
-    if selected is not None:
-        return selected
-    code, jpeg = await run_process(frame_command(ffmpeg, path, max_width, [], []))
-    if code == 0 and jpeg:
-        return jpeg, 0.0
-    return None
+    return await _run_timed_frame(ffmpeg, path, max_width, [], None)
 
 
 async def media_duration(path):
@@ -449,18 +446,19 @@ async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_
                 items.append((jpegs[cand.frame_index], box, cand.timestamp_sec, source, cand.strength))
             return None, items
 
-        fallback_jpeg = await extract_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
-        if not fallback_jpeg:
+        extracted = await extract_timed_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
+        if not extracted:
             raise ValueError("Cannot extract a frame from this clip")
+        fallback_jpeg, fallback_time = extracted
         items = []
         if kind is None or kind in DETECTABLE_KINDS:
             found = await detect_optional(service, [fallback_jpeg])
             chosen = best_subject(found[-1] if found else [], kind, hint)
             region = region_from_box(chosen)
             if region is not None:
-                items.append((fallback_jpeg, region, round(timestamp, 2), "detector", 1.0))
+                items.append((fallback_jpeg, region, round(fallback_time, 2), "detector", 1.0))
         if not items and hint is not None:
-            items.append((fallback_jpeg, hint, round(timestamp, 2), "hint", 1.0))
+            items.append((fallback_jpeg, hint, round(fallback_time, 2), "hint", 1.0))
         return fallback_jpeg, items
 
 
