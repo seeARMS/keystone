@@ -110,6 +110,39 @@ async def test_internal_url():
         await media_ops.read_media(session, {"media_url": url}, "", 32)
     session.get.assert_called_once_with(url, allow_redirects=False)
 
+    response.__aenter__.return_value.status = 404
+    with pytest.raises(media_ops.web.HTTPNotFound):
+        await media_ops.read_media(session, {"media_url": url}, "", 32)
+
+
+async def test_extract_frame_falls_back_to_unseeked_first_frame(tmp_path, monkeypatch):
+    clip = tmp_path / "short.mp4"
+    clip.write_bytes(b"mp4")
+    seen_commands = []
+
+    async def fake_run(command):
+        seen_commands.append(command)
+        vf = command[command.index("-vf") + 1] if "-vf" in command else ""
+        if "-ss" in command or "-sseof" in command or ("trim=start=" in vf and "trim=start=0.000000" not in vf):
+            return 0, b""
+        if command[-1].endswith("frame-%d.jpg"):
+            (tmp_path / "frame-0.jpg").write_bytes(jpeg())
+            return 0, b""
+        return 0, jpeg()
+
+    monkeypatch.setattr(media_ops, "run_process", fake_run)
+    monkeypatch.setattr(media_ops, "media_duration", AsyncMock(return_value=1.8))
+
+    assert await media_ops.extract_jpeg_at("ffmpeg", clip, 0.9, 640) == jpeg()
+    assert len(seen_commands) == 3
+    assert "-ss" not in seen_commands[-1] and "-sseof" not in seen_commands[-1]
+
+    seen_commands.clear()
+    timed = await media_ops.extract_timed_jpeg_at("ffmpeg", clip, 0.9, 640)
+    assert timed == (jpeg(), 0.0)
+    assert len(seen_commands) == 3
+    assert "-ss" not in seen_commands[-1] and "-sseof" not in seen_commands[-1]
+
 
 @pytest.mark.parametrize(
     "kind,expected", [("person", (240, 120)), ("package", (100, 50)), (None, (100, 50))]

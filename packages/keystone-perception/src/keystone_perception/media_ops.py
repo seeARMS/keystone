@@ -161,6 +161,7 @@ async def extract_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
     for command in (
         frame_command(ffmpeg, path, max_width, pre, post),
         frame_command(ffmpeg, path, max_width, ["-sseof", "-0.5"], []),
+        frame_command(ffmpeg, path, max_width, [], []),
     ):
         code, jpeg = await run_process(command)
         if jpeg and code == 0:
@@ -188,11 +189,21 @@ async def extract_timed_jpeg_at(ffmpeg, path, timestamp_sec, max_width):
 
     duration = await media_duration(path)
     if duration is None or not math.isfinite(duration):
-        return await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
-    # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
-    fallback = max(0.0, duration - 0.5)
-    pre, _ = seek_args(fallback)
-    return await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
+        selected = await _run_timed_frame(ffmpeg, path, max_width, ["-sseof", "-0.5"], 0)
+    else:
+        # Older FFmpeg versions can miss the frame with -sseof on MP4s whose PTS start above zero.
+        fallback = max(0.0, duration - 0.5)
+        pre, _ = seek_args(fallback)
+        selected = await _run_timed_frame(ffmpeg, path, max_width, pre, fallback)
+    if selected is not None:
+        return selected
+    selected = await _run_timed_frame(ffmpeg, path, max_width, [], 0)
+    if selected is not None:
+        return selected
+    code, jpeg = await run_process(frame_command(ffmpeg, path, max_width, [], []))
+    if code == 0 and jpeg:
+        return jpeg, 0.0
+    return None
 
 
 async def media_duration(path):
@@ -359,6 +370,8 @@ async def read_media(session, body, prefix, limit, *, optional=False):
 
     try:
         async with session.get(body[url_key], allow_redirects=False) as response:
+            if response.status == 404:
+                raise web.HTTPNotFound()
             if response.status != 200:
                 raise web.HTTPBadGateway()
             if (response.content_length or 0) > limit:
