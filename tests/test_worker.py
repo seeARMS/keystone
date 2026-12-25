@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import shutil
 import time
 from contextlib import asynccontextmanager, closing
 from io import BytesIO
@@ -175,6 +176,43 @@ def test_export_lead_seconds(first_frame, lead):
     headers = {} if first_frame is None else {"x-start-timestamp": first_frame}
     assert export_lead_seconds(EXPORT_URL, headers) == pytest.approx(lead)
     assert export_lead_seconds("/internal/files/image", headers) == 0.0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+@pytest.mark.parametrize("variable_rate", [False, True])
+async def test_nearby_caption_frames_match_separate_seeks(worker, tmp_path, variable_rate):
+    worker.config.ffmpeg_path = "ffmpeg"
+    del worker._extract_frame
+    path = tmp_path / "input.mp4"
+    args = [
+        "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=320x180:rate=30:duration=3",
+    ]
+    if variable_rate:
+        args.extend(["-vf", "select='mod(n,3)'", "-fps_mode", "vfr"])
+    proc = await asyncio.create_subprocess_exec(
+        *args, "-c:v", "mpeg4", "-video_track_timescale", "600", str(path),
+    )
+    assert await proc.wait() == 0
+    clip = MediaClip(path.read_bytes())
+    clip.lead_s = -0.3 if variable_rate else 0.45
+    times = [1250, 1623, 2000]
+    details = frozenset({1623})
+    frames = await worker._nearby_caption_frames(clip, 1000, times, details)
+    for ts in times:
+        assert frames[ts] == await worker._caption_frame(clip, (ts - 1000) / 1000, ts in details)
+
+    # At 600 ticks/s, rounding both a fractional seek and a relative trim can
+    # put the second request on the 1400 ms frame instead of the following one.
+    clip.lead_s = 0.0
+    frames = await worker._nearby_caption_frames(clip, 0, [1004, 1401], frozenset())
+    for ts in (1004, 1401):
+        assert frames[ts] == await worker._extract_frame(clip, ts / 1000)
+
+    # Do not attach detection boxes to a substitute frame from the end of the clip.
+    frames = await worker._nearby_caption_frames(clip, 1000, [3100, 4500], frozenset())
+    assert list(frames) == [3100]
+    assert await worker._nearby_caption_frames(clip, 1000, [1000, 3500], frozenset()) == {}
 
 
 async def test_only_video_exports_carry_a_lead(worker):
@@ -1344,6 +1382,22 @@ async def test_video_notification_uses_event_start_and_middle_frame(worker, has_
     notification = worker.notifier.notify.await_args.kwargs
     assert notification["event_timestamp_ms"] == (start if has_event_start else None)
     assert notification["thumbnail_jpeg"] == frames[1]
+
+
+async def test_video_caption_retries_only_missing_batch_frames(worker):
+    worker.config.vision.max_frames = 3
+    worker.config.embeddings.enabled = False
+    start = EXPORT_START
+    times = [start + ms for ms in (1000, 1500, 2000)]
+    body = caption_request("evt")["payload"]
+    body.update(start=start, end=start + 4000, keyMoments=times, thumbnailMeta=[], reqUrl=EXPORT_URL)
+    worker._nearby_caption_frames = AsyncMock(return_value={times[0]: b"first", times[2]: b"last"})
+    worker._extract_frame.return_value = b"middle"
+
+    await execute(worker, "recognizeKeyFrames", body)
+
+    worker._extract_frame.assert_awaited_once_with(b"media", 1.5)
+    assert worker.vision.describe.await_args.args[0] == [b"first", b"middle", b"last"]
 
 
 async def test_video_caption_preserves_key_moments_when_start_missing_from_payload_and_url(worker):

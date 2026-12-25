@@ -69,6 +69,7 @@ from keystone_perception.wildlife import (
 )
 from PIL import Image, ImageColor
 
+from .aiport_flv import terminate_process
 from .animal_reid import AnimalShadow, Detection, Region
 from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
@@ -3540,15 +3541,21 @@ class WorkerService:
         assert last_err is not None
         raise last_err
 
-    def _frame_scale_filter(self) -> str:
-        if self.faces_active:
+    def _frame_scale_filter(self, max_side: int | None = None) -> str:
+        if max_side or self.faces_active:
             # Keep native resolution (no upscaling) up to frame_max_side so small faces survive;
             # the VLM path still downsizes to vision.max_image_side before upload.
-            side = max(640, int(self.config.faces.frame_max_side))
+            side = max_side or max(640, int(self.config.faces.frame_max_side))
             return (
                 f"scale=w=min(iw\\,{side}):h=min(ih\\,{side}):force_original_aspect_ratio=decrease"
             )
         return "scale=1280:1280:force_original_aspect_ratio=decrease"
+
+    def _jpeg_output_args(self, dst: Path) -> list[str]:
+        return [
+            "-frames:v", "1", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p",
+            *(["-q:v", "3"] if self.faces_active else []), str(dst),
+        ]
 
     async def _extract_frame(
         self, mp4_bytes: bytes, offset_s: float, *, max_side: int | None = None
@@ -3575,21 +3582,8 @@ class WorkerService:
                     "-i",
                     str(src),
                     "-an",
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    (
-                        f"scale=w=min(iw\\,{max_side}):h=min(ih\\,{max_side}):"
-                        "force_original_aspect_ratio=decrease"
-                        if max_side
-                        else self._frame_scale_filter()
-                    ),
-                    "-c:v",
-                    "mjpeg",
-                    "-pix_fmt",
-                    "yuvj420p",
-                    *(["-q:v", "3"] if self.faces_active else []),
-                    str(dst),
+                    "-vf", self._frame_scale_filter(max_side),
+                    *self._jpeg_output_args(dst),
                 ]
                 proc = await asyncio.create_subprocess_exec(
                     *args,
@@ -3648,6 +3642,54 @@ class WorkerService:
             # The face path already decodes at the configured native frame limit.
             return await self._extract_frame(clip, offset_s, max_side=_DETAIL_MAX_SIDE)
         return await self._extract_frame(clip, offset_s)
+
+    async def _nearby_caption_frames(
+        self, clip: bytes, start_ms: int, timestamps: list[int], detail_times: frozenset[int]
+    ) -> dict[int, bytes]:
+        """Share a seek for nearby frames. Missing outputs use the ordinary per-frame retry."""
+        times = sorted(set(timestamps))
+        # Bound the number of encoders and the amount of intervening video to decode.
+        if not isinstance(clip, MediaClip) or not 2 <= len(times) <= 4 or times[-1] - times[0] > 2000:
+            return {}
+
+        first_frame_ms = start_ms - round(clip.lead_s * 1000)
+        # Seek on an integral second so FFmpeg only rounds each target once to
+        # the video timebase. Rounding both seek and trim can select an earlier frame.
+        seek_s = max(0, (times[0] - first_frame_ms) // 1000)
+        labels = "".join(f"[v{i}]" for i in range(len(times)))
+        filters = [f"[0:v:0]split={len(times)}{labels}"]
+        for i, ts in enumerate(times):
+            limit = _DETAIL_MAX_SIDE if ts in detail_times and not self.faces_active else None
+            delay = max(0, ts - first_frame_ms - seek_s * 1000) / 1000
+            filters.append(
+                f"[v{i}]trim=start={delay:.3f},trim=end_frame=1,{self._frame_scale_filter(limit)}[out{i}]"
+            )
+        with tempfile.TemporaryDirectory(prefix="keystone-vid-") as tmpdir:
+            src = Path(tmpdir) / "clip.mp4"
+            src.write_bytes(clip)
+            args = [
+                self.config.ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-y", "-f", "mp4", "-ss", str(seek_s), "-i", str(src),
+                "-filter_complex_threads", "2", "-filter_complex", ";".join(filters),
+            ]
+            outputs = {}
+            for i, ts in enumerate(times):
+                outputs[ts] = Path(tmpdir) / f"frame{i}.jpg"
+                args.extend(["-map", f"[out{i}]", *self._jpeg_output_args(outputs[ts])])
+            proc = await asyncio.create_subprocess_exec(
+                *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                if await proc.wait() != 0:
+                    LOG.debug("FFmpeg caption batch exited with %s, retrying individual frames", proc.returncode)
+                    return {}
+            except BaseException:
+                await terminate_process(proc, timeout=0.25)
+                raise
+            return {
+                ts: path.read_bytes() for ts, path in outputs.items()
+                if path.is_file() and path.stat().st_size
+            }
 
     async def _fetch_extra_frames(
         self, base_media_url: str, timestamps: list[int], event_id: str, *,
@@ -4250,13 +4292,14 @@ class WorkerService:
         extra_frames: dict[int, bytes] = {}
         wide_only: dict[int, bytes] = {}
 
-        async def index_frame(ts: int) -> bytes | None:
+        async def index_frame(ts: int, frame: bytes | None = None) -> bytes | None:
             if not clip_start <= ts <= clip_end:
                 return extra_frames.get(ts)
             if ts in wide_only:
                 return None
             if ts not in frame_cache:
-                frame = await self._caption_frame(mp4_bytes, (ts - clip_start) / 1000.0, ts in detail_boxes)
+                if frame is None:
+                    frame = await self._caption_frame(mp4_bytes, (ts - clip_start) / 1000.0, ts in detail_boxes)
                 if isinstance(frame, _EndOfClipFrame):
                     wide_only[ts] = frame
                     return None
@@ -4268,8 +4311,9 @@ class WorkerService:
         outside_caption_ts = [ts for ts in caption_ts if not clip_start <= ts <= clip_end]
         if not chosen:
             chosen = select_vlm_timestamps(moments, clip_start, clip_end, 1)
+        nearby = await self._nearby_caption_frames(mp4_bytes, clip_start, chosen, frozenset(detail_boxes))
         for ts in chosen:
-            await index_frame(ts)
+            await index_frame(ts, nearby.get(ts))
 
         # Share the short-export budget and decoded frames with thumbnail indexing.
         extra_deadline = min(
