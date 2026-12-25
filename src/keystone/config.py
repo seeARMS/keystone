@@ -598,6 +598,7 @@ class AiPortConfig:
     # motion blobs with the shared CLIP encoder to catch wildlife COCO YOLOX misses (e.g. squirrels).
     motion_crop_clip_animals: bool = True
     motion_threshold: float = 1.8
+    motion_jpeg_draft: bool = False
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
@@ -971,6 +972,11 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
+        draft = self.aiport.motion_jpeg_draft
+        if isinstance(draft, str) and draft.strip().lower() in _BOOL_STRINGS:
+            self.aiport.motion_jpeg_draft = _as_bool(draft)
+        if not isinstance(self.aiport.motion_jpeg_draft, bool):
+            raise ValueError("aiport.motion_jpeg_draft must be a boolean")
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):

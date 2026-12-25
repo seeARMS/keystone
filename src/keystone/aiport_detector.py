@@ -525,10 +525,12 @@ class MotionGate:
         *,
         pixel_delta: float = 22.0,
         active_fraction: float = 0.012,
+        jpeg_draft: bool = False,
     ) -> None:
         self.threshold = threshold
         self.pixel_delta = pixel_delta
         self.active_fraction = active_fraction
+        self.jpeg_draft = jpeg_draft
         self._prev: np.ndarray | None = None
         self._bg: np.ndarray | None = None
         self._bg_frames: int = 0
@@ -541,7 +543,10 @@ class MotionGate:
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
-            thumb = img.resize((MOTION_GRID_SHAPE[1], MOTION_GRID_SHAPE[0]), Image.Resampling.BILINEAR)
+            size = MOTION_GRID_SHAPE[::-1]
+            if self.jpeg_draft:
+                img.draft("RGB", size)
+            thumb = img.resize(size, Image.Resampling.BILINEAR)
             gray = np.asarray(thumb.convert("L"), dtype=np.float32)
         # Sample the perimeter so a close, colorful object in the middle of the frame
         # cannot by itself look like the camera switched out of monochrome IR.

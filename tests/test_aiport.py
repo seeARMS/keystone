@@ -31,6 +31,7 @@ from keystone import aiport, aiport_flv, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_basic_motion import BasicMotionPolicy
 from keystone.aiport_detector import (
+    MOTION_GRID_SHAPE,
     Detection,
     MotionGate,
     SmartDetectTracker,
@@ -410,6 +411,34 @@ def test_tracker_clamps_small_stream_regression_when_wall_time_advances():
     assert moving["edgeType"] == "moving"
     assert moving["clockWall"] == 1_000_500
     assert moving["clockStream"] == enter["clockStream"] == 1000
+
+
+def test_motion_jpeg_draft_is_opt_in(tmp_path):
+    assert not Config().aiport.motion_jpeg_draft
+    path = tmp_path / "config.yaml"
+    path.write_text("aiport:\n  motion_jpeg_draft: true\n")
+    assert load_config(path, use_env=False).aiport.motion_jpeg_draft
+    path.write_text('aiport:\n  motion_jpeg_draft: "false"\n')
+    assert not load_config(path, use_env=False).aiport.motion_jpeg_draft
+    path.write_text("aiport:\n  motion_jpeg_draft: invalid\n")
+    with pytest.raises(ValueError, match="motion_jpeg_draft"):
+        load_config(path, use_env=False)
+
+
+def test_motion_jpeg_draft_keeps_grid_size_and_default_pixels():
+    rng = np.random.default_rng(42)
+    jpeg = _encode_jpeg(Image.fromarray(rng.integers(0, 256, (540, 960, 3), dtype=np.uint8)))
+    size = MOTION_GRID_SHAPE[::-1]
+    with Image.open(BytesIO(jpeg)) as image:
+        expected = image.resize(size, Image.Resampling.BILINEAR).convert("L")
+    standard = MotionGate()
+    fast = MotionGate(jpeg_draft=True)
+    for gate in (standard, fast):
+        assert gate.has_motion(jpeg)
+        assert not gate.has_motion(jpeg)
+        assert gate._prev.shape == MOTION_GRID_SHAPE
+    np.testing.assert_array_equal(standard._prev, expected)
+    assert not np.array_equal(fast._prev, standard._prev)
 
 
 def test_motion_gate_and_smart_detect_tracker_lifecycle():

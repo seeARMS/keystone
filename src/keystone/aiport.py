@@ -4481,7 +4481,10 @@ class AiPortService:
     async def _analyze_camera_loop(self, cam: PairedCameraState) -> None:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
-        motion_gate = MotionGate(threshold=self.config.aiport.motion_threshold)
+        motion_gate = MotionGate(
+            threshold=self.config.aiport.motion_threshold,
+            jpeg_draft=self.config.aiport.motion_jpeg_draft,
+        )
         zero_frame_failures = 0
         midstream_hw_failures: deque[float] = deque()
         next_exit_warning_at = float("-inf")
