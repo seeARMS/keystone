@@ -766,29 +766,25 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Compute cosine similarity between two equal-length vectors."""
     if not a or len(a) != len(b):
         return 0.0
-    dot = 0.0
-    na = 0.0
-    nb = 0.0
-    for x, y in zip(a, b, strict=True):
-        dot += x * y
-        na += x * x
-        nb += y * y
-    denom = math.sqrt(na * nb)
-    return (dot / denom) if denom > 0.0 else 0.0
+    return _max_embedding_similarity((a,), (b,))
 
 
 def _max_embedding_similarity(
     q_vecs: Sequence[list[float]], s_vecs: Sequence[list[float]]
 ) -> float:
     """Best pairwise cosine similarity between two multi-view embedding lists (-1.0 when empty)."""
+    if not q_vecs or not s_vecs:
+        return -1.0
+    # Each view participates in several pairs. Compute its squared length only once.
+    queries = [(v, math.sumprod(v, v)) for v in q_vecs if v]
+    sightings = [(v, math.sumprod(v, v)) for v in s_vecs if v]
     best = -1.0
-    for q in q_vecs:
-        if not q:
-            continue
-        for s in s_vecs:
-            if not s or len(q) != len(s):
+    for q, q_sq in queries:
+        for s, s_sq in sightings:
+            if len(q) != len(s):
                 continue
-            sim = _cosine_similarity(q, s)
+            denom = math.sqrt(q_sq * s_sq)
+            sim = math.sumprod(q, s) / denom if denom > 0.0 else 0.0
             if sim > best:
                 best = sim
     return best

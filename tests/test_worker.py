@@ -22,6 +22,7 @@ from keystone.worker import (
     MediaClip,
     MediaFetchError,
     WorkerService,
+    _max_embedding_similarity,
     caption_evidence,
     count_person_trackers,
     event_detection_types,
@@ -29,6 +30,15 @@ from keystone.worker import (
 )
 
 VECTOR = [1.0] + [0.0] * 767
+
+
+def test_multi_view_similarity_ignores_invalid_pairs_and_reuses_non_unit_views():
+    queries = [[], [0.0, 3.0], [4.0, 0.0]]
+    assert _max_embedding_similarity(queries, [[3.0, 4.0], [-1.0, 0.0]]) == pytest.approx(0.8)
+    assert _max_embedding_similarity(queries, []) == -1.0
+    assert _max_embedding_similarity(queries, [[], [1.0]]) == -1.0
+    assert _max_embedding_similarity(queries, [[0.0, 0.0]]) == 0.0
+    assert _max_embedding_similarity(queries, [[-3.0, -4.0]]) == pytest.approx(-0.6)
 
 
 @pytest.fixture
