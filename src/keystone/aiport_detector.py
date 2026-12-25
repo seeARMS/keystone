@@ -403,17 +403,6 @@ class YoloxDetector:
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
 
         raw = self._session.run(None, {self._input_name: blob})[0]
-        preds = raw.copy()
-        preds[..., :2] = (preds[..., :2] + self._grids) * self._strides
-        preds[..., 2:4] = np.exp(np.clip(preds[..., 2:4], -10.0, 10.0)) * self._strides
-        pred = preds[0]  # (N, 85)
-
-        obj_conf = pred[:, 4:5]
-        cls_probs = pred[:, 5:]
-        scores_mat = obj_conf * cls_probs
-        cls_ids = scores_mat.argmax(axis=1)
-        scores = scores_mat[np.arange(scores_mat.shape[0]), cls_ids]
-
         threshold = self.confidence_threshold if confidence_threshold is None else confidence_threshold
         if isinstance(threshold, Mapping):
             if not threshold:
@@ -422,13 +411,27 @@ class YoloxDetector:
                 floor = min(threshold.values())
             else:
                 floor = min(self.confidence_threshold, *threshold.values())
-            mask = scores >= floor
         else:
-            mask = scores >= threshold
+            floor = threshold
+
+        # YOLOX emits sigmoid probabilities. No class score can exceed objectness.
+        anchors = np.flatnonzero(raw[0, :, 4] >= floor)
+        if not anchors.size:
+            return []
+        pred = raw[0, anchors]
+        scores_mat = pred[:, 4:5] * pred[:, 5:]
+        cls_ids = scores_mat.argmax(axis=1)
+        scores = scores_mat[np.arange(len(pred)), cls_ids]
+        mask = scores >= floor
         if not np.any(mask):
             return []
 
-        pred_f = pred[mask]
+        # Preserve the original anchor indices for grid and stride lookup.
+        anchors = anchors[mask]
+        pred_f = pred[mask, :4]
+        strides = self._strides[0, anchors]
+        pred_f[:, :2] = (pred_f[:, :2] + self._grids[0, anchors]) * strides
+        pred_f[:, 2:4] = np.exp(np.clip(pred_f[:, 2:4], -10.0, 10.0)) * strides
         cls_f = cls_ids[mask]
         scores_f = scores[mask]
 

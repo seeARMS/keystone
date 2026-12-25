@@ -678,6 +678,23 @@ def _detector_for_frame(variant: str, frame_w: int, frame_h: int, box_norm, cls_
     return det
 
 
+def test_yolox_sparse_anchors_keep_grid_stride_and_per_class_thresholds():
+    det = _detector_for_frame("yolox_m", 640, 640, (0.1, 0.1, 0.2, 0.2))
+    det._grids = np.array([[[0, 0], [1, 2], [4, 8]]], dtype=np.float32)
+    det._strides = np.array([[[1], [4], [8]]], dtype=np.float32)
+    rows = np.zeros((1, 3, 85), dtype=np.float32)
+    rows[0, :, 4:6] = [(0.1, 1.0), (0.8, 0.1), (0.4, 1.0)]
+    rows[0, 2, :4] = [4, 8, math.log(4), math.log(8)]
+    det._session.row = rows
+    image = Image.new("RGB", (640, 640))
+    assert not det._detections(image, (0, 0, 640, 640), image.size)
+    (person,) = det._detections(
+        image, (0, 0, 640, 640), image.size, confidence_threshold={"person": 0.4},
+    )
+    assert person.object_type == "person"
+    assert person.box_norm == pytest.approx((48 / 640, 96 / 640, 80 / 640, 160 / 640))
+
+
 def _frame(w: int, h: int) -> bytes:
     buf = BytesIO()
     Image.new("RGB", (w, h), (90, 90, 90)).save(buf, format="JPEG", quality=90)
