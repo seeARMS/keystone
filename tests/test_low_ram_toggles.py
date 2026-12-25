@@ -13,6 +13,7 @@ import time
 import types
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -682,6 +683,19 @@ def _frame(w: int, h: int) -> bytes:
     buf = BytesIO()
     Image.new("RGB", (w, h), (90, 90, 90)).save(buf, format="JPEG", quality=90)
     return buf.getvalue()
+
+
+@pytest.mark.parametrize(("w", "h"), [(640, 320), (320, 640), (640, 640)])
+def test_yolox_input_is_contiguous_padded_bgr(w, h):
+    det = _detector_for_frame("yolox_m", w, h, (0.1, 0.1, 0.5, 0.5))
+    det._session.run = Mock(wraps=det._session.run)
+    image = Image.new("RGB", (w, h), (2, 5, 8))
+    det._detections(image, (0, 0, w, h), image.size)
+    blob = det._session.run.call_args.args[1]["images"]
+    assert blob.dtype == np.float32 and blob.flags.c_contiguous
+    expected = np.full((1, 3, 640, 640), 114, dtype=np.float32)
+    expected[0, :, :h, :w] = np.array([8, 5, 2])[:, None, None]
+    np.testing.assert_array_equal(blob, expected)
 
 
 @pytest.mark.parametrize("variant", ["yolox_tiny", "yolox_m"])

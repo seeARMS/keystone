@@ -397,10 +397,10 @@ class YoloxDetector:
         resized = image.resize((new_w, new_h), Image.Resampling.BILINEAR)
 
         # Official YOLOX preprocessing: BGR, 0..255 float32, padded with 114
-        canvas = np.full((self.input_size, self.input_size, 3), 114.0, dtype=np.float32)
-        arr_rgb = np.asarray(resized, dtype=np.float32)
-        canvas[:new_h, :new_w, :] = arr_rgb[:, :, ::-1]  # RGB -> BGR
-        blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None, ...])
+        blob = np.empty((1, 3, self.input_size, self.input_size), dtype=np.float32)
+        blob[0, :, new_h:, :] = 114
+        blob[0, :, :new_h, new_w:] = 114
+        blob[0, :, :new_h, :new_w] = np.asarray(resized).transpose(2, 0, 1)[::-1]
 
         raw = self._session.run(None, {self._input_name: blob})[0]
         preds = raw.copy()
