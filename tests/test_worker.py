@@ -197,6 +197,27 @@ async def test_extract_frame_seeks_from_the_clips_first_frame(worker, seeks):
     assert seeks == ["0.000", "1.500", "2.000"]
 
 
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_cancelled_frame_extraction_reaps_decoder(worker, monkeypatch, stalled):
+    del worker._extract_frame
+    proc = Mock(returncode=None)
+    proc.communicate = AsyncMock(side_effect=asyncio.CancelledError)
+
+    async def wait():
+        if stalled and not proc.kill.called:
+            raise TimeoutError
+        proc.returncode = -9 if stalled else -15
+        return proc.returncode
+
+    proc.wait = AsyncMock(side_effect=wait)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    with pytest.raises(asyncio.CancelledError):
+        await worker._extract_frame(b"mp4", 1.0)
+    proc.terminate.assert_called_once()
+    assert proc.kill.call_count == int(stalled)
+    assert proc.wait.await_count == (2 if stalled else 1)
+
+
 async def test_end_of_clip_fallback_is_only_a_wide_view(worker, monkeypatch):
     del worker._extract_frame
 

@@ -69,6 +69,7 @@ from keystone_perception.wildlife import (
 )
 from PIL import Image, ImageColor
 
+from .aiport_flv import terminate_process
 from .animal_reid import AnimalShadow, Detection, Region
 from .config import (
     PROTECT_RETRO_BUDGET_PER_PROCESSOR,
@@ -3596,7 +3597,11 @@ class WorkerService:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                _, stderr = await proc.communicate()
+                try:
+                    _, stderr = await proc.communicate()
+                except BaseException:
+                    await terminate_process(proc, timeout=0.25)
+                    raise
                 if proc.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
                     jpeg = dst.read_bytes()
                     return _EndOfClipFrame(jpeg) if attempt else jpeg
