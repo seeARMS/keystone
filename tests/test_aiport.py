@@ -6709,6 +6709,31 @@ async def test_flv_sink_close_backoff_and_diagnostics(monkeypatch, caplog, close
         now = sink.next_connect_mono
 
 
+@pytest.mark.parametrize("remove", [False, True])
+@pytest.mark.parametrize("abort_error", [False, True])
+async def test_dropped_or_removed_sink_releases_buffered_writes(remove, abort_error):
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="CAM", rtsp_url="rtsp://192.0.2.10/stream",
+        destination="tcp://192.0.2.20:7550", include_audio=False,
+    )
+    sink = relay._sinks["video1"]
+    writer = Mock(spec=asyncio.StreamWriter)
+    writer.is_closing.return_value = False
+    writer.transport = Mock()
+    if abort_error:
+        writer.transport.abort.side_effect = ConnectionResetError
+    writer.transport.get_write_buffer_size.return_value = aiport_flv.MAX_SINK_WRITE_BUFFER + 1
+    sink.writer = writer
+    if remove:
+        relay.remove_channel("video1")
+    else:
+        assert not relay._write_to_sink(sink, b"video")
+    writer.transport.abort.assert_called_once()
+    if abort_error:
+        writer.close.assert_called()
+    assert sink.writer is None
+
+
 async def test_stalled_protect_sink_does_not_delay_local_subscribers(monkeypatch):
     """A Protect sink with a backed-up write buffer never blocks local FLV fan-out."""
     avc_seq = b"\x17\x00\x00\x00\x00\x01\x42\x00\x1e\xff\xe1\x00\x02\x67\x42\x01\x00\x01\x68"
