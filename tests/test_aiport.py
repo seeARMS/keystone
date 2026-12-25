@@ -6839,6 +6839,7 @@ async def test_camera_clock_probe_aligns_with_flv_when_video_starts_after_audio(
     offset = 0
     while offset + 8 <= len(mp4_out):
         size, kind = struct.unpack(">I4s", mp4_out[offset:offset + 8])
+        assert kind != b"mfra", "The live probe must not build a per-frame trailer index"
         if kind == b"prft" and size == 32 and offset + 32 <= len(mp4_out):
             _, _, _, pts = struct.unpack(">IIQQ", mp4_out[offset + 8:offset + 32])
             prft_pts.append(pts * 1000 // 90_000)
