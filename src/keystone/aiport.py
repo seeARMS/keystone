@@ -655,21 +655,25 @@ def build_analyzer_ffmpeg_args(
     return args
 
 
-def iter_jpeg_frames(buf: bytearray) -> Iterator[bytes]:
-    """Pop complete JPEGs off the front of an image2pipe buffer, leaving any partial frame."""
+def iter_jpeg_frames(buf: bytearray, chunk: bytes = b"") -> Iterator[bytes]:
+    """Read a full buffer, or append a chunk to the partial tail of a previous read."""
+    # A two-byte end marker may straddle reads. The rest of the old tail was already scanned.
+    start = len(buf) - 1 if chunk else 0
+    buf.extend(chunk)
     while True:
         soi = buf.find(b"\xff\xd8")
         if soi == -1:
             if len(buf) > 2:
                 del buf[:-2]
             return
-        eoi = buf.find(b"\xff\xd9", soi + 2)
+        eoi = buf.find(b"\xff\xd9", max(soi + 2, start))
         if eoi == -1:
             if soi > 0:
                 del buf[:soi]
             return
-        frame = bytes(buf[soi : eoi + 2])
+        frame = bytes(memoryview(buf)[soi : eoi + 2])
         del buf[: eoi + 2]
+        start = 0
         yield frame
 
 
@@ -787,8 +791,7 @@ class _AnalyzerFrameReader:
                     buf.clear()
                     self._arrived.set()
                     continue
-                buf.extend(chunk)
-                for frame in iter_jpeg_frames(buf):
+                for frame in iter_jpeg_frames(buf, chunk):
                     frame_index += 1
                     sample = _AnalyzerFrame.capture(
                         frame_index, frame, clocks, local=self._local, detect_fps=self._detect_fps,
@@ -919,8 +922,7 @@ class AnalyzerSnapshotFrames:
         buf = bytearray()
         try:
             while chunk := await stream.read(262144):
-                buf.extend(chunk)
-                for frame in iter_jpeg_frames(buf):
+                for frame in iter_jpeg_frames(buf, chunk):
                     self._count += 1
                     self.latest = frame
                     if self._count >= self._next or self._count == self._retained:
@@ -4695,12 +4697,11 @@ class AiPortService:
                         chunk = await asyncio.wait_for(proc.stdout.read(65536), timeout=30.0)
                         samples = ()
                         if chunk:
-                            buf.extend(chunk)
                             samples = (
                                 _AnalyzerFrame.capture(
                                     index, frame, arrival_clocks, local=local, detect_fps=detect_fps,
                                 )
-                                for index, frame in enumerate(iter_jpeg_frames(buf), frames_this_run + 1)
+                                for index, frame in enumerate(iter_jpeg_frames(buf, chunk), frames_this_run + 1)
                             )
                     if local is not None and local.overflowed:
                         break

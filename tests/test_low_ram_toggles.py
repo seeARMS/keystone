@@ -514,6 +514,17 @@ async def test_snapshot_frames_pair_by_order_and_time_out():
     frames.close()
 
 
+def test_iter_jpeg_frames_handles_every_chunk_boundary():
+    a, b = b"\xff\xd8first\xff\xd9", b"\xff\xd8second\xff\xd9"
+    wire = b"junk" + a + b + a[:4]
+    for split in range(1, len(wire)):
+        buf = bytearray()
+        frames = list(iter_jpeg_frames(buf, wire[:split]))
+        frames.extend(iter_jpeg_frames(buf, wire[split:]))
+        assert frames == [a, b]
+        assert buf == a[:4]
+
+
 def test_iter_jpeg_frames_keeps_partial_tail():
     a, b = _encode(Image.new("RGB", (8, 8))), _encode(Image.new("RGB", (8, 8), "white"))
     buf = bytearray(b"junk" + a + b[:10])
