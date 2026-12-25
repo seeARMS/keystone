@@ -1236,7 +1236,9 @@ class VisionClient:
             return False
         if provider == "workers-ai" and self.config.base_url.rstrip("/") == DEFAULT_OLLAMA_URL:
             return False
-        return bool(self.config.base_url) and provider in _API_KEY_PROVIDERS | {"ollama"}
+        if not self.config.base_url and provider != "gemini":  # the only one with a default URL
+            return False
+        return provider in _API_KEY_PROVIDERS | {"ollama"}
 
     async def generate_json(
         self, prompt: str, images: list[bytes], *, system_prompt: str,

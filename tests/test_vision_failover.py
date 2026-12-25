@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator, Callable
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
@@ -605,3 +605,34 @@ async def test_generate_json_fails_over(client, backends):
         "Read it", [JPEG], system_prompt="", schema=None, schema_name="x", max_tokens=50, temperature=0
     )
     assert result["model"] == "fallback-model" and result["data"]["description"] == "Seen by fallback-model."
+
+
+async def test_generate_json_uses_a_gemini_fallback_without_a_base_url(backends, monkeypatch):
+    client = create_vision_client(VisionConfig(
+        provider="ollama", base_url=backends[0].url, model=backends[0].name,
+        fallback=VisionFallbackConfig(provider="gemini", model="m", api_key="test-key"),
+    ))
+    monkeypatch.setattr(client.fallback.client, "_call_gemini", AsyncMock(return_value='{"plate": "ABC"}'))
+    backends[0].status = 500
+    try:
+        result = await client.generate_json(
+            "Read it", [JPEG], system_prompt="", schema=None, schema_name="x", max_tokens=50, temperature=0
+        )
+    finally:
+        await client.close()
+    assert result["provider"] == "gemini" and result["data"] == {"plate": "ABC"}
+
+
+@pytest.mark.parametrize("url", ["http://user:url-secret@127.0.0.1:99999", "ftp://user:url-secret@127.0.0.1"])
+async def test_status_hides_credentials_in_a_base_url(url):
+    # aiohttp's error for a URL it can't use is the URL itself.
+    client = create_vision_client(VisionConfig(
+        provider="ollama", base_url=url, model="m",
+        fallback=VisionFallbackConfig(provider="openai-compatible", base_url=url, model="m"),
+    ))
+    try:
+        with pytest.raises(RuntimeError, match="check base_url") as error:
+            await client.describe([JPEG])
+        assert "url-secret" not in json.dumps(client.status()) + str(error.value)
+    finally:
+        await client.close()

@@ -83,7 +83,6 @@ export interface VisionStatus {
 export interface VisionBackendStatus {
   provider?: string
   model?: string
-  baseUrl?: string
   down?: boolean
   lastError?: string | null
   lastErrorAt?: number | null

@@ -163,7 +163,6 @@ class _Backend:
         return {
             "provider": config.provider,
             "model": self.model,
-            "baseUrl": config.base_url if local is None else "",
             "down": self.down,
             "lastError": self.last_error,
             "lastErrorAt": self.last_error_at,
@@ -174,6 +173,9 @@ class _Backend:
 
 
 def _error_text(exc: Exception) -> str:
+    # The text of these is the whole URL, which can hold a password.
+    if isinstance(exc, (aiohttp.InvalidURL, aiohttp.NonHttpUrlClientError)):
+        return f"{type(exc).__name__}: check base_url"
     return f"{type(exc).__name__}: {exc}"[:500] if str(exc) else type(exc).__name__
 
 
