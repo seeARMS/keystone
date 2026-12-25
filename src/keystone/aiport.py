@@ -1996,6 +1996,7 @@ class AiPortService:
                         await asyncio.gather(*owned, return_exceptions=True)
                 finally:
                     self._ws = None
+                    self._pending_time_sync.clear()
                     self.connected = False
                     self.authenticated = False
                     self._motion_policies.clear()
@@ -2007,6 +2008,8 @@ class AiPortService:
             await asyncio.sleep(30.0)
             if self._ws is None or self._ws.closed:
                 return
+            # A reply older than a full polling interval is no longer a useful clock sample.
+            self._pending_time_sync.clear()
             t0 = int(time.time() * 1000)
             mid = await self._send_msg("ubnt_avclient_timeSync", {}, response_expected=True)
             if mid:

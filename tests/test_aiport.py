@@ -8688,6 +8688,37 @@ class _ClosingAiPortWS:
         self.closed = True
 
 
+async def test_time_sync_expires_missed_replies(tmp_path, monkeypatch):
+    ws = _ClosingAiPortWS(1000)
+    svc = _make_reconnect_aiport_service(tmp_path, lambda: ws)
+    svc._ws = ws
+
+    async def tick(_delay):
+        if svc._msg_id > 3:
+            ws.closed = True
+
+    async def send(data):
+        # The previous request must expire before the next socket write can block.
+        assert not svc._pending_time_sync
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ws, "send_str", send)
+        patch.setattr(asyncio, "sleep", tick)
+        await svc._time_sync_loop()
+    assert list(svc._pending_time_sync) == [3]
+    reply = {"functionName": "ubnt_avclient_timeSync", "payload": {"t1": 1, "t2": 2}}
+    await svc._handle_msg(dict(reply, inResponseTo=2), 0, 0)
+    assert svc._clock_offset_ms == 0
+    await svc._handle_msg(dict(reply, inResponseTo=3), 0, 0)
+    assert svc._clock_offset_ms < 0
+    assert not svc._pending_time_sync
+
+    svc._pending_time_sync[4] = 1
+    ws.closed = False
+    await svc._connect_once()
+    assert not svc._pending_time_sync
+
+
 @pytest.mark.parametrize(
     ("close_code", "mac", "pinned", "expect_error_sub", "expect_hint"),
     [
