@@ -557,8 +557,7 @@ def test_snapshot_output_pairs_frames_with_real_ffmpeg(tmp_path: Path):
             snapshot_max_width=1920,
             snapshot_fd=snap_fd,
         )
-        i = args.index("-rtsp_transport")
-        del args[i : i + 2]  # RTSP-only input option
+        del args[args.index("-protocol_whitelist") : args.index("-rtsp_transport") + 2]
         out = subprocess.run(args, capture_output=True, check=True, pass_fds=(snap_fd,))
     finally:
         os.close(snap_fd)

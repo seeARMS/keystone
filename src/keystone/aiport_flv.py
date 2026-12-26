@@ -25,6 +25,11 @@ from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
 
+RTSP_INPUT_OPTIONS = (
+    "-protocol_whitelist", "rtsp,rtsps,rtp,rtcp,srtp,tcp,udp,tls",
+    "-rtsp_transport", "tcp",
+)
+
 _CRED_URL_RE = re.compile(
     r"((?:rtsp|rtsps|http|https|ws|wss)://[^:\s/@]+:)[^@\s/]+(@)",
     re.IGNORECASE,
@@ -1879,8 +1884,7 @@ class FlvStreamRelay:
             "-fflags",
             # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
             "+genpts" if transcode is not None else "+genpts+nobuffer",
-            "-rtsp_transport",
-            "tcp",
+            *RTSP_INPUT_OPTIONS,
             "-probesize",
             "1000000",
             "-analyzeduration",

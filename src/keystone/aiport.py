@@ -72,6 +72,7 @@ from .aiport_detector import (
     parse_protect_zones,
 )
 from .aiport_flv import (
+    RTSP_INPUT_OPTIONS,
     FlvStreamRelay,
     LocalFlvSubscription,
     MotionVideoBuffer,
@@ -496,6 +497,28 @@ _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 _LOCAL_FLV_INPUT = ("-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0")
 
 
+def _valid_stream_url(stream_url: str) -> bool:
+    # Check the original string before urlsplit strips whitespace and control characters.
+    if not stream_url.isprintable() or " " in stream_url:
+        return False
+    try:
+        parsed = urlsplit(stream_url)
+        port = parsed.port
+        return (
+            parsed.scheme in {"rtsp", "rtsps"}
+            and bool(parsed.hostname)
+            and not parsed.netloc.endswith(":")
+            and (port is None or port > 0)
+        )
+    except ValueError:
+        return False
+
+
+def _invalid_stream_url() -> dict[str, str]:
+    LOG.warning("AI Port rejected an invalid RTSP or RTSPS stream URL")
+    return {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+
+
 def _analyzer_scale(max_width: int, *, vaapi: bool) -> str:
     width = max(2, int(max_width))
     width -= width % 2
@@ -595,7 +618,7 @@ def build_analyzer_ffmpeg_args(
         "error",
         *([] if stdin_flv or replay else [
             # Avoid +nobuffer: it breaks VA-API HEVC filtergraphs and MJPEG color-range negotiation.
-            "-rtsp_transport", "tcp", "-probesize", "1000000", "-analyzeduration", "2000000",
+            *RTSP_INPUT_OPTIONS, "-probesize", "1000000", "-analyzeduration", "2000000",
         ]),
         "-threads",
         str(decode_threads),
@@ -2420,19 +2443,29 @@ class AiPortService:
         on 7441, so the camera video is encrypted between Protect and Keystone.
         """
         keys = ("ip", "port", "uri")
-        source = {k: payload[k] for k in keys} if all(payload.get(k) for k in keys) else None
+        source = {k: payload[k] for k in keys} if all(payload.get(k) not in (None, "") for k in keys) else None
         if source and not payload.get("streamUrl"):
-            host = str(source["ip"])
-            if ":" in host:
+            host = source["ip"]
+            port = str(source["port"])
+            # Keep the host and port in the authority, even when TLS replaces the original port.
+            if (
+                not isinstance(host, str)
+                or not isinstance(source["uri"], str)
+                or any(c in host for c in "/?#@\\")
+                or not re.fullmatch(r"[0-9]{1,5}", port)
+                or not 1 <= int(port) <= 65535
+            ):
+                return _invalid_stream_url()
+            if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
             if self.config.aiport.restream_tls:
                 scheme, port = "rtsps", PROTECT_RTSPS_PORT
             else:
-                scheme, port = "rtsp", source["port"]
+                scheme = "rtsp"
             payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
         reply = await self._handle_onvif_stream_control(payload, onvif=False)
-        cam = self._cameras.get(str(payload.get("deviceID") or "").strip().upper())
-        if cam is not None and source:
+        if source and reply["status"] == "started":
+            cam = self._cameras[str(payload["deviceID"]).strip().upper()]
             cam.ui_source = source
         return reply
 
@@ -2446,6 +2479,8 @@ class AiPortService:
         stream_url = str(payload.get("streamUrl") or "")
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
+        if not _valid_stream_url(stream_url):
+            return _invalid_stream_url()
 
         audio = bool(payload.get("audio", True))
         cam = self._cameras.get(dev_id)
@@ -3286,7 +3321,7 @@ class AiPortService:
             )
             input_args = (
                 ["-f", "flv", "-i", "pipe:0"] if keyframe is not None
-                else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
             )
             proc = await asyncio.create_subprocess_exec(
                 self.config.ffmpeg_path, "-nostdin", "-loglevel", "error",
@@ -3837,7 +3872,7 @@ class AiPortService:
             try:
                 input_args = (
                     _LOCAL_FLV_INPUT if local is not None
-                    else ["-rtsp_transport", "tcp", "-i", cam.stream_url]
+                    else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
                 )
                 args = [
                     self.config.ffmpeg_path,
