@@ -350,6 +350,7 @@ async def test_caption_frames_span_distant_detections(worker, long_recognize_eve
     ]
     worker._extract_frame.side_effect = lambda clip, _: clip
 
+    worker._scan_faces = AsyncMock(return_value=None)
     await execute(worker, "recognizeKeyFrames", body)
 
     assert [export_window(c.args[0]) for c in worker._fetch_bytes.await_args_list] == [
@@ -359,10 +360,30 @@ async def test_caption_frames_span_distant_detections(worker, long_recognize_eve
     ]
     frames = [b"main", b"last person"] if fail_first_extra else [b"main", b"first person", b"last person"]
     offsets = [0.0, 29.599] if fail_first_extra else [0.0, 25.607, 29.599]
+    scan = worker._scan_faces.await_args
+    expected = {start + round(t * 1000): frame for t, frame in zip(offsets, frames, strict=True)}
+    if worker.config.embeddings.enabled:
+        expected.update({start + t: b"main" for t in (2000, 4000, 7290)})
+    assert scan.args[1] == expected
+    assert (scan.kwargs["clip_start"], scan.kwargs["clip_end"]) == (start, start + 30_000)
     assert worker.vision.describe.await_args.args[0] == frames
     assert worker.vision.describe.await_args.kwargs["frame_offsets_s"] == offsets
     if worker.config.embeddings.enabled:
         assert {c.args[0] for c in worker.embedder.embed_image_crops.await_args_list} >= set(frames)
+
+
+async def test_face_scan_uses_actual_first_frame_for_late_recording(worker, long_recognize_event):
+    worker.config.embeddings.enabled = False
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["keyMoments"] = [EXPORT_START + 1000]
+    body["thumbnailMeta"] = [object_meta(1, EXPORT_START + 1000, "person")]
+    clip = MediaClip(b"video")
+    clip.lead_s = -3.0
+    worker._fetch_bytes.return_value = clip
+    worker._scan_faces = AsyncMock(return_value=None)
+    await execute(worker, "recognizeKeyFrames", body)
+    assert list(worker._scan_faces.await_args.args[1]) == [EXPORT_START + 3000]
 
 
 def object_meta(tracker, ts, kind=None, confidence=0.9):
@@ -370,6 +391,87 @@ def object_meta(tracker, ts, kind=None, confidence=0.9):
     if kind is not None:
         roi["objectType"] = kind
     return {"ts": ts, "roi": roi}
+
+
+async def test_face_timing_prefers_face_over_person_and_reuses_cached_frames(worker):
+    worker.faces = SimpleNamespace(ready=True, analyze_frames=AsyncMock())
+    worker.config.faces.max_frames = 3
+    body = {"faceMeta": [object_meta(1, 2000), object_meta(2, 2000)]}
+    frames = {1100: b"person", 1500: b"cached"}
+    priority = await worker._add_face_frames(
+        body, frames, b"clip", event_bounds=(1000, 3000), clip_bounds=(1000, 3000),
+        deadline=time.monotonic() + 5,
+    )
+    worker._extract_frame.assert_awaited_once_with(b"clip", 1.0)
+    await worker._scan_faces(body, frames, clip_start=1000, clip_end=3000, priority_ts=[*priority, 1100])
+    assert [ts for ts, _, _ in worker.faces.analyze_frames.await_args.args[0]] == [2000, 1100, 1500]
+
+
+async def test_face_timing_skips_late_frames_and_recovers_nearby(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    clip = MediaClip(b"clip")
+    clip.lead_s = -0.75
+    body = {"faceMeta": [object_meta(1, 1500), object_meta(2, 2500)]}
+    worker._extract_frame.side_effect = [RuntimeError("decode failed"), b"nearby"]
+    frames = {}
+    await worker._add_face_frames(
+        body, frames, clip, event_bounds=(1000, 2600), clip_bounds=(1000, 3000),
+        deadline=time.monotonic() + 5,
+    )
+    assert frames == {2000: b"nearby"}
+    assert worker._extract_frame.await_args_list == [call(clip, 1.5), call(clip, 1.0)]
+
+
+async def test_face_timing_recovers_late_face_outside_caption_window(worker):
+    worker.faces = SimpleNamespace(ready=True, analyze_frames=AsyncMock())
+    worker.config.faces.max_frames = 2
+    end = EXPORT_START + 65_033
+    target = end - 3046
+    body = {"faceMeta": [object_meta(1, target), object_meta(2, end + 100)]}
+    frames = {EXPORT_START: b"caption", EXPORT_START + 1: b"person"}
+    worker._fetch_bytes.return_value = MediaClip(b"late")
+    worker._extract_frame.return_value = b"face"
+    priority = await worker._add_face_frames(
+        body, frames, b"main", event_bounds=(EXPORT_START, end),
+        clip_bounds=(EXPORT_START, EXPORT_START + 15_000), deadline=time.monotonic() + 5,
+        base_media_url=EXPORT_URL, event_id="event",
+    )
+    assert priority == [target]
+    assert export_window(worker._fetch_bytes.await_args.args[0]) == (target - 500, target + 500)
+    worker._extract_frame.assert_awaited_once_with(b"late", 0.5)
+    await worker._scan_faces(body, frames, clip_start=EXPORT_START, clip_end=end, priority_ts=priority)
+    assert [(ts, img) for ts, img, _ in worker.faces.analyze_frames.await_args.args[0]] == [
+        (target, b"face"), (EXPORT_START, b"caption"),
+    ]
+
+
+async def test_face_timing_reuses_export_and_skips_expired_or_late_slice(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    end = EXPORT_START + 30000
+    target = end - 150
+    body = {"faceMeta": [object_meta(1, target)]}
+    kwargs = dict(event_bounds=(EXPORT_START, end), clip_bounds=(EXPORT_START, EXPORT_START + 15000),
+                  base_media_url=EXPORT_URL, event_id="event")
+    await worker._add_face_frames(body, {target: b"cached"}, b"main", deadline=time.monotonic() + 5, **kwargs)
+    await worker._add_face_frames(body, {}, b"main", deadline=time.monotonic() - 1, **kwargs)
+    worker._fetch_bytes.assert_not_awaited()
+    clip = MediaClip(b"late")
+    clip.lead_s = -0.7
+    worker._fetch_bytes.return_value = clip
+    frames = {}
+    await worker._add_face_frames(body, frames, b"main", deadline=time.monotonic() + 5, **kwargs)
+    assert export_window(worker._fetch_bytes.await_args.args[0]) == (target - 500, end)
+    assert not frames
+    worker._extract_frame.assert_not_awaited()
+
+
+async def test_face_timing_does_not_seek_after_deadline(worker):
+    worker.faces = SimpleNamespace(ready=True)
+    await worker._add_face_frames(
+        {"faceMeta": [object_meta(1, 1500)]}, {}, b"clip", event_bounds=(1000, 2000),
+        clip_bounds=(1000, 2000), deadline=time.monotonic() - 1,
+    )
+    worker._extract_frame.assert_not_awaited()
 
 
 def export_window(url):

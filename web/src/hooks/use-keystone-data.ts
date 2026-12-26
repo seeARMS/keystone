@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { DemoConfig } from "@/lib/demo"
 import { advanceDemo, applyDemoEvent, shiftTimestamps } from "@/lib/demo"
 import { num } from "@/lib/format"
-import type { FeedEvent, InitialPayload, KeystoneStatus } from "@/lib/types"
+import { readAdminToken, saveAdminToken } from "@/lib/admin-token"
+import type { FeedEvent, InitialPayload, KeystoneStatus, Site } from "@/lib/types"
 
 export const POLL_INTERVAL_MS = 3000
 const HISTORY_LIMIT = 40
@@ -36,6 +37,11 @@ export interface KeystoneData {
   live: boolean
   setLive: (live: boolean) => void
   refresh: () => void
+  saveSite: (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => Promise<void>
+  sitesAuthorized: boolean
+  /** Site-admin token from web.admin_token; empty means site writes are off. */
+  adminToken: string
+  setAdminToken: (token: string) => void
 }
 
 function readSeed(): InitialPayload {
@@ -134,6 +140,8 @@ export function useKeystoneData(): KeystoneData {
   const [everLoaded, setEverLoaded] = useState(hasSeed)
   const [lastUpdated, setLastUpdated] = useState<number | null>(init.lastUpdated)
   const [history, setHistory] = useState<Sample[]>(init.history)
+  const [adminToken, setAdminTokenState] = useState<string>(() => readAdminToken())
+  const [siteDetails, setSiteDetails] = useState<Site[]>([])
   const inflight = useRef<AbortController | null>(null)
   const statusRef = useRef(init.status)
   const demoTick = useRef(0)
@@ -245,8 +253,63 @@ export function useKeystoneData(): KeystoneData {
   else if (!everLoaded) connection = "connecting"
   else connection = "live"
 
+  const [sitesAuthorized, setSitesAuthorized] = useState(false)
+  const [siteRevision, setSiteRevision] = useState(0)
+  const setAdminToken = useCallback((next: string) => {
+    setSiteDetails([])
+    setSitesAuthorized(false)
+    saveAdminToken(next)
+    setAdminTokenState(next.trim())
+  }, [])
+
+  // The full site view (console hosts, IPs, adoption CIDRs) is gated exactly like
+  // a write, so it is only fetched once an admin token is present.
+  useEffect(() => {
+    if (!pollable || !adminToken) return
+    let cancelled = false
+    const load = async () => {
+      try {
+        const res = await fetch("api/sites", {
+          cache: "no-store",
+          headers: { "x-token": adminToken },
+        })
+        if (!res.ok) return
+        const body = (await res.json()) as { sites?: Site[]; authorized?: boolean }
+        if (cancelled || !Array.isArray(body.sites)) return
+        setSiteDetails(body.authorized ? body.sites : [])
+        setSitesAuthorized(body.authorized === true)
+      } catch {
+        // A bad token just leaves the redacted view in place.
+      }
+    }
+    const timer = window.setTimeout(load, 500)
+    return () => {
+      window.clearTimeout(timer)
+      cancelled = true
+    }
+  }, [pollable, adminToken, siteRevision])
+
+  const saveSite = useCallback(
+    async (id: string, patch: Partial<Site> | null, operation?: "create" | "edit") => {
+      const response = await fetch("api/sites", {
+        method: "PUT",
+        cache: "no-store",
+        headers: { "content-type": "application/json", "x-token": adminToken },
+        body: JSON.stringify({ sites: { [id]: patch }, operation }),
+      })
+      if (!response.ok) throw new Error(await response.text() || "Site update failed")
+      setSiteRevision((previous) => previous + 1)
+      await poll()
+    },
+    [adminToken, poll],
+  )
+
+  const details = new Map(siteDetails.map((site) => [site.id, site]))
   return {
-    status,
+    status: siteDetails.length ? {
+      ...status,
+      sites: status.sites?.map((site) => ({ ...details.get(site.id), ...site })),
+    } : status,
     events,
     activity,
     connection,
@@ -257,5 +320,9 @@ export function useKeystoneData(): KeystoneData {
     live,
     setLive,
     refresh: poll,
+    saveSite,
+    sitesAuthorized,
+    adminToken,
+    setAdminToken,
   }
 }

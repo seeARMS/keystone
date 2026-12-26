@@ -193,6 +193,14 @@ After changing `controller.trusted_peers`, apply it to PostgreSQL:
 - `keystone-aio` (Unraid, dedicated-IP containers) and the Home Assistant app: restart the container or app. They regenerate the PostgreSQL rules on every start.
 - Docker Compose with the separate PostgreSQL container: see [changing trusted peers](/docs/install/docker/#trusted-peers).
 
+## Remote Protect sites
+
+In Keystone’s dashboard, open **Sites** and enter the server’s `web.admin_token` over HTTPS or loopback. **Add site** saves a remote Protect console’s hostname or IP, optional known console IPs and host aliases, and the adoption source IPs or CIDRs Keystone sees through the tunnel. Use a unique site ID and grant only the source addresses your console uses. Configure per-site integration keys and TLS fingerprints in `config.yaml`.
+
+For a remote AI Key, arrange a site-specific tunnel or proxy route for the console’s `/api/adopt` and `/api/readopt` requests to reach Keystone’s `/api/sites/<site-id>/adopt` and `/api/sites/<site-id>/readopt` routes. After configuring an AI Key discovery MAC and verifying the tunnel and firewall, run `keystone announce --site <site-id> --target aikey --port <UDP-port>` with the remote console’s discovery port. Adopt the AI Key in **UniFi Protect → UniFi Devices**. The site shows **Connected** after Keystone verifies its control connection.
+
+To change an adopted site’s topology or remove its dashboard entry, remove the AI Key in Protect while it is connected so Keystone receives its reset. Edit or remove sites defined in `config.yaml` on the Keystone server.
+
 The [security defaults](/docs/reference/architecture-and-security/#adoption-sources) describe how Keystone checks adoption sources.
 
 ## UniFi intrusion prevention (IPS) [#ips]

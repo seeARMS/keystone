@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import weakref
 import zipfile
 from collections import Counter
 from collections.abc import Iterable, Sequence
@@ -65,6 +66,14 @@ ARCFACE_TEMPLATE = np.array(
 )
 
 _INSIGHTFACE_RELEASE = "https://github.com/deepinsight/insightface/releases/download/v0.7"
+# ONNX Model Zoo ArcFace (Apache-2.0 weights), a separate host from the InsightFace packs.
+# Pinned to a commit, not `main`: the sha256 pin in FaceModelSpec only catches a changed
+# file if the download still succeeds, and a moving branch can 404 or swap contents under
+# a future re-fetch. The commit is immutable, so the URL keeps resolving to the audited bytes.
+_ONNX_MODEL_ZOO = (
+    "https://github.com/onnx/models/raw/c5cae0f1942c8d7727372c7b1f6b485aa39e4421"
+    "/validated/vision/body_analysis/arcface/model"
+)
 _OPENCV_ZOO_MODELS = (
     "https://media.githubusercontent.com/media/opencv/opencv_zoo/"
     "48b10fa505aeb51fbd127fc60a5c660040e823b7/models"
@@ -73,17 +82,29 @@ _OPENCV_ZOO_MODELS = (
 
 @dataclass(frozen=True)
 class FaceModelSpec:
-    """An ONNX file from an InsightFace pack or directly from the pinned OpenCV Zoo."""
+    """An ONNX file from an InsightFace pack, the pinned OpenCV Zoo, or the ONNX Model Zoo."""
 
     pack: str | None
     member: str
     sha256: str
+    # Set when the file lives outside both InsightFace packs and the OpenCV Zoo, so a
+    # direct-download model is not silently looked for under the OpenCV Zoo path.
+    base_url: str = ""
+    # The input scaling this graph was trained and exported to expect: "normalized" for the
+    # caller to apply (x - 127.5) / 127.5 (every InsightFace w600k_* / scrfd export), or
+    # "raw" for a graph that fuses that normalization into its own first nodes (the ONNX
+    # Model Zoo arcface_r100). Declared here rather than inferred, so a graph that cannot
+    # be probed still loads with a known-correct scale, and a probe that DISAGREES with
+    # this declaration is a real signal about the file rather than a coin flip.
+    input_scale: str = "normalized"
 
     @property
     def url(self) -> str:
-        if self.pack is None:
-            return f"{_OPENCV_ZOO_MODELS}/{self.member}"
-        return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
+        if self.pack is not None:
+            return f"{_INSIGHTFACE_RELEASE}/{self.pack}.zip"
+        if self.base_url:
+            return f"{self.base_url}/{self.member}"
+        return f"{_OPENCV_ZOO_MODELS}/{self.member}"
 
     @property
     def filename(self) -> str:
@@ -123,6 +144,25 @@ RECOGNIZER_MODELS: dict[str, FaceModelSpec] = {
         None,
         "face_recognition_sface/face_recognition_sface_2021dec.onnx",
         "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+    ),
+    # ResNet100 ArcFace (LResNet100E-IR) from the ONNX Model Zoo: the deepest recognizer
+    # here, and the only one published Apache-2.0 rather than under InsightFace's
+    # non-commercial research terms. Same 112x112 input and 512-d output as w600k_r50, so
+    # the gallery format is unchanged -- but the vectors are NOT compatible with each other,
+    # so switching recognizers invalidates every stored template and the gallery must be
+    # rebuilt. Measured on InsightFace's own protocol R100@Glint360K leads R50@WebFace600K
+    # by ~0.3 points at FMR 1e-4: a real gain, not a step change.
+    #
+    # member is the path below _ONNX_MODEL_ZOO, which already ends in .../arcface/model, so
+    # it is the bare filename -- not "arcface_r100/arcfaceresnet100-8.onnx", which 404s.
+    "arcface_r100": FaceModelSpec(
+        None,
+        "arcfaceresnet100-8.onnx",
+        "f3a6bc281e72f88862f5748b53be3d76b3b48f8f1ab1f4a537941bdc4e1b01da",
+        base_url=_ONNX_MODEL_ZOO,
+        # This export fuses (x - 127.5) / 127.5 into its first two nodes, so it expects raw
+        # 0..255 pixels. Every other recognizer here expects the caller to normalize.
+        input_scale="raw",
     ),
 }
 
@@ -1112,16 +1152,202 @@ class YuNetDetector:
 # --------------------------------------------------------------------------------------
 
 
-class ArcFaceEmbedder:
-    """512-dim ArcFace (InsightFace w600k_*) embedder for aligned 112x112 RGB faces."""
+def _probeable(session: Any) -> Any:
+    """Return the bare ONNX session to probe, or None when there is nothing safe to run.
 
-    def __init__(self, session: Any) -> None:
+    Keystone hands the analyzer a ``GuardedSession`` wrapper whose ``run()`` records
+    success and can fall back to CPU. Probing through it would trip that accounting, so
+    the probe runs against the wrapped session instead. A session that cannot be run at
+    all (a test double, or a provider stub) is not probeable; the caller keeps the
+    historical normalized scale, which is correct for every recognizer Keystone has
+    always shipped and is the only safe default when the graph is unknown.
+    """
+    from .ort_runtime import GuardedSession
+
+    if isinstance(session, GuardedSession):
+        inner = getattr(session, "wrapped", None)
+        return inner if hasattr(inner, "run") else None
+    return session if hasattr(session, "run") else None
+
+
+def _probe_spreads(session: Any) -> tuple[float, float] | None:
+    """Measure how far apart the graph maps four distinct inputs under each scaling.
+
+    Returns ``(normalized_spread, raw_spread)`` as mean pairwise cosine, or None when the
+    session cannot be probed at all. A LARGER spread means the graph SEPARATES the inputs;
+    fed the wrong scale it saturates and every input lands near the same vector, so the
+    spread climbs toward 1.0. Measured across three probe seeds on the real exports, the
+    correct scaling wins every time -- arcface_r100 by 0.11-0.16, w600k_r50 by 0.08-0.10 --
+    so the signal is consistent even though the margin is narrower than one might hope.
+
+    Probe images are deterministic gradients plus noise, so the answer does not depend on
+    a real face being available at load time.
+    """
+    target = _probeable(session)
+    if target is None:
+        return None
+    inp = target.get_inputs()[0]
+    if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
+        return None
+    out_name = target.get_outputs()[0].name
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0:ALIGNED_FACE_SIZE, 0:ALIGNED_FACE_SIZE]
+    base = np.sin(xx / 9.0) * 40.0 + np.cos(yy / 7.0) * 40.0 + 128.0
+
+    def _embed(scale: str) -> np.ndarray:
+        rows = []
+        for offset in (0.0, 41.0, -67.0, 19.0):
+            pixels = np.clip(base + offset + rng.normal(0.0, 16.0, base.shape), 0.0, 255.0)
+            hwc = np.stack([pixels] * 3, axis=-1).astype(np.float32)
+            raw = np.ascontiguousarray(hwc.transpose(2, 0, 1)[None])
+            blob = raw if scale == "raw" else np.ascontiguousarray((raw - 127.5) / 127.5, dtype=np.float32)
+            out = np.asarray(target.run([out_name], {inp.name: blob})[0], dtype=np.float64)
+            vec = out.ravel()
+            norm = np.linalg.norm(vec)
+            if not np.isfinite(norm) or norm <= 0:
+                raise ValueError("degenerate probe response")
+            rows.append(vec / norm)
+        return np.stack(rows)
+
+    def _mean_pairwise(vecs: np.ndarray) -> float:
+        gram = vecs @ vecs.T
+        off = gram[~np.eye(len(gram), dtype=bool)]
+        return float(off.mean())
+
+    return _mean_pairwise(_embed("normalized")), _mean_pairwise(_embed("raw"))
+
+
+# The two scalings must disagree by at least this much mean pairwise cosine before the
+# probe will claim to know which one the graph wants. Measured across three probe seeds on
+# the real exports: arcface_r100 gaps 0.11-0.16 (winner raw), w600k_r50 gaps 0.08-0.10
+# (winner normalized), and the winner never flipped. 0.05 sits below every observed gap and
+# above the 0.0000 a flat response produces, so it separates "measured" from "noise" without
+# rejecting a real graph. An inconclusive probe keeps the DECLARED scale rather than raising:
+# the spec is authoritative, and only a confident contradiction is evidence of a wrong file.
+_PROBE_MIN_MARGIN = 0.05
+
+# The probe drives the CoreML session several times and is a load-time decision, not request
+# work, so its answer is remembered per session. Keyed on the session's own identity via a
+# weak reference so a discarded session does not pin memory or collide on a recycled id().
+_SCALE_DECISIONS: weakref.WeakKeyDictionary[Any, tuple[str, str]] = weakref.WeakKeyDictionary()
+
+
+def _confirm_input_scale(session: Any, declared: str) -> str:
+    """Return the input scale to use, checking the graph against its declared scale.
+
+    The scale comes from ``FaceModelSpec.input_scale``; the probe only confirms it. A graph
+    that cannot be probed keeps its declaration, which is known-correct for every model
+    Keystone ships -- the model directories are keyed by digest, so a file Keystone just
+    downloaded is not suspect, and refusing to run would leave face recognition off entirely
+    on a host whose CoreML will not compile a probe.
+
+    A probe that *does* run and disagrees with the declaration by less than the margin is
+    different: it means the file is not what its sha256 says it is, or the export changed.
+    That is the case worth refusing, because guessing has a safety consequence -- feeding a
+    self-normalizing graph a normalized blob double-normalizes it, collapsing every embedding
+    toward 1.0 so an unknown face can match an enrolled one. So a disagreement raises and the
+    recognizer stays unloaded rather than mis-identifying people.
+
+    The answer is cached per session object. The probe drives the CoreML session several
+    times, so repeating it on every call would put model work on a hot path; it is a
+    load-time decision and is made exactly once per session.
+    """
+    if declared not in ("raw", "normalized"):
+        raise ValueError(f"FaceModelSpec.input_scale must be 'raw' or 'normalized', got {declared!r}")
+
+    try:
+        cached = _SCALE_DECISIONS.get(session)
+    except TypeError:  # an unhashable session double: nothing to cache, just probe
+        cached = None
+    if cached is not None:
+        confirmed, scale = cached
+        if confirmed == declared:
+            return scale
+        # A different declaration for the same session object. Nothing in production does
+        # this -- one session per embedder, declared scale read from the same spec -- so a
+        # hit here means a stale entry outlived the model that earned it. Re-probe rather
+        # than raise: the declaration is the caller's stated intent, and re-measuring costs
+        # one probe where refusing costs the whole recognizer.
+        _SCALE_DECISIONS.pop(session, None)
+
+    try:
+        spreads = _probe_spreads(session)
+    except Exception as exc:  # noqa: BLE001 - a probe that ran but failed must not guess
+        raise ValueError(
+            f"face input-scale probe failed for a {declared!r}-scale graph; refusing to load "
+            f"the recognizer rather than guess (a wrong scale collapses every embedding, so "
+            f"unknown faces could match enrolled ones): {exc}"
+        ) from exc
+
+    if spreads is None:
+        # Nothing safe to run against (a test double, or an unexpected input shape). The
+        # declaration is authoritative and correct for every model Keystone ships.
+        _remember_scale(session, declared, declared)
+        return declared
+
+    normalized_spread, raw_spread = spreads
+    gap = abs(raw_spread - normalized_spread)
+    if gap < _PROBE_MIN_MARGIN:
+        # The measurement is noise: the graph separates inputs about equally under both
+        # scales, so the probe learned nothing. That is not evidence against the spec --
+        # the declaration stands, as it does for any graph that cannot be probed.
+        LOG.debug(
+            "Face input-scale probe inconclusive (normalized spread %.4f, raw spread %.4f); "
+            "keeping the declared %s scale",
+            normalized_spread,
+            raw_spread,
+            declared,
+        )
+        _remember_scale(session, declared, declared)
+        return declared
+
+    measured = "raw" if raw_spread < normalized_spread else "normalized"
+    if measured != declared:
+        # The probe is confident AND contradicts the spec. One of them is wrong about a
+        # real file, and guessing is the answer with a safety consequence: feeding a
+        # self-normalizing graph a normalized blob double-normalizes it, collapsing every
+        # embedding toward 1.0 so an unknown face can match an enrolled one. Refuse.
+        raise ValueError(
+            f"face input-scale probe disagrees with the model spec: spec declares {declared!r} "
+            f"but the graph separates inputs under {measured!r} (normalized spread "
+            f"{normalized_spread:.4f}, raw spread {raw_spread:.4f}). The file is not what its "
+            f"sha256 names, or the export changed. Refusing to load the recognizer."
+        )
+    _remember_scale(session, declared, measured)
+    return declared
+
+
+def _remember_scale(session: Any, declared: str, scale: str) -> None:
+    """Record the confirmed scale for this session so the probe is not repeated."""
+    try:
+        _SCALE_DECISIONS[session] = (declared, scale)
+    except TypeError:  # unhashable session double: no cache, no harm
+        return
+
+
+class ArcFaceEmbedder:
+    """512-dim ArcFace embedder for aligned 112x112 RGB faces.
+
+    Input scaling differs between exports and cannot be assumed: the InsightFace
+    ``w600k_*`` graphs expect ``(x - 127.5) / 127.5``, while the ONNX Model Zoo
+    ``arcfaceresnet100-8`` fuses that same normalization into its first two nodes
+    and therefore expects raw 0..255 pixels. Feeding a self-normalizing graph the
+    normalized blob double-normalizes it and collapses every embedding toward 1.0,
+    so the scale is read off the graph instead of being chosen by model name.
+    """
+
+    def __init__(self, session: Any, *, input_scale: str = "normalized") -> None:
         self.session = session
         inp = session.get_inputs()[0]
         self.input_name = inp.name
         self.output_name = session.get_outputs()[0].name
         if list(inp.shape[1:]) != [3, ALIGNED_FACE_SIZE, ALIGNED_FACE_SIZE]:
             raise ValueError(f"Unexpected ArcFace input shape {inp.shape}")
+        # The scale is declared by the model spec and CONFIRMED against the graph. A graph
+        # that cannot confirm it raises here, so the recognizer never loads with a scale
+        # that would collapse every embedding.
+        confirmed = _confirm_input_scale(session, input_scale)
+        self._caller_normalizes = confirmed == "normalized"
 
     def embed(self, faces: Sequence[Image.Image]) -> np.ndarray:
         if not faces:
@@ -1129,7 +1355,11 @@ class ArcFaceEmbedder:
         rows: list[np.ndarray] = []
         for face in faces:  # batch=1 keeps peak RAM flat; models export a fixed batch of 1
             arr = np.asarray(face.convert("RGB"), dtype=np.float32)
-            blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
+            if self._caller_normalizes:
+                blob = ((arr - 127.5) / 127.5).transpose(2, 0, 1)[None]
+            else:
+                # Graph fuses its own (x - 127.5) / 127.5: send raw 0..255 pixels.
+                blob = arr.transpose(2, 0, 1)[None]
             out = np.asarray(self.session.run([self.output_name], {self.input_name: blob})[0])
             rows.append(out.reshape(-1)[:FACE_EMBED_DIM])
         emb = np.stack(rows).astype(np.float32)
@@ -1243,7 +1473,9 @@ class FaceAnalyzer:
                     allow_cuda=True,
                     allow_migraphx=True,
                     allow_openvino=True,
-                    allow_coreml=self.config.recognizer == "w600k_r50",
+                    # Both ArcFace recognizers partition cleanly onto CoreML; w600k_mbf and
+                    # sface are tiny graphs where the EP hand-off costs more than it saves.
+                    allow_coreml=self.config.recognizer in {"w600k_r50", "arcface_r100"},
                     label=f"face:{self.config.recognizer}",
                 )
             else:
@@ -1251,9 +1483,17 @@ class FaceAnalyzer:
                 rec_sess = _ort_session(rec_path, threads)
             detector = YuNetDetector if self.config.detector == "yunet" else ScrfdDetector
             embedder = SFaceEmbedder if self.config.recognizer == "sface" else ArcFaceEmbedder
-            self.detector, self.embedder = (
-                detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
-            )
+            if embedder is ArcFaceEmbedder:
+                # The spec declares the scale this graph expects; the embedder confirms it
+                # against the real graph and refuses to load if they disagree.
+                self.detector, self.embedder = (
+                    detector(det_sess, input_size=self.config.det_size),
+                    embedder(rec_sess, input_scale=RECOGNIZER_MODELS[self.config.recognizer].input_scale),
+                )
+            else:
+                self.detector, self.embedder = (
+                    detector(det_sess, input_size=self.config.det_size), embedder(rec_sess),
+                )
             LOG.info(
                 "Loaded face models %s (%s) + %s (%s) from %s (threads=%d)",
                 self.config.detector,

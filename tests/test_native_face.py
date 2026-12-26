@@ -29,6 +29,7 @@ from keystone.face import (
     DetectedFace,
     FaceDetection,
     FaceEventResult,
+    FaceMatch,
     FaceRecognizer,
     crop_square_face_jpeg,
     estimate_face_pose,
@@ -225,6 +226,23 @@ def test_link_person_tracker_containment_and_ambiguity():
     # Nearest timestamp per tracker wins
     moving = [(900, 5, [0, 0, 100, 100]), (1_050, 5, [450, 180, 150, 700])]
     assert link_person_tracker(face, 1_000, moving) == 5
+
+
+def test_native_track_prefers_comparable_direct_match_without_changing_clusters():
+    box = (300, 100, 360, 160)
+    sharp = _face(box, _unit(10))
+    known = _face(box, _unit(11, _unit(10), 0.3), ts=2000, sharpness=105)
+    known.match = FaceMatch("Example", 0.68, 0.24, known.detection)
+    other = _face(box, _unit(12), ts=3000)
+    tracks = deduplicate_event_faces([sharp, known, other])
+    assert len(tracks) == 2
+    assert tracks[0].best is known and tracks[0].best_ts == 2000
+    assert tracks[1].best is other
+    conflict = _face(box, _unit(13, _unit(10), 0.3), ts=4000, sharpness=110)
+    conflict.match = FaceMatch("Other", 0.71, 0.23, conflict.detection)
+    assert deduplicate_event_faces([sharp, known, conflict])[0].best is sharp
+    known.detection.sharpness = 45
+    assert deduplicate_event_faces([sharp, known])[0].best is sharp
 
 
 def test_dedup_collapses_same_person_keeps_sharpest():
@@ -639,6 +657,29 @@ async def test_aiport_publishes_first_face_during_moving(tmp_path, monkeypatch, 
     assert caplog.text.count("AI Port EventSmartDetect moving") == 1
     assert "AI Port EventSmartDetect moving cam=CAM1 objects=['face', 'person'] snaps=1" in caplog.text
     assert list(svc.recent_activity) == activity
+
+
+async def test_aiport_retries_unknown_once_and_keeps_matched_frame(tmp_path):
+    box = (300, 100, 350, 150)
+    sharp = _face(box, _unit(10))
+    known = _face(box, _unit(11, _unit(10), 0.2), ts=2600, sharpness=104)
+    known.match = FaceMatch("Example", 0.65, 0.22, known.detection)
+    person = Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    svc = _aiport(tmp_path, recognizer=_FakeFaceRecognizer([known]))
+    tracker = SmartDetectTracker(device_id="CAM1", snapshots=svc.snapshots, allowed_types={"face", "person"})
+    tracker.update([person], sharp.image, wall_ms=1000, stream_ms=10, faces=[sharp])
+    assert not tracker.needs_face_scan()
+    assert tracker.needs_face_scan(has_gallery=True)
+    assert not tracker.needs_face_scan(has_gallery=True)
+    tracker.update([person], known.image, wall_ms=2600, stream_ms=1610, faces=[known])
+    tracker.update([person], sharp.image, wall_ms=3000, stream_ms=2010, faces=[sharp])
+    track = next(iter(tracker._tracks.values()))
+    assert track.face is known
+    assert known.quality_score < tracker.face_good_quality
+    assert not tracker.needs_face_scan(has_gallery=True)
+    assert (track.face_best_wall_ms, track.face_best_stream_ms) == (2600, 1610)
+    track.reset_face()
+    assert not track.face_retry_used and track.face_peak_quality == 0
 
 
 async def test_aiport_emits_face_track_with_embedding_and_crop(tmp_path):

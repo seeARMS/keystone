@@ -305,7 +305,9 @@ async def test_startup_explains_control_certificate_failure(
 async def test_startup_preserves_control_pin_filesystem_error(tmp_path, caplog):
     cfg = _ai_key_only_config(tmp_path)
     cfg.controller.control_fingerprint = "0" * 64
-    pin_path = tmp_path / "controller-control.sha256"
+    # Pins are keyed per host (controller-<channel>-<host-slug>.sha256), so the
+    # failure surfaces at the per-host path, not the legacy host-less one.
+    pin_path = tmp_path / f"controller-control-{tls._pin_slug(cfg.controller.host)}.sha256"
     pin_path.mkdir()
     runtime = KeystoneRuntime(cfg)
 
@@ -314,6 +316,9 @@ async def test_startup_preserves_control_pin_filesystem_error(tmp_path, caplog):
 
     assert exc_info.value.filename == str(pin_path)
     assert "UniFi Protect control TLS certificate" not in caplog.text
+    # Multi-site guarantee: a non-primary console never writes or touches the
+    # legacy host-less pin shared with the primary console.
+    assert not (tmp_path / "controller-control.sha256").exists()
 
 
 async def test_startup_preserves_missing_control_pin_error(tmp_path, caplog):

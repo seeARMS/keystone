@@ -3,10 +3,12 @@ injection and cross-camera identity propagation. Uses synthetic data only (no re
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import math
 import os
+import re
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -974,6 +976,81 @@ def test_propagation_requires_margin_over_other_people(worker_env):
     ) is None
 
 
+async def test_later_caption_preserves_event_name_without_reidentifying_subject(worker_env):
+    worker, recognizer, vision, _, notifier, posted = worker_env
+    recognizer.script = [_faces_result("Alice"), _faces_result(unknown=1), _faces_result()]
+    worker.config.vision.cross_camera_context_seconds = 0
+    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    assert posted[-1]["description"] == "Alice walks to the door."
+    vision.reply = "Another person arrives."
+    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_020_000))
+    assert posted[-1]["description"] == "Another person arrives. Alice was identified in this event."
+    assert worker.recent_events[0]["description"] == posted[-1]["description"]
+    assert notifier.calls[-1]["description"] == posted[-1]["description"]
+    assert not notifier.calls[-1]["identities"]
+    assert not vision.calls[-1]["people"]
+    await worker._run_recognize_keyframes(_job("doorbell", "ev2", 1_040_000))
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_caption_name_is_scoped_to_site_camera_and_current_gallery(worker_env):
+    worker, recognizer, _, _, _, posted = worker_env
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+    await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    assert "Alice" in posted[-1]["description"]
+    job.site_id = "other"
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+    job.site_id = None
+    await worker._post_caption(job, payload | {"cameraId": "other"}, [], None)
+    assert "Alice" not in posted[-1]["description"]
+    recognizer.gallery.people.pop("Alice")
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_failed_or_skipped_caption_cannot_seed_event_names(worker_env):
+    worker, _, _, _, _, posted = worker_env
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+    send = worker._post_ram_callback
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("delivery failed")
+
+    worker._post_ram_callback = fail
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    worker._post_ram_callback = send
+    await worker._post_caption(job, payload.copy(), [], None)
+    assert "Alice" not in posted[-1]["description"]
+    job.caption_skipped = True
+    await worker._post_caption(job, payload.copy(), [], _faces_result("Alice"))
+    assert "Alice" not in posted[-1]["description"]
+
+
+async def test_overlapping_caption_callbacks_keep_first_name(worker_env):
+    worker, _, _, _, _, posted = worker_env
+    started, finish = asyncio.Event(), asyncio.Event()
+    job = _job("doorbell", "ev", 1000)
+    payload = {"cameraId": "doorbell", "eventId": "ev", "description": "Motion."}
+
+    async def blocked(url, body):
+        started.set()
+        await finish.wait()
+        posted.append(body)
+
+    worker._post_ram_callback = blocked
+    first = asyncio.create_task(worker._post_caption(job, payload.copy(), [], _faces_result("Alice")))
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(worker._post_caption(job, payload.copy(), [], None))
+    await asyncio.sleep(0)
+    finish.set()
+    await asyncio.gather(first, second)
+    assert [p["description"].count("Alice") for p in posted] == [1, 1]
+
+
 async def test_on_demand_summary_reuses_event_identities(worker_env):
     from keystone.worker import _QueuedJob
 
@@ -1024,6 +1101,393 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
     embedder.current = "kitchen"
     await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
     assert vision.calls[-1]["people"] == []
+
+
+# ---------------------------------------------------------------- arcface_r100 (ResNet100)
+
+
+def test_arcface_r100_is_registered_and_points_at_the_model_zoo():
+    """The ResNet100 recognizer must resolve to the ONNX Model Zoo, not the OpenCV Zoo."""
+    spec = face_mod.RECOGNIZER_MODELS["arcface_r100"]
+    assert spec.pack is None
+    assert spec.base_url == face_mod._ONNX_MODEL_ZOO
+    # _ONNX_MODEL_ZOO already ends in .../arcface/model, so the member is the bare file.
+    # A nested "arcface_r100/" segment here 404s; this asserts the path that resolves.
+    assert spec.url == f"{face_mod._ONNX_MODEL_ZOO}/arcfaceresnet100-8.onnx"
+    assert spec.filename == "arcfaceresnet100-8.onnx"
+    assert len(spec.sha256) == 64
+
+
+def test_the_model_zoo_url_is_pinned_to_an_immutable_commit():
+    """A moving `main` can 404 or swap bytes under a future re-fetch; pin the commit."""
+    url = face_mod.RECOGNIZER_MODELS["arcface_r100"].url
+    assert "/raw/main/" not in url, "model URL must not track the moving main branch"
+    # GitHub raw commits are 40-hex shas.
+    assert re.search(r"/raw/[0-9a-f]{40}/", url), f"expected a pinned commit in {url}"
+
+
+def test_base_url_does_not_disturb_the_existing_model_urls():
+    """Adding base_url must not repoint the InsightFace packs or the OpenCV Zoo models."""
+    insight = face_mod.RECOGNIZER_MODELS["w600k_r50"]
+    assert insight.url == f"{face_mod._INSIGHTFACE_RELEASE}/buffalo_m.zip"
+    opencv = face_mod.RECOGNIZER_MODELS["sface"]
+    assert opencv.base_url == ""
+    assert opencv.url.startswith(face_mod._OPENCV_ZOO_MODELS)
+
+
+def test_direct_download_uses_base_url(tmp_path: Path, monkeypatch):
+    """A pack-less model with base_url downloads straight from that host (no zip unpack)."""
+    payload = b"r100-onnx-bytes"
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen: list[str] = []
+
+    def _fake_download(url, dest, *, expected_sha256):
+        seen.append(url)
+        Path(dest).write_bytes(payload)
+
+    from keystone import embedder as embedder_mod
+
+    monkeypatch.setattr(embedder_mod, "_download_file", _fake_download)
+    spec = FaceModelSpec(
+        None, "arcface_r100/arcfaceresnet100-8.onnx",
+        hashlib.sha256(payload).hexdigest(), base_url="https://example.invalid/zoo",
+    )
+    path = ensure_face_model(spec, tmp_path, auto_download=True)
+    assert path.read_bytes() == payload
+    assert seen == ["https://example.invalid/zoo/arcface_r100/arcfaceresnet100-8.onnx"]
+
+
+def test_analyzer_rejects_an_unregistered_recognizer(tmp_path: Path):
+    """The recognizer name check runs before any download, so it is safe to assert here."""
+    from keystone.config import FacesConfig
+
+    cfg = FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="nope")
+    with pytest.raises(ValueError, match="Unsupported faces.recognizer"):
+        face_mod.FaceAnalyzer(cfg)
+
+
+def test_analyzer_accepts_arcface_r100_by_name(tmp_path: Path):
+    """Model loading is lazy, so construction exercises the name gate with no network."""
+    from keystone.config import FacesConfig
+
+    # No download happens in __init__; an unregistered name is the only failure mode here.
+    face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="arcface_r100"))
+    with pytest.raises(ValueError, match="Unsupported faces.recognizer"):
+        face_mod.FaceAnalyzer(FacesConfig(enabled=True, model_dir=str(tmp_path), recognizer="nope"))
+
+
+# ------------------------------------------------- input-scale detection (the double-normalize trap)
+
+
+class _FakeTensorInfo:
+    def __init__(self, name: str, shape: list[int]):
+        self.name = name
+        self.shape = shape
+
+
+class _FakeSession:
+    """An onnxruntime stand-in whose response depends on the input scale it receives.
+
+    ``self_normalizes=True`` models the ONNX Model Zoo export: it applies its own
+    (x - 127.5) / 127.5, so a pre-normalized blob arrives double-scaled and the graph
+    saturates. ``self_normalizes=False`` models the InsightFace w600k_* exports, which
+    expect the normalized blob and saturate on raw 0..255 pixels. Either way, feeding the
+    wrong scale collapses every embedding toward the same vector -- the exact failure the
+    probe exists to catch.
+    """
+
+    def __init__(self, self_normalizes: bool, *, shape: list[int] | None = None):
+        self._self = self_normalizes
+        self._shape = shape or [1, 3, face_mod.ALIGNED_FACE_SIZE, face_mod.ALIGNED_FACE_SIZE]
+        self.calls: list[np.ndarray] = []
+
+    def get_inputs(self):
+        return [_FakeTensorInfo("data", self._shape)]
+
+    def get_outputs(self):
+        return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    def run(self, names, feed):
+        sent = np.asarray(feed["data"])
+        self.calls.append(sent.copy())  # dtype as sent, before any coercion below
+        blob = sent.astype(np.float64)
+        # A blob is "in range" when its values look like normalized pixels (roughly [-1,1]).
+        in_range = bool(np.abs(blob).max() <= 1.5)
+        wants_normalized = not self._self
+        if in_range == wants_normalized:
+            # Correct scale: a varied, input-dependent response. Each distinct input must map
+            # to a genuinely different direction, or the probe's spread measures nothing.
+            # Hash the blob so unrelated inputs land far apart, as a real graph does.
+            seed = int(abs(blob[0, 0, 0, 0].mean()) * 1_000_003) % (2**31)
+            vec = np.random.default_rng(seed).standard_normal(face_mod.FACE_EMBED_DIM)
+            vec += blob.reshape(-1)[: face_mod.FACE_EMBED_DIM] * 0.01
+        else:
+            # Wrong scale: saturation collapses the response to a near-constant vector.
+            vec = np.full(face_mod.FACE_EMBED_DIM, 1.0)
+        return [vec.reshape(1, -1)]
+
+
+
+
+
+
+
+def test_embedder_scales_raw_for_a_self_normalizing_graph():
+    """The embedder must not double-normalize: that collapses every embedding to ~1.0."""
+    session = _FakeSession(self_normalizes=True)
+    embedder = face_mod.ArcFaceEmbedder(session, input_scale="raw")
+    assert embedder._caller_normalizes is False
+    session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    embedder.embed([face])
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    # The graph got the RAW blob, not the normalized one.
+    assert np.allclose(session.calls[0], raw)
+    assert not np.allclose(session.calls[0], normalized)
+
+
+def test_embedder_still_normalizes_for_an_insightface_graph():
+    session = _FakeSession(self_normalizes=False)
+    embedder = face_mod.ArcFaceEmbedder(session, input_scale="normalized")
+    assert embedder._caller_normalizes is True
+    session.calls.clear()  # drop the probe's calls; only the embedder's blob is under test
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    embedder.embed([face])
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    # InsightFace w600k_* expects (x-127.5)/127.5, exactly as before this change.
+    assert np.allclose(session.calls[0], normalized)
+    assert not np.allclose(session.calls[0], raw)
+
+
+def test_the_two_scales_are_distinguishable_on_a_real_image():
+    """Guards the guard: raw and normalized blobs must not accidentally look identical."""
+    face = Image.new("RGB", (112, 112), (200, 100, 50))
+    arr = np.asarray(face.convert("RGB"), dtype=np.float32)
+    raw = np.ascontiguousarray(arr.transpose(2, 0, 1)[None])
+    normalized = np.ascontiguousarray((raw - 127.5) / 127.5)
+    assert not np.allclose(raw, normalized)
+
+
+
+
+def test_a_declared_scale_survives_an_unprobeable_graph():
+    """A graph that cannot be probed keeps its declared scale rather than failing closed."""
+
+    class _NoRun:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    for declared in ("raw", "normalized"):
+        assert face_mod._confirm_input_scale(_NoRun(), declared) == declared
+
+
+def test_a_probe_that_runs_and_fails_refuses_to_load():
+    """A probe that raised is not the same as one that could not run: refuse, do not guess.
+
+    Guessing is the answer with a safety consequence. For a self-normalizing graph the wrong
+    scale double-normalizes, collapsing every embedding toward 1.0, so an unknown face could
+    match an enrolled one.
+    """
+
+    class _Broken:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            raise RuntimeError("provider exploded mid-probe")
+
+    with pytest.raises(ValueError, match="probe failed"):
+        face_mod._confirm_input_scale(_Broken(), "raw")
+
+
+def test_a_probe_that_contradicts_the_spec_refuses_to_load():
+    """A confident probe that disagrees with the spec means the file is not what it claims."""
+
+    class _Lies:
+        """Claims to want normalized input but separates inputs only under raw pixels."""
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            blob = np.asarray(feed["data"], dtype=np.float64)
+            raw_scale = bool(np.abs(blob).max() > 1.5)
+            if raw_scale:
+                seed = int(abs(blob[0, 0, 0, 0].mean()) * 1_000_003) % (2**31)
+                vec = np.random.default_rng(seed).standard_normal(face_mod.FACE_EMBED_DIM)
+            else:
+                vec = np.full(face_mod.FACE_EMBED_DIM, 1.0)
+            return [vec.reshape(1, -1)]
+
+    # Declared "normalized" but the graph only separates under raw: refuse.
+    with pytest.raises(ValueError, match="disagrees with the model spec"):
+        face_mod._confirm_input_scale(_Lies(), "normalized")
+    # Declared "raw" matches what the graph does: loads.
+    assert face_mod._confirm_input_scale(_Lies(), "raw") == "raw"
+
+
+def test_an_inconclusive_probe_keeps_the_declared_scale():
+    """A measurement with no separation is noise, not evidence against the spec."""
+
+    class _Flat:
+        """Separates inputs equally under both scales, so the probe learns nothing."""
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    for declared in ("raw", "normalized"):
+        assert face_mod._confirm_input_scale(_Flat(), declared) == declared
+
+
+def test_every_registered_recognizer_declares_a_valid_scale():
+    """The declared scale is what a graph falls back to, so every entry must name one."""
+    for name, spec in face_mod.RECOGNIZER_MODELS.items():
+        assert spec.input_scale in ("raw", "normalized"), f"{name} declares {spec.input_scale!r}"
+    # The ONNX Model Zoo export is the one graph here that normalizes its own input.
+    assert face_mod.RECOGNIZER_MODELS["arcface_r100"].input_scale == "raw"
+    assert face_mod.RECOGNIZER_MODELS["w600k_r50"].input_scale == "normalized"
+
+
+def test_an_invalid_declared_scale_is_rejected():
+    class _NoRun:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+    with pytest.raises(ValueError, match="input_scale"):
+        face_mod._confirm_input_scale(_NoRun(), "sideways")
+
+
+def test_the_probe_runs_once_at_load_and_never_again_per_call():
+    """The probe is a load-time check, not work on the request path.
+
+    A deploy health check polls the status endpoint while the service starts. If the
+    input-scale probe ran per status call, or per embed, the CoreML session would be
+    re-run on every poll and the endpoint would never answer in time. Count the runs.
+    """
+
+    class _Counting:
+        def __init__(self):
+            self.runs = 0
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            self.runs += 1
+            # Spread the inputs apart under the raw scale, as a self-normalizing graph does.
+            img = (np.indices((112, 112)).sum(-1) % 256).astype(np.float32)
+            blob = next(iter(feed.values()))
+            if blob.max() > 1.5:
+                out = (img.reshape(-1)[:, None] % 7).astype(np.float32)
+            else:
+                out = np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)
+            return [out]
+
+    session = _Counting()
+    # One confirmation for the whole model load...
+    assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    after_load = session.runs
+
+    # ...and nothing further, however many times the scale is consulted afterwards.
+    for _ in range(25):
+        assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    assert session.runs == after_load, "the probe re-ran after load"
+
+
+def test_confirming_the_scale_is_a_cached_per_session_decision():
+    """Repeated confirmations of an already-confirmed session must not re-probe."""
+    calls = []
+
+    class _Session:
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            calls.append(1)
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    session = _Session()
+    face_mod._confirm_input_scale(session, "raw")
+    after_first = len(calls)
+    assert after_first > 0, "the probe must have run at least once"
+
+    # A second confirmation of the same session answers from the cached decision.
+    face_mod._confirm_input_scale(session, "raw")
+    assert len(calls) == after_first, "the probe re-ran for an already-confirmed session"
+
+
+def test_a_stale_scale_entry_is_re_probed_not_raised():
+    """A cache entry left by a different declaration must not break the next load.
+
+    The consult flagged the mismatch raise as unreachable in production, and it is: one
+    session per embedder, declared scale read from the same spec. But the failure mode is
+    still wrong-shaped -- a stale entry would surface as a confusing "confirmed X for a
+    session declared Y" error and cost the whole recognizer, where re-measuring costs one
+    probe. Re-probe instead.
+    """
+
+    class _Session:
+        def __init__(self):
+            self.runs = 0
+
+        def get_inputs(self):
+            return [_FakeTensorInfo("data", [1, 3, 112, 112])]
+
+        def get_outputs(self):
+            return [_FakeTensorInfo("fc1", [1, face_mod.FACE_EMBED_DIM])]
+
+        def run(self, names, feed):
+            self.runs += 1
+            blob = next(iter(feed.values()))
+            if blob.max() > 1.5:
+                # Spread inputs apart under the raw scale, as a self-normalizing graph does.
+                img = (np.indices((112, 112)).sum(-1) % 256).astype(np.float32)
+                return [(img.reshape(-1)[:, None] % 7).astype(np.float32)]
+            return [np.full((1, face_mod.FACE_EMBED_DIM), 0.5, dtype=np.float32)]
+
+    session = _Session()
+    face_mod._SCALE_DECISIONS.pop(session, None)
+    # Earn a "raw" entry...
+    assert face_mod._confirm_input_scale(session, "raw") == "raw"
+    # ...then ask about the same session under a different declaration. It must re-measure
+    # rather than raise, and the new answer must win.
+    assert face_mod._confirm_input_scale(session, "normalized") == "normalized"
+    assert face_mod._SCALE_DECISIONS[session] == ("normalized", "normalized")
 
 
 # ----------------------------------------------------------------------------- rotated face scans

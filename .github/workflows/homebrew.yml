@@ -14,7 +14,6 @@ on:
       - 'scripts/generate-brew-formula.py'
       - 'pyproject.toml'
       - 'src/keystone/**'
-      - 'packages/keystone-perception/**'
 
 permissions:
   contents: read

@@ -1287,4 +1287,3 @@ async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Pat
         assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
     finally:
         await svc._stop_camera_pipelines(svc._cameras["CAM_SINGLE"])
-

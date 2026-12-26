@@ -126,6 +126,25 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / max(1e-12, float(np.linalg.norm(a) * np.linalg.norm(b))))
 
 
+def preferred_face(faces: Sequence[DetectedFace]) -> DetectedFace:
+    """Break near-ties with a direct gallery hit, never by replacing the actual embedding."""
+    sharp = max(faces, key=lambda f: f.quality_score)
+    if sharp.match is not None or len(faces) == 1:
+        return sharp
+    matches = [f for f in faces if f.match is not None]
+    if not matches or len({f.match.name for f in matches if f.match is not None}) != 1:
+        return sharp
+    candidate = max(matches, key=lambda f: f.quality_score)
+    if (
+        sharp.quality_score - candidate.quality_score <= 4
+        and candidate.embedding is not None
+        and sharp.embedding is not None
+        and _cos(candidate.embedding, sharp.embedding) >= FACE_DEDUP_SIMILARITY
+    ):
+        return candidate
+    return sharp
+
+
 def deduplicate_event_faces(
     faces: Sequence[DetectedFace],
     *,
@@ -138,7 +157,7 @@ def deduplicate_event_faces(
 
     Faces are visited best-quality first; each joins the existing track whose best embedding has
     cosine >= ``similarity`` (two faces in the same frame never merge), otherwise starts a new
-    track. The highest-quality observation stays the track's snapshot + embedding.
+    track. Select the representative observation only after clustering is complete.
     """
     usable = [f for f in faces if f.embedding is not None]
     usable.sort(key=lambda f: (f.quality_score, f.detection.sharpness, f.score), reverse=True)
@@ -170,6 +189,7 @@ def deduplicate_event_faces(
         if tid >= FACE_TRACKER_ID_LIMIT:
             raise ValueError("face tracker ID range exhausted")
         tr.tracker_id = tid
+        tr.best = preferred_face(tr.observations)
         tr.observations.sort(key=lambda o: o.frame_ts if o.frame_ts is not None else 0)
         if person_boxes:
             tr.linked_person_tracker_id = link_person_tracker(

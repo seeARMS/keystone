@@ -27,7 +27,23 @@ device:
   username: ubnt
   password: ubnt                    # Initial adoption password (Protect rotates it on adoption)
   sync_postgres_password: false     # Sync rotated password to PostgreSQL 'unifi-protect' role (for Find Anything)
-  # postgres_admin_url: postgresql://postgres:keystone@127.0.0.1:5432/postgres  # Used with docker-compose pgvector service
+  # postgres_admin_url: postgresql://postgres:***@127.0.0.1:5432/postgres  # Used with docker-compose pgvector service
+
+# sites:                         # Join remote Protect sites to this Keystone (multi-site routing).
+#   acme:                        # Site id (lowercase); dashboard Sites panel edits persist to state_dir/sites.json
+#     controller_host: 10.0.5.1  # The site's console as reachable from Keystone (tunnel DNS name or [ip]:port)
+#     controller_ips: []         # Pre-known console IPs (must be REAL routable IPs — RFC 5737 doc IPs are rejected)
+#     trusted_peers: []          # Adoption-source CIDRs (e.g. the site's VPN egress range)
+#     aliases: []                # Extra wss hostnames accepted from the console (tunnel DNS names)
+#     mask_prefix: Acme          # Namespaces this site's camera names so joined sites never collide
+#     enabled: true              # Toggle from the dashboard only when web.admin_token is set (sitesWritable)
+#     api_key: ""                # THIS console's own Protect integration key — never the primary's; a site without one is not polled
+#     api_fingerprint: ""        # THIS console's UniFi OS HTTPS (443) fingerprint (TOFU-pinned when empty)
+#     media_fingerprint: ""      # THIS console's Protect control/media (7442/7444) cert — a DIFFERENT cert from 443
+#     attach_mac: ""             # Optional: AI Key MAC to announce to this site (keystone announce --site acme)
+#     attach_aiport_mac: ""      # Optional: AI Port MAC to announce to this site
+# Discovery multicast never crosses NAT: run `keystone announce --site <id>` once per site,
+# or keep a tunnel lane (NetBird/Tailscale/S2S VPN) with Keystone's listeners reachable.
 
 aiport:
   enabled: false                    # Enable built-in virtual UP AI PORT X (0xa5f5) for ONVIF cameras
@@ -284,7 +300,11 @@ faces:
   # model_dir: /state/models/face   # Defaults to <state_dir>/models/face
   auto_download: true
   detector: scrfd_2.5g              # scrfd_2.5g | scrfd_500m | yunet (640 px)
-  recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface
+  recognizer: w600k_r50             # w600k_r50 | w600k_mbf | sface | arcface_r100
+                                    # arcface_r100 is the ResNet100 ArcFace from the ONNX Model Zoo
+                                    # (Apache-2.0 weights, ~249MB). Same 512-d output, but its
+                                    # vectors are NOT comparable with the other recognizers:
+                                    # switching invalidates stored gallery templates.
   threads: 2
   min_det_score: 0.6
   min_face_px: 40                   # Minimum short side of a face, in pixels of the scanned image
@@ -377,6 +397,20 @@ notifier:
 
 web:
   enabled: true
-  bind_host: 127.0.0.1              # Localhost by default; set to 0.0.0.0 or put behind a reverse proxy for LAN access
+  bind_host: 127.0.0.1              # Localhost by default. For LAN access (tablet/phone) set 0.0.0.0 or the LAN IP and reach the
+                                    # dashboard by hostname; see the admin_token note below before doing so.
   port: 8088
-  allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client
+  allowed_clients: []               # Optional IPs/CIDRs allowed to open the dashboard; empty allows any client (site join topology visible to LAN)
+  admin_token: ""                   # Token for dashboard site edits (GET-full/PUT /api/sites). NOT controller.api_key:
+                                    # the browser sends this over plain HTTP and joined sites receive their own keys.
+                                    # Requires a loopback bind_host (127.0.0.1/::1/localhost): binding to the LAN over plain
+                                    # HTTP would put the token on the network, so startup refuses that combination.
+                                    # PUT additionally requires a loopback connection or TLS. Empty disables site editing.
+  use_tls: false                    # Serve the dashboard over TLS with the device certificate. Site topology writes require
+                                    # a loopback peer or TLS, so a dashboard administered from another host (an RMM server,
+                                    # a tablet) needs this to edit sites at all; it also lifts the admin_token loopback
+                                    # requirement above, because the token no longer crosses the network in the clear.
+                                    # WARNING: that certificate is SELF-SIGNED and generated for the device MAC. Browsers
+                                    # will warn, and clicking through hands the admin_token to anyone on the path. Verify
+                                    # the fingerprint against the host before entering a token, or put Keystone behind a
+                                    # CA-signed reverse proxy instead.

@@ -145,6 +145,28 @@ def fetch_peer_certificate_der(host: str, port: int, *, timeout: float = 10.0) -
         raise PeerCertificateError(f"Could not fetch TLS certificate from {endpoint}: {exc}") from exc
 
 
+def _pin_slug(host: str) -> str:
+    """Filesystem-safe, collision-resistant host component for pin filenames."""
+    raw = str(host or "").strip().lower()
+    bracketed = raw.startswith("[") and "]" in raw
+    if bracketed:
+        raw = raw[1:raw.index("]")]  # [v6]:port
+    elif raw.count(":") == 1:
+        raw = raw.split(":")[0]  # v4:port or host:port
+    # A bare IPv6 address keeps every group: splitting on ":" would collapse
+    # fd00::10 and fd00::20 to "fd00" and hand them one shared pin.
+    slug = "".join(c if c.isalnum() or c in ".-" else "_" for c in raw).strip("._-")
+    if not slug:
+        return "unknown"
+    # Mapping ":" to "_" makes fd00::10 and the literal hostname fd00__10 collide,
+    # so a host that carried colons gets its digest appended. Long names would
+    # overflow the 255-byte filename limit once suffixed, hence the truncation.
+    if ":" in raw or len(slug) > 64:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        slug = slug[:48] + "-" + digest
+    return slug
+
+
 def load_or_pin_fingerprint(
     state_dir: Path,
     channel: str,
@@ -153,15 +175,25 @@ def load_or_pin_fingerprint(
     *,
     configured_fingerprint: str = "",
     auto_pin: bool = True,
+    adopt_legacy: bool = False,
 ) -> tuple[str, Path]:
     """Resolve the pinned SHA-256 fingerprint for a Protect controller channel.
 
     Protect 7.3+ can serve distinct self-signed certificates on control/media
     (7442/7444) vs. search (7443). Each channel pins its leaf cert independently.
+
+    ``adopt_legacy`` is for the primary console only: pre-multi-site installs
+    wrote a host-less ``controller-<channel>.sha256`` for it. A joined site must
+    never adopt that file — its console has its own certificate, so adopting the
+    primary's pin would fail it closed permanently.
     """
     state_dir.mkdir(parents=True, exist_ok=True)
-    pin_file = state_dir / f"controller-{channel}.sha256"
-    pem_file = state_dir / f"controller-{channel}.pem"
+    # Key the pin by channel AND host: in one state_dir every joined site would
+    # otherwise share a single "media"/"api" pin, so site A's TOFU pin would be
+    # applied to site B and reject its perfectly valid certificate.
+    safe_host = _pin_slug(host)
+    pin_file = state_dir / f"controller-{channel}-{safe_host}.sha256"
+    pem_file = state_dir / f"controller-{channel}-{safe_host}.pem"
 
     if configured_fingerprint:
         expected = normalize_fingerprint(configured_fingerprint)
@@ -171,6 +203,23 @@ def load_or_pin_fingerprint(
     if pin_file.is_file():
         expected = normalize_fingerprint(pin_file.read_text(encoding="ascii"))
         return expected, pem_file
+
+    if adopt_legacy:
+        legacy_pin = state_dir / f"controller-{channel}.sha256"
+        legacy_pem = state_dir / f"controller-{channel}.pem"
+        if legacy_pin.is_file():
+            expected = normalize_fingerprint(legacy_pin.read_text(encoding="ascii"))
+            pin_file.write_text(expected + "\n", encoding="ascii")
+            if legacy_pem.is_file():
+                pem_file.write_text(legacy_pem.read_text(encoding="ascii"), encoding="ascii")
+            # Retire the shared pair so it can never be adopted a second time by
+            # a different host.
+            for stale in (legacy_pin, legacy_pem):
+                try:
+                    stale.rename(stale.with_name(stale.name + ".adopted"))
+                except OSError:
+                    pass
+            return expected, pem_file
 
     if not auto_pin:
         raise ValueError(

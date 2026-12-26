@@ -91,6 +91,13 @@ Upstream code attribution & third-party model acknowledgments:
   verified by SHA-256. These weights are NOT included in this repository and
   are provided by InsightFace for non-commercial research purposes only;
   users enabling `faces:` are responsible for complying with that license.
+- The optional `faces.recognizer: arcface_r100` uses LResNet100E-IR
+  (arcfaceresnet100-8.onnx) from the ONNX Model Zoo
+  (https://github.com/onnx/models, validated/vision/body_analysis/arcface),
+  which publishes those weights under the Apache License, Version 2.0. They
+  are downloaded at runtime, verified by SHA-256, and not included in this
+  repository. Note that the underlying training data (MS-Celeb-1M) carries
+  its own restrictions; the Apache-2.0 grant covers the published artifact.
 - Optional Face Image Enhancement (`enhance.backend: gfpgan`) uses GFPGAN v1.4
   (TencentARC/GFPGAN, https://github.com/TencentARC/GFPGAN), licensed under the
   Apache License, Version 2.0. v1.4 uses the "Clean" StyleGAN2 generator and

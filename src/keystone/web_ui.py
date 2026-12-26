@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import html
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -33,8 +35,18 @@ from keystone_perception.pipeline import PerceptionService
 from keystone_perception.server import MEDIA_TIMEOUT_S
 
 from .animal_reid import AnimalShadow
-from .auth import normalize_ip
+from .auth import AuthRateLimiter, normalize_ip
 from .brand import APP_NAME
+from .config import (
+    ADDRESS_FIELDS,
+    CREDENTIAL_FIELDS,
+    Config,
+    merge_site_mappings,
+    read_sites_overlay,
+    sanitize_sites_overlay,
+    sites_from_mapping,
+    write_sites_overlay,
+)
 from .event_clips import EventClips
 from .frame_cache import EventFrameCache
 from .history import HistoryStore
@@ -42,6 +54,8 @@ from .history_query import HistoryQuery, query_history
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .metrics import render_metrics
 from .peer_networks import parse_peer_network
+
+LOG = logging.getLogger(__name__)
 
 _SAFE_THUMB_RE = re.compile(r"^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$")
 _MAX_RENDER_THUMB_CHARS = 20_000
@@ -314,6 +328,9 @@ def create_status_app(
     events_provider: Callable[[], list[dict[str, Any]]] | None = None,
     activity_provider: Callable[[], list[dict[str, Any]]] | None = None,
     *,
+    config: Config | None = None,
+    on_sites_changed: Callable[[], None] | None = None,
+    active_site_ids: Callable[[], set[str]] = set,
     history: HistoryStore | None = None,
     frame_cache: EventFrameCache | None = None,
     event_clips: EventClips | None = None,
@@ -464,9 +481,205 @@ def create_status_app(
             headers={"Content-Type": METRICS_CONTENT_TYPE, "Cache-Control": "no-store"},
         )
 
+    def _sites_snapshot(*, full: bool = False) -> list[dict[str, Any]]:
+        if config is None:
+            return []
+        active = active_site_ids() if full else set()
+        snapshots = []
+        for site_id, site in sorted(config.sites.items()):
+            entry = {"id": site_id, "enabled": site.enabled, "mask_prefix": site.mask_prefix}
+            if full:
+                file_entry = config.sites_file_mapping.get(site_id) or {}
+                entry.update(
+                    {field: getattr(site, field) for field in ADDRESS_FIELDS},
+                    attach_mac=site.attach_mac,
+                    topology_locked=site_id in active or any(file_entry.get(f) for f in CREDENTIAL_FIELDS),
+                    removable=site_id not in active and site_id not in config.sites_file_mapping,
+                )
+            snapshots.append(entry)
+        return snapshots
+
+    async def api_sites(request: web.Request) -> web.Response:
+        # The full view carries console hosts, IPs and adoption CIDRs, so it is
+        # gated exactly like a write: loopback/TLS AND the admin token. Otherwise
+        # the topology would cross the network in clear text on a plain read.
+        full = _sites_write_allowed_from(request) and await _sites_token_ok(request)
+        return web.json_response(
+            {"sites": _sites_snapshot(full=full), "authorized": full},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    sites_write_lock = asyncio.Lock()
+    sites_token_limiter = AuthRateLimiter()
+
+    async def _sites_token_ok(request: web.Request) -> bool:
+        """Rate-limited x-token check shared by GET(full)/PUT /api/sites.
+
+        Only a PRESENT-but-wrong token counts as a failure: a tokenless read is
+        the normal dashboard poll, and behind a shared proxy IP (Home Assistant
+        ingress) recording those would lock out writes for everyone. A non-ASCII
+        token must answer 401, not raise TypeError out of compare_digest.
+        """
+        got = str(request.headers.get("x-token") or "").strip()
+        if not got:
+            return False
+        blocked = sites_token_limiter.check_blocked(request.remote)
+        if blocked:
+            raise web.HTTPTooManyRequests(
+                text="Too many site token attempts",
+                headers={"Retry-After": str(max(1, math.ceil(blocked)))},
+            )
+        expected = ((config.web.admin_token if config else "") or "").strip()
+        ok = bool(expected) and hmac.compare_digest(
+            got.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+        )
+        if ok:
+            sites_token_limiter.record_success(request.remote)
+        else:
+            sites_token_limiter.record_failure(request.remote)
+        return ok
+
+    def _sites_write_allowed_from(request: web.Request) -> bool:
+        """Site topology reads/writes require loopback or TLS.
+
+        A same-host plain-HTTP reverse proxy appears as 127.0.0.1, so any request
+        carrying a proxy marker header is treated as remote unless it arrived over
+        TLS: HTTPS is required behind a proxy, or bind Keystone to loopback and
+        reach it through an SSH tunnel instead.
+        """
+        if request.secure:
+            return True
+        if any(
+            request.headers.get(h)
+            for h in (
+                "X-Forwarded-For",
+                "Forwarded",
+                "X-Real-IP",
+                "Via",
+                "X-Forwarded-Proto",
+                "X-Forwarded-Host",
+            )
+        ):
+            return False
+        peer = normalize_ip(request.remote or "")
+        return peer in {"127.0.0.1", "::1"}
+
+    def site_host(value: str) -> str:
+        host = value.strip()
+        try:
+            address = ip_address(host)
+        except ValueError:
+            label = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+            if len(host) > 253 or not re.fullmatch(rf"{label}(?:\.{label})*", host):
+                raise web.HTTPBadRequest(text="Enter a Protect hostname or IP address without a URL or port") from None
+            return host.lower()
+        if "%" in host:
+            raise web.HTTPBadRequest(text="Enter an unscoped Protect IP address")
+        return str(address)
+
+    async def api_sites_write(request: web.Request) -> web.Response:
+        if config is None or not config.web.admin_token:
+            raise web.HTTPServiceUnavailable(
+                text="Set web.admin_token to allow dashboard site edits"
+            )
+        if not _sites_write_allowed_from(request):
+            raise web.HTTPForbidden(
+                text="Site edits require a loopback connection or TLS"
+            )
+        if not await _sites_token_ok(request):
+            raise web.HTTPUnauthorized(text="Missing or incorrect dashboard write token")
+        try:
+            payload = await request.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise web.HTTPBadRequest(text="Body must be a JSON object") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Body must be a JSON object")
+        sites_raw = payload.get("sites")
+        if not isinstance(sites_raw, dict):
+            raise web.HTTPBadRequest(text="'sites' must be an object keyed by site id")
+        operation = payload.get("operation")
+        if operation not in (None, "create", "edit"):
+            raise web.HTTPBadRequest(text="Unknown site operation")
+        async with sites_write_lock:
+            final = sanitize_sites_overlay(
+                config.sites_file_mapping, read_sites_overlay(config.state_dir)
+            )
+            active = active_site_ids()
+            for site_id, entry in sites_raw.items():
+                if not re.fullmatch(r"[a-z0-9._-]{1,64}", site_id):
+                    raise web.HTTPBadRequest(text="Use 1–64 lowercase letters, digits, periods, underscores or hyphens for the site ID")
+                site = config.sites.get(site_id)
+                file_entry = config.sites_file_mapping.get(site_id) or {}
+                if operation == "create" and site is not None:
+                    raise web.HTTPConflict(text="This site ID is already in use")
+                if operation == "edit" and site is None:
+                    raise web.HTTPConflict(text="This site no longer exists")
+                if entry is None:
+                    if site_id in active or site_id in config.sites_file_mapping:
+                        raise web.HTTPConflict(text="Remove adoption in Protect first and manage config.yaml sites on the server")
+                    final.pop(site_id, None)
+                    continue
+                if not isinstance(entry, dict):
+                    raise web.HTTPBadRequest(text=f"sites.{site_id} must be an object or null")
+                for secret in CREDENTIAL_FIELDS:
+                    if secret in entry:
+                        raise web.HTTPBadRequest(text=f"{secret} must be configured in config.yaml")
+                for field, value in entry.items():
+                    if field == "enabled" and isinstance(value, bool):
+                        continue
+                    if field in ("controller_host", "mask_prefix", "attach_mac") and isinstance(value, str):
+                        continue
+                    if field in ADDRESS_FIELDS and field != "controller_host" and isinstance(value, list):
+                        if all(isinstance(item, str) for item in value):
+                            continue
+                    raise web.HTTPBadRequest(text=f"Invalid or unsupported site field: {field}")
+                if "controller_host" in entry and entry["controller_host"] != getattr(site, "controller_host", None):
+                    entry["controller_host"] = site_host(entry["controller_host"])
+                if "aliases" in entry and entry["aliases"] != getattr(site, "aliases", None):
+                    entry["aliases"] = [site_host(alias) for alias in entry["aliases"]]
+                if any(file_entry.get(f) for f in CREDENTIAL_FIELDS):
+                    for field in (*ADDRESS_FIELDS, "attach_mac"):
+                        if field in entry and entry[field] != file_entry.get(field):
+                            raise web.HTTPBadRequest(text=f"{field} is managed in config.yaml for this site")
+                if site_id in active:
+                    for field in (*ADDRESS_FIELDS, "attach_mac"):
+                        if field in entry and entry[field] != getattr(site, field, None):
+                            raise web.HTTPConflict(text="Remove this device in Protect before changing site topology")
+                final[site_id] = {**final.get(site_id, {}), **entry}
+            # config.yaml sites are not part of the overlay: keep them in the live
+            # config so a dashboard save cannot drop them (their _site_connect
+            # loops would otherwise end).
+            live = merge_site_mappings(config.sites_file_mapping, final)
+            recheck = Config()
+            recheck.controller.host = config.controller.host  # live primary host, not the default
+            try:
+                recheck.sites = sites_from_mapping(live)
+                recheck.validate_sites()
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=f"Invalid sites: {exc}") from exc
+            # Commit without yielding so adoption cannot start between checking
+            # the site's persisted state and publishing the new configuration.
+            try:
+                write_sites_overlay(
+                    config.state_dir, sanitize_sites_overlay(config.sites_file_mapping, final)
+                )
+            except OSError as exc:
+                LOG.warning("Unable to save dashboard sites: %s", exc)
+                raise web.HTTPServiceUnavailable(text="Keystone could not save site configuration") from exc
+            config.sites = {
+                site_id: config.sites[site_id] if config.sites.get(site_id) == site else site
+                for site_id, site in recheck.sites.items()
+            }
+            if on_sites_changed is not None:
+                on_sites_changed()
+        LOG.info("Dashboard updated sites (%d site(s) configured)", len(live))
+        return web.json_response({"sites": _sites_snapshot(full=True), "authorized": True}, headers={"Cache-Control": "no-store"})
+
     if animal_shadow is not None:
         _animal_routes(app, animal_shadow)
     app.router.add_get("/", index)
+    app.router.add_get("/api/sites", api_sites)
+    app.router.add_put("/api/sites", api_sites_write)
     app.router.add_get("/api/status", api_status)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/events/{event_id:[^/]*}/frames", api_event_frames)

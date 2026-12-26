@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react"
 import { Animals } from "@/components/animals"
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
+import { Sites } from "@/components/sites"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
@@ -66,6 +67,7 @@ export default function App() {
           setTheme={setPreference}
           sections={[
             { id: "services", label: "Services", tone: health.tone === "ok" ? undefined : health.tone },
+            { id: "sites", label: "Sites" },
             { id: "cameras", label: "Cameras" },
             ...(showAnimals ? [{ id: "animals", label: "Animals" }] : []),
             { id: "activity", label: "Activity", count: history.counts?.all },
@@ -85,6 +87,14 @@ export default function App() {
             onOpenService={(s) => setOpenServiceId(s.id)}
           />
           <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+          <Sites
+            sites={status.sites ?? []}
+            connected={data.connection === "live" ? status.control?.sitesConnected : undefined}
+            canWrite={data.connection === "live" && Boolean(status.sitesWritable) && data.sitesAuthorized}
+            onSave={data.saveSite}
+            adminToken={data.adminToken}
+            onTokenChange={data.setAdminToken}
+          />
           <Cameras
             cameras={cameras}
             aiportEnabled={Boolean(status.aiport?.enabled)}

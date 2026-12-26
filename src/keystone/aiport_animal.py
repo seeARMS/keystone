@@ -8,7 +8,10 @@ import time
 from collections.abc import Callable, Sequence
 
 import numpy as np
-from keystone_perception.reflection import _is_reflection, _reflection_indices  # noqa: F401 - re-exported
+from keystone_perception.reflection import (  # noqa: F401 - re-exported
+    _is_reflection,
+    _reflection_indices,
+)
 
 from .aiport_detector import (
     Detection,

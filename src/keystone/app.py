@@ -15,7 +15,7 @@ from keystone_perception.pipeline import PerceptionService, UnsupportedAdapterEr
 from .acceleration import acceleration_diagnostics
 from .aiport import AiPortService, parse_protect_camera_names, poll_protect_camera_names
 from .brand import APP_NAME, APP_VERSION
-from .config import Config, normalize_camera_id
+from .config import Config, normalize_camera_id, normalize_console_host
 from .control import ControlService, DeviceStateStore, join_cancelled_task
 from .discovery import DiscoveryService, DiscoveryTarget
 from .embedder import Embedder, create_embedder
@@ -132,9 +132,20 @@ class KeystoneRuntime:
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
 
+    def _mask_for_camera(self, camera: dict) -> str:
+        poll_host = normalize_console_host(str(camera.get("_poll_host") or ""))
+        if not poll_host:
+            return ""
+        for site in self.config.sites.values():
+            if site.enabled and site.mask_prefix:
+                hosts = (site.controller_host, *site.aliases)
+                if poll_host in {normalize_console_host(h) for h in hosts if h}:
+                    return site.mask_prefix
+        return ""
+
     def _update_camera_names(self, cameras: Any) -> None:
         self._protect_camera_names, self._protect_camera_display_names = (
-            parse_protect_camera_names(cameras, self.config.cameras)
+            parse_protect_camera_names(cameras, self.config.cameras, self._mask_for_camera)
         )
 
     def _lookup_protect_camera_name(self, camera_id: str) -> str:
@@ -161,6 +172,24 @@ class KeystoneRuntime:
                 cameras[cid] = cam.name
         return cameras
 
+    def _active_site_ids(self) -> set[str]:
+        sites = set(self.store.active_site_ids()) if self.store else set()
+        if self.aiport:
+            sites.update(self.aiport.store.active_site_ids())
+        return sites
+
+    def _sites_status(self) -> list[dict[str, Any]]:
+        # Keep topology behind the authenticated sites endpoint.
+        return [
+            {
+                "id": site.id,
+                "enabled": site.enabled,
+                "adopted": bool(self.store and self.store.site_adopted(site.id)),
+                "mask_prefix": site.mask_prefix,
+            }
+            for site in self.config.sites.values()
+        ]
+
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
@@ -182,6 +211,7 @@ class KeystoneRuntime:
                 "enabled": ai_key,
                 "adopted": self.store.adopted if self.store else False,
                 "connected": self.control.connected if self.control else False,
+                "sitesConnected": (self.control.sites_connected() if self.control else {}),
                 "connections": self.control.connections if self.control else 0,
                 "lastError": self.control.last_error if self.control else None,
                 "consoleName": console_info.get("consoleName"),
@@ -224,6 +254,8 @@ class KeystoneRuntime:
                 ),
             },
             "cameras": self._status_cameras(),
+            "sitesWritable": bool(self.config.web.admin_token),
+            "sites": self._sites_status(),
             "acceleration": self._acceleration_status(inference),
             "inference": inference,
             "faces": self.faces.status() if self.faces else {"enabled": False},
@@ -374,6 +406,7 @@ class KeystoneRuntime:
                 controller.control_port,
                 configured_fingerprint=controller.control_fingerprint,
                 auto_pin=controller.auto_pin_tls,
+                adopt_legacy=True,
             )
         except PeerCertificateError as exc:
             endpoint = format_endpoint(controller.host, controller.control_port)
@@ -415,6 +448,7 @@ class KeystoneRuntime:
                         self.config.controller.search_port,
                         configured_fingerprint=self.config.controller.search_fingerprint,
                         auto_pin=self.config.controller.auto_pin_tls,
+                        adopt_legacy=True,
                     )
                 except Exception as exc:
                     LOG.warning(
@@ -579,6 +613,9 @@ class KeystoneRuntime:
                 self.get_status,
                 lambda: list(self.worker.recent_events) if self.worker else [],
                 self._live_activity,
+                config=self.config,
+                on_sites_changed=self.control.refresh_sites if self.control else None,
+                active_site_ids=self._active_site_ids,
                 history=self.history,
                 allowed_clients=self.config.web.allowed_clients,
                 external_origin=self.config.web.external_origin,
@@ -592,12 +629,29 @@ class KeystoneRuntime:
                 frame_cache=self.frame_cache,
                 event_clips=self.event_clips,
             )
+            # Site topology writes require a loopback peer or TLS, so a dashboard
+            # reached from another host needs TLS to administer sites at all.
+            # Build the certificate independently of `ai_key`: an AI-Port-only
+            # deployment has no AI Key but still serves a dashboard, and silently
+            # falling back to plain HTTP would disable site admin without a word.
+            # Done before AppRunner.setup() so a failure (e.g. an unwritable state
+            # dir) cannot leave a runner set up but never started.
+            web_ssl = None
+            if self.config.web.use_tls:
+                # Same MAC source as the device identity reported at /api/info:
+                # an AI-Port-only deployment has no store, but still needs a cert.
+                cert_mac = self.store.mac if self.store else (self.aiport.mac if self.aiport else "")
+                web_cert, web_key = ensure_device_certificate(
+                    self.config.state_dir, cert_mac, self.config.device.advertise_ip
+                )
+                web_ssl = build_server_ssl_context(web_cert, web_key)
             self._web_runner = web.AppRunner(ui_app, access_log=None)
             await self._web_runner.setup()
             ui_site = web.TCPSite(
                 self._web_runner,
                 host=self.config.web.bind_host,
                 port=self.config.web.port,
+                ssl_context=web_ssl,
             )
             try:
                 await ui_site.start()
