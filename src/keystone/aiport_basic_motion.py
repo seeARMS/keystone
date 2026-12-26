@@ -3,12 +3,14 @@
 import logging
 from collections import deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Any
 from uuid import uuid4
 
 from PIL import Image, ImageOps
+
+from . import aiport_detector
 
 LOG = logging.getLogger(__name__)
 
@@ -55,16 +57,21 @@ class BasicMotionPolicy:
     zone_ids: tuple[int, ...]
     start_ms: int = 0
     stop_ms: int = 0
+    polygons: tuple[aiport_detector.SmartZone, ...] = ()
 
     @classmethod
     def from_settings(cls, payload: dict[str, Any], zone_ids: tuple[int, ...]) -> "BasicMotionPolicy | None":
-        if payload.get("enable") is not True or not zone_ids:
+        zones = aiport_detector.parse_protect_zones(payload.get("zones"))
+        polygons = tuple(replace(zone, object_types=None) for zone in zones
+                         if len(set(zone.polygon)) >= 3 and all(0 <= x <= 1000 and 0 <= y <= 1000 for x, y in zone.polygon))
+        if payload.get("enable") is not True or not (zone_ids or polygons):
             return None
         start = payload.get("lingerEventStartMSec", 0)
         stop = payload.get("lingerEventStopMSec", 0)
         if type(start) is not int or type(stop) is not int or min(start, stop) < 0:
             return None
-        return cls(tuple(sorted(set(zone_ids))), start, stop)
+        ids = tuple(sorted(set(zone_ids) | {zone.zone_id for zone in polygons}))
+        return cls(ids, start, stop, polygons if any(zone not in zone_ids for zone in ids) else ())
 
 
 def _confirmation(edge: dict[str, Any], delay_ms: int, zones: tuple[int, ...], has_stream: bool) -> dict[str, Any]:
@@ -84,12 +91,32 @@ class BasicMotionDelivery:
         self._started_under: BasicMotionPolicy | None = None
         self._recent: deque[MotionSample] = deque(maxlen=8)  # Short backlog of already sampled camera JPEGs.
         self._first: MotionSample | None = None
+        self._local: dict[int, MotionSample | None] = {}
+        self._gate = aiport_detector.MotionGate()
         self._pending: deque[tuple[dict[str, Any], dict[str, Any], _Preview | None]] = deque()
 
-    def observe(self, sample: MotionSample) -> None:
+    def observe(self, sample: MotionSample, *, policy: BasicMotionPolicy | None = None,
+                tracker: aiport_detector.SmartDetectTracker | None = None, motion_threshold: float | None = None) -> None:
         self._recent.append(sample)
         if self._started_under is not None and self._first is None:
             self._first = sample
+        if policy is None:
+            return
+        assert tracker is not None and motion_threshold is not None
+        self._gate.threshold = motion_threshold
+        self._gate.has_motion(sample.jpeg)
+        active = {
+            zone.zone_id for zone in policy.polygons if self._gate.motion_blobs(
+                1, mask=aiport_detector.build_motion_zone_mask(aiport_detector.MOTION_GRID_SHAPE, [zone], tracker.exclude_zones, frozenset()),
+            )
+        }
+        for zone in active:
+            self._local[zone] = None if tracker._event_open else self._local.get(zone, sample)
+        for zone in self._local.keys() - active:
+            if (first := self._local.pop(zone)) is not None and not tracker._event_open:
+                self._started_under, self._first = replace(policy, zone_ids=(zone,)), first
+                self.enqueue(tracker._motion_edge("start", first.wall_ms, first.stream_ms),
+                             tracker._motion_edge("stop", sample.wall_ms, sample.stream_ms), self._started_under, sample)
 
     def begin(self, policy: BasicMotionPolicy | None) -> None:
         self._started_under = policy
@@ -97,6 +124,8 @@ class BasicMotionDelivery:
 
     def clear(self) -> None:
         self.begin(None)
+        self._local.clear()
+        self._gate = aiport_detector.MotionGate()
         self._recent.clear()
         self._pending.clear()
 

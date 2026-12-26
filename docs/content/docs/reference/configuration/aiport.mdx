@@ -50,7 +50,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
-| `camera_motion_events` | `"off"` | — | `auto` uses a verified ONVIF camera's own motion alarm after its first active notification. `"off"` (or `false`) keeps frame-based detection and clears all saved choices on restart. Only `auto` and `off` are accepted. |
+| `camera_motion_events` | `"off"` | — | `auto` uses a verified ONVIF camera's own motion alarm after its first active notification. `"off"` (or `false`) keeps frame-based detection and clears all saved choices on restart. Only `auto` and `off` are accepted. With `auto`, ordinary motion respects Protect motion polygons and by default is reported for intervals without smart detections. Partial zones use local frame motion independently of the camera alarm. |
 | `onvif_motion_sources` | `{}` | — | Optional trusted Events URLs, keyed by paired camera MAC (any case, with colons or hyphens). Each MAC may appear once. |
 | `onvif_motion_sources.<mac>.events_url` | required | — | The camera's ONVIF Events service, `http://` or `https://`, with no credentials or fragment in the URL |
 | `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
