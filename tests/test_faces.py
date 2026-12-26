@@ -1690,6 +1690,18 @@ def test_camera_brief_face_capture_config_parsing_and_validation(tmp_path: Path)
     assert loaded.cameras["cam_nulls"].face_scan_interval_until_face is None
     assert loaded.cameras["cam_nulls"].face_confirms_person is None
 
+    # Existing positional CameraContextConfig arguments must remain compatible.
+    positional = CameraContextConfig("Front", "Near door", [90], 0.4, False)
+    assert positional == CameraContextConfig(
+        name="Front",
+        hint="Near door",
+        face_scan_rotations=[90],
+        confidence_threshold=0.4,
+        substream_discovery=False,
+    )
+    assert positional.face_scan_interval_until_face is None
+    assert positional.face_confirms_person is None
+
     # Values > 1.5 s must be rejected explicitly (no silent capping).
     invalid = [
         ("face_scan_interval_until_face", -0.1),

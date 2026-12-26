@@ -18,7 +18,9 @@ from PIL import Image
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import (
     Detection,
+    MotionGate,
     SmartDetectTracker,
+    SmartZone,
     SnapshotRingBuffer,
     YoloxDetector,
 )
@@ -1104,6 +1106,16 @@ def test_smart_detect_tracker_face_confirms_person_guards_static_tracks(caplog):
     )
     assert bad_tracker.update([person], frame, wall_ms=1_000, stream_ms=0, faces=[bad_face]) == []
 
+    # Missing foreground comparison (box_foreground_fn=None) must not early-confirm.
+    no_fg_tracker = SmartDetectTracker(
+        device_id="CAM_NO_FG",
+        snapshots=SnapshotRingBuffer(),
+        allowed_types={"person", "face"},
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+    assert no_fg_tracker.update([person], frame, wall_ms=1_000, stream_ms=0, faces=[face]) == []
+
     # Active foreground person below required_hits with linked quality face confirms immediately + logs DEBUG.
     opt_tracker = SmartDetectTracker(
         device_id="CAM_OK",
@@ -1113,11 +1125,296 @@ def test_smart_detect_tracker_face_confirms_person_guards_static_tracks(caplog):
         face_confirms_person=True,
     )
     with caplog.at_level(logging.DEBUG, logger="keystone.aiport_detector"):
-        evs = opt_tracker.update([person], frame, wall_ms=1_000, stream_ms=0, faces=[face])
+        evs = opt_tracker.update(
+            [person],
+            frame,
+            wall_ms=1_000,
+            stream_ms=0,
+            box_foreground_fn=lambda _b: True,
+            faces=[face],
+        )
     assert [e["edgeType"] for e in evs] == ["enter"]
     assert {d["objectType"] for d in evs[0]["descriptors"]} == {"person", "face"}
     assert any(s["smartDetectSnapshotType"] == "face" for s in evs[0]["smartDetectSnapshots"])
     assert any("AI Port face confirmed tentative person track" in rec.message for rec in caplog.records)
+
+
+async def test_aiport_face_scan_unmatched_arrival_not_skipped_when_existing_has_sharp_face(tmp_path):
+    frame = _jpeg()
+    p_a = Detection("person", 0.90, (100, 180, 150, 700), (0.10, 0.18, 0.25, 0.88))
+    p_b = Detection("person", 0.55, (700, 180, 150, 700), (0.70, 0.18, 0.85, 0.88))
+    face_a = _face((80, 100, 140, 160), _unit(80), ts=1_000, image=frame, score=0.95, sharpness=250.0)
+    face_b = _face((460, 100, 520, 160), _unit(81), ts=1_500, image=frame, score=0.92, sharpness=200.0)
+    assert face_a.quality_score >= 92
+
+    rec = _FakeFaceRecognizer([face_a])
+    svc = _aiport(tmp_path, recognizer=rec)
+    svc.config.aiport.detect_fps = 2.0
+    svc.config.cameras["02:11:22:33:44:AA"] = CameraContextConfig(
+        face_scan_interval_until_face=0.5, face_confirms_person=True
+    )
+    cam = PairedCameraState(device_id="0211223344AA", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(
+        device_id=cam.device_id,
+        snapshots=svc.snapshots,
+        allowed_types=set(cam.enabled_types),
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+
+    cam.frames_analyzed = 1
+    faces_1 = await svc._maybe_scan_faces(cam, [p_a], frame, 100.0)
+    assert faces_1 == [face_a]
+    (enter,) = cam.tracker.update(
+        [p_a], frame, wall_ms=1_000, stream_ms=0, box_foreground_fn=lambda _b: True, faces=faces_1
+    )
+    assert enter["edgeType"] == "enter"
+
+    # A already has quality >= 92; B arrives for a single frame -> must still scan and include B in payload.
+    rec.faces = [face_a, face_b]
+    cam.frames_analyzed = 2
+    faces_2 = await svc._maybe_scan_faces(cam, [p_a, p_b], frame, 100.5)
+    assert faces_2 == [face_a, face_b]
+    (moving,) = cam.tracker.update(
+        [p_a, p_b], frame, wall_ms=1_500, stream_ms=500, box_foreground_fn=lambda _b: True, faces=faces_2
+    )
+    assert moving["edgeType"] == "moving"
+    b_person = next(
+        d for d in moving["descriptors"] if d["objectType"] == "person" and d["coord"] == list(p_b.box_1000)
+    )
+    b_face = next(
+        d for d in moving["descriptors"] if d["objectType"] == "face" and d["coord"] == list(face_b.box_1000())
+    )
+    attrs = moving["trackerIDAttrMap"]
+    assert attrs is not None
+    assert attrs[str(b_person["trackerID"])]["associatedFaceTrackerID"] == b_face["trackerID"]
+    assert attrs[str(b_face["trackerID"])]["linkedPersonTrackerID"] == b_person["trackerID"]
+    np.testing.assert_allclose(attrs[str(b_face["trackerID"])]["faceEmbed"], face_b.embedding, atol=1e-5)
+    assert any(s["trackerID"] == b_face["trackerID"] for s in moving["smartDetectSnapshots"])
+
+
+async def test_aiport_face_scan_fast_path_uses_track_association_and_eligible_detections(tmp_path):
+    frame = _jpeg()
+    p_a = Detection("person", 0.90, (100, 180, 150, 700), (0.10, 0.18, 0.25, 0.88))
+    p_b = Detection("person", 0.55, (700, 180, 150, 700), (0.70, 0.18, 0.85, 0.88))
+    face_a = _face((80, 100, 140, 160), _unit(82), ts=1_000, image=frame, score=0.95, sharpness=250.0)
+    face_b = _face((460, 100, 520, 160), _unit(83), ts=1_200, image=frame, score=0.92, sharpness=200.0)
+
+    # (a) B replaces A across the frame (person count stays 1) with interval=0 -> fast path still triggers.
+    rec = _FakeFaceRecognizer([face_a])
+    svc = _aiport(tmp_path / "replace", recognizer=rec)
+    svc.config.aiport.detect_fps = 2.0
+    svc.config.cameras["02:11:22:33:44:AA"] = CameraContextConfig(
+        face_scan_interval_until_face=0.0, face_confirms_person=True
+    )
+    cam = PairedCameraState(device_id="0211223344AA", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(
+        device_id=cam.device_id,
+        snapshots=svc.snapshots,
+        allowed_types=set(cam.enabled_types),
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+    cam.frames_analyzed = 1
+    faces_a = await svc._maybe_scan_faces(cam, [p_a], frame, 100.0)
+    cam.tracker.update(
+        [p_a], frame, wall_ms=1_000, stream_ms=0, box_foreground_fn=lambda _b: True, faces=faces_a
+    )
+
+    assert cam.tracker.has_unfaced_person([p_b]) is True
+    rec.faces = [face_b]
+    cam.frames_analyzed = 2
+    faces_b = await svc._maybe_scan_faces(cam, [p_b], frame, 100.2)
+    assert faces_b == [face_b]
+    (moving,) = cam.tracker.update(
+        [p_b], frame, wall_ms=1_200, stream_ms=200, box_foreground_fn=lambda _b: True, faces=faces_b
+    )
+    assert any(
+        d["objectType"] == "face" and d["coord"] == list(face_b.box_1000())
+        for d in moving["descriptors"]
+    )
+
+    # (b) Excluded person does not trigger extra face scans or activity thumbnails (default or fast=0).
+    exclude_left = [SmartZone(zone_id=1, polygon=[(0, 0), (400, 0), (400, 1000), (0, 1000)])]
+    for label, interval in (("default", None), ("fast_zero", 0.0)):
+        rec_ex = _FakeFaceRecognizer([face_a])
+        svc_ex = _aiport(tmp_path / f"excl_{label}", recognizer=rec_ex)
+        svc_ex.config.aiport.detect_fps = 2.0
+        if interval is not None:
+            svc_ex.config.cameras["02:11:22:33:44:EE"] = CameraContextConfig(
+                face_scan_interval_until_face=interval
+            )
+        cam_ex = PairedCameraState(
+            device_id="0211223344EE",
+            stream_url="rtsp://x",
+            enabled_types={"person", "face"},
+            exclude_zones=exclude_left,
+        )
+        cam_ex.tracker = SmartDetectTracker(
+            device_id=cam_ex.device_id,
+            snapshots=svc_ex.snapshots,
+            allowed_types=set(cam_ex.enabled_types),
+            exclude_zones=exclude_left,
+        )
+        for i in range(1, 7):
+            cam_ex.frames_analyzed = i
+            scanned = await svc_ex._maybe_scan_faces(cam_ex, [p_a], frame, 100.0 + (i - 1) * 0.5)
+            assert scanned is None
+            cam_ex.tracker.update(
+                [p_a], frame, wall_ms=1_000 + (i - 1) * 500, stream_ms=(i - 1) * 500, faces=scanned
+            )
+        assert rec_ex.calls == []
+        assert list(svc_ex.recent_activity) == []
+
+    # Excluded person alongside an already-faced eligible person does not keep fast cadence active.
+    rec_mix = _FakeFaceRecognizer([_face((460, 100, 520, 160), _unit(84), ts=1_000, image=frame, score=0.7, sharpness=30.0)])
+    svc_mix = _aiport(tmp_path / "mix", recognizer=rec_mix)
+    svc_mix.config.aiport.detect_fps = 2.0
+    svc_mix.config.cameras["02:11:22:33:44:DD"] = CameraContextConfig(face_scan_interval_until_face=0.0)
+    cam_mix = PairedCameraState(
+        device_id="0211223344DD",
+        stream_url="rtsp://x",
+        enabled_types={"person", "face"},
+        exclude_zones=exclude_left,
+    )
+    cam_mix.tracker = SmartDetectTracker(
+        device_id=cam_mix.device_id,
+        snapshots=svc_mix.snapshots,
+        allowed_types=set(cam_mix.enabled_types),
+        exclude_zones=exclude_left,
+    )
+    cam_mix.frames_analyzed = 1
+    first = await svc_mix._maybe_scan_faces(cam_mix, [p_a, p_b], frame, 100.0)
+    assert first is not None and len(rec_mix.calls[0][1]) == 1  # only eligible p_b scanned
+    cam_mix.tracker.update([p_a, p_b], frame, wall_ms=1_000, stream_ms=0, faces=first)
+    cam_mix.frames_analyzed = 2
+    assert await svc_mix._maybe_scan_faces(cam_mix, [p_a, p_b], frame, 100.5) is None
+
+
+def test_smart_detect_tracker_face_confirms_person_requires_motion_gate_reference():
+    y, x = np.indices((FRAME_H, FRAME_W))
+    base = 40 + (19 * (x // 16) + 23 * (y // 16)) % 60
+    with_person = base.copy()
+    with_person[86:422, 288:384] = 220
+
+    def _to_jpeg(arr: np.ndarray) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(arr.astype(np.uint8)).convert("RGB").save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    empty_frame = _to_jpeg(base)
+    person_frame = _to_jpeg(with_person)
+    person = Detection("person", 0.55, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    face = _face((300, 100, 350, 150), _unit(85), ts=1_000, image=person_frame)
+
+    # Startup with an active alarm and no reference yet: two identical frames must not emit an event.
+    startup_gate = MotionGate()
+    startup_tracker = SmartDetectTracker(
+        device_id="CAM_START",
+        snapshots=SnapshotRingBuffer(),
+        allowed_types={"person", "face"},
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+    startup_gate.has_motion(person_frame)
+    assert not startup_gate.has_reference
+    assert (
+        startup_tracker.update(
+            [person],
+            person_frame,
+            wall_ms=1_000,
+            stream_ms=0,
+            box_motion_fn=startup_gate.box_has_motion,
+            box_foreground_fn=startup_gate.box_has_foreground,
+            faces=[face],
+        )
+        == []
+    )
+    startup_gate.has_motion(person_frame)
+    assert startup_gate.has_reference
+    assert (
+        startup_tracker.update(
+            [person],
+            person_frame,
+            wall_ms=1_500,
+            stream_ms=500,
+            box_motion_fn=startup_gate.box_has_motion,
+            box_foreground_fn=startup_gate.box_has_foreground,
+            faces=[face],
+        )
+        == []
+    )
+
+    # Once a background reference exists, a one-frame arrival with real foreground motion confirms immediately.
+    live_gate = MotionGate()
+    live_tracker = SmartDetectTracker(
+        device_id="CAM_LIVE",
+        snapshots=SnapshotRingBuffer(),
+        allowed_types={"person", "face"},
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+    live_gate.has_motion(empty_frame)
+    live_gate.has_motion(person_frame)
+    assert live_gate.has_reference
+    assert live_gate.box_has_foreground(person.box_norm)
+    evs = live_tracker.update(
+        [person],
+        person_frame,
+        wall_ms=1_500,
+        stream_ms=500,
+        box_motion_fn=live_gate.box_has_motion,
+        box_foreground_fn=live_gate.box_has_foreground,
+        faces=[face],
+    )
+    assert [e["edgeType"] for e in evs] == ["enter"]
+    assert {d["objectType"] for d in evs[0]["descriptors"]} == {"person", "face"}
+
+
+@pytest.mark.parametrize("disable_mode", ["protect_setting", "global_config"])
+async def test_aiport_face_scan_discards_result_when_face_disabled_during_inference(
+    tmp_path, disable_mode
+):
+    frame = _jpeg()
+    person = Detection("person", 0.55, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88))
+    face = _face((300, 100, 350, 150), _unit(86), ts=1_000, image=frame)
+
+    svc = _aiport(tmp_path / disable_mode)
+    cam = PairedCameraState(device_id="CAM1", stream_url="rtsp://x", enabled_types={"person", "face"})
+    cam.tracker = SmartDetectTracker(
+        device_id="CAM1",
+        snapshots=svc.snapshots,
+        allowed_types=set(cam.enabled_types),
+        confirm_hits=2,
+        face_confirms_person=True,
+    )
+    svc._cameras["CAM1"] = cam
+
+    class _ToggleRecognizer:
+        ready = True
+
+        def detect_faces_in_frame(self, _frame, _regions, *, rotations=()):
+            if disable_mode == "protect_setting":
+                svc._handle_smart_detect_settings({"deviceID": "CAM1", "objectTypes": ["person"]})
+            else:
+                svc.config.faces.enabled = False
+            return [face]
+
+    svc.face_recognizer = _ToggleRecognizer()  # type: ignore[assignment]
+    faces = await svc._maybe_scan_faces(cam, [person], frame, 100.0)
+    assert faces is None
+    assert cam.faces_detected == 0
+    assert svc.total_faces == 0
+    assert list(svc.recent_activity) == []
+    evs = cam.tracker.update(
+        [person],
+        frame,
+        wall_ms=1_000,
+        stream_ms=0,
+        box_foreground_fn=lambda _b: True,
+        faces=faces,
+    )
+    assert evs == []
 
 
 async def test_aiport_face_confirms_person_propagates_on_camera_name_sync(tmp_path):

@@ -325,10 +325,10 @@ class CameraContextConfig:
     name: str = ""
     hint: str = ""
     face_scan_rotations: list[int] = field(default_factory=list)
-    face_scan_interval_until_face: float | None = None
-    face_confirms_person: bool | None = None
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    face_scan_interval_until_face: float | None = None
+    face_confirms_person: bool | None = None
 
 
 def lookup_camera_config(
