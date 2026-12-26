@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react"
 import { Animals } from "@/components/animals"
 import { Activity } from "@/components/activity"
 import { Cameras } from "@/components/cameras"
+import { Episodes } from "@/components/episodes"
 import { EventSheet } from "@/components/event-sheet"
 import { Overview } from "@/components/overview"
 import { ServiceSheet, Services } from "@/components/services"
@@ -29,6 +30,18 @@ export default function App() {
   const localHistory = Boolean(data.demo) || data.connection === "snapshot"
   const historyTime = data.connection === "snapshot" ? now : data.lastUpdated ?? now
   const history = useActivityHistory(localHistory, feed, status.cameras, historyTime, data.live, data.refresh)
+  const showEpisodes = status.episodes && !localHistory
+  const [hash, setHash] = useState(window.location.hash)
+  const episodesOpen = showEpisodes && hash === "#episodes"
+  useEffect(() => {
+    const navigate = () => setHash(window.location.hash)
+    window.addEventListener("hashchange", navigate)
+    return () => window.removeEventListener("hashchange", navigate)
+  }, [])
+  useEffect(() => {
+    // Switching tabs mounts the target after the browser handles the anchor.
+    if (hash) document.getElementById(hash.slice(1))?.scrollIntoView()
+  }, [hash, episodesOpen])
   const showAnimals = status.animalReview && !localHistory
   const [animals, setAnimals] = useState<AnimalSummary | null>()
   const services = useMemo(
@@ -69,35 +82,42 @@ export default function App() {
             { id: "cameras", label: "Cameras" },
             ...(showAnimals ? [{ id: "animals", label: "Animals" }] : []),
             { id: "activity", label: "Activity", count: history.counts?.all },
+            ...(showEpisodes ? [{ id: "episodes", label: "Episodes", current: episodesOpen }] : []),
           ]}
         />
         <main className="mx-auto max-w-[1200px] space-y-12 px-4 pb-16 sm:px-6">
-          <Overview
-            status={status}
-            health={health}
-            cameras={cameras}
-            history={data.history}
-            lastUpdated={data.lastUpdated}
-            generatedAt={data.connection === "snapshot" ? data.generatedAt : null}
-            demo={Boolean(data.demo)}
-            accel={accel}
-            now={now}
-            onOpenService={(s) => setOpenServiceId(s.id)}
-          />
-          <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
-          <Cameras
-            cameras={cameras}
-            aiportEnabled={Boolean(status.aiport?.enabled)}
-            range={localHistory || history.fallback ? null : history.range}
-            cameraCounts={history.cameraCounts}
-            incomplete={history.incomplete}
-          />
-          {showAnimals && <Animals onSummary={setAnimals} cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
-          <Activity
-            history={history}
-            now={now}
-            onOpen={setOpenEvent}
-          />
+          {episodesOpen ? (
+            <Episodes now={now} refreshAt={data.lastUpdated} latest={activity[0]?.timestamp} />
+          ) : (
+            <>
+              <Overview
+                status={status}
+                health={health}
+                cameras={cameras}
+                history={data.history}
+                lastUpdated={data.lastUpdated}
+                generatedAt={data.connection === "snapshot" ? data.generatedAt : null}
+                demo={Boolean(data.demo)}
+                accel={accel}
+                now={now}
+                onOpenService={(s) => setOpenServiceId(s.id)}
+              />
+              <Services services={services} onOpen={(s) => setOpenServiceId(s.id)} />
+              <Cameras
+                cameras={cameras}
+                aiportEnabled={Boolean(status.aiport?.enabled)}
+                range={localHistory || history.fallback ? null : history.range}
+                cameraCounts={history.cameraCounts}
+                incomplete={history.incomplete}
+              />
+              {showAnimals && <Animals onSummary={setAnimals} cameras={animalCameras(status.cameras, cameras, feed)} refreshAt={data.lastUpdated} />}
+              <Activity
+                history={history}
+                now={now}
+                onOpen={setOpenEvent}
+              />
+            </>
+          )}
         </main>
         <SiteFooter
           appName={appName}

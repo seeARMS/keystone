@@ -300,6 +300,7 @@ export interface InferenceHealth {
 }
 
 export interface KeystoneStatus {
+  episodes?: boolean
   animalReview?: boolean
   animalReid?: { enabled: boolean; running?: boolean; loadError?: string | null }
   app?: string

@@ -39,6 +39,7 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 - **The hardware badge** at the top right, for example **CPU** or **OpenVINO · GPU**. Select it to see the detected hardware, the execution provider for each model and the video decode backend.
 - **Cameras:** the paired cameras, with frames analyzed and events for the selected period. See [Activity history](#activity-history).
 - **Activity:** a feed of captions, detections, faces, plates, audio events, packages, transcripts, on-demand summaries and Enhance Face runs. Select an entry to see its description, tags, identities, plates, transcript, processing details and the raw event.
+- **Episodes** groups likely related events from at least two cameras. See [Episodes](#episodes).
 
 The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
 
@@ -51,6 +52,14 @@ In Protect's event player, click the **NeXT AI Summary** sparkle icon in the pla
 **Speech-to-Text** transcribes spoken audio from camera microphones into text. Keystone does not generate spoken audio narration of descriptions.
 
 </Callout>
+
+### Episodes [#episodes]
+
+With Vision captions and cross-camera context enabled, open **Episodes** in the dashboard header. The newest episode appears first. Expand an episode to see the events in recording order. The duration runs from the first start to the last end, including any gaps. These links suggest a connection. They do not confirm anyone’s identity.
+
+Keystone joins the existing redacted captions without running another model. The same camera allowlist applies when reading episodes. Links expire with the 30-day activity history. A restart preserves saved episodes and starts a fresh matching window. Earlier activity without saved links stays in Activity.
+
+Thumbnails follow the Activity limit. **Play clip** opens a recent silent Protect export while it remains cached and requires no bearer token. Episodes save no additional video.
 
 ### Settings [#web-settings]
 
@@ -92,6 +101,7 @@ All endpoints are on the dashboard port and follow `web.allowed_clients`, except
 | `GET /api/events/{event_id}/clip.mp4` | Silent H.264 playback with epoch millisecond headers `X-Clip-Start-Ms` and `X-Clip-End-Ms` |
 | `/api/activity` | Recent activity as JSON |
 | `/api/history` | Activity history queries used by the Activity time selector, search and filters |
+| `/api/episodes` | Cross-camera episodes with `limit` (1–25, default 10). Pass `nextCursor` as `cursor` for the next page. |
 | `/healthz` | `{"ok": true}` while Keystone is running, for liveness probes |
 | `/metrics` | [Prometheus metrics](#metrics) |
 

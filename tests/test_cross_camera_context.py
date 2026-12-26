@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ from PIL import Image
 from keystone.config import CameraContextConfig, Config, load_config
 from keystone.control import DeviceStateStore
 from keystone.face import FaceDetection, FaceEventResult, FaceMatch, Identity
+from keystone.history import HistoryStore
+from keystone.history_query import query_episodes
 from keystone.lpr import PlateDetection, PlateEventResult
 from keystone.notifier import EventNotifier
 from keystone.ram_tags import RamTagVocabulary
@@ -1701,3 +1704,57 @@ async def test_temporal_episode_tie_prefers_nearest_sighting_over_oldest(tmp_pat
     assert worker._recent_sightings[-1].episode_id == near_ep
 
 
+
+
+async def test_episode_history_keeps_worker_matches_separate_across_restarts(tmp_path: Path):
+    path = tmp_path / "activity.sqlite3"
+    ids = []
+    for run in range(2):
+        worker, recognizer, _, vision, *_ = _make_worker(tmp_path, clip_enabled=False)
+        recognizer.script = [_face_result("Alice"), _face_result("Alice")]
+        with closing(HistoryStore(path)) as store:
+            worker.history = store
+            for index, camera in enumerate(("cam_gate", "cam_front")):
+                start = 1_000_000 + 20_000 * index
+                vision.script.append(VisionResult(description="Alice walks by.", tags=["person"]))
+                job = _job(camera, f"{run}-{index}", start, thumb_meta=[
+                    _roi(1, start + 3000, [100, 200, 300, 400], "person")
+                ])
+                if index:
+                    await worker._run_describe_image(job)
+                else:
+                    await worker._run_recognize_keyframes(job)
+            assert "Related sighting on Gate" in vision.calls[-1]["hint"]
+            assert [s.episode_id for s in worker._recent_sightings] == [1, 1]
+            assert len(vision.calls) == 2
+            items = query_episodes(store, {}, [])["items"]
+            assert len(items) == run + 1
+            assert set(ids) <= {item["id"] for item in items}
+            ids = [item["id"] for item in items]
+            assert len(set(ids)) == len(ids)
+            for item in items:
+                assert "Alice" not in str(item)
+                assert [e["cameraName"] for e in item["events"]] == ["Gate", "Front Yard (Nest)"]
+                assert item["events"][0]["thumbnail"].startswith("data:image/jpeg;")
+                assert item["durationMs"] == 26_000
+            assert store.latest_activity()[0]["description"] == "Alice walks by."
+
+
+def test_episode_links_follow_recorded_classes_and_camera_policy(tmp_path: Path):
+    worker, *_ = _make_worker(tmp_path)
+    event = dict(
+        camera_id="cam_gate", event_id="mixed", start_ms=1000, end_ms=2000,
+        queries=[("person", _vec({0: 1.0})), ("vehicle", _vec({1: 1.0}))],
+        episode_ids={"person": 20, "vehicle": 30},
+    )
+    vehicle = worker._record_sightings(**event, description="A car stops.", subjects=["vehicle"])
+    assert vehicle and len(vehicle.ids) == 1
+    assert [s.episode_id for s in worker._recent_sightings] == [30]
+    both = worker._record_sightings(**event, description="A person exits a car.", subjects=["person", "vehicle"])
+    assert both and len(both.ids) == 2 and vehicle.ids[0] in both.ids
+    worker.config.vision.allowed_cameras = ["cam_front"]
+    assert worker._record_sightings(**event, description="A car stops.") is None
+    worker.config.vision.allowed_cameras = []
+    worker.config.vision.cross_camera_context_seconds = 0
+    assert worker._record_sightings(**event, description="A car stops.") is None
+    assert len(worker._recent_sightings) == 3

@@ -80,6 +80,13 @@ class EventClips:
         timer = asyncio.get_running_loop().call_later(_TTL, self._remove, event)
         self._exports[event] = Export(start_ms, data), timer
 
+    def can_link(self, event: str) -> bool:
+        """A dashboard link cannot send a bearer token."""
+        return (
+            self._authorization is None and event in self._exports
+            and event not in (".", "..") and "/" not in event
+        )
+
     def authorize(self, request: web.Request) -> bool:
         """Reject invalid credentials and report whether a bearer token was required."""
         if self._authorization is not None and not hmac.compare_digest(
