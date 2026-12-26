@@ -48,6 +48,16 @@ _OBJECTS = {
     "truck": "lkw laster lastwagen",
     "trucks": "lkws lastern",
     "buses": "busse bussen",
+    "station wagon": "kombi",
+    "camper van": "wohnmobil",
+    "caravan": "wohnwagen",
+    "trailer": "anhänger",
+    "tractor": "traktor trecker",
+    "garbage truck": "müllwagen müllauto müllabfuhr",
+    "ambulance": "krankenwagen rettungswagen",
+    "fire truck": "feuerwehrauto feuerwehrfahrzeug",
+    "police car": "polizeiauto streifenwagen",
+    "cargo bike": "lastenrad lastenfahrrad",
     "bicycle": "fahrrad velo",
     "bicycles": "fahrräder fahrrädern velos",
     "cyclist": "radfahrer radfahrerin fahrradfahrer fahrradfahrerin radler radlerin",
@@ -70,6 +80,9 @@ _OBJECTS = {
     "hedgehog": "igel",
     "squirrel": "eichhörnchen",
     "wild boar": "wildschwein wildschweine",
+    "marten": "marder",
+    "raccoon": "waschbär",
+    "raccoons": "waschbären",
     "package": "paket päckchen",
     "packages": "pakete paketen",
     "backpack": "rucksack",
@@ -78,12 +91,15 @@ _OBJECTS = {
         "paketbote paketboten paketbotin postbote postboten postbotin zusteller zustellerin "
         "paketzusteller kurier kurierfahrer lieferant briefträger briefträgerin"
     ),
+    "worker": "handwerker handwerkerin",
+    "chimney sweep": "schornsteinfeger schornsteinfegerin",
     "jacket": "jacke",
     "jackets": "jacken",
     "coat": "mantel",
     "rain jacket": "regenjacke",
     "hoodie": "kapuzenpulli kapuzenpullover hoodie",
     "sweater": "pullover pulli",
+    "hood": "kapuze",
     "hat": "hut",
     "cap": "kappe cap basecap schirmmütze",
     "beanie": "mütze wollmütze",
@@ -100,6 +116,19 @@ _OBJECTS = {
     "box": "karton kiste schachtel",
     "boxes": "kartons kisten",
     "umbrella": "regenschirm schirm",
+    "school bag": "schulranzen schultasche",
+    "shopping bag": "einkaufstasche einkaufstüte",
+    "shopping bags": "einkaufstaschen einkaufstüten",
+    "stroller": "kinderwagen",
+    "flashlight": "taschenlampe",
+    "ladder": "leiter",
+    "roof box": "dachbox",
+    "wheelbarrow": "schubkarre",
+    "lawn mower": "rasenmäher",
+    "robot lawn mower": "mähroboter rasenroboter",
+    "snow shovel": "schneeschaufel schneeschieber",
+    "snowman": "schneemann",
+    "trampoline": "trampolin",
     "driveway": "einfahrt auffahrt hofeinfahrt",
     "door": "tür",
     "front door": "haustür eingangstür",
@@ -107,14 +136,18 @@ _OBJECTS = {
     "garage door": "garagentor",
     "garden": "garten gartens",
     "yard": "hof",
+    "lawn": "rasen",
+    "patio": "terrasse",
+    "balcony": "balkon",
+    "garden shed": "gartenhaus gerätehaus geräteschuppen",
     "street": "straße",
     "sidewalk": "gehweg bürgersteig",
     "house": "haus hause hauses",
     "mailbox": "briefkasten",
     "fence": "zaun",
     "doorbell": "klingel",
-    "trash can": "mülltonne",
-    "trash cans": "mülltonnen",
+    "trash can": "mülltonne tonne",
+    "trash cans": "mülltonnen tonnen",
 }
 _COLOR_FORMS = {
     "red": _inflected("rot"),
@@ -163,12 +196,19 @@ _ACTIVITIES = {
     "delivered": "geliefert",
     "picking up": "abholt",
     "ringing the doorbell": "klingelt klingeln klingelte",
+    "climbing": "klettert klettern kletterte kletterten kletternd",
+    "opening": "öffnet öffnen öffnete öffneten",
+    "closing": "schließt schließen schloss schlossen",
+    "mowing": "mäht mähen mähte mähten",
+    "getting out": "aussteigt aussteigen ausstieg",
+    "getting in": "einsteigt einsteigen einstieg",
 }
 _ADJECTIVES = {
     "big": _inflected("groß"),
     "small": _inflected("klein"),
     "old": _inflected("alt"),
 }
+_COUNTS = {"two": "zwei", "three": "drei"}
 _FUNCTION_WORDS = {
     "with": "mit",
     "without": "ohne",
@@ -203,7 +243,14 @@ _FUNCTION_WORDS = {
     "and": "und",
     "or": "oder",
 }
-_GROUPS = {**_OBJECTS, **_COLOR_FORMS, **_ACTIVITIES, **_ADJECTIVES, **_FUNCTION_WORDS}
+_GROUPS = {
+    **_OBJECTS,
+    **_COLOR_FORMS,
+    **_ACTIVITIES,
+    **_ADJECTIVES,
+    **_COUNTS,
+    **_FUNCTION_WORDS,
+}
 _PHRASES = {
     **{
         f"{verb} {vehicle}": _RIDING
@@ -248,6 +295,20 @@ _PHRASES = {
     "nähert sich": "approaching",
     "kommt näher": "approaching",
     "liefert ab": "dropping off",
+    "steigt aus": "getting out",
+    "steigen aus": "getting out",
+    "steigt aus dem": "getting out of the",
+    "steigen aus dem": "getting out of the",
+    "steigt ein": "getting in",
+    "steigen ein": "getting in",
+    "steigt in das": "getting into the",
+    "steigt ins": "getting into the",
+    "kurze hose": "shorts",
+    "kurzer hose": "shorts",
+    "kurzen hosen": "shorts",
+    # "Bart" alone is also a first name.
+    "mit bart": "with a beard",
+    "mit vollbart": "with a beard",
     "an der": "at the",
     "an dem": "at the",
     "an den": "at the",
@@ -280,7 +341,7 @@ _VISUAL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 # German nouns that are also English words, kept as typed after an English determiner.
-_ENGLISH_NOUNS = frozenset("kind hut hose tier dame helm roller transporter mantel".split())
+_ENGLISH_NOUNS = frozenset("kind hut hose tier dame helm roller transporter mantel tonne".split())
 # These read as English unless a German word follows: "die Frau", "rote Jacke".
 _NEEDS_GERMAN_FOLLOWER = frozenset({"die", "den", "des", "im", "rote", "gross", "alter"})
 _ADJECTIVE_FORMS = frozenset({"gross", "alter"})

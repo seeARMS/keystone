@@ -97,6 +97,50 @@ def test_names_and_english_homographs(query, expected):
     assert translate_dictionary(query, GERMAN, ()) == expected
 
 
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("Frau mit Kinderwagen", "woman with stroller"),
+        ("Kind mit Schulranzen", "child with school bag"),
+        ("Person mit Kapuze", "person with hood"),
+        ("Person mit Taschenlampe", "person with flashlight"),
+        ("Person mit Einkaufstüten", "person with shopping bags"),
+        ("Handwerker mit Leiter", "worker with ladder"),
+        ("Mann mit Bart", "man with a beard"),
+        ("Bart Simpson", "Bart Simpson"),
+        ("Mann in kurzer Hose", "man in shorts"),
+        ("zwei Männer", "two men"),
+        ("drei Personen im Garten", "three people in the garden"),
+        ("blauer Kombi", "blue station wagon"),
+        ("weißes Wohnmobil auf der Straße", "white camper van on the street"),
+        ("Auto mit Anhänger", "car with trailer"),
+        ("Auto mit Anhaenger", "car with trailer"),
+        ("Müllabfuhr", "garbage truck"),
+        ("Krankenwagen vor dem Haus", "ambulance in front of the house"),
+        ("graue Katze auf der Terrasse", "gray cat on the patio"),
+        ("Waschbär auf dem Balkon", "raccoon on the balcony"),
+        ("Mähroboter auf dem Rasen", "robot lawn mower on the lawn"),
+        ("gelbe Tonne", "yellow trash can"),
+        ("a tonne of bricks", "a tonne of bricks"),
+        ("Mann klettert über den Zaun", "man climbing over the fence"),
+        ("Person, die über den Zaun klettert", "person climbing over the fence"),
+        ("Person öffnet das Garagentor", "person opening the garage door"),
+        ("Mann mäht den Rasen", "man mowing the lawn"),
+        ("Person steigt aus dem Auto", "person getting out of the car"),
+        ("Person steigt aus", "person getting out"),
+        ("Frau steigt ins Auto", "woman getting into the car"),
+    ],
+)
+def test_everyday_vocabulary(query, expected):
+    assert translate_dictionary(query, GERMAN, ()) == expected
+
+
+@pytest.mark.parametrize("phrase", ["vor zwei Stunden", "in den letzten drei Tagen"])
+def test_counts_in_time_expressions_are_not_visual(phrase):
+    result = parse_time_window(f"zwei Hunde {phrase}", NOW, TZ.key, language=GERMAN)
+    assert result["visualQuery"] == "zwei Hunde"
+
+
 def test_dictionary_protects_vehicle_nicknames():
     assert translate_dictionary("roter Transporter neben Rotes Auto", GERMAN, ("rotes auto",)) == (
         "red van next to Rotes Auto"

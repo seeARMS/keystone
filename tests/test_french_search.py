@@ -580,7 +580,7 @@ UPSTREAM_AUTO = [
     ('meisje dans op straat', 'nl', 'nl', 'meisje dans op street', None),
     ('vrouw met vers brood', 'nl', 'nl', 'woman with vers brood', None),
     ('Frau in der Sonne gestern', 'de', 'de', 'woman in the Sonne', ('2026-12-02 00:00', '2026-12-03 00:00')),
-    ('Kind auf dem Rasen in der Sonne', 'de', 'de', 'child on the Rasen in the Sonne', None),
+    ('Kind auf dem Rasen in der Sonne', 'de', 'de', 'child on the lawn in the Sonne', None),
     ('Allee mit Bäumen', 'de', 'de', 'Allee with Bäumen', None),
     ('Hund sa im Garten', 'de', 'de', 'dog sa in the garden', None),
     ('individu met een tas', 'nl', 'nl', 'individu with a bag', None),
