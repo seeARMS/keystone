@@ -4059,6 +4059,29 @@ async def test_videotoolbox_auto_selection_and_status(tmp_path, monkeypatch):
     assert status["vaapiActive"] is True
 
 
+@pytest.mark.parametrize(
+    ("error", "details"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (OSError("rtsp://user:secret@192.0.2.10/path-key?token=example-token"), "rtsp://192.0.2.10/***"),
+    ],
+)
+async def test_analyzer_direct_rtsp_interruption_after_frame(tmp_path, monkeypatch, caplog, error, details):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.acceleration.ffmpeg_hwaccel = "none"
+    proc = _fake_ffmpeg_proc()
+    proc.stdout = SimpleNamespace(read=AsyncMock(side_effect=[_make_jpeg(), error]))
+    launch = AsyncMock(side_effect=[proc, asyncio.CancelledError])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await svc._analyze_camera_loop(cam)
+
+    assert f"AI Port analyzer for GATE interrupted ({details}) input=direct-rtsp frames=1" in caplog.messages
+
+
 async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path)
     svc.config.acceleration.ffmpeg_hwaccel = "videotoolbox"
@@ -4091,6 +4114,7 @@ async def test_videotoolbox_falls_back_after_decoder_stalls(tmp_path, monkeypatc
         ("live_timeout", True),  # Live video keeps arriving but the decoder never outputs a frame.
         ("relay_restart", False),  # The upstream restarted; no fault with hardware decode.
         ("cached_gop_timeout", False),  # Only the cached GOP arrived; the camera's video may have stalled.
+        ("no_gop_timeout", False),
         ("Input/output error", True),
         ("Broken pipe", True),
     ],
@@ -4110,7 +4134,8 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
         relay._avc_sequence = b"\x17\x00" + bytes(8)
         relay._gop = [(0, aiport_flv.build_flv_tag(9, b"\x17\x01" + bytes(8), 0))]
 
-    cache_gop()
+    if decoder != "no_gop_timeout":
+        cache_gop()
     hw = []
     exit_error = decoder in {"Input/output error", "Broken pipe"}
 
@@ -4121,7 +4146,7 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
             raise OSError("test finished")
         assert args[args.index("-i") + 1] == "pipe:0"
         (sub,) = relay._local_subscribers
-        assert sub.initialized  # Bootstrapped with the relay's cached GOP.
+        assert sub.initialized is (decoder != "no_gop_timeout")
 
         async def read(_n):
             if decoder == "overflow":
@@ -4162,6 +4187,12 @@ async def test_vaapi_falls_back_when_relay_fed_decoder_produces_no_frames(
         assert "disabling VA-API" in caplog.text
         assert decoder in caplog.text
     assert "interrupted ()" not in caplog.text
+    if decoder in {"live_timeout", "cached_gop_timeout", "no_gop_timeout"}:
+        warning = (
+            "AI Port analyzer for GATE interrupted (TimeoutError) input=local-flv frames=0 "
+            f"initialized={decoder != 'no_gop_timeout'} live={decoder == 'live_timeout'}"
+        )
+        assert caplog.messages.count(warning) == 3
 
 
 @pytest.fixture
@@ -4242,6 +4273,9 @@ async def test_vaapi_fallback_with_onvif_motion_replay(vaapi_replay_camera, monk
         await asyncio.wait_for(svc._analyze_camera_loop(cam), timeout=3)
     assert backends == ["vaapi"] * 3 + [None if falls_back else "vaapi"]
     assert caplog.text.count("dropped the queued video") == int(failure == "overrun_after_frame")
+    if failure in {"live_timeout", "cached_timeout"}:
+        warning = "AI Port analyzer for GATE interrupted (TimeoutError) input=motion-replay frames=0"
+        assert caplog.messages.count(warning) == 3
 
 
 async def test_successful_replay_and_park_reset_vaapi_failures(vaapi_replay_camera, monkeypatch):

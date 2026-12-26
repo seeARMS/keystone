@@ -5119,9 +5119,16 @@ class AiPortService:
                 if camera_clock is not None and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
-                    details = redact_credentials(failure) or type(exc).__name__
+                    details = redact_stream_urls(failure, stream_url=cam.stream_url) or type(exc).__name__
+                if local is not None:
+                    source = "local-flv"
+                    flags = f" initialized={local.initialized} live={local.live}"
+                else:
+                    source = "motion-replay" if replay is not None else "direct-rtsp"
+                    flags = ""
                 LOG.warning(
-                    "AI Port analyzer for %s interrupted (%s)", cam.device_id, details
+                    "AI Port analyzer for %s interrupted (%s) input=%s frames=%d%s",
+                    cam.device_id, details, source, frames_this_run, flags,
                 )
             finally:
                 # The relay keeps recording during process cleanup. Count only live input or an
