@@ -19,7 +19,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `mac` | empty | `KEYSTONE_AIPORT_MAC` | Auto-generated (unicast Ubiquiti OUI prefix for Protect 7.4.118+ compatibility) and persisted under `<state_dir>/aiport` if blank. Changing it clears stale adoption state so Protect can re-adopt. |
 | `restream_tls` | `false` | `KEYSTONE_AIPORT_RESTREAM_TLS` | Pull paired UniFi cameras from Protect's RTSPS restream (TCP `7441`) instead of plain RTSP (`7447`). Protect serves the same stream token on both. |
 | `username`, `password` | `ubnt`, `ubnt` | — | Initial adoption credentials. A custom password disables the factory `ubnt`/`ui` fallbacks. |
-| `model`, `sysid`, `firmware_version`, `mgmt_use_tls` | `UP AI PORT X`, `0xa5f5`, `5.0.0`, `true` | — | Identity Keystone reports to Protect. The `0xa5f5` profile has `3.0` capacity points (vs. `1.0` on a standard `UP-AI-Port`), enough for up to 10× 1080p ONVIF cameras. Leave them at their defaults. |
+| `model`, `sysid`, `firmware_version`, `mgmt_use_tls` | `UP AI PORT X`, `0xa5f5`, `5.0.0`, `true` | — | Identity Keystone reports to Protect. Protect uses the `0xa5f5` profile's 3.0 points to [limit pairing](/docs/cameras/#how-many-cameras). Leave these settings at their defaults. |
 
 ## Detection [#aiport-detection]
 
@@ -37,6 +37,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `motion_crop_clip_animals` | `true` | `KEYSTONE_AIPORT_MOTION_CROP_CLIP_ANIMALS` | When `motion_crops` is above `0` and `animal` is in `motion_crop_types`, also classify unexplained motion with the shared search CLIP encoder to catch wildlife YOLOX misses, such as squirrels. AI-Port-only installations and text-only embedding backends skip it. |
 | `confidence_threshold` | `0.55` | — | Minimum YOLOX score. `0.55` reduces IR-night foliage and shadow false positives. Can be overridden per camera (as a single number or per-type map `{person, vehicle, animal}`) via [`cameras.<camera-id>.confidence_threshold`](/docs/reference/configuration/core/#cameras). |
 | `motion_threshold` | `1.8` | — | Frame-difference threshold of the motion gate that decides when YOLOX runs |
+| `motion_jpeg_draft` | `false` | — | Decode a smaller JPEG for the motion grid to save CPU. Small differences in the grid can affect faint motion, motion crops, tracking, stationary objects and day/night transitions. The detector and snapshots still use the original images. |
 | `stationary_timeout_seconds` | `12.0` | — | Stillness before a tracked object counts as stationary (parked). People and animals that have moved can pause for twice this long. |
 | `leave_grace_seconds` | `3.5` | — | How long a track can go unseen before its object counts as gone |
 | `reentry_seconds` | `0` | `KEYSTONE_AIPORT_REENTRY_SECONDS` | Keep an event open this long after everything leaves view, for a return in the same colors at the spot or frame edge it left by. Seconds from the last sighting, `0` disables, maximum `60`. Try `25` for a path that passes below the camera. Similar clothes at the same entrance can be grouped together, and under infrared a return starts a new event. This delays finalization of every event that ends this way. |

@@ -141,6 +141,7 @@ class ControllerConfig:
     trusted_peers: list[str] = field(default_factory=list)
     api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
+    media_max_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass
@@ -563,7 +564,7 @@ class OnvifMotionSource:
 class AiPortConfig:
     enabled: bool = False
     hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
-    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    model: str = "UP AI PORT X"  # Protect allows 3.0 points for this profile.
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank
@@ -598,6 +599,7 @@ class AiPortConfig:
     # motion blobs with the shared CLIP encoder to catch wildlife COCO YOLOX misses (e.g. squirrels).
     motion_crop_clip_animals: bool = True
     motion_threshold: float = 1.8
+    motion_jpeg_draft: bool = False
     confidence_threshold: float = 0.55
     leave_grace_seconds: float = 3.5
     reentry_seconds: float = 0.0
@@ -757,6 +759,8 @@ class Config:
 
     def validate_controller(self) -> None:
         """Normalize and validate controller.* settings."""
+        if type(self.controller.media_max_bytes) is not int or self.controller.media_max_bytes <= 0:
+            raise ValueError("controller.media_max_bytes must be a positive integer")
         profile = (self.controller.control_profile or "device-service").strip().lower()
         if profile not in CONTROL_PROFILES:
             raise ValueError(
@@ -971,6 +975,11 @@ class Config:
             if canonical not in thumbnail_priority:
                 thumbnail_priority.append(canonical)
         self.aiport.thumbnail_priority = thumbnail_priority
+        draft = self.aiport.motion_jpeg_draft
+        if isinstance(draft, str) and draft.strip().lower() in _BOOL_STRINGS:
+            self.aiport.motion_jpeg_draft = _as_bool(draft)
+        if not isinstance(self.aiport.motion_jpeg_draft, bool):
+            raise ValueError("aiport.motion_jpeg_draft must be a boolean")
         if isinstance(self.aiport.substream_discovery, str):
             self.aiport.substream_discovery = _as_bool(self.aiport.substream_discovery)
         if not isinstance(self.aiport.substream_discovery, bool):
@@ -1545,6 +1554,7 @@ def load_config(
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
+        ("CONTROLLER_MEDIA_MAX_BYTES", cfg.controller, "media_max_bytes", int),
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),

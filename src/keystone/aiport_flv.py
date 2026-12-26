@@ -25,6 +25,11 @@ from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
 LOG = logging.getLogger(__name__)
 
+RTSP_INPUT_OPTIONS = (
+    "-protocol_whitelist", "rtsp,rtsps,rtp,rtcp,srtp,tcp,udp,tls",
+    "-rtsp_transport", "tcp",
+)
+
 _CRED_URL_RE = re.compile(
     r"((?:rtsp|rtsps|http|https|ws|wss)://[^:\s/@]+:)[^@\s/]+(@)",
     re.IGNORECASE,
@@ -126,7 +131,11 @@ async def terminate_process(
 
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
     if writer.transport is not None:
-        writer.transport.abort()
+        with contextlib.suppress(Exception):
+            writer.transport.abort()
+            return
+    with contextlib.suppress(Exception):
+        writer.close()
 
 
 async def _close_writers(
@@ -1347,7 +1356,10 @@ class FlvStreamRelay:
 
     def _teardown_sink_nowait(self, sink: _FlvChannelSink) -> None:
         sink.closed = True
-        self._detach_sink(sink)
+        _, writer = self._detach_sink(sink)
+        # No shutdown task owns this socket to time out a blocked flush.
+        if writer is not None:
+            _abort_writer(writer)
 
     @staticmethod
     def _detach_sink(
@@ -1402,9 +1414,8 @@ class FlvStreamRelay:
         sink.last_write_mono = 0.0
         sink.session_bytes_sent = 0
         sink.stalled_since_mono = 0.0
-        if writer is not None and not writer.is_closing():
-            with contextlib.suppress(Exception):
-                writer.close()
+        if writer is not None:
+            _abort_writer(writer)
         self.last_error = redact_credentials(reason)
         LOG.warning(
             "FLV sink %s[%s] (%s) disconnected (%s); retrying in %.1fs",
@@ -1873,8 +1884,7 @@ class FlvStreamRelay:
             "-fflags",
             # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
             "+genpts" if transcode is not None else "+genpts+nobuffer",
-            "-rtsp_transport",
-            "tcp",
+            *RTSP_INPUT_OPTIONS,
             "-probesize",
             "1000000",
             "-analyzeduration",
