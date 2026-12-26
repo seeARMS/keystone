@@ -122,13 +122,25 @@ def test_names_and_english_homographs(query, expected):
         ("Mähroboter auf dem Rasen", "robot lawn mower on the lawn"),
         ("gelbe Tonne", "yellow trash can"),
         ("a tonne of bricks", "a tonne of bricks"),
+        ("a 3 tonne truck mit Anhänger", "a 3 tonne truck with trailer"),
+        ("Lkw mit 3,5 Tonnen", "truck with 3,5 Tonnen"),
+        ("drei gelbe Tonnen", "three yellow trash cans"),
         ("Mann klettert über den Zaun", "man climbing over the fence"),
         ("Person, die über den Zaun klettert", "person climbing over the fence"),
         ("Person öffnet das Garagentor", "person opening the garage door"),
+        ("Person öffnet das Schloss", "person opening the Schloss"),
+        ("Person schließt das Tor", "person closing the gate"),
         ("Mann mäht den Rasen", "man mowing the lawn"),
         ("Person steigt aus dem Auto", "person getting out of the car"),
         ("Person steigt aus", "person getting out"),
         ("Frau steigt ins Auto", "woman getting into the car"),
+        ("Frau steigt ins Auto ein", "woman getting into the car"),
+        ("Person steigt in ein rotes Auto ein", "person getting into a red car"),
+        ("Mann steigt aus dem Auto aus und läuft weg", "man getting out of the car and walking away"),
+        ("Person, die aus dem Auto aussteigt", "person getting out of the car"),
+        ("Person, die nicht aus dem Auto aussteigt", "person not getting out of the car"),
+        ("Person, die ins Auto einsteigt", "person getting into the car"),
+        ("Person, die aus dem Auto steigt", "person getting out of the car"),
     ],
 )
 def test_everyday_vocabulary(query, expected):
@@ -513,6 +525,55 @@ async def test_german_query_matches_english_wire(
         assert responses[0]["objectTypes"] == object_types
     assert responses[0]["startTime"] == ms("2026-12-02 00:00")
     assert responses[0]["endTime"] == ms("2026-12-03 00:00")
+
+
+@pytest.mark.parametrize("translate", [True, False])
+@pytest.mark.parametrize(
+    ("query", "translated", "original", "start", "end", "object_types"),
+    [
+        ("terrasse ce matin", "terrasse", "terrasse", "12-03 05:00", "12-03 12:00", []),
+        (
+            "kat op balkon gisteren",
+            "cat op balkon",
+            "kat op balkon",
+            "12-02 00:00",
+            "12-03 00:00",
+            ["animal"],
+        ),
+        (
+            "Katze auf dem Balkon gestern",
+            "cat on the balcony",
+            "Katze auf dem Balkon",
+            "12-02 00:00",
+            "12-03 00:00",
+            ["animal"],
+        ),
+        (
+            "Hund auf der Terrasse gestern",
+            "dog on the patio",
+            "Hund auf der Terrasse",
+            "12-02 00:00",
+            "12-03 00:00",
+            ["animal"],
+        ),
+    ],
+)
+async def test_auto_keeps_words_shared_with_dutch_and_french(
+    monkeypatch, translate, query, translated, original, start, end, object_types
+):
+    monkeypatch.setattr("keystone.search.time.time", lambda: NOW / 1000)
+    config = Config()
+    config.search.language = "auto"
+    config.search.translation.enabled = translate
+    svc, embed = service(config)
+    result = await svc._handle_nl_parse({"querySentence": query})
+    embed.embed_text.assert_awaited_once_with(translated if translate else original)
+    assert (result["startTime"], result["endTime"]) == (ms(f"2026-{start}"), ms(f"2026-{end}"))
+    if translate:
+        assert result["objectTypes"] == object_types
+        assert ("cat" in {tag for key in result["keyTags"] for tag in key["tags"]}) is (
+            "cat" in translated
+        )
 
 
 async def test_german_time_with_translation_off():

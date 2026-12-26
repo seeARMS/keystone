@@ -23,6 +23,7 @@ Keystone parses time expressions in the controller's timezone and translates the
 | `Person mit blauer Jacke`, `Frau mit Hut` | Person wearing a blue jacket, woman wearing a hat |
 | `Paketbote stellt ein Paket ab` | Delivery person dropping off a package |
 | `Person, die zur Haustür läuft` | Person walking to the front door |
+| `Mann klettert über den Zaun` | Man climbing over the fence |
 | `Fuchs im Garten letzte Nacht` | Fox in the garden, from 18:00 yesterday through 06:00 today, up to the current time |
 | `schwarze Katze gestern` | Black cat, during yesterday in the controller's timezone |
 | `rotes Auto gestern zwischen 14 und 16 Uhr` | Red car, yesterday between 14:00 and 16:00 |
@@ -55,6 +56,6 @@ Calendar cutoffs use controller-local days, like the Dutch ones. `vor 2. März` 
 
 - The dictionary covers common camera objects, colours with their adjective endings, clothing, animals, actions and separable verbs. Spellings without umlauts or ß, such as `weisser` or `Strasse`, work as well. Verbs at the end of a relative clause move next to the subject before translation.
 - German capitalises every noun, so a capitalised phrase containing a known camera term is treated as a description, not as a name. Articles such as `die` or `des` don't count, so `Die Hard` and `Place des Arts` stay names. Configured vehicle nicknames and quoted text stay unchanged, including German quotes, as in `rotes Auto "Schwarze Katze"` or `Person mit „Hund“`.
-- With `language: auto`, the language that reads more of the query wins, so `Auto vom 2. bis 5. Oktober` is German and `auto voor 2-3-2026` is Dutch. On a tie, Dutch is checked first. Words that also read as English, such as `Auto`, `kind`, `die`, `im`, `des` or `Hut`, are not enough on their own to select German, and neither is a bare number such as `2.5`. For consistently German searches, use `language: de`.
+- With `language: auto`, the language that reads more of the query wins, so `Auto vom 2. bis 5. Oktober` is German and `auto voor 2-3-2026` is Dutch. On a tie, Dutch is checked first. Words that also read as English, such as `Auto`, `kind`, `die`, `im`, `des` or `Hut`, or as French or Dutch, such as `Terrasse` or `Balkon`, are not enough on their own to select German, and neither is a bare number such as `2.5`. For consistently German searches, use `language: de`.
 
 The `none` and `ollama` backends, the Ollama fallback and cache, and the environment variables work as described for [Dutch search](/docs/features/languages/dutch/); use `de` as the language code.

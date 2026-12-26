@@ -198,10 +198,10 @@ _ACTIVITIES = {
     "ringing the doorbell": "klingelt klingeln klingelte",
     "climbing": "klettert klettern kletterte kletterten kletternd",
     "opening": "öffnet öffnen öffnete öffneten",
-    "closing": "schließt schließen schloss schlossen",
+    "closing": "schließt schließen",
     "mowing": "mäht mähen mähte mähten",
-    "getting out": "aussteigt aussteigen ausstieg",
-    "getting in": "einsteigt einsteigen einstieg",
+    "getting out": "aussteigt aussteigen ausstieg ausstiegen",
+    "getting in": "einsteigt einsteigen einstieg einstiegen",
 }
 _ADJECTIVES = {
     "big": _inflected("groß"),
@@ -251,6 +251,7 @@ _GROUPS = {
     **_COUNTS,
     **_FUNCTION_WORDS,
 }
+_STEP_VERBS = ("steigt", "steigen", "stieg", "stiegen")
 _PHRASES = {
     **{
         f"{verb} {vehicle}": _RIDING
@@ -295,14 +296,26 @@ _PHRASES = {
     "nähert sich": "approaching",
     "kommt näher": "approaching",
     "liefert ab": "dropping off",
-    "steigt aus": "getting out",
-    "steigen aus": "getting out",
-    "steigt aus dem": "getting out of the",
-    "steigen aus dem": "getting out of the",
-    "steigt ein": "getting in",
-    "steigen ein": "getting in",
-    "steigt in das": "getting into the",
-    "steigt ins": "getting into the",
+    **{f"{verb} aus": "getting out" for verb in _STEP_VERBS},
+    **{f"{verb} ein": "getting in" for verb in _STEP_VERBS},
+    **{
+        f"{verb} aus {article}": f"getting out of {english}"
+        for verb in (*_STEP_VERBS, *_ACTIVITIES["getting out"].split())
+        for article, english in (("dem", "the"), ("der", "the"), ("einem", "a"), ("einer", "a"))
+    },
+    **{
+        f"{verb} {into}": f"getting into {english}"
+        for verb in (*_STEP_VERBS, *_ACTIVITIES["getting in"].split())
+        for into, english in (
+            ("ins", "the"),
+            ("in das", "the"),
+            ("in den", "the"),
+            ("in die", "the"),
+            ("in ein", "a"),
+            ("in einen", "a"),
+            ("in eine", "a"),
+        )
+    },
     "kurze hose": "shorts",
     "kurzer hose": "shorts",
     "kurzen hosen": "shorts",
@@ -351,7 +364,9 @@ _SHARED_WORDS = frozenset(
         *(form for form, english in _VISUAL.items() if form == english),
         *_ENGLISH_NOUNS,
         *_NEEDS_GERMAN_FOLLOWER,
-        *"auto am rot golden alt pullover bulli".split(),
+        *"auto am rot golden alt pullover bulli kombi".split(),
+        # Also French or Dutch.
+        *"terrasse balkon tonnen".split(),
     }
 )
 _COMMAND = re.compile(
@@ -380,9 +395,15 @@ _SEPARABLE = re.compile(
     rf"\s+(?P<object>[^,.;!?]{{1,60}}?)\s+ab(?!{_VISUAL_TOKEN_CHARS})",
     re.IGNORECASE,
 )
+# The particle repeats the preposition: "steigt ins Auto ein", "steigt aus dem Auto aus".
+_STEP_PARTICLE = re.compile(
+    rf"(?<!{_VISUAL_TOKEN_CHARS})(?P<step>(?:{'|'.join(_STEP_VERBS)})\s+(?:aus|ins?)\s+[^,.;!?]{{1,60}}?)"
+    r"\s+(?:aus|ein)(?=\s*(?:[,.;!?]|$)|\s+(?:und|oder)\b)",
+    re.IGNORECASE,
+)
 _CLAUSE_VERBS = "|".join(
     sorted(
-        _forms(" ".join((*_ACTIVITIES.values(), _CYCLING_FORMS))),
+        _forms(" ".join((*_ACTIVITIES.values(), _CYCLING_FORMS, *_STEP_VERBS))),
         key=len,
         reverse=True,
     )
@@ -446,6 +467,7 @@ def translate_visual(query: str) -> str:
         return " ".join((*negation, action, *words))
 
     query = _SEPARABLE.sub(separable, query)
+    query = _STEP_PARTICLE.sub(r"\g<step>", query)
     query = _RELATIVE.sub(_reorder_relative, query)
 
     def replace(match: re.Match[str]) -> str:
@@ -1024,6 +1046,7 @@ _NEXT_VISUAL_WORD = re.compile(rf"\s+(\w+(?:['’\-]\w+)*)(?!{_VISUAL_TOKEN_CHAR
 _ENGLISH_DETERMINER = r"(?:a|an|the|this|that|my|his|her|their|our|your)"
 _AFTER_ENGLISH_DETERMINER = re.compile(rf"\b{_ENGLISH_DETERMINER}\s+$", re.IGNORECASE)
 _AFTER_ENGLISH_I = re.compile(r"\bi\s+$", re.IGNORECASE)
+_AFTER_NUMBER = re.compile(r"\d\s+$")
 _GERMAN_NEGATION = re.compile(rf"\b{_alternatives(_NEGATION_WORDS)}\b", re.IGNORECASE)
 _FUNCTION_FORMS = frozenset(_forms(" ".join(_FUNCTION_WORDS.values())))
 _NAME_JOINERS = frozenset({"van", "de", "der", "den", "het", "ten", "of", "the", "and"})
@@ -1037,6 +1060,9 @@ def _preserve_homograph(match: re.Match[str]) -> bool:
     if phrase in _ENGLISH_NOUNS and _AFTER_ENGLISH_DETERMINER.search(left):
         return True
     if phrase == "am" and _AFTER_ENGLISH_I.search(left):
+        return True
+    if phrase in {"tonne", "tonnen"} and _AFTER_NUMBER.search(left):
+        # A weight, as in "a 3 tonne truck", not a trash can.
         return True
     if phrase.rsplit(" ", 1)[-1] in _NEEDS_GERMAN_FOLLOWER:
         following = _NEXT_VISUAL_WORD.match(match.string, match.end())
