@@ -266,6 +266,7 @@ class PairedCameraState:
     exclude_zones: list[SmartZone] = field(default_factory=list)
     lines: list[SmartLine] = field(default_factory=list)
     loiter_zones: list[SmartLoiterZone] = field(default_factory=list)
+    stream_request: tuple[dict[str, Any], bool] | None = None  # The last pairing request and its ``onvif`` flag.
     relay: FlvStreamRelay | None = None
     substream_url: str = ""
     substream_ready: bool = False
@@ -1089,6 +1090,7 @@ class AiPortService:
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
         self._protect_camera_ids_by_mac: dict[str, str] = {}
+        self._relay_mode_task: asyncio.Task[None] | None = None
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -1156,6 +1158,12 @@ class AiPortService:
             if cam_id and cam_mac:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
+        if (self._relay_mode_task is None or self._relay_mode_task.done()) and any(
+            map(self._relay_timestamps_stale, self._cameras.values())
+        ):
+            self._relay_mode_task = asyncio.create_task(
+                self._restart_stale_relays(), name="keystone-aiport-relay-mode",
+            )
 
     def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
         """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
@@ -1780,6 +1788,10 @@ class AiPortService:
             self._camera_names_task.cancel()
             await join_cancelled_task(self._camera_names_task)
             self._camera_names_task = None
+        if self._relay_mode_task is not None:
+            self._relay_mode_task.cancel()
+            await join_cancelled_task(self._relay_mode_task)
+            self._relay_mode_task = None
         # Flush active audio events while the avclient socket is still writable.
         try:
             first_ok = bool(await self._clear_camera_pipelines())
@@ -2498,6 +2510,7 @@ class AiPortService:
             cam.stream_url != stream_url
             or cam.audio != audio
             or getattr(cam.relay, "avc_incompatible", False)
+            or self._relay_timestamps_stale(cam)
         ):
             await self._stop_camera_pipelines(cam)
             if self._stopping:
@@ -2512,6 +2525,7 @@ class AiPortService:
             cam.motion_video = None
             cam.stopping_pipelines = False
 
+        cam.stream_request = (payload, onvif)
         cam.ui_stream = not onvif
         cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
@@ -2604,6 +2618,27 @@ class AiPortService:
             None,
         )
         return mode == "smooth"
+
+    def _relay_timestamps_stale(self, cam: PairedCameraState) -> bool:
+        """True when a relay started before Protect's camera ID was known, and that ID's settings differ."""
+        return (
+            isinstance(cam.relay, FlvStreamRelay)
+            and normalize_camera_id(cam.device_id) in self._protect_camera_ids_by_mac
+            and cam.relay.smooth_timestamps != self._smooth_relay_timestamps(cam)
+        )
+
+    async def _restart_stale_relays(self) -> None:
+        """Restart the relays and analyzer of cameras whose timestamp mode changed with their Protect ID."""
+        async with self._cameras_lock:
+            for cam in tuple(self._cameras.values()):
+                if self._stopping or cam.stream_request is None or not self._relay_timestamps_stale(cam):
+                    continue
+                LOG.info("AI Port restarting camera %s to apply cameras.<id>.relay_timestamps", cam.device_id)
+                payload, onvif = cam.stream_request
+                try:
+                    await self._handle_onvif_stream_control(payload, onvif=onvif)
+                except Exception:
+                    LOG.exception("AI Port could not restart camera %s to apply relay_timestamps", cam.device_id)
 
     def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
         target = str(self.config.aiport.camera_clock or "").strip().upper()

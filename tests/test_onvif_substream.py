@@ -1317,3 +1317,59 @@ async def test_aiport_relay_timestamps_smooth_overrides_camera_clock(tmp_path: P
         assert relay._camera_clock_enabled is not smooth
     finally:
         await svc.stop()
+
+
+async def test_late_protect_id_applies_relay_timestamps_to_every_pipeline(tmp_path: Path, monkeypatch):
+    """Settings keyed by Protect's camera ID only match once the name lookup has answered."""
+    sub = OnvifSubstream("rtsp://127.0.0.1/sub", "profile_2", 640, 360, 10, 512)
+    analyzers = []
+
+    async def fake_discover(stream_url: str, *, main_width: int):
+        return sub
+
+    async def fake_analyzer(self, cam):
+        analyzers.append(self._uses_camera_clock(cam))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fake_discover)
+    monkeypatch.setattr(AiPortService, "_analyze_camera_loop", fake_analyzer)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport:\n  enabled: true\n  camera_motion_events: off\n  camera_clock: ALL\n"
+        "cameras:\n  protect-id-1:\n    relay_timestamps: smooth\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(path, use_env=False, yaml_warnings=[])
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=_DummyDetector())  # type: ignore[arg-type]
+    names = [{"id": "protect-id-1", "mac": "AA:BB:CC:DD:EE:01", "name": "Garden"}]
+    try:
+        await svc._handle_onvif_stream_control(
+            {"deviceID": "AABBCCDDEE01", "streamUrl": "rtsp://127.0.0.1/main", "audio": False}
+        )
+        cam = svc._cameras["AABBCCDDEE01"]
+        cam.channels["video1"] = ("tcp://127.0.0.1:7550", "REC")
+        first = cam.relay
+        assert first is not None and not first.smooth_timestamps
+        await asyncio.sleep(0)
+        assert analyzers == [True]
+
+        svc._update_camera_names(names)
+        assert svc._relay_mode_task is not None
+        await svc._relay_mode_task
+        await asyncio.sleep(0)
+        assert cam.relay is not first and cam.relay.smooth_timestamps
+        assert "video1" in cam.relay._sinks
+        assert svc._create_substream_relay(cam, sub.url).smooth_timestamps
+        assert analyzers == [True, False]
+
+        # Later lookups change nothing, so they must not restart the camera again.
+        second = cam.relay
+        svc._update_camera_names(names)
+        svc._update_camera_names([])
+        await svc._relay_mode_task
+        assert cam.relay is second
+    finally:
+        await svc.stop()

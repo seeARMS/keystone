@@ -503,6 +503,64 @@ def test_video_settles_on_a_very_low_frame_rate(fps, starts_at_20):
     assert abs(out[-1] - arrivals[-1]) < 100
 
 
+def _frames(*segments: tuple[float, float], every_ms: int = 0) -> list[int]:
+    """Arrival times for ``(fps, seconds)`` segments, optionally delivered only every ``every_ms``."""
+    at, arrivals = 0.0, []
+    for fps, seconds in segments:
+        for _ in range(int(fps * seconds)):
+            arrivals.append(round((at // every_ms + 1) * every_ms) if every_ms else round(at))
+            at += 1000 / fps
+    return arrivals
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [(1, 20), (2.5, 20), (5, 20), (1, 5), (20, 1), (20, 2.5), (20, 5), (30, 15)],
+)
+def test_video_stays_near_arrival_time_when_the_frame_rate_changes(before, after):
+    smooth = aiport_flv._VideoTsSmoother()
+    arrivals = _frames((before, 60), (after, 60))
+    out = [smooth(ts) for ts in arrivals]
+    assert all(b > a for a, b in zip(out, out[1:], strict=False))
+    assert max(ts - arrival for ts, arrival in zip(out, arrivals, strict=True)) <= 500
+    # A slower rate looks like a stall at first, so allow one jump while the relay learns it.
+    settled = [(ts, arrival) for ts, arrival in zip(out, arrivals, strict=True) if arrival > 80_000]
+    assert max(abs(ts - arrival) for ts, arrival in settled) < 100
+    deltas = [b[0] - a[0] for a, b in zip(settled, settled[1:], strict=False)]
+    assert max(deltas) <= 1000 / after * 1.25 + 1
+
+
+@pytest.mark.parametrize(("fps", "every_ms"), [(2.5, 1_200), (5, 1_200), (1, 2_000), (20, 400)])
+@pytest.mark.parametrize("starts_at_20", [False, True])
+def test_video_learns_the_rate_across_bursts(fps, every_ms, starts_at_20):
+    smooth = aiport_flv._VideoTsSmoother()
+    arrivals = _frames((20, 30)) if starts_at_20 else []
+    arrivals += [len(arrivals) * 50 + ts for ts in _frames((fps, 120), every_ms=every_ms)]
+    out = [smooth(ts) for ts in arrivals]
+    deltas = [b - a for a, b in zip(out, out[1:], strict=False)]
+    assert min(deltas) > 0
+    assert sum(delta > 1_100 for delta in deltas) <= starts_at_20  # At most one jump, to learn a much slower rate.
+    settled = deltas[-int(60 * fps):]
+    assert max(settled) - min(settled) < 0.4 * 1000 / fps
+
+
+def test_audio_recovers_quickly_from_clustered_losses():
+    smooth = aiport_flv._AudioTsSmoother()
+    lost = {*range(1_000, 1_045), *range(1_092, 1_137)}  # Two losses of 45 frames, 47 good frames apart.
+    behind = []
+    last = None
+    for i in range(3_000):
+        if i in lost:
+            continue
+        arrival = round(i * _FRAME_MS)
+        ts = smooth(arrival)
+        assert ts is not None and (last is None or ts > last)
+        last = ts
+        if arrival - ts > 500:
+            behind.append(arrival)
+    assert behind and behind[-1] - round(1_137 * _FRAME_MS) < 1_200
+    assert abs(last - arrival) < 100
+
+
 @pytest.mark.parametrize("burst_ms", [400, 5_000])
 def test_audio_recovers_from_a_burst_at_the_start(burst_ms):
     smooth = aiport_flv._AudioTsSmoother()
@@ -717,6 +775,71 @@ class SmoothRelay:
         ]
 
 
+async def test_headers_and_end_tags_stay_on_the_smoothed_clock(monkeypatch, ffmpeg_launches):
+    """Every tag Protect gets must have a DTS no earlier than the one before it on that track (#426)."""
+    async with SmoothRelay(monkeypatch, ffmpeg_launches).running() as cam:
+        cam.proc.tag(_AUDIO, _AAC_SEQUENCE, 0)
+        await cam.frame(0, payload=_KEYFRAME)
+        await cam.connect()
+        audio = 0
+        for ts in range(50, 5_000, 50):
+            while audio * _FRAME_MS < ts:
+                cam.proc.tag(_AUDIO, _AAC_FRAME, round(audio * _FRAME_MS))
+                audio += 1
+            await cam.frame(ts)
+        # Five seconds of backlog land at once, with new headers, metadata and an end tag among them.
+        for n in range(100):
+            if n == 20:
+                cam.proc.tag(_VIDEO, _AVC_SEQUENCE, 10_000)
+                cam.proc.tag(_AUDIO, _AAC_SEQUENCE, 10_000)
+                cam.proc.tag(0x12, aiport_flv._amf0_string("onMetaData") + aiport_flv.encode_amf0_object({}), 10_000)
+                cam.proc.tag(_VIDEO, b"\x17\x02\x00\x00\x00", 10_000)
+            for _ in range(2):
+                cam.proc.tag(_AUDIO, _AAC_FRAME, 10_000)
+            await cam.frame(10_000)
+        await cam.frame(10_050)
+        while cam.received.count(_INTERFRAME) < 200:
+            await asyncio.sleep(0.01)
+    seen = {}
+    headers = 0
+    off = 13
+    while off < len(cam.received):
+        kind, end = cam.received[off], off + 15 + int.from_bytes(cam.received[off + 1:off + 4], "big")
+        ts = (cam.received[off + 7] << 24) | int.from_bytes(cam.received[off + 4:off + 7], "big")
+        _, _, dts = aiport_flv._EXTENDED_TRAILER.unpack_from(cam.received, end)
+        assert (ts, dts) >= seen.get(kind, (0, 0))
+        seen[kind] = (ts, dts)
+        headers += cam.received[off + 12] == 0x00 and kind != 0x12
+        off = end + aiport_flv._EXTENDED_TRAILER.size
+    assert headers == 4  # Two at connect, two in the backlog.
+
+
+@pytest.mark.parametrize("reader", ["live", "cached", "replay"])
+async def test_detector_places_a_backlog_where_the_recording_does(monkeypatch, ffmpeg_launches, reader):
+    async with SmoothRelay(monkeypatch, ffmpeg_launches).running() as cam:
+        cam.relay.motion_video = video = aiport_flv.MotionVideoBuffer()
+        video.enabled = True
+        await cam.frame(0, payload=_KEYFRAME)
+        await cam.connect()
+        for ts in range(50, 1_000, 50):
+            await cam.frame(ts)
+        # The camera went quiet for 4.75 s and then sent everything at once.
+        for _ in range(95):
+            await cam.frame(5_750)
+        [offset] = await cam.anchors(1)
+        stream_ms = cam.relay.last_video_stream_clock_ms
+        if reader == "replay":
+            packet = video._packets[20]
+            assert (packet.stream_ms, packet.arrival_ms - 50_000) == (1_000, 5_750)
+            assert packet.mono_ms - 50_000 == packet.stream_ms + offset
+        else:
+            frames = cam.video if reader == "live" else cam.relay.subscribe_local()
+            for at in (1_000, 3_000, stream_ms):
+                assert frames.frame_wall_ms(at) == 1_000_000 + at + offset
+        # Events stamped "now" use the same mapping.
+        assert cam.relay.current_video_clocks() == (1_005_750, 5_750 - offset)
+
+
 async def test_connection_opened_during_a_stall_gets_the_right_clock(monkeypatch, ffmpeg_launches):
     async with SmoothRelay(monkeypatch, ffmpeg_launches).running() as cam:
         await cam.frame(0, payload=_KEYFRAME)
@@ -739,10 +862,10 @@ async def test_anchor_is_corrected_only_when_it_is_wrong(monkeypatch, ffmpeg_lau
         await cam.connect()
         for ts in range(50, 1_500, 50):
             await cam.frame(ts, read_at=1_500)
-        assert await cam.anchors(1) == [1_450]
+        assert await cam.anchors(1) == [1_500]
         for ts in range(1_500, 8_000, 50):
             await cam.frame(ts, payload=_KEYFRAME if ts % 2_000 == 0 else _INTERFRAME)
-        assert await cam.anchors(2) == [1_450, 0]
+        assert await cam.anchors(2) == [1_500, 0]
         # Protect's time sync answers after the relay connected; a small change isn't worth a correction.
         cam.clock_offset_ms = 100
         for ts in range(8_000, 12_000, 50):
@@ -750,7 +873,7 @@ async def test_anchor_is_corrected_only_when_it_is_wrong(monkeypatch, ffmpeg_lau
         cam.clock_offset_ms = 2_000
         for ts in range(12_000, 16_000, 50):
             await cam.frame(ts, payload=_KEYFRAME if ts % 2_000 == 0 else _INTERFRAME)
-        assert await cam.anchors(3) == [1_450, 0, 2_000]
+        assert await cam.anchors(3) == [1_500, 0, 2_000]
 
 
 async def test_smooth_relay_restarts_when_ffmpeg_timestamps_wrap(monkeypatch, ffmpeg_launches):

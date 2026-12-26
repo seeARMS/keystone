@@ -301,7 +301,11 @@ cameras:
     relay_timestamps: smooth
 ```
 
-In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. If the camera's link stalls and then delivers its backlog all at once, those frames fill the gap they belong to. If they never arrive, the timeline moves forward to the current time. Protect's timeline is anchored from the video when it connects, and corrected later only if that anchor turns out to be off. The default, `camera`, keeps the camera's own timestamps. The setting applies to the main and sub-stream relays, takes precedence over `aiport.camera_clock` for that camera, and has no effect while the relay re-encodes with VA-API.
+In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. If the camera's link stalls and then delivers its backlog all at once, those frames fill the gap they belong to. If they never arrive, the timeline moves forward to the current time. When a camera switches to a much lower frame rate, expect one such jump while the relay learns the new rate. Protect's timeline is anchored from the video when it connects, and corrected later only if that anchor turns out to be off. Detections use the same anchor, so they line up with the recording even after a stall. The default, `camera`, keeps the camera's own timestamps.
+
+The setting applies to the main and sub-stream relays, and `aiport.camera_clock` is off for a camera that uses it. While the relay re-encodes with VA-API, timestamps aren't smoothed and the camera clock stays off, so that camera uses the default timing. Remove `relay_timestamps: smooth` to use the camera clock there.
+
+If you use the Protect camera ID instead of the MAC address, Keystone applies the setting once it has looked the ID up, which restarts that camera's stream once after pairing.
 
 ## ONVIF sub-stream relay [#substreams]
 
