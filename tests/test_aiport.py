@@ -5388,7 +5388,7 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     svc.config.aiport.audio_vad_enabled = True
     cam.ui_source = {"ip": "192.0.2.10", "port": 7447, "uri": "stream"}
     relay = cam.relay = svc._create_camera_relay(cam)
-    assert not relay.active_channels and not relay._should_transcode_audio()
+    assert not relay.active_channels and not relay._should_include_audio()
     proc = SimpleNamespace(returncode=None, terminate=Mock())
     relay._proc = proc
     relay._stopped = False
@@ -5396,13 +5396,13 @@ async def test_sinkless_camera_relay_requests_audio_when_vad_starts(tmp_path, mo
     try:
         cam.enabled_audio_types.add("alrmSpeak")
         await svc._sync_audio_vad(cam)
-        assert relay._should_transcode_audio()
+        assert relay._should_include_audio()
         proc.terminate.assert_called_once()
         assert cam.audio_vad_task is not None
 
         cam.enabled_audio_types.clear()
         await svc._sync_audio_vad(cam)
-        assert not relay._should_transcode_audio() and cam.audio_vad_task is None
+        assert not relay._should_include_audio() and cam.audio_vad_task is None
         proc.terminate.assert_called_once()
     finally:
         await svc._stop_audio_vad(cam)
