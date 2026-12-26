@@ -100,6 +100,8 @@ How it runs:
 
 Track progress on the dashboard's **Find Anything** card (the **Retroactive backfill** row) or in `/api/status`. During startup, `search.semanticIndex.ready` can be false with zero tags while the index loads. AI Port per-camera `framesAnalyzed` and `eventsEmitted` counters reset on restart. The [Prometheus metrics](/docs/features/dashboard-and-integrations/#metrics) `keystone_retroactive_jobs_total` and `keystone_retroactive_images_total` count finished backfill work.
 
+If **Start** in Protect does nothing, see [Retroactive Processing "Start" does nothing](/docs/troubleshooting/#retroactive-start).
+
 ## Find Anything with a Built-in AI Controller [#built-in-ai-controller]
 
 On a UNVR G2 running Protect 7.3.74 or later, Protect can split event indexing between Keystone and its Built-in AI Controller while routing Find Anything text queries to Keystone. Use the LAION-2B profile to match the embedding space observed on the Built-in AI Controller. This profile is also an option for setups that mix Keystone with a physical Ubiquiti AI Key. See the [compatibility measurements in issue #246](https://github.com/seeARMS/keystone/issues/246).
