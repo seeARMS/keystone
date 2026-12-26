@@ -79,6 +79,13 @@ cameras:
 
 Keystone runs one extra full-frame face-detector pass per listed angle (using a lossless transpose for `±90°` and `180°`), maps boxes and 5-point landmarks back into original image coordinates before NMS and alignment, and leaves person detection, Protect coordinates and all other cameras untouched. `keystone faces test` has no camera selector and skips per-camera `face_scan_rotations`.
 
+### Brief doorway appearances [#brief-appearances]
+
+On close-range cameras where subjects only face the lens for 0.5–1.5 seconds (such as stepping through a doorway), two opt-in AI Port overrides under [`cameras:`](/docs/reference/configuration/core/#cameras) improve capture without changing other cameras:
+
+- `face_scan_interval_until_face: 0.5` (`0`–`1.5 s`, `0` = every analyzed frame) — scans faster while an eligible active person track or new arrival has no linked face yet, then returns to the normal `1.5 s` interval.
+- `face_confirms_person: true` — confirms a tentative, active, non-stationary person track as soon as a quality face links to it and the motion gate measures foreground difference against its background reference, so its face card reaches Protect. An unmoving poster or photo in a settled scene will not trigger early confirmation, though a playing TV or moving screen that creates foreground motion still can.
+
 ## OpenCV Zoo models [#opencv-zoo]
 
 To use the OpenCV Zoo models instead of InsightFace:

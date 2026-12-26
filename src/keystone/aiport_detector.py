@@ -544,6 +544,15 @@ class MotionGate:
         self._blackout_frames: int = 0
         self.scene_transition: bool = False
 
+    @property
+    def has_reference(self) -> bool:
+        """True once the gate has compared a frame against its motion and background references."""
+        return (
+            not self.scene_transition
+            and self._last_local_delta is not None
+            and self._last_bg_delta is not None
+        )
+
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
             size = MOTION_GRID_SHAPE[::-1]
@@ -806,6 +815,20 @@ class MotionGate:
             comps.append((count, min_x, min_y, max_x + 1, max_y + 1))
         comps.sort(reverse=True)
         return [(x1 / cols, y1 / rows, x2 / cols, y2 / rows) for _, x1, y1, x2, y2 in comps[:limit]]
+
+
+def _has_measured_foreground(
+    box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None,
+    box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None,
+) -> bool:
+    """True when a foreground comparison with a valid reference is available."""
+    if box_foreground_fn is None:
+        return False
+    for fn in (box_motion_fn, box_foreground_fn):
+        owner = getattr(fn, "__self__", None)
+        if isinstance(owner, MotionGate) and not owner.has_reference:
+            return False
+    return True
 
 
 def center_crop_box(
@@ -1365,6 +1388,7 @@ class SmartDetectTracker:
     line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
     line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
     face_good_quality: int = 90  # stop re-scanning a person once its face reaches this qualityScore
+    face_confirms_person: bool = False  # a linked quality face confirms a tentative foreground person track
 
     # Hold an event open this long after its objects leave view, for a return that looks the same.
     reentry_ms: int = field(default=0, kw_only=True)
@@ -1647,8 +1671,54 @@ class SmartDetectTracker:
         """Include candidates used only by a tripwire or loiter rule."""
         return self.matches_zone(det) or self._line_or_loiter_eligible(det)
 
-    def needs_face_scan(self) -> bool:
-        """False once every moving person track already holds a sharp, frontal face."""
+    def face_scan_need(
+        self,
+        detections: Sequence[Detection],
+        *,
+        motion_ms: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Return ``(needs_scan, has_unfaced)`` for eligible person detections in this frame."""
+        filtered: list[tuple[Detection, list[int]]] = [
+            (det, [])
+            for det in detections
+            if det.object_type == "person" and self.tracks_detection(det)
+        ]
+        if not filtered:
+            return False, False
+        if motion_ms is None:
+            if self._last_frame_timeline_ms is not None:
+                motion_ms = self._last_frame_timeline_ms
+            elif self._last_frame_clocks is not None:
+                motion_ms = self._last_frame_clocks[0]
+            else:
+                motion_ms = 0
+        matches = self._associate(filtered, motion_ms)
+        has_active_person = self.has_active_person()
+        needs_scan = False
+        for index in range(len(filtered)):
+            tid = matches.get(index)
+            if tid is None:
+                return True, True
+            tr = self._tracks[tid]
+            if tr.stationary:
+                if not has_active_person:
+                    needs_scan = True
+                continue
+            if tr.face is None:
+                return True, True
+            if tr.face.quality_score < self.face_good_quality:
+                needs_scan = True
+        return needs_scan, False
+
+    def needs_face_scan(
+        self,
+        detections: Sequence[Detection] | None = None,
+        *,
+        motion_ms: int | None = None,
+    ) -> bool:
+        """False once every eligible moving person already holds a sharp, frontal face."""
+        if detections is not None:
+            return self.face_scan_need(detections, motion_ms=motion_ms)[0]
         persons = [
             tr for tr in self._tracks.values() if tr.object_type == "person" and not tr.stationary
         ]
@@ -1658,6 +1728,20 @@ class SmartDetectTracker:
             tr.face is None or tr.face.quality_score < self.face_good_quality for tr in persons
         )
 
+    def has_unfaced_person(
+        self,
+        detections: Sequence[Detection] | None = None,
+        *,
+        motion_ms: int | None = None,
+    ) -> bool:
+        """True while an eligible active person or unmatched arrival lacks a linked face."""
+        if detections is not None:
+            return self.face_scan_need(detections, motion_ms=motion_ms)[1]
+        persons = [
+            tr for tr in self._tracks.values() if tr.object_type == "person" and not tr.stationary
+        ]
+        return not persons or any(tr.face is None for tr in persons)
+
     def _attach_faces(
         self,
         faces: Sequence[DetectedFace],
@@ -1665,6 +1749,7 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
+        foreground_verified: set[int] | frozenset[int] = frozenset(),
     ) -> set[int]:
         """Link this frame's faces to the person tracks that unambiguously contain them."""
         updated: set[int] = set()
@@ -1686,6 +1771,24 @@ class SmartDetectTracker:
                 continue
             tr.face_seen_ms = wall_ms
             tr.face_box_1000 = face.box_1000()
+            # Early confirmation requires a valid foreground comparison (not merely hits >= 1
+            # when the motion gate has no background reference yet).
+            if (
+                self.face_confirms_person
+                and face.detection.quality_ok
+                and not tr.confirmed
+                and tr.hits >= 1
+                and tr.tracker_id in foreground_verified
+            ):
+                tr.confirmed = True
+                LOG.debug(
+                    "AI Port face confirmed tentative person track %d on %s (hits=%d, conf=%.2f, face_q=%d)",
+                    tr.tracker_id,
+                    self.device_id,
+                    tr.hits,
+                    tr.confidence,
+                    face.quality_score,
+                )
             if tr.face is None:
                 tr.face_tracker_id = self._next_id
                 self._next_id += 1
@@ -2198,6 +2301,8 @@ class SmartDetectTracker:
                 filtered.append((d, zids))
         matched_tids: set[int] = set()
         best_updated: set[int] = set()
+        fg_measured = _has_measured_foreground(box_motion_fn, box_foreground_fn)
+        foreground_verified: set[int] = set()
         matches = self._associate(filtered, motion_ms)
         waiting = self._reattach(filtered, matches, frame_bytes, wall_ms, box_motion_fn)
 
@@ -2312,7 +2417,10 @@ class SmartDetectTracker:
                         tr.hits = 0
                         anchor_locked = True
                     else:
-                        if not has_fg:
+                        if has_fg:
+                            if fg_measured:
+                                foreground_verified.add(best_tid)
+                        else:
                             # Clear translation proves at least two distinct positions (anchor -> now).
                             tr.hits = max(tr.hits, 2)
                         required_hits = self.confirm_hits
@@ -2394,6 +2502,8 @@ class SmartDetectTracker:
                     from_crop=det.from_crop,
                 )
                 self._tracks[tid] = tr
+                if has_fg and fg_measured:
+                    foreground_verified.add(tid)
                 if det.plate is not None:
                     self.set_plate(tid, det.plate.text, det.plate.confidence, det.plate.candidates)
                 self._observe_geometry(tr, wall_ms)
@@ -2420,7 +2530,15 @@ class SmartDetectTracker:
             del self._tracks[tid]
 
         if faces:
-            best_updated.update(self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms))
+            best_updated.update(
+                self._attach_faces(
+                    faces,
+                    matched_tids,
+                    wall_ms=wall_ms,
+                    stream_ms=stream_ms,
+                    foreground_verified=foreground_verified,
+                )
+            )
 
         if self._held_until_ms is not None:
             live = [tr for tr in self._live_tracks() if not tr.reentry_pending]
