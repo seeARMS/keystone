@@ -87,6 +87,7 @@ from .auth import (
     hash_password_sync,
     is_controller_peer,
     matches_controller_hosts,
+    normalize_ip,
     resolve_controller_ips,
     verify_credential_sync,
 )
@@ -115,6 +116,7 @@ from .tls import (
     build_client_ssl_context,
     build_server_ssl_context,
     ensure_device_certificate,
+    format_endpoint,
     load_or_pin_fingerprint,
 )
 from .worker import ACTIVITY_MAX_ITEMS, append_activity
@@ -497,26 +499,52 @@ _URI_MAC_TOKEN_RE = re.compile(r"(?<![0-9A-F])[0-9A-F]{12}(?![0-9A-F])")
 _LOCAL_FLV_INPUT = ("-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0")
 
 
-def _valid_stream_url(stream_url: str) -> bool:
+def _valid_stream_url(stream_url: object) -> bool:
     # Check the original string before urlsplit strips whitespace and control characters.
-    if not stream_url.isprintable() or " " in stream_url:
+    if not isinstance(stream_url, str) or not stream_url.isprintable() or " " in stream_url:
         return False
     try:
         parsed = urlsplit(stream_url)
-        port = parsed.port
-        return (
-            parsed.scheme in {"rtsp", "rtsps"}
-            and bool(parsed.hostname)
-            and not parsed.netloc.endswith(":")
-            and (port is None or port > 0)
+        host = parsed.hostname
+        if parsed.scheme not in {"rtsp", "rtsps"} or not host:
+            return False
+        if parsed.netloc.endswith(":") or parsed.port == 0:
+            return False
+        if ":" in host or ("." in host and re.fullmatch(r"[0-9.]+", host)):
+            return normalize_ip(host) is not None
+        name = host.encode("idna").decode("ascii").removesuffix(".")
+        return len(name) <= 253 and all(
+            re.fullmatch(r"(?!-)[\w-]{1,63}(?<!-)", label) for label in name.split(".")
         )
     except ValueError:
         return False
 
 
-def _invalid_stream_url() -> dict[str, str]:
-    LOG.warning("AI Port rejected an invalid RTSP or RTSPS stream URL")
-    return {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+def _resolve_pairing_stream(
+    payload: dict[str, Any], *, onvif: bool, restream_tls: bool,
+) -> tuple[str, dict[str, Any] | None] | None:
+    """Resolve the transport and the original Protect fields reported by GetStreamList."""
+    stream_url = payload.get("streamUrl", "")
+    if "streamUrl" in payload and not _valid_stream_url(stream_url):
+        return None
+
+    keys = ("ip", "port", "uri")
+    if onvif or not any(key in payload for key in keys):
+        return stream_url, None
+
+    # Protect can supply both forms. Even when the URL wins, the saved fields must be valid.
+    host, port, uri = (payload.get(key) for key in keys)
+    if not isinstance(host, str) or any(c in host for c in "/?#@\\"):
+        return None
+    if not isinstance(uri, str) or not uri:
+        return None
+    if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535:
+        return None
+    scheme, input_port = ("rtsps", PROTECT_RTSPS_PORT) if restream_tls else ("rtsp", int(port))
+    restream = f"{scheme}://{format_endpoint(host, input_port)}/{uri}"
+    if not _valid_stream_url(restream):
+        return None
+    return stream_url or restream, {"ip": host, "port": port, "uri": uri}
 
 
 def _analyzer_scale(max_width: int, *, vaapi: bool) -> str:
@@ -2442,32 +2470,7 @@ class AiPortService:
         With ``aiport.restream_tls`` the same token is pulled from Protect's RTSPS restream
         on 7441, so the camera video is encrypted between Protect and Keystone.
         """
-        keys = ("ip", "port", "uri")
-        source = {k: payload[k] for k in keys} if all(payload.get(k) not in (None, "") for k in keys) else None
-        if source and not payload.get("streamUrl"):
-            host = source["ip"]
-            port = str(source["port"])
-            # Keep the host and port in the authority, even when TLS replaces the original port.
-            if (
-                not isinstance(host, str)
-                or not isinstance(source["uri"], str)
-                or any(c in host for c in "/?#@\\")
-                or not re.fullmatch(r"[0-9]{1,5}", port)
-                or not 1 <= int(port) <= 65535
-            ):
-                return _invalid_stream_url()
-            if ":" in host and not host.startswith("["):
-                host = f"[{host}]"
-            if self.config.aiport.restream_tls:
-                scheme, port = "rtsps", PROTECT_RTSPS_PORT
-            else:
-                scheme = "rtsp"
-            payload = {**payload, "streamUrl": f"{scheme}://{host}:{port}/{source['uri']}"}
-        reply = await self._handle_onvif_stream_control(payload, onvif=False)
-        if source and reply["status"] == "started":
-            cam = self._cameras[str(payload["deviceID"]).strip().upper()]
-            cam.ui_source = source
-        return reply
+        return await self._handle_onvif_stream_control(payload, onvif=False)
 
     async def _handle_onvif_stream_control(
         self, payload: dict[str, Any], *, onvif: bool = True
@@ -2476,11 +2479,15 @@ class AiPortService:
         if not dev_id:
             return {"status": "error", "description": "missing deviceID"}
 
-        stream_url = str(payload.get("streamUrl") or "")
+        resolved = _resolve_pairing_stream(
+            payload, onvif=onvif, restream_tls=self.config.aiport.restream_tls,
+        )
+        if resolved is None:
+            LOG.warning("AI Port rejected an invalid RTSP or RTSPS stream URL")
+            return {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+        stream_url, ui_source = resolved
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
-        if not _valid_stream_url(stream_url):
-            return _invalid_stream_url()
 
         audio = bool(payload.get("audio", True))
         cam = self._cameras.get(dev_id)
@@ -2506,8 +2513,7 @@ class AiPortService:
             cam.stopping_pipelines = False
 
         cam.ui_stream = not onvif
-        if onvif:
-            cam.ui_source = None
+        cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())

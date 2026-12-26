@@ -6223,14 +6223,27 @@ async def test_pairing_rejects_invalid_stream(aiport_pairing_service, caplog, rp
     assert url not in caplog.text
 
 
+@pytest.mark.parametrize("tls", [False, True])
 @pytest.mark.parametrize(("rpc", "update"), [
     ("OnvifStreamControl", {"streamUrl": "rtsp://camera.invalid:bad/live"}),
+    ("OnvifStreamControl", {"streamUrl": "rtsp://viewer:dummy-password@camera..invalid/dummy-token"}),
+    ("UiStreamControl", {"streamUrl": "rtsps://camera..invalid/live"}),
+    ("UiStreamControl", {"ip": "camera..invalid", "port": 7447, "uri": "new"}),
     ("UiStreamControl", {"ip": "192.0.2.2", "port": "bad", "uri": "new"}),
     ("UiStreamControl", {"ip": "192.0.2.2", "port": 7447, "uri": "new\n"}),
     ("UiStreamControl", {"ip": "192.0.2.2", "port": 7447, "uri": "new", "streamUrl": "rtsp:///"}),
+    ("UiStreamControl", {"ip": "192.0.2.2", "streamUrl": "rtsp://camera.invalid/live"}),
+    *[
+        ("UiStreamControl", {
+            "streamUrl": "rtsp://viewer:dummy-password@camera.invalid/live",
+            "ip": "192.0.2.2", "port": 7447, "uri": "dummy-token", **fields,
+        })
+        for fields in ({"port": 0}, {"port": "0"}, {"ip": "camera..invalid"}, {"uri": "bad\n"}, {"uri": ""})
+    ],
 ])
-async def test_pairing_rejects_invalid_replacement(aiport_pairing_service, monkeypatch, rpc, update):
+async def test_pairing_rejects_invalid_replacement(aiport_pairing_service, monkeypatch, caplog, tls, rpc, update):
     svc = aiport_pairing_service
+    svc.config.aiport.restream_tls = tls
     pair = {"streaming": True, "deviceID": "AABBCCDDEEFF"}
     source = {"ip": "192.0.2.1", "port": "7447", "uri": "original"}
     await svc._dispatch_rpc("UiStreamControl", {**pair, **source})
@@ -6242,11 +6255,48 @@ async def test_pairing_rejects_invalid_replacement(aiport_pairing_service, monke
     monkeypatch.setattr(svc, "_stop_camera_pipelines", stop)
     monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", start)
     reply = await svc._dispatch_rpc(rpc, {**pair, **update, "audio": False, "width": 640})
-    assert reply["status"] == "error"
+    assert reply == {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
+    assert "dummy-password" not in caplog.text and "dummy-token" not in caplog.text
     assert await svc._dispatch_rpc("GetStreamList", {}) == before
+    assert svc._cameras[pair["deviceID"]] is cam
     assert cam.ui_source == source and cam.relay is relay and cam.audio and cam.width == 1920
     stop.assert_not_awaited()
     start.assert_not_called()
+
+
+@pytest.mark.parametrize("tls", [False, True])
+async def test_pairing_preserves_relay_and_updates_protect_details(aiport_pairing_service, tls):
+    svc = aiport_pairing_service
+    svc.config.aiport.restream_tls = tls
+    pair = {"streaming": True, "deviceID": "AABBCCDDEEFF"}
+    source = {"ip": "192.0.2.1", "port": "7447", "uri": "original"}
+    await svc._dispatch_rpc("UiStreamControl", {**pair, **source})
+    cam = svc._cameras[pair["deviceID"]]
+    relay = cam.relay
+    pair["streamUrl"] = cam.stream_url
+    before = await svc._dispatch_rpc("GetStreamList", {})
+    reply = await svc._dispatch_rpc("UiStreamControl", {**pair, **source, "port": 0})
+    assert reply["status"] == "error"
+    assert await svc._dispatch_rpc("GetStreamList", {}) == before
+    assert cam.relay is relay
+
+    updated = {"ip": "[2001:db8::1]", "port": 7447, "uri": "updated"}
+    reply = await svc._dispatch_rpc("UiStreamControl", {**pair, **updated})
+    assert reply["status"] == "started"
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert entry == {
+        "deviceID": pair["deviceID"], "points": 3, "type": "ui",
+        "streamUrl": pair["streamUrl"], **updated,
+    }
+    assert cam.relay is relay
+
+    reply = await svc._dispatch_rpc("UiStreamControl", pair)
+    assert reply["status"] == "started"
+    (entry,) = (await svc._dispatch_rpc("GetStreamList", {}))["list"]
+    assert entry["streamUrl"] == pair["streamUrl"]
+    assert updated.keys().isdisjoint(entry)
+    assert cam.ui_source is None and cam.ui_stream
+    assert cam.relay is relay and relay.local_only
 
 
 @pytest.mark.parametrize(("tls", "fields"), [
@@ -6271,6 +6321,8 @@ async def test_pairing_rejects_invalid_protect_fields(aiport_pairing_service, tl
 
 @pytest.mark.parametrize(("rpc", "url"), [
     ("OnvifStreamControl", "rtsp://viewer:p%40ss@Camera.invalid/Live%20View?x=1&x=2"),
+    ("OnvifStreamControl", "rtsp://camera/live"),
+    ("OnvifStreamControl", "rtsp://camera.invalid./live"),
     ("OnvifStreamControl", "rtsps://[2001:db8::1]:65535/live?token=abc%2Fdef"),
     ("UiStreamControl", "rtsp://192.0.2.1:1/live"),
 ])
