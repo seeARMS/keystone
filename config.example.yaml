@@ -13,6 +13,7 @@ controller:
   control_port: 7442
   search_port: 7443
   media_port: 7444
+  media_max_bytes: 268435456        # Positive byte limit per worker media response (256 MiB). Raise for larger exports.
   control_profile: device-service   # "device-service" for Protect 7.3+, "ucp4" for strict subprotocol
   auto_pin_tls: true                # Pins Protect's TLS SHA-256 certs on first connect
   # api_key: ""                     # Optional Protect integration key for paired camera names

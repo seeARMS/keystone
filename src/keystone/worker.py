@@ -334,6 +334,23 @@ class MediaFetchError(RuntimeError):
         self.status = status
 
 
+class MediaTooLargeError(RuntimeError):
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"Protect media response exceeds {limit} bytes (controller.media_max_bytes)")
+
+
+async def _read_media_body(resp: aiohttp.ClientResponse, limit: int) -> bytes:
+    declared = resp.content_length
+    if declared is not None and declared > limit:
+        raise MediaTooLargeError(limit)
+    with BytesIO() as data:
+        async for chunk in resp.content.iter_chunked(64 * 1024):
+            if data.tell() + len(chunk) > limit:
+                raise MediaTooLargeError(limit)
+            data.write(chunk)
+        return data.getvalue()
+
+
 def _attr_value(raw: Any) -> str | None:
     """Pull a string label from a Protect attribute value ("red" or {"val": "red", ...})."""
     if isinstance(raw, str):
@@ -3513,7 +3530,8 @@ class WorkerService:
                     url, headers=self._controller_headers(), allow_redirects=False
                 ) as resp:
                     if resp.status == 200:
-                        return await resp.read(), resp.headers
+                        data = await _read_media_body(resp, self.config.controller.media_max_bytes)
+                        return data, resp.headers
                     err = MediaFetchError(path, resp.status)
                     retryable = (
                         (is_video_export and resp.status == 404)
@@ -4265,7 +4283,9 @@ class WorkerService:
             try:
                 async with asyncio.timeout(min(_EXTRA_EXPORT_FETCH_TIMEOUT_S, remaining)):
                     mp4_bytes = await self._fetch_bytes(extended)
-            except (MediaFetchError, aiohttp.ClientError, TimeoutError):
+            except (MediaFetchError, MediaTooLargeError, aiohttp.ClientError, TimeoutError) as exc:
+                if isinstance(exc, MediaTooLargeError) and extended == media_url:
+                    raise
                 mp4_bytes = await self._fetch_bytes(media_url)
             else:
                 requested_start = early

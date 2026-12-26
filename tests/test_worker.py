@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager, closing
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -22,6 +22,7 @@ from keystone.wildlife import WildlifeResult
 from keystone.worker import (
     MediaClip,
     MediaFetchError,
+    MediaTooLargeError,
     WorkerService,
     _max_embedding_similarity,
     caption_evidence,
@@ -153,6 +154,56 @@ async def test_person_scan_vectors_match_the_indexed_person_space(worker):
 EXPORT_START = 1_700_000_010_000
 EXPORT_PATH = "/internal/aiprocessors/video/export"
 EXPORT_URL = f"{EXPORT_PATH}?camera=cam&start={EXPORT_START}&end={EXPORT_START + 15_000}&format=ubv"
+
+
+def mock_media_response(worker, body, declared):
+    worker.config.controller.media_max_bytes = 64
+    worker._export_retry_delays = (0.0, 0.0)
+    worker._session = MagicMock()
+    headers = {"x-start-timestamp": str(EXPORT_START)}
+    if declared is not None:
+        headers["Content-Length"] = str(declared)
+    response = MagicMock(status=200, headers=headers, content_length=declared)
+    response.read = AsyncMock(return_value=body)
+
+    async def chunks():
+        yield body[:32]
+        yield body[32:]
+
+    response.content.iter_chunked.return_value = chunks()
+    worker._session.get.return_value.__aenter__.return_value = response
+    return response
+
+
+@pytest.mark.parametrize("declared", [64, None])
+async def test_fetch_media_at_limit(worker, declared):
+    body = b"a" * 32 + b"b" * 32
+    response = mock_media_response(worker, body, declared)
+    data, headers = await worker._fetch_media(EXPORT_URL)
+    assert type(data) is bytes and data == body
+    assert headers is response.headers
+
+
+@pytest.mark.parametrize("declared", [65, None, 32])
+async def test_fetch_media_rejects_oversize_without_retry(worker, declared):
+    response = mock_media_response(worker, b"x" * 65, declared)
+    url = f"https://user:secret@192.0.2.1{EXPORT_URL}"
+    with pytest.raises(MediaTooLargeError, match="64 bytes") as error:
+        await worker._fetch_media(url)
+    assert all(part not in str(error.value) for part in ("192.0.2.1", "secret", EXPORT_PATH, "camera="))
+    worker._session.get.assert_called_once()
+    response.read.assert_not_awaited()
+    if declared == 65:
+        response.content.iter_chunked.assert_not_called()
+
+
+async def test_fetch_media_retries_video_404_before_size_check(worker):
+    response = mock_media_response(worker, b"ok", 2)
+    missing = MagicMock(status=404, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [missing, response]
+    assert await worker._fetch_media(EXPORT_URL) == (b"ok", response.headers)
+    missing.read.assert_not_called()
+    missing.content.iter_chunked.assert_not_called()
 
 
 @pytest.fixture
@@ -2221,6 +2272,31 @@ async def test_playback_extends_export_without_shifting_caption(worker, seeks):
     assert f"start={EXPORT_START - 3000}" in worker._fetch_media.await_args.args[0]
     worker.event_clips.put.assert_called_once_with("evt", EXPORT_START - 4000, b"mp4")
     assert seeks == ["7.000"]
+
+
+@pytest.mark.parametrize("original_lead", [1000, 3000])
+async def test_oversize_playback_falls_back_only_to_a_different_export(worker, seeks, original_lead):
+    del worker._fetch_bytes, worker._extract_frame
+    worker.event_clips = Mock()
+    original = EXPORT_START - original_lead
+    response = mock_media_response(worker, b"mp4", 3)
+    oversized = MagicMock(status=200, content_length=65)
+    worker._session.get.return_value.__aenter__.side_effect = [oversized, response]
+    payload = {
+        "ramType": "video", "reqUrl": EXPORT_URL.replace(str(EXPORT_START), str(original)),
+        "resUrl": "/result", "camera": "cam", "event": "evt", "start": EXPORT_START,
+        "end": EXPORT_START + 15_000, "keyMoments": [EXPORT_START + 3000],
+    }
+    if original_lead == 3000:
+        with pytest.raises(MediaTooLargeError, match="64 bytes"):
+            await execute(worker, "recognizeKeyFrames", payload)
+        worker._session.get.assert_called_once()
+    else:
+        await execute(worker, "recognizeKeyFrames", payload)
+        assert [export_window(c.args[0]) for c in worker._session.get.call_args_list] == [
+            (EXPORT_START - 3000, EXPORT_START + 15_000), (original, EXPORT_START + 15_000),
+        ]
+        worker._post_ram_callback.assert_awaited_once()
 
 
 @pytest.mark.parametrize("reason", ["rejected", "stalled", "tight_deadline"])

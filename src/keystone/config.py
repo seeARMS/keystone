@@ -141,6 +141,7 @@ class ControllerConfig:
     trusted_peers: list[str] = field(default_factory=list)
     api_key: str = field(default="", repr=False)  # Optional Protect integration API key for camera names
     api_fingerprint: str = ""  # UniFi OS HTTPS (443) can use a different cert from Protect
+    media_max_bytes: int = 256 * 1024 * 1024
 
 
 @dataclass
@@ -758,6 +759,8 @@ class Config:
 
     def validate_controller(self) -> None:
         """Normalize and validate controller.* settings."""
+        if type(self.controller.media_max_bytes) is not int or self.controller.media_max_bytes <= 0:
+            raise ValueError("controller.media_max_bytes must be a positive integer")
         profile = (self.controller.control_profile or "device-service").strip().lower()
         if profile not in CONTROL_PROFILES:
             raise ValueError(
@@ -1551,6 +1554,7 @@ def load_config(
         ("CONTROLLER_CONTROL_PORT", cfg.controller, "control_port", int),
         ("CONTROLLER_SEARCH_PORT", cfg.controller, "search_port", int),
         ("CONTROLLER_MEDIA_PORT", cfg.controller, "media_port", int),
+        ("CONTROLLER_MEDIA_MAX_BYTES", cfg.controller, "media_max_bytes", int),
         ("CONTROLLER_PROFILE", cfg.controller, "control_profile", str),
         ("CONTROLLER_FINGERPRINT", cfg.controller, "control_fingerprint", str),
         ("CONTROLLER_SEARCH_FINGERPRINT", cfg.controller, "search_fingerprint", str),
