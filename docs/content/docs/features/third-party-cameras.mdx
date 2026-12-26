@@ -4,7 +4,7 @@ description: Pair ONVIF, older UniFi and Nest cameras with Keystone's virtual AI
 icon: Camera
 ---
 
-Keystone's virtual AI Port gives cameras that can't detect anything themselves Protect's own smart detections. Pair up to **10 HD** ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) or older UniFi cameras without smart detections, such as the G3 series, and they get native person, vehicle, animal, package and audio detections, plus custom zones, line crossing and loitering, all inside Protect. Ubiquiti's own AI Port takes three HD cameras. In Protect, Keystone's AI Port appears as `UP AI PORT X`.
+Keystone's virtual AI Port gives cameras that can't detect anything themselves Protect's own smart detections. Pair ONVIF cameras (Reolink, Amcrest, or Nest via Scrypted) or older UniFi cameras without smart detections, such as the G3 series, and they get native person, vehicle, animal, package and audio detections, plus custom zones, line crossing and loitering, all inside Protect. Ubiquiti's own AI Port takes three HD cameras. In Protect, Keystone's AI Port appears as `UP AI PORT X`.
 
 Paired cameras get, with alerts, timeline events and search:
 
@@ -51,7 +51,7 @@ Restart Keystone, then adopt the discovered **AI Port** in **UniFi Protect → U
 
 Pair your ONVIF cameras (or older UniFi cameras without smart detections) to the AI Port.
 
-Protect limits pairing by stream resolution. For one virtual AI Port (`UP AI PORT X`), plan for up to 10 cameras at 1080p, about 3 at 2K, or about 2 at 4K. For more, see [Scaling beyond one AI Port](#multiple-ai-ports).
+Protect sets the [pairing limit](/docs/cameras/#how-many-cameras) based on its version, the camera type, stream resolution and frame rate. For more cameras, see [Scaling beyond one AI Port](#multiple-ai-ports).
 
 </Step>
 <Step>
@@ -136,7 +136,7 @@ For [camera motion events](#camera-motion-events) on Nest cameras, see [Scrypted
 
 ## Scaling beyond one AI Port [#multiple-ai-ports]
 
-Protect limits how many cameras pair with one AI Port by [stream resolution](#enable-the-ai-port) and requires TCP `443` per AI Port. To add more virtual AI Ports, or to keep the AI Port off a NAS web UI's port `443`, run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs.
+Protect requires TCP `443` per AI Port. To add more virtual AI Ports, or to keep the AI Port off a NAS web UI's port `443`, run lightweight **AI-Port-only** instances (`device.enabled: false` / `KEYSTONE_DEVICE_ENABLED=false`) on separate LAN IPs.
 
 **No extra PostgreSQL, AI Key or CLIP RAM.** Setting `KEYSTONE_DEVICE_ENABLED=false` disables the virtual AI Key, search database sync, CLIP embeddings and VLM worker on the extra container, so it only runs the virtual AI Port (about 0.5 GB RAM, plus optional `KEYSTONE_FACES_ENABLED` / `KEYSTONE_LPR_ENABLED`). Your primary Keystone AI Key still handles Find Anything search and event descriptions for every camera on the console.
 

@@ -563,7 +563,7 @@ class OnvifMotionSource:
 class AiPortConfig:
     enabled: bool = False
     hostname: str = f"{DEFAULT_HOSTNAME}-aiport"
-    model: str = "UP AI PORT X"  # Supports up to 10x 1080p ONVIF cameras (3.0 capacity pts)
+    model: str = "UP AI PORT X"  # Protect allows 3.0 points for this profile.
     sysid: str = "0xa5f5"
     firmware_version: str = "5.0.0"
     mac: str = ""  # Auto-generated and persisted under <state_dir>/aiport if blank

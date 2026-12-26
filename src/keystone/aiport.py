@@ -939,7 +939,7 @@ class AnalyzerSnapshotFrames:
 
 
 class AiPortService:
-    """Emulates a native UniFi UP AI PORT X (0xa5f5) supporting up to 10x 1080p ONVIF cameras."""
+    """Emulates a UniFi UP AI PORT X (0xa5f5). Protect checks capacity before requesting a stream."""
 
     def __init__(
         self,
