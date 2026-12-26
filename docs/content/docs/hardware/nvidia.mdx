@@ -97,6 +97,22 @@ acceleration:
   provider: cuda
 ```
 
+## NVDEC video decoding [#nvdec]
+
+Set `acceleration.ffmpeg_hwaccel: nvdec` (or `KEYSTONE_ACCEL_FFMPEG_HWACCEL=nvdec`) to decode **AI Port analyzer streams** on the NVIDIA GPU. This setting leaves AI Key clip extraction and the inference provider unchanged. The default `auto` mode only tries VA-API or VideoToolbox.
+
+```yaml title="config.yaml"
+acceleration:
+  provider: cuda
+  ffmpeg_hwaccel: nvdec
+```
+
+Use a GPU with NVDEC support for your camera codec and an FFmpeg build with CUDA hardware acceleration. Keystone’s CUDA images request the NVIDIA `video` driver capability. If you override `NVIDIA_DRIVER_CAPABILITIES`, include `compute,utility,video` and recreate the container.
+
+Run `keystone doctor` to check that FFmpeg can decode and download a small H.264 frame. If this check fails at AI Port startup, Keystone logs a warning and uses software decoding. Keystone caches failures for 60 seconds, then retries on the next check.
+
+AI Port samples frames on the GPU, then downloads the sampled frames for resizing and JPEG encoding. If the decoder fails during analysis, AI Port switches the affected camera to software. The dashboard shows the active decoder for each camera.
+
 ## Fallback and status [#fallback]
 
 Keystone retries on CPU if CUDA initialization or inference fails, including non-finite outputs.

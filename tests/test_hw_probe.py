@@ -13,6 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,10 +42,12 @@ def linux_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(hw_probe, "permissions_allow_rw", lambda _path: False)
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
+    hw_probe._probe_nvdec.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
     yield dev, sysfs
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
+    hw_probe._probe_nvdec.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
 
 
@@ -163,6 +166,75 @@ def test_render_node_hint_blames_device_policy_when_permissions_allow(linux_devi
         )
     report = acceleration_diagnostics(AccelerationConfig(ffmpeg_device=str(render)), "ffmpeg")
     assert report["diagnostics"] == [expected]
+
+
+@pytest.mark.parametrize("failure", [None, "no-frame", "driver", "timeout", "executable"])
+def test_nvdec_probes_a_hardware_frame_once(linux_devices, monkeypatch, failure):
+    ffmpeg = "ffmpeg"
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert argv[0] == ffmpeg
+        assert argv[argv.index("-hwaccel") + 1] == "cuda"
+        assert argv[argv.index("-hwaccel_output_format") + 1] == "cuda"
+        assert "hwdownload,format=nv12" in argv
+        assert kwargs["input"].startswith(bytes.fromhex("0000000167"))
+        assert kwargs["check"] and kwargs["timeout"] == 5
+        if failure == "driver":
+            raise subprocess.CalledProcessError(1, argv)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
+        if failure == "executable":
+            raise FileNotFoundError
+        return SimpleNamespace(stdout=b"" if failure else bytes(128 * 128 * 3 // 2))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(acceleration, "available_providers", lambda: (CPU,))
+    config = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="nvdec")
+    assert hw_probe.probe_video_decode(ffmpeg, "auto", "") == (None, None)
+    assert not calls
+    report = acceleration_diagnostics(config, ffmpeg)
+    video = report["hardware"]["videoDecode"]
+    warning = acceleration.explicit_decode_warning(config, ffmpeg)
+    assert len(calls) == 1
+    if failure:
+        assert video == {"ready": False, "backend": "software", "device": None}
+        assert warning and "NVDEC" in warning and "software" in warning
+        assert any("NVIDIA_DRIVER_CAPABILITIES" in hint for hint in report["diagnostics"])
+    else:
+        assert video == {"ready": True, "backend": "nvdec", "device": None}
+        assert warning is None
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(subprocess.TimeoutExpired(["ffmpeg"], 5), id="timeout"),
+        pytest.param(subprocess.CalledProcessError(1, ["ffmpeg"]), id="driver"),
+        pytest.param(FileNotFoundError(), id="executable"),
+        pytest.param(SimpleNamespace(stdout=b"short"), id="truncated-frame"),
+    ],
+)
+def test_nvdec_retries_only_failed_probes_after_one_minute(linux_devices, monkeypatch, failure):
+    now = 100.0
+    monkeypatch.setattr(hw_probe.time, "monotonic", lambda: now)
+    run = Mock(side_effect=[failure, SimpleNamespace(stdout=bytes(128 * 128 * 3 // 2)), FileNotFoundError()])
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    now += 59
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    assert run.call_count == 1
+    now += 1
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == ("nvdec", None)
+    now += 3600
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == ("nvdec", None)
+    assert run.call_count == 2
+
+    hw_probe._probe_nvdec.cache_clear()
+    assert hw_probe.probe_video_decode("ffmpeg", "nvdec", "") == (None, None)
+    assert run.call_count == 3
 
 
 @pytest.mark.parametrize("failure", [None, "permission", "driver", "timeout", "executable"])

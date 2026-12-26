@@ -45,7 +45,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && find /usr/local/lib/python*/site-packages/nvidia -type d -name lib > /etc/ld.so.conf.d/keystone-cuda.conf \
     && ldconfig \
     && rm -f /tmp/cuda-requirements.txt /tmp/cuda-legacy-requirements.txt
-ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     NVIDIA_VISIBLE_DEVICES=all
 USER keystone
 

@@ -110,6 +110,8 @@ export interface AccelerationFallback {
   reason: string
 }
 
+export type VideoDecodeBackend = "vaapi" | "videotoolbox" | "nvdec"
+
 export interface AccelerationStatus {
   enabled?: boolean
   label?: string
@@ -133,7 +135,7 @@ export interface AccelerationStatus {
       deviceId: string | null
     }[]
     gpuDeviceFiles: string[]
-    videoDecode: { ready: boolean; backend: "vaapi" | "videotoolbox" | "software"; device: string | null }
+    videoDecode: { ready: boolean; backend: VideoDecodeBackend | "software"; device: string | null }
   }
   fallbacks?: Record<string, AccelerationFallback>
   diagnostics?: string[]
@@ -258,7 +260,7 @@ export interface PairedCamera {
   platesRecognized?: number
   packagesDetected?: number
   vaapiActive?: boolean
-  hwaccelBackend?: "vaapi" | "videotoolbox" | null
+  hwaccelBackend?: VideoDecodeBackend | null
 }
 
 export interface AiPortStatus {
