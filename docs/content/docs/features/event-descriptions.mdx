@@ -182,6 +182,29 @@ As a guide, these are times for a 3-frame caption on an Iris Xe laptop GPU (i7-1
 
 Captions share the GPU with detections, and the caption is what slows down when the GPU is busy. Measured on that GPU with CLIP ViT-L/14 (Keystone's per-event model) running in a loop beside captions, CLIP's median stayed at about 100 ms (p95 up to 113 ms, single runs up to about 0.5 s) against 99 ms idle.
 
+## Fallback provider [#fallback]
+
+If your vision server is sometimes off, restarting or loading its model, add `vision.fallback` so another model writes the captions meanwhile. For example, use a GPU server and fall back to the built-in model:
+
+```yaml title="config.yaml"
+vision:
+  provider: ollama
+  base_url: http://192.0.2.20:11434
+  model: qwen3.5:9b
+  fallback:
+    provider: openvino        # Or any other provider with its own base_url and model
+    model: qwen3-vl-2b
+```
+
+- **When it falls back:** on connection errors, timeouts and HTTP errors such as `401`, `404`, `429` and `5xx`. An empty answer, broken JSON or a request the server rejects (such as `400`) also falls back, but only for that caption.
+- **While the main server is down:** captions go straight to the fallback. Keystone checks the server in the background after 60 seconds, then doubles the wait up to 15 minutes, and never stops checking. It checks that the server lists the model, without running it. If the server responds but the check fails, for example because the API key can't list models, Keystone tries a caption once the wait reaches 15 minutes.
+- **Time limit:** `vision.timeout_seconds` covers both attempts. The main server gets that time, or what is left of Protect's window if that is shorter, minus the time the fallback usually needs. The fallback always keeps at least 15 seconds, or half the time if that is less. If the fallback is slow, such as a model on the CPU, raise `vision.timeout_seconds`.
+- **If both are down:** each caption still tries both.
+
+A built-in model that fails to load is loaded again on the same schedule. It loads at startup and stays in memory, so check [Speed](#openvino-speed) for its size.
+
+The dashboard's **Vision captions** card shows **On fallback** with the main server's error. Each event's details show the model that wrote its caption. `keystone doctor` reports the same state, and `/metrics` has `keystone_vision_answers_total` and `keystone_vision_backend_up`. See [every `fallback` key](/docs/reference/configuration/vision-and-search/#vision-fallback).
+
 ## Custom prompt [#custom-prompt]
 
 Set `vision.custom_prompt` to replace the built-in event caption prompt, for example to name local carriers. Start with `DEFAULT_SYSTEM_PROMPT` in [`src/keystone/vlm.py`](https://github.com/seeARMS/keystone/blob/main/src/keystone/vlm.py) or the [example configuration](https://github.com/seeARMS/keystone/blob/main/config.example.yaml).
@@ -390,7 +413,7 @@ These `vision` settings have defaults that suit most setups. [`vision`](/docs/re
 | --- | --- | --- |
 | `language` | `""` | Caption and AI Summary language, such as `French`. Empty, `English` or `en` uses the default. Override with `KEYSTONE_VISION_LANGUAGE`. Structured fields stay English. |
 | `keep_alive` | `30m` | How long Ollama keeps the model loaded between events. |
-| `timeout_seconds` | `75` | Time limit for each backend request. |
+| `timeout_seconds` | `75` | Time limit for each backend request, or for the whole caption with a [fallback](#fallback). |
 | `max_tokens` | `220` | Output budget for a caption. |
 | `num_ctx` | `4096` | Context size requested from Ollama. |
 | `max_image_side` | `960` | Longest side of each frame sent to the model. |

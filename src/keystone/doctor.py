@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping
 from contextlib import closing
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import urlopen
 
@@ -24,7 +25,7 @@ import yaml
 
 from . import hw_probe
 from .acceleration import acceleration_diagnostics
-from .config import Config, load_config
+from .config import Config, VisionConfig, load_config
 from .homebrew import resolve_tool
 from .macos_cli import default_config_path
 from .macos_postgres import PG_ADMIN_URL, PG_EXTENSIONS, PG_PORT, PG_SOCKET
@@ -338,30 +339,52 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None
     print(f"INFO  {label} on port {port}: {status}")
 
 
+def _daemon_status(cfg: Config) -> Any:
+    """``/api/status`` of the running daemon. Raises when it can't be read."""
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(
+        cfg.web.bind_host, cfg.web.bind_host
+    )
+    with closing(HTTPConnection(host, cfg.web.port, timeout=2)) as conn:
+        conn.request("GET", "/api/status")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError
+        return json.load(response)
+
+
+_STATUS_ERRORS = (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError)
+
+
+def _report_vision_failover(cfg: Config) -> None:
+    """Which backend has been answering, according to the running daemon."""
+    try:
+        backends = _daemon_status(cfg)["vision"]["failover"]
+        answers = ", ".join(f"{role} {backends[role]['captions']}" for role in ("primary", "fallback"))
+        down = [(role, backend["lastError"]) for role, backend in backends.items() if backend["down"]]
+    except _STATUS_ERRORS:
+        print("INFO  Vision fallback state unavailable from the running daemon")
+        return
+    print(f"INFO  Vision answers since startup: {answers}")
+    for role, error in down:
+        print(f"WARN  Vision {role} is down: {error}")
+
+
 def _report_discovery(cfg: Config) -> None:
     if not cfg.web.enabled:
         print("INFO  Discovery counters unavailable (dashboard disabled)")
         return
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(
-        cfg.web.bind_host, cfg.web.bind_host
-    )
     try:
-        with closing(HTTPConnection(host, cfg.web.port, timeout=2)) as conn:
-            conn.request("GET", "/api/status")
-            response = conn.getresponse()
-            if response.status != 200:
-                raise ValueError
-            status = json.load(response)
-            stats = status["discovery"]
-            received = stats["datagramsReceived"]
-            replies = stats["replyAttempts"]
-            errors = stats["socketErrors"]
-            announces = stats.get("unicastAnnounces", 0)
-            if not all(type(n) is int and n >= 0 for n in (received, replies, errors, announces)):
-                raise ValueError
-            devices = [d for d in (status.get("control") or {}, status.get("aiport") or {}) if d.get("enabled")]
-            adopted = bool(devices) and all(d.get("adopted") is True for d in devices)
-    except (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError):
+        status = _daemon_status(cfg)
+        stats = status["discovery"]
+        received = stats["datagramsReceived"]
+        replies = stats["replyAttempts"]
+        errors = stats["socketErrors"]
+        announces = stats.get("unicastAnnounces", 0)
+        if not all(type(n) is int and n >= 0 for n in (received, replies, errors, announces)):
+            raise ValueError
+        devices = [d for d in (status.get("control") or {}, status.get("aiport") or {}) if d.get("enabled")]
+        adopted = bool(devices) and all(d.get("adopted") is True for d in devices)
+    except _STATUS_ERRORS:
         print("INFO  Discovery counters unavailable from the running daemon")
         return
 
@@ -380,20 +403,20 @@ def _report_discovery(cfg: Config) -> None:
                   "system services with sudo keystone macos install-daemons.")
 
 
-def _report_local_vision(cfg: Config, check: Callable[[str, bool], None]) -> None:
-    """vision.provider openvino: the runtime is installed and the model is on disk or downloadable."""
+def _report_local_vision(vision: VisionConfig, check: Callable[[str, bool], None]) -> None:
+    """Provider openvino: the runtime is installed and the model is on disk or downloadable."""
     import importlib.util
 
     from .vlm_openvino import _MODEL_FILE, CATALOG, openvino_model_verified
 
     check("OpenVINO GenAI (local captions)", importlib.util.find_spec("openvino_genai") is not None)
-    spec = CATALOG.get(cfg.vision.model)
+    spec = CATALOG.get(vision.model)
     if spec is None:
-        check(f"Local vision model folder {cfg.vision.model}", Path(cfg.vision.model, _MODEL_FILE).is_file())
+        check(f"Local vision model folder {vision.model}", Path(vision.model, _MODEL_FILE).is_file())
         return
-    if openvino_model_verified(cfg.vision.model, Path(cfg.vision.model_dir)):
+    if openvino_model_verified(vision.model, Path(vision.model_dir)):
         check(f"Local vision model {spec['label']}", True)
-    elif cfg.vision.auto_download:
+    elif vision.auto_download:
         print(f"INFO  Local vision model {spec['label']} downloads on first use ({spec['size'] / 1e9:.1f} GB)")
     else:
         check(f"Local vision model {spec['label']} (vision.auto_download is off)", False)
@@ -494,11 +517,15 @@ def command(path: str | None) -> int:
         ports.insert(1, cfg.controller.search_port)
     for port in dict.fromkeys(ports):
         check(f"Protect {cfg.controller.host}:{port}", _tcp_open(cfg.controller.host, port))
-    if cfg.device.enabled and cfg.vision.provider.lower() == "ollama":
-        check("Ollama API", ollama_reachable(cfg.vision.base_url))
-    if cfg.device.enabled and cfg.vision.provider.lower() == "openvino":
-        _report_local_vision(cfg, check)
     if cfg.device.enabled:
+        fallback = cfg.vision.fallback_config()
+        for prefix, vision in (("", cfg.vision), ("Fallback ", fallback)):
+            if vision is not None and vision.provider == "ollama":
+                check(f"{prefix}Ollama API", ollama_reachable(vision.base_url))
+            elif vision is not None and vision.provider == "openvino":
+                _report_local_vision(vision, check)
+        if fallback is not None and cfg.web.enabled:
+            _report_vision_failover(cfg)
         _listener("AI Key TCP", cfg.device.bind_host, cfg.device.mgmt_port, socket.SOCK_STREAM)
     if cfg.aiport.enabled:
         _listener("AI Port TCP", cfg.effective_aiport_bind_host, cfg.aiport.mgmt_port, socket.SOCK_STREAM)

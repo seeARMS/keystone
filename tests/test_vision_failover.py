@@ -1,0 +1,638 @@
+"""Tests for ``vision.fallback``: failover, time budget, circuit breaker and recovery."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import AsyncIterator, Callable
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer, unused_port
+from PIL import Image
+
+from keystone import doctor, vision_failover
+from keystone.app import KeystoneRuntime
+from keystone.config import Config, VisionConfig, VisionFallbackConfig, load_config
+from keystone.metrics import render_metrics
+from keystone.vision_failover import FailoverVisionClient, create_vision_client
+from keystone.vlm import CameraNotAllowedError, VisionClient
+from keystone.vlm_openvino import OpenVinoCaptioner
+
+_buffer = BytesIO()
+Image.new("RGB", (64, 36), (80, 90, 100)).save(_buffer, format="JPEG")
+JPEG = _buffer.getvalue()
+
+
+class Backend:
+    """A vision server that answers in both API styles and can be broken in different ways."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.status = 200
+        self.delay = 0.0
+        self.answer = json.dumps({"description": f"Seen by {name}.", "tags": [], "subjects": []})
+        self.models = [name]
+        self.list_status = 200
+        self.captions = 0
+        self.probes = 0
+        self.keys: list[str | None] = []
+        self.url = ""
+
+    async def chat(self, request: web.Request) -> web.Response:
+        self.captions += 1
+        self.keys.append(request.headers.get("Authorization"))
+        await request.read()
+        await asyncio.sleep(self.delay)
+        if self.status != 200:
+            return web.Response(status=self.status, text="broken")
+        message = {"content": self.answer}
+        return web.json_response({"message": message, "choices": [{"message": message}]})
+
+    async def list_models(self, request: web.Request) -> web.Response:
+        self.probes += 1
+        self.keys.append(request.headers.get("Authorization"))
+        if self.list_status == 0:  # drop the connection
+            assert request.transport is not None
+            request.transport.close()
+        return web.json_response(
+            {"models": [{"name": m} for m in self.models], "data": [{"id": m} for m in self.models]},
+            status=self.list_status or 200,
+        )
+
+
+@pytest.fixture
+async def backends() -> AsyncIterator[tuple[Backend, Backend]]:
+    pair = Backend("primary-model"), Backend("fallback-model")
+    servers = []
+    for backend in pair:
+        app = web.Application()
+        for path in ("/api/chat", "/v1/chat/completions"):
+            app.router.add_post(path, backend.chat)
+        for path in ("/api/tags", "/v1/models"):
+            app.router.add_get(path, backend.list_models)
+        server = TestServer(app)
+        await server.start_server()
+        backend.url = str(server.make_url("")).rstrip("/")
+        servers.append(server)
+    yield pair
+    for server in servers:
+        await server.close()
+
+
+@pytest.fixture(autouse=True)
+def fast_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vision_failover, "RETRY_BASE_S", 0.05)
+    monkeypatch.setattr(vision_failover, "RETRY_MAX_S", 0.2)
+
+
+def _config(primary: Backend, fallback: Backend, **options: Any) -> VisionConfig:
+    return VisionConfig(**{
+        "provider": "ollama", "base_url": primary.url, "model": primary.name,
+        "fallback": VisionFallbackConfig(
+            provider="openai-compatible", base_url=fallback.url, model=fallback.name
+        ),
+    } | options)
+
+
+@pytest.fixture
+async def client(backends: tuple[Backend, Backend]) -> AsyncIterator[FailoverVisionClient]:
+    client = create_vision_client(_config(*backends, timeout_seconds=2.0))
+    assert isinstance(client, FailoverVisionClient)
+    yield client
+    await client.close()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def _no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a backend down for the whole test."""
+    monkeypatch.setattr(vision_failover, "RETRY_BASE_S", 60.0)
+    monkeypatch.setattr(vision_failover, "RETRY_MAX_S", 900.0)
+
+
+# ---------------------------------------------------------------------------
+# Failover
+# ---------------------------------------------------------------------------
+
+
+async def test_healthy_primary_answers_alone(client, backends):
+    primary, fallback = backends
+    result = await client.describe([JPEG])
+    assert result.description == "Seen by primary-model."
+    assert result.answered_by == {"role": "primary", "provider": "ollama", "model": "primary-model"}
+    assert (primary.captions, fallback.captions) == (1, 0)
+
+
+@pytest.mark.parametrize("status", [401, 404, 429, 500, 503])
+async def test_primary_error_falls_back_and_later_captions_skip_it(client, backends, monkeypatch, status):
+    _no_retry(monkeypatch)
+    primary, fallback = backends
+    primary.status = status
+    result = await client.describe([JPEG])
+    assert result.description == "Seen by fallback-model."
+    assert result.answered_by["role"] == "fallback"
+    await client.describe([JPEG])
+    assert (primary.captions, fallback.captions) == (1, 2)
+
+    state = client.status()
+    assert state["primary"]["down"] and f"HTTP {status}" in state["primary"]["lastError"]
+    assert state["primary"]["retryAt"] is None or state["primary"]["retryAt"] > time.time() * 1000
+    assert not state["fallback"]["down"] and state["fallback"]["captions"] == 2
+    assert client.ready and client.last_error is None
+
+
+async def test_unreachable_primary_falls_back(backends, monkeypatch):
+    _no_retry(monkeypatch)
+    client = create_vision_client(_config(*backends, base_url=f"http://127.0.0.1:{unused_port()}"))
+    try:
+        assert (await client.describe([JPEG])).answered_by["role"] == "fallback"
+        assert client.primary.down
+    finally:
+        await client.close()
+
+
+async def test_primary_timeout_leaves_time_for_the_fallback(client, backends, monkeypatch):
+    _no_retry(monkeypatch)
+    backends[0].delay = 30
+    started = time.monotonic()
+    result = await client.describe([JPEG])
+    assert result.answered_by["role"] == "fallback"
+    assert 0.9 < time.monotonic() - started < 2.0  # both attempts fit in vision.timeout_seconds
+    assert client.primary.down and "no answer within" in client.primary.last_error
+
+
+@pytest.mark.parametrize("answer", ["", '{"description": "Person at the'])
+async def test_unusable_answer_falls_back_for_this_request_only(client, backends, answer):
+    primary, _ = backends
+    primary.answer = answer
+    assert (await client.describe([JPEG])).answered_by["role"] == "fallback"
+    assert not client.primary.down and client.primary.last_error
+    await client.describe([JPEG])
+    assert primary.captions == 2
+
+
+async def test_rejected_request_does_not_mark_the_primary_down(client, backends):
+    backends[0].status = 400
+    assert (await client.describe([JPEG])).answered_by["role"] == "fallback"
+    assert not client.primary.down
+
+
+async def test_plain_text_answers_stay_usable(client, backends):
+    backends[0].answer = "A dog crosses the driveway."
+    result = await client.describe([JPEG])
+    assert (result.description, result.answered_by["role"]) == ("A dog crosses the driveway.", "primary")
+
+
+async def test_both_down_reports_both_errors_and_keeps_trying(client, backends, monkeypatch):
+    _no_retry(monkeypatch)
+    primary, fallback = backends
+    primary.status = fallback.status = 500
+    with pytest.raises(RuntimeError, match=r"primary \(ollama primary-model\).*HTTP 500.*fallback \(.*HTTP 500"):
+        await client.describe([JPEG])
+    assert not client.ready and "HTTP 500" in client.last_error
+
+    # With nothing else to ask, a caption still tries both, so it finds a server that came back.
+    primary.status = 200
+    assert (await client.describe([JPEG])).answered_by["role"] == "primary"
+    assert not client.primary.down and client.ready
+
+
+async def test_primary_marked_down_is_the_last_resort_when_the_fallback_fails(client, backends, monkeypatch):
+    _no_retry(monkeypatch)
+    primary, fallback = backends
+    primary.status = 500
+    await client.describe([JPEG])
+    primary.status, fallback.status = 200, 500
+    assert (await client.describe([JPEG])).answered_by["role"] == "primary"
+
+
+async def test_cancelling_a_caption_is_not_a_failure(client, backends):
+    backends[0].delay = 30
+    task = asyncio.create_task(client.describe([JPEG]))
+    await _until(lambda: backends[0].captions == 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not client.primary.down and backends[1].captions == 0
+
+
+async def test_camera_filter_applies_to_both(backends):
+    client = create_vision_client(_config(*backends, allowed_cameras=["front"]))
+    try:
+        with pytest.raises(CameraNotAllowedError):
+            await client.describe([JPEG], camera_id="back")
+        assert backends[0].captions == backends[1].captions == 0
+    finally:
+        await client.close()
+
+
+# ---------------------------------------------------------------------------
+# Time budget
+# ---------------------------------------------------------------------------
+
+
+async def test_primary_gets_the_time_the_fallback_does_not_need(backends):
+    client = create_vision_client(_config(*backends, timeout_seconds=75))
+    try:
+        # Nothing is known about the fallback yet, so the time is halved.
+        assert client._primary_limit(75) == 37.5
+        client.fallback.succeeded(4.0)
+        assert client._primary_limit(75) == 60
+        client.fallback.succeeded(24.0)
+        assert client._primary_limit(75) == 45
+        assert client._within_window(75, 1000, None) == 75
+        assert client._within_window(75, 1000, 1052) == 50
+        # The window has closed: the caption is for local history only.
+        assert client._within_window(75, 1000, 995) == 75
+    finally:
+        await client.close()
+
+
+async def test_short_protect_window_does_not_mark_the_primary_down(backends, monkeypatch):
+    monkeypatch.setattr(vision_failover, "_MIN_WINDOW_S", 0.1)
+    monkeypatch.setattr(vision_failover, "_CALLBACK_HEADROOM_S", 0.0)
+    backends[0].delay = 30
+    client = create_vision_client(_config(*backends, timeout_seconds=75))
+    try:
+        result = await client.describe([JPEG], deadline=time.monotonic() + 0.6)
+        assert result.answered_by["role"] == "fallback" and not client.primary.down
+    finally:
+        await client.close()
+
+
+# ---------------------------------------------------------------------------
+# Recovery
+# ---------------------------------------------------------------------------
+
+
+async def test_primary_returns_after_a_background_check(client, backends):
+    primary, _ = backends
+    primary.status, primary.list_status = 500, 0
+    await client.describe([JPEG])
+    await _until(lambda: primary.probes >= 3)
+    assert client.primary.down and primary.captions == 1  # checks never cost a caption
+
+    primary.status = primary.list_status = 200
+    await _until(lambda: not client.primary.down)
+    assert (await client.describe([JPEG])).answered_by["role"] == "primary"
+    assert client.primary.last_error is None and client.primary.retry_at is None
+
+
+async def test_checks_continue_far_past_the_longest_delay(client, backends, monkeypatch):
+    monkeypatch.setattr(vision_failover, "RETRY_BASE_S", 0.001)
+    monkeypatch.setattr(vision_failover, "RETRY_MAX_S", 0.002)
+    primary, _ = backends
+    primary.status, primary.list_status = 500, 0
+    await client.describe([JPEG])
+    await _until(lambda: primary.probes >= 40)
+    assert client.primary.down
+    primary.status = primary.list_status = 200
+    await _until(lambda: not client.primary.down)
+
+
+async def test_retry_delay_doubles_until_a_caption_succeeds(client, monkeypatch):
+    _no_retry(monkeypatch)
+    primary = client.primary
+    delays = []
+    for _ in range(6):
+        primary.failed("still broken", outage=True)
+        delays.append(primary._retry_delay())
+        primary._stop_recovery()
+        primary._mark_up()  # a check passed, but no caption has
+    assert delays == [60, 120, 240, 480, 900, 900]
+    primary.succeeded(1.0)
+    primary.failed("broken again", outage=True)
+    assert primary._retry_delay() == 60
+
+
+async def test_primary_waits_until_its_model_is_listed(client, backends, monkeypatch):
+    monkeypatch.setattr(vision_failover, "RETRY_MAX_S", 60.0)
+    primary, _ = backends
+    primary.status, primary.models = 404, ["another-model"]
+    await client.describe([JPEG])
+    await _until(lambda: "no longer lists primary-model" in client.primary.last_error)
+    assert client.primary.down
+    primary.status, primary.models = 200, ["primary-model"]
+    await _until(lambda: not client.primary.down)
+
+
+@pytest.mark.parametrize(("models", "list_status"), [([], 200), (["primary-model"], 403), (["primary-model"], 500)])
+async def test_inconclusive_checks_end_with_a_caption(client, backends, models, list_status):
+    primary, _ = backends
+    primary.status, primary.models, primary.list_status = 500, models, list_status
+    await client.describe([JPEG])
+    primary.status = 200
+    await _until(lambda: not client.primary.down)
+    assert (await client.describe([JPEG])).answered_by["role"] == "primary"
+
+
+@pytest.mark.parametrize(("provider", "path"), [
+    ("ollama", ""), ("ollama", "/api"), ("openai-compatible", ""), ("openai-compatible", "/v1"),
+    ("openai-compatible", "/v1/chat/completions"),
+])
+async def test_probe_finds_the_model_list(backends, provider, path):
+    backend = backends[0]
+    client = VisionClient(VisionConfig(provider=provider, base_url=backend.url + path, model=backend.name))
+    try:
+        assert await client.probe()
+        backend.models = [f"{backend.name}:latest"]
+        assert await client.probe()
+        backend.models = ["another-model"]
+        assert not await client.probe()
+        backend.list_status = 404  # no model list to check
+        assert await client.probe()
+        backend.list_status = 401
+        with pytest.raises(RuntimeError, match="401"):
+            await client.probe()
+        assert not client.ready
+        assert backend.captions == 0
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(("provider", "path"), [("anthropic", "/v1/models/m"), ("gemini", "/v1/models/m")])
+async def test_probe_looks_up_one_model(provider, path):
+    status = 200
+
+    async def handler(_request: web.Request) -> web.Response:
+        return web.json_response({"id": "m-20260101"}, status=status)  # an alias resolves to another ID
+
+    app = web.Application()
+    app.router.add_get(path, handler)
+    async with TestServer(app) as server:
+        client = VisionClient(VisionConfig(
+            provider=provider, base_url=str(server.make_url("/v1")), model="m", api_key="test-key"
+        ))
+        try:
+            assert await client.probe()
+            status = 404
+            assert not await client.probe()
+        finally:
+            await client.close()
+
+
+# ---------------------------------------------------------------------------
+# Built-in model as a backend
+# ---------------------------------------------------------------------------
+
+
+def _local_fallback(primary: Backend, tmp_path: Path) -> FailoverVisionClient:
+    return create_vision_client(VisionConfig(
+        provider="ollama", base_url=primary.url, model=primary.name,
+        fallback=VisionFallbackConfig(provider="openvino", model=str(tmp_path / "exported"), frame_layout="strip"),
+    ))
+
+
+async def test_built_in_fallback_that_fails_to_load_is_loaded_again_later(backends, tmp_path, monkeypatch):
+    loads = 0
+
+    def load(self: OpenVinoCaptioner) -> None:
+        nonlocal loads
+        loads += 1
+        self.state, self.last_error = ("ready", None) if loads >= 4 else ("failed", "GPU hang")
+
+    monkeypatch.setattr(OpenVinoCaptioner, "_load_sync", load)
+    client = _local_fallback(backends[0], tmp_path)
+    try:
+        await client.prepare()
+        assert client.fallback.down and client.fallback.last_error == "GPU hang"
+        assert client.ready and client.local is client.fallback.client.local
+        await _until(lambda: not client.fallback.down)
+        assert loads == 4 and backends[0].captions == 0
+    finally:
+        await client.close()
+
+
+async def test_cancelled_waits_share_one_model_load(tmp_path, monkeypatch):
+    loads = 0
+
+    def load(self: OpenVinoCaptioner) -> None:
+        nonlocal loads
+        loads += 1
+        time.sleep(0.2)
+        self.state = "ready"
+
+    monkeypatch.setattr(OpenVinoCaptioner, "_load_sync", load)
+    captioner = OpenVinoCaptioner(VisionConfig(provider="openvino", model=str(tmp_path)))
+    try:
+        for _ in range(3):
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.02):
+                    await captioner.prepare()
+        await captioner.prepare()
+        assert captioner.state == "ready" and loads == 1
+    finally:
+        captioner.close()
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+
+def _load(tmp_path: Path, vision: str, **options: Any) -> Config:
+    path = tmp_path / "config.yaml"
+    path.write_text(f"state_dir: {tmp_path.as_posix()}\nvision:\n{vision}", encoding="utf-8")
+    return load_config(path, **options)
+
+
+FALLBACK_YAML = """\
+  api_key: primary-secret
+  language: French
+  custom_prompt: Describe it.
+  extra_body: {reasoning_effort: none}
+  fallback:
+    provider: OpenAI-Compatible
+    base_url: http://192.0.2.30:8000/v1
+    model: backup
+"""
+
+
+def test_fallback_config_shares_prompts_but_no_backend_settings(tmp_path):
+    vision = _load(tmp_path, FALLBACK_YAML, use_env=False).vision
+    fallback = vision.fallback_config()
+    assert (fallback.provider, fallback.model) == ("openai-compatible", "backup")
+    assert (fallback.language, fallback.custom_prompt) == ("French", "Describe it.")
+    assert fallback.api_key == "" and fallback.extra_body == {}
+    assert fallback.fallback_config() is None
+
+
+async def test_primary_key_never_reaches_the_fallback(backends, monkeypatch):
+    primary, fallback = backends
+    primary.status = primary.list_status = 500
+    client = create_vision_client(_config(*backends, provider="openai-compatible", api_key="primary-secret"))
+    try:
+        await client.describe([JPEG])
+        await _until(lambda: primary.probes >= 1)
+    finally:
+        await client.close()
+    assert set(primary.keys) == {"Bearer primary-secret"} and fallback.keys == [None]
+
+
+def test_without_a_fallback_nothing_changes(tmp_path):
+    vision = _load(tmp_path, "  model: m\n", use_env=False).vision
+    assert vision.fallback_config() is None
+    client = create_vision_client(vision)
+    assert type(client) is VisionClient and not client.has_fallback
+    for provider in ("disabled", '""'):
+        assert _load(tmp_path, f"  fallback: {{provider: {provider}}}\n", use_env=False).vision.fallback_config() is None
+    assert _load(tmp_path, "  provider: disabled\n" + FALLBACK_YAML, use_env=False).vision.fallback_config() is None
+
+
+def test_fallback_env_overrides(tmp_path, monkeypatch):
+    monkeypatch.setenv("KEYSTONE_VISION_FALLBACK_PROVIDER", "ollama")
+    monkeypatch.setenv("KEYSTONE_VISION_FALLBACK_BASE_URL", "http://192.0.2.31:11434")
+    monkeypatch.setenv("KEYSTONE_VISION_FALLBACK_MODEL", "small")
+    monkeypatch.setenv("KEYSTONE_VISION_FALLBACK_API_KEY", "env-secret")
+    messages: list[tuple[int, str]] = []
+    fallback = _load(tmp_path, "  model: m\n", env_messages=messages).vision.fallback
+    assert (fallback.provider, fallback.base_url, fallback.model) == ("ollama", "http://192.0.2.31:11434", "small")
+    text = "\n".join(message for _, message in messages)
+    assert "vision.fallback.model=small" in text and "env-secret" not in text + repr(fallback)
+
+
+def test_openvino_fallback_uses_model_defaults_and_one_gpu_plugin(tmp_path):
+    cfg = _load(tmp_path, "  max_concurrency: 3\n  fallback: {provider: openvino}\n", use_env=False)
+    fallback = cfg.vision.fallback_config()
+    assert (fallback.model, fallback.frame_layout) == ("qwen3-vl-4b", "strip")
+    assert fallback.model_dir == str(cfg.state_dir / "models" / "vision")
+    assert cfg.vision.max_concurrency == 3 and cfg.vision.frame_layout == "separate"
+    assert cfg.acceleration.openvino_onnx_backend == "openvino"
+
+
+@pytest.mark.parametrize(("fallback", "error"), [
+    ("secret-value", "vision.fallback must be a mapping"),
+    ("[{api_key: secret-value}]", "vision.fallback must be a mapping"),
+    ("{model: m}", "vision.fallback.provider must be set"),
+    ("{provider: olama, api_key: secret-value}", "vision.fallback.provider must be one of"),
+    ("{provider: ollama, model: m}", "needs base_url and model"),
+    ("{provider: ollama, base_url: 'http://192.0.2.30'}", "needs base_url and model"),
+    ("{provider: openvino, frame_layout: grid}", "vision.fallback.frame_layout must be one of"),
+    ("{provider: openvino, extra_body: []}", "vision.fallback.extra_body must be a mapping"),
+    ("{provider: openvino, timeout_seconds: 0}", "vision.fallback.timeout_seconds must be above 0"),
+])
+def test_invalid_fallback_is_rejected_without_printing_it(tmp_path, fallback, error):
+    with pytest.raises(ValueError, match=error) as caught:
+        _load(tmp_path, f"  fallback: {fallback}\n", use_env=False)
+    assert "secret-value" not in str(caught.value)
+
+
+def test_two_built_in_models_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match="can't be openvino"):
+        _load(tmp_path, "  provider: openvino\n  fallback: {provider: openvino}\n", use_env=False)
+
+
+def test_missing_fallback_key_names_the_right_setting():
+    vision = VisionConfig(fallback=VisionFallbackConfig(
+        provider="openai", base_url="http://192.0.2.30", model="m", api_key="${UNSET_FALLBACK_KEY}"
+    ))
+    with pytest.raises(ValueError, match=r"^vision\.fallback\.api_key references unset"):
+        create_vision_client(vision)
+
+
+# ---------------------------------------------------------------------------
+# Status, metrics and doctor
+# ---------------------------------------------------------------------------
+
+
+async def test_status_and_metrics_show_both_backends(backends, tmp_path, monkeypatch):
+    _no_retry(monkeypatch)
+    config = Config(state_dir=tmp_path, vision=_config(*backends))
+    runtime = KeystoneRuntime(config)
+    backends[0].status = 503
+    try:
+        await runtime.vision.describe([JPEG])
+        status = runtime.get_status()
+    finally:
+        await runtime.vision.close()
+        await runtime.embedder.close()
+        runtime.history.close()
+    vision = status["vision"]
+    assert vision["ready"] and vision["lastError"] is None and "local" not in vision
+    assert vision["failover"]["primary"]["down"]
+    assert vision["failover"]["fallback"] | {"captions": 1, "down": False, "model": "fallback-model"} == (
+        vision["failover"]["fallback"]
+    )
+    json.dumps(vision, allow_nan=False)
+    text = render_metrics(status)
+    assert 'keystone_vision_answers_total{backend="fallback"} 1' in text
+    assert 'keystone_vision_backend_up{backend="primary"} 0' in text
+    assert 'keystone_vision_backend_up{backend="fallback"} 1' in text
+
+
+def test_doctor_reports_which_backend_answers(monkeypatch, capsys):
+    status = {"vision": {"failover": {
+        "primary": {"captions": 7, "down": True, "lastError": "HTTP 500"},
+        "fallback": {"captions": 3, "down": False, "lastError": None},
+    }}}
+    response = MagicMock(status=200)
+    response.read.side_effect = lambda *_: json.dumps(status).encode()
+    monkeypatch.setattr(doctor, "HTTPConnection", MagicMock(
+        return_value=MagicMock(getresponse=MagicMock(return_value=response))
+    ))
+    doctor._report_vision_failover(Config())
+    out = capsys.readouterr().out
+    assert "primary 7, fallback 3" in out and "WARN  Vision primary is down: HTTP 500" in out
+    status.clear()
+    doctor._report_vision_failover(Config())
+    assert "unavailable" in capsys.readouterr().out
+
+
+async def test_failover_is_logged_once_per_outage(client, backends, monkeypatch, caplog):
+    _no_retry(monkeypatch)
+    backends[0].status = 500
+    with caplog.at_level(logging.INFO, logger="keystone.vision_failover"):
+        for _ in range(3):
+            await client.describe([JPEG])
+    assert sum("is down" in record.message for record in caplog.records) == 1
+
+
+async def test_generate_json_fails_over(client, backends):
+    backends[0].status = 500
+    assert client.json_ready
+    result = await client.generate_json(
+        "Read it", [JPEG], system_prompt="", schema=None, schema_name="x", max_tokens=50, temperature=0
+    )
+    assert result["model"] == "fallback-model" and result["data"]["description"] == "Seen by fallback-model."
+
+
+async def test_generate_json_uses_a_gemini_fallback_without_a_base_url(backends, monkeypatch):
+    client = create_vision_client(VisionConfig(
+        provider="ollama", base_url=backends[0].url, model=backends[0].name,
+        fallback=VisionFallbackConfig(provider="gemini", model="m", api_key="test-key"),
+    ))
+    monkeypatch.setattr(client.fallback.client, "_call_gemini", AsyncMock(return_value='{"plate": "ABC"}'))
+    backends[0].status = 500
+    try:
+        result = await client.generate_json(
+            "Read it", [JPEG], system_prompt="", schema=None, schema_name="x", max_tokens=50, temperature=0
+        )
+    finally:
+        await client.close()
+    assert result["provider"] == "gemini" and result["data"] == {"plate": "ABC"}
+
+
+@pytest.mark.parametrize("url", ["http://user:url-secret@127.0.0.1:99999", "ftp://user:url-secret@127.0.0.1"])
+async def test_status_hides_credentials_in_a_base_url(url):
+    # aiohttp's error for a URL it can't use is the URL itself.
+    client = create_vision_client(VisionConfig(
+        provider="ollama", base_url=url, model="m",
+        fallback=VisionFallbackConfig(provider="openai-compatible", base_url=url, model="m"),
+    ))
+    try:
+        with pytest.raises(RuntimeError, match="check base_url") as error:
+            await client.describe([JPEG])
+        assert "url-secret" not in json.dumps(client.status()) + str(error.value)
+    finally:
+        await client.close()

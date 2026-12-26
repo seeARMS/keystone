@@ -11,7 +11,7 @@ import secrets
 import shlex
 import socket
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,8 @@ from .hw_probe import DEFAULT_VAAPI_DEVICE
 from .peer_networks import normalize_trusted_peers
 
 LOG = logging.getLogger(__name__)
+
+VISION_PROVIDERS = ("ollama", "openai", "openai-compatible", "anthropic", "gemini", "workers-ai", "openvino")
 
 
 def _normalize_allowed_cameras(raw: Any, key: str) -> list[str]:
@@ -166,6 +168,38 @@ class DeviceConfig:
 
 
 @dataclass
+class VisionFallbackConfig:
+    """``vision.fallback``: the backend that captions while the ``vision`` one is down.
+
+    Only backend settings live here, and none are inherited, so the primary's key never reaches
+    another server. Prompts, language, frames and camera filters come from ``vision``.
+    """
+
+    provider: str = ""  # Any vision.provider. "" or "disabled" turns the fallback off.
+    base_url: str = ""
+    model: str = ""
+    api_key: str = field(default="", repr=False)
+    keep_alive: str = PerceptionVisionConfig.keep_alive
+    timeout_seconds: float = PerceptionVisionConfig.timeout_seconds
+    max_tokens: int = PerceptionVisionConfig.max_tokens
+    reasoning_max_tokens: int = PerceptionVisionConfig.reasoning_max_tokens
+    reasoning_first: bool = PerceptionVisionConfig.reasoning_first
+    num_ctx: int = PerceptionVisionConfig.num_ctx
+    max_image_side: int = PerceptionVisionConfig.max_image_side
+    frame_layout: str = PerceptionVisionConfig.frame_layout
+    extra_body: dict[str, Any] = field(default_factory=dict, repr=False)
+    multimodal_content_order: str = PerceptionVisionConfig.multimodal_content_order
+    structured_output: str = PerceptionVisionConfig.structured_output
+    device: str = ""
+    model_dir: str = ""
+    auto_download: bool = True
+
+    @property
+    def enabled(self) -> bool:
+        return self.provider not in {"", "disabled"}
+
+
+@dataclass
 class VisionConfig(PerceptionVisionConfig):
     """``vision:`` settings: the shared caption settings plus Keystone's scheduling options."""
 
@@ -183,6 +217,18 @@ class VisionConfig(PerceptionVisionConfig):
     device: str = ""
     model_dir: str = ""
     auto_download: bool = True
+    fallback: VisionFallbackConfig = field(default_factory=VisionFallbackConfig)
+
+    def fallback_config(self) -> VisionConfig | None:
+        """Complete settings for the fallback's client, or None without a fallback."""
+        if not self.captions_enabled or not self.fallback.enabled:
+            return None
+        settings = {item.name: getattr(self, item.name) for item in fields(VisionConfig)}
+        return _FallbackVisionConfig(**settings | vars(self.fallback) | {"fallback": VisionFallbackConfig()})
+
+
+class _FallbackVisionConfig(VisionConfig):
+    section = "vision.fallback"
 
 
 @dataclass
@@ -732,8 +778,9 @@ class Config:
             self.faces.model_dir = str(self.state_dir / "models" / "face")
         if not self.enhance.model_dir:
             self.enhance.model_dir = str(self.state_dir / "models" / "gfpgan")
-        if not self.vision.model_dir:
-            self.vision.model_dir = str(self.state_dir / "models" / "vision")
+        for backend in (self.vision, self.vision.fallback):
+            if not backend.model_dir:
+                backend.model_dir = str(self.state_dir / "models" / "vision")
         if not self.acceleration.openvino_cache_dir:
             self.acceleration.openvino_cache_dir = str(self.state_dir / "ov_cache")
         self.validate_controller()
@@ -743,7 +790,7 @@ class Config:
         if self.acceleration.openvino_onnx_backend == "auto":
             # Two OpenVINO GPU plugins in one process can crash the caption model (see ort_runtime).
             # Only the AI Key starts a caption client, so an AI-Port-only instance keeps ONNX Runtime.
-            captions = self.device.enabled and self.vision.provider == "openvino"
+            captions = self.device.enabled and "openvino" in (self.vision.provider, self.vision.fallback.provider)
             self.acceleration.openvino_onnx_backend = "openvino" if captions else "onnxruntime"
         self.validate_cameras()
         self.validate_search()
@@ -1267,28 +1314,15 @@ class Config:
 
     def validate_vision(self) -> None:
         """Normalize and validate vision.* request, token budget and cross-camera settings."""
-        from keystone_perception.vlm import (
-            SUBJECT_TYPES,
-            VISION_MULTIMODAL_CONTENT_ORDERS,
-            VISION_STRUCTURED_OUTPUTS,
-            normalize_frame_layout,
-            normalize_vision_option,
-        )
+        from keystone_perception.vlm import SUBJECT_TYPES
 
-        if isinstance(self.vision.process_past_deadline, str):
-            self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
-        if isinstance(self.vision.auto_download, str):
-            self.vision.auto_download = _as_bool(self.vision.auto_download)
-        if str(self.vision.provider or "").strip().lower() == "openvino":
-            from .vlm_openvino import normalize_openvino_model
-
-            self.vision.provider = "openvino"
-            self.vision.model = normalize_openvino_model(self.vision.model, ollama_default=DEFAULT_VISION_MODEL)
-            self.vision.device = str(self.vision.device or "").strip()
+        _normalize_vision_backend(self.vision)
+        if self.vision.provider == "openvino":
             # One local model runs one caption at a time; more would only queue on the GPU.
             self.vision.max_concurrency = 1
-        if isinstance(self.vision.reasoning_first, str):
-            self.vision.reasoning_first = _as_bool(self.vision.reasoning_first)
+        self._validate_vision_fallback()
+        if isinstance(self.vision.process_past_deadline, str):
+            self.vision.process_past_deadline = _as_bool(self.vision.process_past_deadline)
         object_types = self.vision.caption_object_types
         if isinstance(object_types, str):
             object_types = object_types.split(",")
@@ -1311,24 +1345,10 @@ class Config:
         self.vision.allowed_cameras = _normalize_allowed_cameras(
             self.vision.allowed_cameras, "vision.allowed_cameras"
         )
-        self.vision.frame_layout = normalize_frame_layout(self.vision.frame_layout)
-        if self.vision.provider == "openvino" and self.vision.frame_layout == "separate":
-            # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
-            # 32x32 px, so a 3-frame strip is ~430 image tokens against ~1,500 for three 960 px frames.
-            self.vision.frame_layout = "strip"
-        self.vision.multimodal_content_order = normalize_vision_option(
-            "multimodal_content_order",
-            self.vision.multimodal_content_order,
-            VISION_MULTIMODAL_CONTENT_ORDERS,
-        )
-        self.vision.structured_output = normalize_vision_option(
-            "structured_output", self.vision.structured_output, VISION_STRUCTURED_OUTPUTS
-        )
         # YAML reads unquoted no/yes/on/off as booleans (e.g. Norwegian "no").
         if self.vision.language is not None and not isinstance(self.vision.language, str):
             raise ValueError('vision.language must be text; quote YAML values such as "no"')
         self.vision.cross_camera_context_seconds = max(0, int(self.vision.cross_camera_context_seconds))
-        self.vision.reasoning_max_tokens = max(0, int(self.vision.reasoning_max_tokens))
         self.vision.cross_camera_min_similarity = float(self.vision.cross_camera_min_similarity)
         if not 0.0 <= self.vision.cross_camera_min_similarity <= 1.0:
             raise ValueError("vision.cross_camera_min_similarity must be between 0.0 and 1.0")
@@ -1345,7 +1365,64 @@ class Config:
         )
         if not 0.0 <= self.faces.propagation_companion_min_similarity <= 1.0:
             raise ValueError("faces.propagation_companion_min_similarity must be between 0.0 and 1.0")
-        self.vision.provider = self.vision.provider.strip().lower()
+
+    def _validate_vision_fallback(self) -> None:
+        fallback = self.vision.fallback
+        if not fallback.provider and replace(fallback, model_dir="") != VisionFallbackConfig():
+            raise ValueError("vision.fallback.provider must be set to use vision.fallback")
+        _normalize_vision_backend(fallback, "fallback.")
+        if not fallback.enabled:
+            return
+        if fallback.provider not in VISION_PROVIDERS:
+            raise ValueError(
+                f"vision.fallback.provider must be one of {VISION_PROVIDERS} or disabled (got {fallback.provider!r})"
+            )
+        if fallback.provider == "openvino":
+            if self.vision.provider == "openvino":
+                raise ValueError(
+                    "vision.fallback.provider can't be openvino when vision.provider is: the built-in model "
+                    "already falls back to the CPU. Use another provider for one of them."
+                )
+        elif not fallback.model or not (fallback.base_url or fallback.provider == "gemini"):
+            raise ValueError(f"vision.fallback needs base_url and model with provider {fallback.provider}")
+        for name, backend in (("vision", self.vision), ("vision.fallback", fallback)):
+            backend.timeout_seconds = float(backend.timeout_seconds)
+            if not backend.timeout_seconds > 0:
+                raise ValueError(f"{name}.timeout_seconds must be above 0 with a fallback provider")
+
+
+def _normalize_vision_backend(backend: VisionConfig | VisionFallbackConfig, prefix: str = "") -> None:
+    """Normalize the settings ``vision`` and ``vision.fallback`` share."""
+    from keystone_perception.vlm import (
+        VISION_FRAME_LAYOUTS,
+        VISION_MULTIMODAL_CONTENT_ORDERS,
+        VISION_STRUCTURED_OUTPUTS,
+        normalize_vision_option,
+    )
+
+    backend.provider = str(backend.provider or "").strip().lower()
+    for key in ("auto_download", "reasoning_first"):
+        if isinstance(value := getattr(backend, key), str):
+            setattr(backend, key, _as_bool(value))
+    if backend.provider == "openvino":
+        from .vlm_openvino import normalize_openvino_model
+
+        backend.model = normalize_openvino_model(backend.model, ollama_default=DEFAULT_VISION_MODEL)
+        backend.device = str(backend.device or "").strip()
+    backend.frame_layout = normalize_vision_option(
+        f"{prefix}frame_layout", backend.frame_layout or "separate", VISION_FRAME_LAYOUTS
+    )
+    if backend.provider == "openvino" and backend.frame_layout == "separate":
+        # One labelled strip keeps prefill short on a local model: Qwen3-VL spends a token per
+        # 32x32 px, so a 3-frame strip is ~430 image tokens against ~1,500 for three 960 px frames.
+        backend.frame_layout = "strip"
+    backend.multimodal_content_order = normalize_vision_option(
+        f"{prefix}multimodal_content_order", backend.multimodal_content_order, VISION_MULTIMODAL_CONTENT_ORDERS
+    )
+    backend.structured_output = normalize_vision_option(
+        f"{prefix}structured_output", backend.structured_output, VISION_STRUCTURED_OUTPUTS
+    )
+    backend.reasoning_max_tokens = max(0, int(backend.reasoning_max_tokens))
 
 
 _BOOL_STRINGS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
@@ -1527,8 +1604,13 @@ def load_config(
         if not isinstance(raw, dict):
             raise ValueError(f"Config file must be a YAML mapping: {path}")
         vision = raw.get("vision")
-        if isinstance(vision, dict) and not isinstance(vision.get("extra_body", {}), dict):
-            raise ValueError("vision.extra_body must be a mapping")
+        fallback = vision.get("fallback") if isinstance(vision, dict) else None
+        # Name the key only: the value can hold an API key.
+        if fallback is not None and not isinstance(fallback, dict):
+            raise ValueError("vision.fallback must be a mapping")
+        for name, section in (("vision", vision), ("vision.fallback", fallback)):
+            if isinstance(section, dict) and not isinstance(section.get("extra_body", {}), dict):
+                raise ValueError(f"{name}.extra_body must be a mapping")
         unknown_keys: list[str] = []
         _merge_dict(cfg, raw, unknown_keys)
         for key in unknown_keys:
@@ -1656,6 +1738,12 @@ def load_config(
             float,
         ),
         ("VISION_CROSS_CAMERA_MAX_SIGHTINGS", cfg.vision, "cross_camera_max_sightings", int),
+        ("VISION_FALLBACK_PROVIDER", cfg.vision.fallback, "provider", str),
+        ("VISION_FALLBACK_BASE_URL", cfg.vision.fallback, "base_url", str),
+        ("VISION_FALLBACK_MODEL", cfg.vision.fallback, "model", str),
+        ("VISION_FALLBACK_API_KEY", cfg.vision.fallback, "api_key", str),
+        ("VISION_FALLBACK_TIMEOUT", cfg.vision.fallback, "timeout_seconds", float),
+        ("VISION_FALLBACK_DEVICE", cfg.vision.fallback, "device", str),
         ("ACCEL_ENABLED", cfg.acceleration, "enabled", _as_bool),
         ("ACCEL_PROVIDER", cfg.acceleration, "provider", str),
         ("ACCEL_CPU_MODELS", cfg.acceleration, "cpu_models", lambda value: value.split(",")),

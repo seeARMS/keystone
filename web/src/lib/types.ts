@@ -76,6 +76,19 @@ export interface VisionStatus {
   protectAiSummary?: boolean
   /** vision.provider openvino: the built-in caption model. */
   local?: VisionLocalStatus
+  /** Present with vision.fallback configured. */
+  failover?: { primary?: VisionBackendStatus; fallback?: VisionBackendStatus }
+}
+
+export interface VisionBackendStatus {
+  provider?: string
+  model?: string
+  down?: boolean
+  lastError?: string | null
+  lastErrorAt?: number | null
+  retryAt?: number | null
+  captions?: number
+  local?: VisionLocalStatus
 }
 
 export interface VisionLocalStatus {
@@ -377,6 +390,8 @@ export interface FeedEvent {
   indexedObjects?: number
   elapsedMs?: number
   captionSkipped?: string
+  /** The vision backend that answered, with vision.fallback configured. */
+  answeredBy?: { role?: string; provider?: string; model?: string }
   thumbnail?: string
   backend?: string
   [key: string]: unknown

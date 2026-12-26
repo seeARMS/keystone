@@ -10,6 +10,7 @@ import type {
   PairedCamera,
   PlateRead,
   VisionLocalStatus,
+  VisionStatus,
   WorkerStatus,
 } from "@/lib/types"
 
@@ -887,6 +888,19 @@ export function deriveServices(
           pct: Math.min(100, Math.round((num(local?.downloadedBytes) / num(local?.sizeBytes)) * 100)),
         }
       : undefined
+  const { primary, fallback } = obj<NonNullable<VisionStatus["failover"]>>(vis.failover)
+  const primaryDown = vOn && primary?.down === true
+  const backendError = primaryDown ? primary : fallback
+  const failoverRows: Row[] = fallback
+    ? [
+        {
+          label: "Fallback",
+          value: `${str(fallback.model)} · ${fallback.down ? "down" : primaryDown ? "answering" : "standby"}`,
+          title: errorText(fallback.lastError) || undefined,
+        },
+        { label: "Answered", value: `${fmtInt(primary?.captions)} primary · ${fmtInt(fallback.captions)} fallback` },
+      ]
+    : []
   const vision: ServiceView = {
     id: "vision",
     title: "Vision captions",
@@ -896,11 +910,18 @@ export function deriveServices(
         ? { tone: "error" as const, state: "Failing" }
         : localState === "downloading" || localState === "loading"
           ? { tone: "info" as const, state: localState === "downloading" ? "Downloading" : "Loading" }
+          : primaryDown
+          ? { tone: "warn" as const, state: "On fallback" }
           : wActive > 0
           ? { tone: "info" as const, state: "Running" }
           : { tone: "ok" as const, state: "Ready" }),
     ...(vOn && authError
       ? { error: authError, errorLabel: local ? "Caption model error" : "Vision backend error" }
+      : vOn && backendError?.down
+        ? {
+            error: errorText(backendError.lastError) || "Not answering",
+            errorLabel: primaryDown ? "Primary vision backend is down" : "Fallback vision backend is down",
+          }
       : vOn && streak > 0 && str(wrk.captionLastError)
         ? {
             error: str(wrk.captionLastError),
@@ -928,7 +949,7 @@ export function deriveServices(
         ]
       : [],
     rows: vOn
-      ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }, ...localRows]
+      ? [{ label: "Latency", value: `${fmtLatency(lat.avg)} avg · ${fmtLatency(lat.last)} last` }, ...failoverRows, ...localRows]
       : [],
     progress: vOn ? localProgress : undefined,
     stats: vOn
