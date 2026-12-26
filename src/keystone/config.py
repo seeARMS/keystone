@@ -320,6 +320,10 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    relay_timestamps: str | None = None
+
+
+RELAY_TIMESTAMP_MODES = ("camera", "smooth")
 
 
 def lookup_camera_config(
@@ -788,6 +792,13 @@ class Config:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
                 raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            if entry.relay_timestamps is not None:
+                mode = str(entry.relay_timestamps).strip().lower()
+                if mode not in RELAY_TIMESTAMP_MODES:
+                    raise ValueError(
+                        f"cameras.{key}.relay_timestamps must be one of: {', '.join(RELAY_TIMESTAMP_MODES)}"
+                    )
+                entry.relay_timestamps = mode
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1429,6 +1440,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                relay_timestamps=entry.get("relay_timestamps"),
             )
     return parsed
 

@@ -291,6 +291,22 @@ Once the camera clock calibrates, Keystone processes short bursts in order. It b
 
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
 
+### Smoothed relay timestamps [#relay-timestamps]
+
+Some cameras, such as the TP-Link Tapo C120, send RTSP timestamps in bursts: many frames repeat the previous timestamp and then jump ahead. Protect records them as they arrive, and its web player can stutter at a few frames per second with multi-second freezes. For such a camera, set `relay_timestamps: smooth` under its MAC address in `cameras`:
+
+```yaml title="config.yaml"
+cameras:
+  "02:00:00:00:00:01":
+    relay_timestamps: smooth
+```
+
+In this mode the relay stamps video by arrival time and evens out the bursts while following the camera's real frame rate, which can drop in low light. Audio is stamped on an even AAC sample cadence that stays locked to the same clock, so it can't drift away from the video over a long-running stream. If the camera's link stalls and then delivers its backlog all at once, those frames fill the gap they belong to. If they never arrive, the timeline moves forward to the current time. When a camera switches to a much lower frame rate, expect one such jump while the relay learns the new rate. Protect's timeline is anchored from the video when it connects, and corrected later only if that anchor turns out to be off. Detections use the same anchor, so they line up with the recording even after a stall. The default, `camera`, keeps the camera's own timestamps.
+
+The setting applies to the main and sub-stream relays, and `aiport.camera_clock` is off for a camera that uses it. While the relay re-encodes with VA-API, timestamps aren't smoothed and the camera clock stays off, so that camera uses the default timing. Remove `relay_timestamps: smooth` to use the camera clock there.
+
+If you use the Protect camera ID instead of the MAC address, Keystone applies the setting once it has looked the ID up, which restarts that camera's stream once after pairing.
+
 ## ONVIF sub-stream relay [#substreams]
 
 Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries the camera's ONVIF Media service to find a lower-resolution H.264 sub-stream for Protect's `video2` (Medium/live grid) and `video3` (Low) channels, while keeping `video1` (High/recording) and local AI analysis on the full main stream.

@@ -225,6 +225,7 @@ acceleration:
 #                                     # (e.g. >= 0.35): very low values such as 0.25 can produce false boxes.
 #   "02:00:00:00:00:01":
 #     substream_discovery: false    # Skip ONVIF substream discovery for this camera
+#     relay_timestamps: smooth      # Even out bursty RTSP timestamps (e.g. Tapo C120); default camera
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.
