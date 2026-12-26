@@ -583,6 +583,7 @@ class AiPortConfig:
     detect_fps: float = 1.0
     camera_clock: str = ""  # Experimental: ALL or one Protect camera device ID
     camera_motion_events: str = "off"
+    ordinary_motion_events: bool | str | None = None
     onvif_motion_sources: dict[str, OnvifMotionSource] = field(default_factory=dict)
     analyze_max_width: int = 960  # Analyzer frame width cap (never upscales); min 320
     # Width of the frames smart-detection snapshots are cropped from (never upscales). Above
@@ -701,6 +702,13 @@ class Config:
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
             self.aiport.enabled = _as_bool(self.aiport.enabled)
+        motion_mode = self.aiport.ordinary_motion_events
+        if isinstance(motion_mode, str):
+            motion_mode = motion_mode.strip().lower()
+            motion_mode = _as_bool(motion_mode) if motion_mode in _BOOL_STRINGS else motion_mode
+        if motion_mode is not None and not isinstance(motion_mode, bool) and motion_mode != "auto":
+            raise ValueError("aiport.ordinary_motion_events must be true, false, or auto")
+        self.aiport.ordinary_motion_events = motion_mode
         if not self.device.enabled and not self.aiport.enabled:
             raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
@@ -1584,6 +1592,7 @@ def load_config(
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
+        ("AIPORT_ORDINARY_MOTION_EVENTS", cfg.aiport, "ordinary_motion_events", str),
         ("AIPORT_MOTION_CROPS", cfg.aiport, "motion_crops", int),
         ("AIPORT_MOTION_CROP_TYPES", cfg.aiport, "motion_crop_types", _as_str_list),
         ("AIPORT_MOTION_CROP_CLIP_ANIMALS", cfg.aiport, "motion_crop_clip_animals", _as_bool),

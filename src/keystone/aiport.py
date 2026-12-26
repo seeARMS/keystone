@@ -2197,8 +2197,9 @@ class AiPortService:
             if not self._is_current(epoch):
                 return {"status": "error", "description": "device reset"}
             key = normalize_camera_id(str(payload.get("deviceID") or ""))
-            if self.config.aiport.camera_motion_events == "auto" and key:
-                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload))
+            mode = self.config.aiport.ordinary_motion_events
+            if key and (mode is not None or self.config.aiport.camera_motion_events == "auto"):
+                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload)) if mode is not False else None
                 if self._motion_policies.get(key) != policy:
                     if policy is None:
                         self._motion_policies.pop(key, None)
@@ -3475,22 +3476,30 @@ class AiPortService:
             age = frame_mono_ms - occurrence_ms
             edge_wall, edge_stream = wall_ms - age, max(0, stream_ms - age)
             was_active = cam.tracker.camera_motion is True
+            interval = cam.tracker._camera_interval
             messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream)
             policy = None if cam.exclude_zones else self._motion_policies.get(key)
             if active is None:
                 cam.basic_motion.discard_unconfirmed(edge_wall, edge_stream)
             elif not was_active and cam.tracker.camera_motion is True:
                 cam.basic_motion.begin(policy if occurrence_ms >= cam.basic_policy_since_ms else None)
+            if (policy and self.config.aiport.ordinary_motion_events is True and interval and interval.published_smart
+                    and active is False and cam.tracker.camera_motion is False
+                    and edge_wall > interval.start_wall_ms and edge_stream >= interval.start_stream_ms):
+                messages[:0] = [
+                    ("EventSmartMotion", cam.tracker._motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
+                    ("EventSmartMotion", cam.tracker._motion_edge("stop", edge_wall, edge_stream)),
+                ]
             if messages and messages[0][0] == "EventSmartMotion":
-                (_, start), (_, stop) = messages
+                (_, start), (_, stop), *messages = messages
                 last_edge = not cam.motion_edges or cam.motion_edges[0][1] > frame_mono_ms
                 current = sample if last_edge and frame_mono_ms >= cam.basic_policy_since_ms else None
                 cam.basic_motion.enqueue(start, stop, policy, current)
             else:
                 if active is False and cam.tracker.camera_motion is False:
                     cam.basic_motion.begin(None)
-                for _, payload in messages:
-                    await self._emit_smart_event(cam, payload)
+            for _, payload in messages:
+                await self._emit_smart_event(cam, payload)
         if (sample and not cam.exclude_zones and key in self._motion_policies
                 and frame_mono_ms >= cam.basic_policy_since_ms
                 and (cam.tracker.camera_motion is not None or cam.motion_subscription == "subscribed")):

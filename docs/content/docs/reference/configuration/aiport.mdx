@@ -56,6 +56,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
 | `onvif_motion_sources.<mac>.password_env` | empty | — | Name of the environment variable that holds the password. Requires `username`. If the variable is unset, that camera reports `credential-unavailable` and keeps frame motion. |
 | `onvif_motion_sources.<mac>.source_token` | empty | — | On a multi-input encoder, the source token for the paired input, such as `VideoSource_1` |
+| `ordinary_motion_events` | unset | `KEYSTONE_AIPORT_ORDINARY_MOTION_EVENTS` | `true` reports eligible ordinary motion regardless of smart detections. `false` disables ordinary motion events. `auto` reports ordinary motion only for intervals without a qualifying smart event. Omit to follow the existing `camera_motion_events` setting. |
 
 ```yaml title="config.yaml"
 aiport:
