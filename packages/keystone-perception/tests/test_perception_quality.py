@@ -562,7 +562,8 @@ async def test_vision_refuses_redirects_before_reading_body(label, status):
             await client._post_json(label, "endpoint", payload)
 
     assert str(error.value) == (
-        f"{label} HTTP {status}: redirect refused. Configure the final endpoint URL directly."
+        f"{label} HTTP {status}: redirect refused. "
+        "Set vision.base_url to the API base URL that serves requests directly."
     )
     session.post.assert_awaited_once()
     assert session.post.await_args.kwargs["allow_redirects"] is False

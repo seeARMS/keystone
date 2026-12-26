@@ -1389,7 +1389,8 @@ class VisionClient:
     def _check_status(self, label: str, status: int) -> None:
         if 300 <= status < 400:
             raise RuntimeError(
-                f"{label} HTTP {status}: redirect refused. Configure the final endpoint URL directly."
+                f"{label} HTTP {status}: redirect refused. "
+                "Set vision.base_url to the API base URL that serves requests directly."
             )
         if status in {401, 403}:
             # Some providers echo the rejected credential in the response body.
