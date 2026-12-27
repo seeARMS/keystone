@@ -66,6 +66,33 @@ def test_stt_window_seconds_rejects_invalid_yaml(tmp_path, value):
         load_config(path, use_env=False)
 
 
+def test_aiport_transcode_rates_env_overrides_yaml(tmp_path, monkeypatch):
+    ap = load_config(use_env=False).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (8000, 12000)
+
+    path = tmp_path / "config.yaml"
+    path.write_text("aiport:\n  transcode_bitrate_kbps: 2250\n  transcode_maxrate_kbps: 3375\n")
+    ap = load_config(path, use_env=False).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (2250, 3375)
+
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_BITRATE_KBPS", "1750")
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_MAXRATE_KBPS", "1750")
+    ap = load_config(path).aiport
+    assert (ap.transcode_bitrate_kbps, ap.transcode_maxrate_kbps) == (1750, 1750)
+    monkeypatch.setenv("KEYSTONE_AIPORT_TRANSCODE_MAXRATE_KBPS", "1749")
+    with pytest.raises(ValueError, match=r"aiport\.transcode_maxrate_kbps"):
+        load_config(path)
+
+
+@pytest.mark.parametrize("key", ["transcode_bitrate_kbps", "transcode_maxrate_kbps"])
+@pytest.mark.parametrize("value", ["true", "0", "-1", "2250.5", "invalid"])
+def test_aiport_transcode_rates_reject_invalid_yaml(tmp_path, key, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  {key}: {value}\n")
+    with pytest.raises(ValueError, match=rf"aiport\.{key}"):
+        load_config(path, use_env=False)
+
+
 def test_load_warns_with_yaml_key_paths_and_preserves_valid_settings(tmp_path, caplog):
     path = tmp_path / "config.yaml"
     path.write_text(

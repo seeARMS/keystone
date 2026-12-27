@@ -5967,6 +5967,9 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
     cfg = Config(state_dir=tmp_path / "state", ffmpeg_path=str(fake_ffmpeg))
     for field, value in acceleration.items():
         setattr(cfg.acceleration, field, value)
+    if cfg.acceleration.ffmpeg_transcode_rc_mode == "cqp":
+        cfg.aiport.transcode_bitrate_kbps = 2250
+        cfg.aiport.transcode_maxrate_kbps = 3375
     cfg.resolve_defaults()
     device = cfg.acceleration.ffmpeg_device
     monkeypatch.setattr(aiport, "probe_vaapi_device", lambda path: path == device and device_available)
@@ -5988,6 +5991,7 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
         passthrough, *retries = map(json.loads, seen.read_text().splitlines())
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
         assert passthrough[passthrough.index("-fflags") + 1] == "+genpts+nobuffer"
+        assert not {"-b:v", "-maxrate"}.intersection(passthrough)
         assert AiPortService._local_flv_relay(cam) is None
         if expected_decode is None:
             assert retries == []
@@ -6030,14 +6034,21 @@ async def test_flv_relay_reencodes_h265_with_vaapi(
 
 
 @pytest.mark.parametrize(
-    ("supported_modes", "cqp_succeeds"),
-    [pytest.param(b"CQP, ICQ", True, id="recovers"), pytest.param(b"CQP", False, id="stops")],
+    ("supported_modes", "cqp_succeeds", "rates", "expected_rates"),
+    [
+        pytest.param(b"CQP, ICQ", True, None, ("8M", "12M"), id="recovers"),
+        pytest.param(b"CQP", False, None, ("8M", "12M"), id="stops"),
+        pytest.param(b"CQP", True, (2250, 3375), ("2250k", "3375k"), id="custom-kbps"),
+        pytest.param(b"CQP", True, (2000, 3000), ("2M", "3M"), id="custom-mbps"),
+    ],
 )
 async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
-    tmp_path: Path, monkeypatch, supported_modes, cqp_succeeds,
+    tmp_path: Path, monkeypatch, supported_modes, cqp_succeeds, rates, expected_rates,
 ):
     cfg = Config(state_dir=tmp_path / "state")
     cfg.aiport.camera_clock = "CAM_HEVC"
+    if rates is not None:
+        cfg.aiport.transcode_bitrate_kbps, cfg.aiport.transcode_maxrate_kbps = rates
     cfg.acceleration.ffmpeg_transcode_qp = 29
     cfg.resolve_defaults()
     monkeypatch.setattr(aiport, "probe_vaapi_device", lambda _path: True)
@@ -6107,7 +6118,8 @@ async def test_flv_relay_retries_vaapi_bitrate_with_cqp(
         passthrough, bitrate, cqp, *reconnects = attempts
         assert reconnects == ([cqp] if cqp_succeeds else [])
         assert passthrough[passthrough.index("-c:v") + 1] == "copy"
-        assert bitrate[bitrate.index("-b:v") + 1] == "8M"
+        assert bitrate[bitrate.index("-b:v") + 1] == expected_rates[0]
+        assert bitrate[bitrate.index("-maxrate") + 1] == expected_rates[1]
         assert cqp[cqp.index("-rc_mode") + 1] == "CQP"
         assert cqp[cqp.index("-qp") + 1] == "29"
         assert "-b:v" not in cqp and "-maxrate" not in cqp

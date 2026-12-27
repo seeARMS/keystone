@@ -20,6 +20,7 @@ from typing import BinaryIO
 from urllib.parse import parse_qs, urlsplit
 
 from .aiport_camera_clock import MAX_PENDING_FRAMES, CameraClock
+from .config import DEFAULT_TRANSCODE_BITRATE_KBPS, DEFAULT_TRANSCODE_MAXRATE_KBPS
 from .control import join_cancelled_task
 from .tls import cert_fingerprint_sha256, normalize_fingerprint
 
@@ -988,6 +989,12 @@ class VaapiTranscode:
     hardware_decode: bool
     cqp: int | None
     fallback_cqp: int | None = None
+    bitrate_kbps: int = DEFAULT_TRANSCODE_BITRATE_KBPS
+    maxrate_kbps: int = DEFAULT_TRANSCODE_MAXRATE_KBPS
+
+
+def _ffmpeg_bitrate(kbps: int) -> str:
+    return f"{kbps // 1000}M" if kbps % 1000 == 0 else f"{kbps}k"
 
 
 class FlvStreamRelay:
@@ -1907,7 +1914,10 @@ class FlvStreamRelay:
                 "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
             ])
             if transcode.cqp is None:
-                args.extend(["-b:v", "8M", "-maxrate", "12M"])
+                args.extend([
+                    "-b:v", _ffmpeg_bitrate(transcode.bitrate_kbps),
+                    "-maxrate", _ffmpeg_bitrate(transcode.maxrate_kbps),
+                ])
             else:
                 args.extend(["-rc_mode", "CQP", "-qp", str(transcode.cqp)])
             args.extend(["-force_key_frames", "source"])

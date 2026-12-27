@@ -2916,6 +2916,8 @@ class AiPortService:
             hardware_decode=hardware_decode,
             cqp=qp if rc_mode == "cqp" else None,
             fallback_cqp=qp if rc_mode == "bitrate" else None,
+            bitrate_kbps=self.config.aiport.transcode_bitrate_kbps,
+            maxrate_kbps=self.config.aiport.transcode_maxrate_kbps,
         )
 
     @staticmethod
