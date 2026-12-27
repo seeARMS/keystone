@@ -1100,6 +1100,9 @@ class FlvStreamRelay:
         self.last_wall_clock_ms = 0
         self.last_video_stream_clock_ms: int = 0
         self.last_video_wall_clock_ms: int = 0
+        self.video_dimensions: tuple[int, int] | None = None
+        self._video_timestamps: deque[int] = deque(maxlen=256)
+        self._last_video_timestamp_mono: float | None = None
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
@@ -1136,6 +1139,13 @@ class FlvStreamRelay:
         return self.include_audio and self._use_audio and (
             self._audio_wanted is None or bool(self._sinks) or self._audio_wanted()
         )
+
+    def enable_audio(self) -> None:
+        """Enable audio when a video-only local relay gains a Protect sink."""
+        if not self.include_audio:
+            self.include_audio = True
+            self._use_audio = True
+            self.refresh_audio()
 
     def refresh_audio(self) -> None:
         """Reconnect a video-only upstream when a consumer starts requiring audio."""
@@ -1217,6 +1227,9 @@ class FlvStreamRelay:
                 self._bootstrap_local(subscription)
 
     def _reset_local_media(self, *, audio_upgraded: bool = False) -> None:
+        self.video_dimensions = None
+        self._video_timestamps.clear()
+        self._last_video_timestamp_mono = None
         for subscription in tuple(self._local_subscribers):
             subscription.close(source_ended=True, audio_upgraded=audio_upgraded)
         self._avc_sequence = self._aac_sequence = None
@@ -1267,6 +1280,10 @@ class FlvStreamRelay:
     @property
     def stream_established(self) -> bool:
         return self._stream_established
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     @property
     def consecutive_failures(self) -> int:
@@ -1507,6 +1524,27 @@ class FlvStreamRelay:
             return self.current_clocks()
         return self._clocks_since(self.last_video_wall_clock_ms, self.last_video_stream_clock_ms)
 
+    @property
+    def observed_video_fps(self) -> float | None:
+        """Estimate the input rate from recent video timestamps."""
+        stamps = self._video_timestamps
+        if not self.stream_established or len(stamps) < 2 or stamps[-1] - stamps[0] < 1000:
+            return None
+        fps = (len(stamps) - 1) * 1000 / (stamps[-1] - stamps[0])
+        if self._last_video_timestamp_mono is None or time.monotonic() - self._last_video_timestamp_mono > max(3, 3 / fps):
+            return None
+        return fps
+
+    def _record_video_timestamp(self, ts_ms: int, now_mono: float) -> None:
+        stamps = self._video_timestamps
+        if stamps:
+            elapsed_ms = (now_mono - self._last_video_timestamp_mono) * 1000
+            if ts_ms < stamps[-1] or ts_ms - stamps[-1] > max(2000, elapsed_ms + 2000):
+                stamps.clear()
+        if not stamps or ts_ms > stamps[-1]:
+            stamps.append(ts_ms)
+            self._last_video_timestamp_mono = now_mono
+
     def _clocks_since(self, wall_ms: int, stream_ms: int) -> tuple[int, int]:
         now_wall = int(time.time() * 1000) + self._clock_offset_ms()
         if wall_ms > 0:
@@ -1534,6 +1572,7 @@ class FlvStreamRelay:
     async def stop(self) -> None:
         self._stopped = True
         self._stopping = True
+        self._stream_established = False
         self._sinks_closed = True
         self.running = False
         try:
@@ -2115,6 +2154,7 @@ class FlvStreamRelay:
                         avc_nal_length_size = (data[9] & 0x03) + 1
                     cached_avc_seq = normalize_avc_sequence_header(data)
                     sequence_dims = avc_sequence_dimensions(cached_avc_seq)
+                    self.video_dimensions = sequence_dims
                     if data != self._avc_sequence:
                         self._keyframe = None
                         self._keyframe_at = 0.0
@@ -2154,6 +2194,8 @@ class FlvStreamRelay:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
 
+                if tag_type == _FLV_VIDEO and data[1:2] == b"\x01":
+                    self._record_video_timestamp(ts_ms, now_mono)
                 is_keyframe = (
                     tag_type == _FLV_VIDEO
                     and data_size >= 2

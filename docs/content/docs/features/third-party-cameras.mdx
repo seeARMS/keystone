@@ -301,9 +301,35 @@ Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY
 
 ```yaml title="config.yaml"
 cameras:
-  "02:00:00:00:00:01":
+  "camera-id-1":
     substream_discovery: false
 ```
+
+## Independent analysis [#independent-analysis]
+
+For a paired ONVIF camera, set an analysis source in `cameras` and restart Keystone. Protect continues to control the recording stream.
+
+```yaml title="config.yaml"
+cameras:
+  "camera-id-1":
+    analysis_stream: substream
+    analysis_fallback: retry
+  "camera-id-2":
+    analysis_stream: "profile:token-2"
+    analysis_fallback: main
+```
+
+`follow` is the default and keeps the existing analyzer path. `substream` selects a smaller compatible H.264 profile. A profile token selects that exact profile. Prefix a token with `profile:` when it matches a reserved value. The selected profile must belong to the paired video source and have matching ONVIF bounds and orientation. Profiles with missing bounds or unverifiable source identity are rejected. Output dimensions alone do not establish a matching field of view.
+
+With `retry`, analysis remains unavailable until the selected source recovers. Retries back off to five minutes. `main` explicitly permits analysis on the paired recording stream during recovery and may increase CPU usage. The recording relay continues independently. A matching `video2` or `video3` relay is shared where possible. A distinct profile needs another RTSP session, which may exceed a camera's session limit. Enabling analysis discovery can contact the camera even when live-view substream discovery is disabled.
+
+The paired camera status includes `analysisStream` with the configured and active source, profile, observed dimensions and codec, source and effective FPS, availability and fallback reason. Unknown values are null. The effective sampling rate is capped by the observed source rate. Stream timestamps are mapped to the recording clock using relay wall-time anchors. Network and camera buffering can affect alignment, particularly when the two streams have different delays.
+
+Readiness requires at least two distinct video timestamps spanning one second. Very low-rate streams may not provide enough frames within the 15-second readiness timeout. Stale or discontinuous timestamp observations are discarded. Frames more than 10 seconds behind the recording clock or more than one second ahead are rejected. Smaller forward offsets are capped at the current recording time.
+
+Low-resolution analysis also affects event thumbnails, native face and plate recognition, and motion crops. Maximum-quality snapshots use the recording relay when the analysis image is too small, with a live analysis image as a fallback if recording capture is unavailable. Motion-video replay is disabled with independent analysis. Live camera motion notifications can still be used.
+
+If a profile remains unavailable, check the ONVIF source and bounds, H.264 support, credentials and RTSP session limits. Check the status reason before enabling `main` fallback.
 
 ## Camera names [#camera-names]
 

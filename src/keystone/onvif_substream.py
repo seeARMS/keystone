@@ -43,6 +43,9 @@ class OnvifProfile:
     fps: int
     bitrate_kbps: int
     source_token: str = ""
+    bounds: tuple[int, int, int, int] | None = None
+    rotation: tuple[str, str] | None = None
+    source_verified: bool = True
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ class OnvifSubstream:
     height: int
     fps: int
     bitrate_kbps: int
+    encoding: str = ""
 
 
 def _local_name(tag: str) -> str:
@@ -253,6 +257,9 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             continue
 
         source_token = ""
+        source_verified = False
+        bounds = None
+        rotation = None
         vsc = next(
             (
                 sub
@@ -265,9 +272,21 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             for item in vsc.iter():
                 if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
                     source_token = item.text.strip()
+                    source_verified = True
                     break
             if not source_token:
                 source_token = vsc.attrib.get("token", "").strip()
+            for item in vsc.iter():
+                if _local_name(item.tag) == "Bounds":
+                    try:
+                        x, y, width, height = (int(item.attrib[k]) for k in ("x", "y", "width", "height"))
+                        if x >= 0 and y >= 0 and width > 0 and height > 0:
+                            bounds = (x, y, width, height)
+                    except (KeyError, ValueError):
+                        pass
+                elif _local_name(item.tag) == "Rotate":
+                    values = {_local_name(child.tag): (child.text or "").strip() for child in item}
+                    rotation = (values.get("Mode", ""), values.get("Degree", ""))
 
         encoding = ""
         width = height = fps = bitrate = 0
@@ -309,6 +328,9 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                     fps=fps,
                     bitrate_kbps=bitrate,
                     source_token=source_token,
+                    bounds=bounds,
+                    rotation=rotation,
+                    source_verified=source_verified,
                 )
             )
     return profiles
@@ -350,6 +372,35 @@ def select_substream_profiles(
     preferred.sort(key=lambda p: (-p.width, -p.height, p.bitrate_kbps or 10**9))
     oversized.sort(key=lambda p: (p.width, p.height, p.bitrate_kbps or 10**9))
     return [*preferred, *oversized]
+
+
+def _analysis_profile_rejection(profile: OnvifProfile, paired: OnvifProfile) -> str | None:
+    if not paired.source_token or not paired.source_verified or not profile.source_token or not profile.source_verified:
+        return "video source unverified"
+    if profile.source_token != paired.source_token:
+        return "video source mismatch"
+    if paired.bounds is None or profile.bounds is None:
+        return "missing bounds"
+    if profile.bounds != paired.bounds:
+        return "crop mismatch"
+    if profile.rotation != paired.rotation:
+        return "rotation mismatch"
+    if profile.encoding.upper() not in {"H264", "H.264"}:
+        return "unsupported encoding"
+    return None
+
+
+def select_analysis_profiles(
+    profiles: list[OnvifProfile], paired: OnvifProfile, selection: str,
+) -> list[OnvifProfile]:
+    """Select only profiles with a verified source, crop and orientation."""
+    if not paired.source_token or not paired.source_verified or paired.bounds is None:
+        return []
+    compatible = [p for p in profiles if _analysis_profile_rejection(p, paired) is None]
+    if selection == "substream":
+        return select_substream_profiles(compatible, main_width=paired.width)
+    token = selection.removeprefix("profile:")
+    return [p for p in compatible if p.token == token]
 
 
 def _normalize_endpoint_url(
@@ -637,6 +688,8 @@ async def _discover_on_port(
     password: str,
     timeout: float,
     nonce_counts: dict[str, int],
+    analysis_stream: str | None = None,
+    diagnostics: list[str] | None = None,
 ) -> tuple[bool, OnvifSubstream | None]:
     """Probe one ONVIF port. Returns ``(found_onvif_profiles, substream)``."""
     require_https = scheme == "https"
@@ -742,6 +795,7 @@ async def _discover_on_port(
     if not profiles or media_url is None:
         return False, None
 
+    all_profiles = profiles
     uri_cache: dict[str, str | None] = {}
 
     # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
@@ -766,14 +820,48 @@ async def _discover_on_port(
             )
             if prof_url and _same_stream_target(prof_url, stream_url):
                 if not profile.source_token:
+                    if diagnostics is not None:
+                        diagnostics.append("video source unverified")
                     return True, None
                 matched_sources.add(profile.source_token)
         if len(matched_sources) != 1:
+            if diagnostics is not None:
+                diagnostics.append("paired profile not uniquely determined")
             return True, None
         target_source = next(iter(matched_sources))
         profiles = [p for p in profiles if p.source_token == target_source]
 
-    candidates = select_substream_profiles(profiles, main_width=main_width)
+    if analysis_stream is not None:
+        # The paired URI establishes the source and crop, including on single-source devices.
+        paired = []
+        for profile in profiles:
+            prof_url, wsse_created = await _fetch_profile_uri(
+                session, media_url=media_url, media_ns=media_ns, profile_token=profile.token,
+                main_parsed=main_parsed, device_url=device_url, username=username,
+                password=password, timeout=timeout, nonce_counts=nonce_counts,
+                wsse_created=wsse_created, uri_cache=uri_cache,
+            )
+            if prof_url and _same_stream_target(prof_url, stream_url):
+                paired.append(profile)
+        if len(paired) != 1 or not paired[0].source_token:
+            if diagnostics is not None:
+                diagnostics.append("paired profile not uniquely determined")
+            return True, None
+        candidates = select_analysis_profiles(profiles, paired[0], analysis_stream)
+        if not candidates and diagnostics is not None:
+            if analysis_stream == "substream":
+                requested = [p for p in profiles if p.width < paired[0].width]
+            else:
+                token = analysis_stream.removeprefix("profile:")
+                requested = [p for p in all_profiles if p.token == token]
+            reasons = list(dict.fromkeys(
+                reason for p in requested if (reason := _analysis_profile_rejection(p, paired[0]))
+            ))
+            diagnostics.append(", ".join(reasons) if reasons else (
+                "no compatible substream" if analysis_stream == "substream" else "profile not found"
+            ))
+    else:
+        candidates = select_substream_profiles(profiles, main_width=main_width)
     for profile in candidates:
         sub_url, wsse_created = await _fetch_profile_uri(
             session,
@@ -789,7 +877,7 @@ async def _discover_on_port(
             wsse_created=wsse_created,
             uri_cache=uri_cache,
         )
-        if not sub_url or _same_stream_target(sub_url, stream_url):
+        if not sub_url or (analysis_stream is None and _same_stream_target(sub_url, stream_url)):
             continue
         return True, OnvifSubstream(
             url=sub_url,
@@ -798,7 +886,10 @@ async def _discover_on_port(
             height=profile.height,
             fps=profile.fps,
             bitrate_kbps=profile.bitrate_kbps,
+            encoding=profile.encoding,
         )
+    if candidates and diagnostics is not None:
+        diagnostics.append("profile URI unavailable")
     return True, None
 
 
@@ -809,6 +900,8 @@ async def discover_onvif_substream(
     timeout: float = 3.0,
     ports: tuple[int, ...] | None = None,
     session: aiohttp.ClientSession | None = None,
+    analysis_stream: str | None = None,
+    diagnostics: list[str] | None = None,
 ) -> OnvifSubstream | None:
     """Discover a lower-resolution H.264 RTSP sub-stream from an ONVIF camera.
 
@@ -819,6 +912,8 @@ async def discover_onvif_substream(
     rtsp_scheme = parsed.scheme.lower()
     ok_port, _ = _parse_port(parsed)
     if rtsp_scheme not in ("rtsp", "rtsps") or not parsed.hostname or not ok_port:
+        if diagnostics is not None:
+            diagnostics.append("ONVIF discovery failed")
         return None
 
     host = parsed.hostname
@@ -854,9 +949,13 @@ async def discover_onvif_substream(
                 password=password,
                 timeout=timeout,
                 nonce_counts=nonce_counts,
+                **({"analysis_stream": analysis_stream} if analysis_stream is not None else {}),
+                **({"diagnostics": diagnostics} if diagnostics is not None else {}),
             )
             if found_onvif:
                 return substream
+        if diagnostics is not None and not diagnostics:
+            diagnostics.append("ONVIF discovery failed")
         return None
     finally:
         if owns_session:

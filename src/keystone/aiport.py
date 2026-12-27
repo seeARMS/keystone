@@ -21,7 +21,7 @@ import time
 import uuid
 import zlib
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -110,7 +110,7 @@ from .launchd import AIPORT_SOCKET, activated_sockets
 from .lpr import LPR_LOCK_CONFIDENCE, LicensePlateRecognizer, PlateDetection, PlateVoteTracker
 from .onvif_discovery import discover_events
 from .onvif_events import MAX_NOTIFICATION_AGE_MS, listen_motion
-from .onvif_substream import discover_onvif_substream
+from .onvif_substream import _same_stream_target, discover_onvif_substream
 from .tls import (
     PinnedTCPConnector,
     build_client_ssl_context,
@@ -207,7 +207,7 @@ def parse_protect_camera_names(
 
 async def poll_protect_camera_names(
     config: Config,
-    on_cameras: Callable[[Any], None],
+    on_cameras: Callable[[Any], None | Awaitable[None]],
 ) -> None:
     """Periodically refresh Protect camera names via the Integration API."""
     controller = config.controller
@@ -242,7 +242,9 @@ async def poll_protect_camera_names(
                     if response.status != 200:
                         LOG.warning("Protect camera name lookup returned HTTP %d", response.status)
                     else:
-                        on_cameras(await response.json())
+                        result = on_cameras(await response.json())
+                        if asyncio.iscoroutine(result):
+                            await result
             except (OSError, ValueError, aiohttp.ClientError) as exc:
                 LOG.warning("Protect camera name lookup failed (%s)", type(exc).__name__)
             await asyncio.sleep(CAMERA_NAME_REFRESH_SECONDS)
@@ -279,6 +281,16 @@ class PairedCameraState:
     substream_retry_task: asyncio.Task[None] | None = None
     substream_recovery_failures: int = 0
     substream_skip_logged: bool = False
+    analysis_stream: str = "follow"
+    analysis_fallback: str = "retry"
+    analysis_task: asyncio.Task[None] | None = None
+    analysis_relay: FlvStreamRelay | None = None
+    # Publish the candidate while it is being probed so preview recovery can share it.
+    analysis_probe_relay: FlvStreamRelay | None = None
+    analysis_active: str | None = None
+    analysis_profile: str | None = None
+    analysis_reason: str | None = None
+    analysis_fps: float | None = None
     analyzer_task: asyncio.Task[None] | None = None
     motion_listener: asyncio.Task[None] | None = None
     motion_subscription: str = "inactive"
@@ -565,6 +577,7 @@ def analyzer_video_filter(
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     relative_pts: bool = False,
+    nonduplicating: bool = False,
 ) -> str:
     """ffmpeg -vf chain for the detector sampler: cap width at max_width, never upscale.
 
@@ -592,7 +605,11 @@ def analyzer_video_filter(
     Nth snapshot frame is the Nth detector frame at higher resolution.
     """
     vaapi = vaapi or hwaccel == "vaapi"
-    sample = f"fps={detect_fps}"
+    sample = (
+        f"select='isnan(prev_selected_t)+gt(floor(t*{detect_fps}+0.000001),"
+        f"floor(prev_selected_t*{detect_fps}+0.000001))'"
+        if nonduplicating else f"fps={detect_fps}"
+    )
     if relative_pts:
         sample = "setpts=PTS-STARTPTS," + sample
     scale_on_vaapi = vaapi
@@ -622,9 +639,10 @@ def build_analyzer_ffmpeg_args(
     videotoolbox_format: str = "nv12",
     snapshot_max_width: int = 0,
     snapshot_fd: int | None = None,
-    stream_width: int = 1920,
-    stream_height: int = 1080,
+    stream_width: int | None = 1920,
+    stream_height: int | None = 1080,
     stdin_flv: bool = False,
+    nonduplicating: bool = False,
 ) -> list[str]:
     """Build the AI Port analyzer ffmpeg command (with optional hardware decode).
 
@@ -636,7 +654,10 @@ def build_analyzer_ffmpeg_args(
     # every frame of the main stream, so software decode of streams above 1080p (1088 is the coded
     # H.264 height) keeps more threads to stay real time. Hardware decode gains nothing from them.
     hw_decode = hwaccel_backend == "videotoolbox" or bool(vaapi_device)
-    decode_threads = 2 if hw_decode or stream_width * stream_height <= 1920 * 1088 else 4
+    small_stream = (
+        stream_width is not None and stream_height is not None and stream_width * stream_height <= 1920 * 1088
+    )
+    decode_threads = 2 if hw_decode or small_stream else 4
     replay = stream_url == "pipe:0" and not stdin_flv
     args = [
         ffmpeg_path,
@@ -690,6 +711,7 @@ def build_analyzer_ffmpeg_args(
         videotoolbox_format=videotoolbox_format,
         snapshot_max_width=snapshot_max_width if snapshot_fd is not None else 0,
         relative_pts=replay,
+        nonduplicating=nonduplicating,
     )
     jpeg_pipe = ["-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg"]
     args.extend(_LOCAL_FLV_INPUT if stdin_flv else ["-i", stream_url])
@@ -703,6 +725,14 @@ def build_analyzer_ffmpeg_args(
             "-map", "[snap]", "-q:v", "3", *jpeg_pipe, f"pipe:{snapshot_fd}",
             "-an", "-map", "[det]", "-q:v", "4", *jpeg_pipe, "pipe:1",
         ])
+    if nonduplicating:
+        args.insert(1, "-copyts")
+        for index in reversed([i for i, arg in enumerate(args) if arg.startswith("pipe:") and i > args.index("-an")]):
+            # The image muxer must preserve the selected frames' timestamps.
+            args[index:index] = ["-fps_mode", "passthrough", "-enc_time_base", "filter"]
+        if snapshot_fd is not None:
+            index = args.index(f"pipe:{snapshot_fd}")
+            args[index:index] = ["-fps_mode", "passthrough", "-enc_time_base", "filter"]
     return args
 
 
@@ -738,6 +768,22 @@ class MotionCrops(NamedTuple):
     types: frozenset[str] = frozenset({"animal"})
     zone_mask: MotionZoneMask | None = None
     quiet_ref: bytes | None = None
+
+
+def _recording_frame_clocks(
+    recording_wall_ms: int, recording_stream_ms: int, frame_wall_ms: int | None,
+) -> tuple[int, int] | None:
+    """Map a frame's wall anchor to the current recording timeline."""
+    if (frame_wall_ms is None or recording_wall_ms - frame_wall_ms > DIRECT_RTSP_MAX_LAG_MS
+            or frame_wall_ms - recording_wall_ms > CLOCK_STEP_TOLERANCE_MS):
+        return None
+    wall = min(recording_wall_ms, frame_wall_ms)
+    stream = recording_stream_ms + wall - recording_wall_ms
+    return (wall, stream) if stream >= 0 else None
+
+
+class _StaleAnalysisFrame(Exception):
+    """The frame's recording or analysis timeline changed while processing it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1169,6 +1215,38 @@ class AiPortService:
                 entries.append(entry)
         return entries
 
+    def _camera_analysis_settings(self, device_id: str) -> tuple[str, str]:
+        entries = self._camera_config_entries(device_id)
+        return (
+            next((entry.analysis_stream for entry in entries if "analysis_stream" in entry._analysis_fields), "follow"),
+            next((entry.analysis_fallback for entry in entries if "analysis_fallback" in entry._analysis_fields), "retry"),
+        )
+
+    async def _refresh_protect_camera_names(self, cameras: Any) -> None:
+        # The first Protect lookup may arrive after the stream was paired.
+        async with self._cameras_lock:
+            previous_ids = self._protect_camera_ids_by_mac
+            self._update_camera_names(cameras)
+            for cam in self._cameras.values():
+                mac = normalize_camera_id(cam.device_id)
+                if mac in previous_ids:
+                    # Keep the last known alias for an active pairing if a lookup omits it.
+                    self._protect_camera_ids_by_mac.setdefault(mac, previous_ids[mac])
+            if self._stopping:
+                return
+            for cam in self._cameras.values():
+                if cam.ui_stream or cam.stopping_pipelines:
+                    continue
+                settings = self._camera_analysis_settings(cam.device_id)
+                if settings != (cam.analysis_stream, cam.analysis_fallback):
+                    await self._configure_camera_analysis(cam, settings)
+                    self._update_camera_motion_buffer(cam)
+                    if cam.analysis_stream != "follow":
+                        cam.analysis_task = asyncio.create_task(
+                            self._manage_analysis_stream(cam), name=f"keystone-analysis-source-{cam.device_id}"
+                        )
+                    self._ensure_analyzer(cam)
+
     def _camera_face_scan_rotations(self, device_id: str) -> tuple[int, ...]:
         for entry in self._camera_config_entries(device_id):
             if entry.face_scan_rotations:
@@ -1308,6 +1386,7 @@ class AiPortService:
                         and cam.substream_relay
                         and cam.substream_relay.running
                     ),
+                    "analysisStream": self._analysis_stream_status(cam),
                     "framesAnalyzed": cam.frames_analyzed,
                     "framesDropped": cam.frames_dropped,
                     "analyzerStalled": (
@@ -1759,7 +1838,7 @@ class AiPortService:
         self._task = asyncio.create_task(self._run_loop(), name="keystone-aiport")
         if self.config.controller.api_key:
             self._camera_names_task = asyncio.create_task(
-                poll_protect_camera_names(self.config, self._update_camera_names),
+                poll_protect_camera_names(self.config, self._refresh_protect_camera_names),
                 name="keystone-aiport-camera-names",
             )
 
@@ -2518,19 +2597,11 @@ class AiPortService:
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
-        # Replay uses packet receipt times. Keep the RTCP clock on the live reader.
-        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam)
-        if cam.motion_video is not None and not use_buffer:
-            cam.motion_video.reset()
-            cam.motion_video = None
-        if use_buffer and cam.motion_video is None:
-            cam.motion_video = MotionVideoBuffer()
-        if cam.motion_video is not None:
-            cam.motion_video.enabled = cam.camera_motion_selected
-        if cam.relay is not None:
-            cam.relay.motion_video = cam.motion_video
-            if isinstance(cam.relay, FlvStreamRelay):
-                cam.relay.local_only = cam.ui_stream
+        settings = self._camera_analysis_settings(cam.device_id) if onvif else ("follow", "retry")
+        await self._configure_camera_analysis(cam, settings)
+        self._update_camera_motion_buffer(cam)
+        if isinstance(cam.relay, FlvStreamRelay):
+            cam.relay.local_only = cam.ui_stream
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
@@ -2549,6 +2620,10 @@ class AiPortService:
             cam.substream_task = asyncio.create_task(
                 self._discover_and_attach_substream(cam, stream_url),
                 name=f"keystone-substream-{dev_id}",
+            )
+        if cam.analysis_stream != "follow" and (cam.analysis_task is None or cam.analysis_task.done()):
+            cam.analysis_task = asyncio.create_task(
+                self._manage_analysis_stream(cam), name=f"keystone-analysis-source-{dev_id}"
             )
         if cam.motion_listener is not None and not onvif:
             await self._stop_motion_listener(cam)
@@ -2572,6 +2647,29 @@ class AiPortService:
         # Schedule EventFeatureFlagsUpdated + EventAIPortStatus after OnvifStreamControl reply
         asyncio.create_task(self._emit_camera_ready(cam))
         return {"status": "started", "usedPoints": used_points}
+
+    async def _configure_camera_analysis(self, cam: PairedCameraState, settings: tuple[str, str]) -> None:
+        if settings != (cam.analysis_stream, cam.analysis_fallback):
+            for task in (cam.analysis_task, cam.analyzer_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    await join_cancelled_task(task)
+            cam.analysis_task = cam.analyzer_task = None
+            cam.latest_frame, cam.latest_frame_at = b"", 0.0
+        cam.analysis_stream, cam.analysis_fallback = settings
+
+    def _update_camera_motion_buffer(self, cam: PairedCameraState) -> None:
+        # Replay uses the recording GOP and cannot serve an independent source.
+        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam) and cam.analysis_stream == "follow"
+        if cam.motion_video is not None and not use_buffer:
+            cam.motion_video.reset()
+            cam.motion_video = None
+        if use_buffer and cam.motion_video is None:
+            cam.motion_video = MotionVideoBuffer()
+        if cam.motion_video is not None:
+            cam.motion_video.enabled = cam.camera_motion_selected
+        if cam.relay is not None:
+            cam.relay.motion_video = cam.motion_video
 
     def _camera_substream_discovery_enabled(self, cam: PairedCameraState) -> bool:
         global_enabled = self.config.aiport.substream_discovery
@@ -2597,10 +2695,172 @@ class AiPortService:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
         return target in {"ALL", cam.device_id}
 
+    def _analysis_stream_status(self, cam: PairedCameraState) -> dict[str, Any]:
+        follow = cam.analysis_stream == "follow"
+        relay = cam.relay if follow else cam.analysis_relay
+        relay_available = bool(relay and relay.stream_established)
+        direct_available = follow and (relay is None or getattr(relay, "avc_incompatible", False))
+        available = bool((relay_available or direct_available) and cam.latest_frame_at
+                         and (follow or relay.observed_video_fps is not None)
+                         and time.monotonic() - cam.latest_frame_at < LIVE_FRAME_MAX_AGE_S)
+        dimensions = relay.video_dimensions if available and relay_available else None
+        return {
+            "configuredSource": cam.analysis_stream,
+            "activeSource": ("follow" if cam.analysis_stream == "follow" else cam.analysis_active) if available else None,
+            "configuredProfile": (
+                cam.analysis_stream.removeprefix("profile:")
+                if cam.analysis_stream not in {"follow", "substream"} else None
+            ),
+            "activeProfile": cam.analysis_profile if available else None,
+            "inputResolution": {"width": dimensions[0], "height": dimensions[1]} if dimensions else None,
+            "inputCodec": "h264" if dimensions else None,
+            "sourceFps": relay.observed_video_fps if available and relay_available else None,
+            "effectiveFps": cam.analysis_fps if available else None,
+            "fallback": bool(available and cam.analysis_active == "main"),
+            "fallbackReason": cam.analysis_reason,
+            "available": available,
+        }
+
+    async def _set_analysis_source(
+        self, cam: PairedCameraState, relay: FlvStreamRelay | None, *,
+        active: str | None, profile: str | None = None, reason: str | None = None, restart: bool = False,
+    ) -> None:
+        changed = cam.analysis_relay is not relay or restart
+        cam.analysis_relay = relay
+        cam.analysis_active, cam.analysis_profile, cam.analysis_reason = active, profile, reason
+        if not changed:
+            return
+        cam.analysis_fps = None
+        cam.latest_frame, cam.latest_frame_at = b"", 0.0
+        task, cam.analyzer_task = cam.analyzer_task, None
+        if task is not None:
+            task.cancel()
+            await join_cancelled_task(task)
+        if not cam.stopping_pipelines and not self._stopping:
+            self._ensure_analyzer(cam)
+
+    async def _manage_analysis_stream(self, cam: PairedCameraState) -> None:
+        """Keep the configured source alive and retry without changing recording routing."""
+        owned: FlvStreamRelay | None = None
+        delay = 5.0
+        try:
+            while not cam.stopping_pipelines and not self._stopping:
+                if not cam.relay or not cam.relay.stream_established:
+                    reason = (
+                        "recording relay cannot provide an H.264 clock"
+                        if cam.relay and cam.relay.avc_incompatible else "recording relay unavailable"
+                    )
+                    if cam.analysis_relay is not None:
+                        await self._set_analysis_source(cam, None, active=None, reason=reason)
+                    else:
+                        cam.analysis_reason = reason
+                    await asyncio.sleep(1)
+                    continue
+                if cam.substream_task and not cam.substream_task.done():
+                    await asyncio.sleep(1)
+                    continue
+                selected = None
+                diagnostics: list[str] = []
+                stream_url = cam.stream_url
+                try:
+                    selected = await discover_onvif_substream(
+                        stream_url, main_width=cam.width, analysis_stream=cam.analysis_stream,
+                        diagnostics=diagnostics,
+                    )
+                except Exception as exc:
+                    LOG.debug("Analysis profile discovery failed for %s (%s)", cam.device_id, type(exc).__name__)
+                    diagnostics.append("ONVIF discovery failed")
+                relay = None
+                shared = False
+                if selected is not None:
+                    # Fallback and preview recovery also change relay ownership under this lock.
+                    async with self._cameras_lock:
+                        if (self._stopping or cam.stopping_pipelines or self._cameras.get(cam.device_id) is not cam
+                                or cam.stream_url != stream_url):
+                            return
+                        if not cam.relay or not cam.relay.stream_established:
+                            continue
+                        if _same_stream_target(selected.url, cam.stream_url):
+                            relay = cam.relay
+                        elif (cam.substream_relay is not None and not cam.substream_relay.stopped
+                              and _same_stream_target(selected.url, cam.substream_relay.rtsp_url)):
+                            relay = cam.substream_relay
+                            shared = True
+                        else:
+                            LOG.info("AI Port analysis for %s requires an additional RTSP session", cam.device_id)
+                            owned = self._create_substream_relay(cam, selected.url, analysis_only=True)
+                            cam.analysis_probe_relay = owned
+                            relay = owned
+                    if relay is not None:
+                        try:
+                            with relay.hold_probe():
+                                ready = await relay.wait_until_ready(timeout=15.0, max_failures=2)
+                                deadline = time.monotonic() + 15.0
+                                while ready and relay.observed_video_fps is None and time.monotonic() < deadline:
+                                    await asyncio.sleep(0.25)
+                                if (ready and relay.stream_established and relay.observed_video_fps is not None
+                                        and relay.video_dimensions == (selected.width, selected.height)
+                                        and (not shared or relay is cam.substream_relay)):
+                                    await self._set_analysis_source(
+                                        cam, relay, active="profile", profile=selected.profile_token,
+                                    )
+                        finally:
+                            if cam.analysis_probe_relay is relay:
+                                cam.analysis_probe_relay = None
+                if cam.analysis_active == "profile" and cam.analysis_relay is relay:
+                    delay = 5.0
+                    rate_changes = 0
+                    while (not cam.stopping_pipelines and not self._stopping and cam.relay
+                           and cam.relay.stream_established and relay is not None and relay.stream_established
+                           and (not shared or cam.substream_relay is relay)
+                           and (not _same_stream_target(selected.url, cam.stream_url) or cam.relay is relay)
+                           and relay.observed_video_fps is not None
+                           and relay.video_dimensions == (selected.width, selected.height)):
+                        await asyncio.sleep(1)
+                        observed = relay.observed_video_fps
+                        effective = cam.analysis_fps
+                        if observed and effective:
+                            target = min(self.config.aiport.detect_fps, observed)
+                            rate_changes = rate_changes + 1 if abs(target - effective) > max(0.1, effective * 0.1) else 0
+                            if rate_changes >= 5:
+                                await self._set_analysis_source(
+                                    cam, relay, active="profile", profile=selected.profile_token, restart=True,
+                                )
+                                rate_changes = 0
+                    fallback = cam.relay if cam.analysis_fallback == "main" and cam.relay and cam.relay.stream_established else None
+                    await self._set_analysis_source(
+                        cam, fallback, active="main" if fallback else None, reason="source unavailable",
+                    )
+                else:
+                    reason = "source unavailable" if selected is not None else next(
+                        iter(diagnostics), "profile validation failed"
+                    )
+                    fallback = cam.relay if cam.analysis_fallback == "main" and cam.relay and cam.relay.stream_established else None
+                    await self._set_analysis_source(
+                        cam, fallback, active="main" if fallback else None, reason=reason,
+                    )
+                if owned is not None:
+                    # A recovered preview may have taken ownership of this relay.
+                    if owned is not cam.substream_relay and not owned.stopped:
+                        await owned.stop()
+                    owned = None
+                if (cam.substream_relay is not None and not cam.substream_relay.active_channels
+                        and not cam.substream_relay.has_local_consumers):
+                    await self._stop_substream_relay(cam)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300.0)
+        finally:
+            cam.analysis_relay = None
+            cam.analysis_active = cam.analysis_profile = cam.analysis_fps = None
+            if owned is not None and owned is not cam.substream_relay and not owned.stopped:
+                await owned.stop()
+
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
-            return any(task is not None and not task.done() for task in (cam.analyzer_task, cam.audio_vad_task))
+            return any(task is not None and not task.done() for task in (
+                cam.analysis_task, cam.analyzer_task, cam.audio_vad_task,
+            ))
 
         relay = FlvStreamRelay(
             ffmpeg_path=self.config.ffmpeg_path,
@@ -2631,18 +2891,20 @@ class AiPortService:
         cam.substream_height = 0
         cam.substream_fps = 0
 
-    def _create_substream_relay(self, cam: PairedCameraState, rtsp_url: str) -> FlvStreamRelay:
+    def _create_substream_relay(
+        self, cam: PairedCameraState, rtsp_url: str, *, analysis_only: bool = False
+    ) -> FlvStreamRelay:
         relay_box: list[FlvStreamRelay] = []
 
         def on_unavailable() -> None:
-            if relay_box:
+            if relay_box and cam.substream_relay is relay_box[0]:
                 self._schedule_substream_fallback(cam, relay_box[0])
 
         relay = FlvStreamRelay(
             ffmpeg_path=self.config.ffmpeg_path,
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
-            include_audio=cam.audio,
+            include_audio=cam.audio and not analysis_only,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
@@ -2650,24 +2912,33 @@ class AiPortService:
             camera_clock=False,
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
+            local_consumers_wanted=lambda: bool(relay_box and cam.analysis_relay is relay_box[0]),
         )
         relay_box.append(relay)
         return relay
 
-    async def _stop_substream_relay(self, cam: PairedCameraState) -> None:
+    async def _stop_substream_relay(self, cam: PairedCameraState, *, force: bool = False) -> None:
         relay = cam.substream_relay
+        if relay is not None and self._analysis_uses_relay(cam, relay) and not force:
+            return
         if relay is not None:
             cam.substream_relay = None
             cam.substream_bytes_sent += relay.bytes_sent
             await relay.stop()
 
+    @staticmethod
+    def _analysis_uses_relay(cam: PairedCameraState, relay: FlvStreamRelay) -> bool:
+        return cam.analysis_relay is relay or cam.analysis_probe_relay is relay
+
     async def _ensure_substream_relay(self, cam: PairedCameraState) -> FlvStreamRelay | None:
         if cam.substream_relay is not None and cam.substream_relay.rtsp_url != cam.substream_url:
-            await self._stop_substream_relay(cam)
+            await self._stop_substream_relay(cam, force=True)
         if self._stopping:
             return None
         if cam.substream_relay is None:
             cam.substream_relay = self._create_substream_relay(cam, cam.substream_url)
+        if cam.audio:
+            cam.substream_relay.enable_audio()
         return cam.substream_relay
 
     def _schedule_substream_fallback(
@@ -2702,7 +2973,7 @@ class AiPortService:
                 "AI Port substream relay failed for %s; falling back to main relay for video2/video3",
                 cam.device_id,
             )
-            await self._stop_substream_relay(cam)
+            await self._stop_substream_relay(cam, force=True)
             if self._stopping:
                 return
             self._clear_substream_state(cam)
@@ -2826,11 +3097,24 @@ class AiPortService:
                 or cam.stream_url != stream_url
             ):
                 return False
-            await self._stop_substream_relay(cam)
+            existing = cam.substream_relay
+            if existing is not None and _same_stream_target(existing.rtsp_url, sub.url):
+                probe_relay = existing
+            else:
+                await self._stop_substream_relay(cam, force=True)
+                if self._stopping:
+                    return False
+                analysis_relay = next((
+                    relay for relay in (cam.analysis_relay, cam.analysis_probe_relay)
+                    if relay is not None and relay is not cam.relay and not relay.stopped
+                    and _same_stream_target(relay.rtsp_url, sub.url)
+                    and not relay.avc_incompatible and not relay.unavailable
+                    and (relay.stream_established or relay is cam.analysis_probe_relay)
+                ), None)
+                probe_relay = analysis_relay or self._create_substream_relay(cam, sub.url)
+                cam.substream_relay = probe_relay
             if self._stopping:
                 return False
-            probe_relay = self._create_substream_relay(cam, sub.url)
-            cam.substream_relay = probe_relay
             probe_timeout = (
                 max(15.0, self.config.aiport.flv_audio_header_timeout + 5.0)
                 if cam.audio
@@ -2851,8 +3135,11 @@ class AiPortService:
                         or cam.substream_relay is not probe_relay
                     ):
                         if cam.substream_relay is probe_relay:
-                            await self._stop_substream_relay(cam)
-                        else:
+                            if self._analysis_uses_relay(cam, probe_relay):
+                                cam.substream_relay = None
+                            else:
+                                await self._stop_substream_relay(cam, force=True)
+                        elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
                             await probe_relay.stop()
                         return False
 
@@ -2866,7 +3153,10 @@ class AiPortService:
                             sub.profile_token,
                             probe_relay.last_error or "timeout",
                         )
-                        await self._stop_substream_relay(cam)
+                        if self._analysis_uses_relay(cam, probe_relay):
+                            cam.substream_relay = None
+                        else:
+                            await self._stop_substream_relay(cam, force=True)
                         self._clear_substream_state(cam)
                         return False
 
@@ -2888,6 +3178,8 @@ class AiPortService:
                         ch: target for ch, target in cam.channels.items() if ch in _SUBSTREAM_CHANNELS
                     }
                     if sub_channels:
+                        if cam.audio:
+                            probe_relay.enable_audio()
                         for ch_key, (dest, stream_name) in sub_channels.items():
                             if cam.relay is not None:
                                 cam.relay.remove_channel(ch_key)
@@ -2897,7 +3189,13 @@ class AiPortService:
                         await self._stop_substream_relay(cam)
                     return True
             except asyncio.CancelledError:
-                await probe_relay.stop()
+                if cam.substream_relay is probe_relay:
+                    if self._analysis_uses_relay(cam, probe_relay):
+                        cam.substream_relay = None
+                    else:
+                        await self._stop_substream_relay(cam)
+                elif not self._analysis_uses_relay(cam, probe_relay) and not probe_relay.stopped:
+                    await probe_relay.stop()
                 raise
 
     def _relay_vaapi_transcode(self) -> VaapiTranscode | None:
@@ -3283,9 +3581,17 @@ class AiPortService:
         slower than the capture timeout, so it is only opened when the analyzer's snapshot output
         is narrower than the camera.
         """
-        full, _ = self._live_analyzer_frames(cam)
-        if full and cam.width <= self.config.aiport.snapshot_max_width:
-            return full
+        full, detector = self._live_analyzer_frames(cam)
+        if cam.analysis_stream == "follow":
+            if full and cam.width <= self.config.aiport.snapshot_max_width:
+                return full
+            size = None
+        else:
+            size = jpeg_dimensions(full or detector) if full or detector else None
+        live = full or detector
+        recording_size = cam.relay.video_dimensions if cam.relay and cam.analysis_stream != "follow" else None
+        if size and recording_size and size[0] >= recording_size[0] and size[1] >= recording_size[1]:
+            return live
         if jpeg := await self._source_snapshot(cam):
             return jpeg
         # A smaller live frame beats a 404; a stalled analyzer's last frame would show an old scene.
@@ -3325,6 +3631,8 @@ class AiPortService:
                 if relay is not None
                 else None
             )
+            if keyframe is None and cam.analysis_stream != "follow":
+                return None  # Avoid opening another RTSP session while recording is unavailable.
             input_args = (
                 ["-f", "flv", "-i", "pipe:0"] if keyframe is not None
                 else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
@@ -3492,6 +3800,7 @@ class AiPortService:
     async def _apply_motion_edges(
         self, cam: PairedCameraState, *, wall_ms: int, stream_ms: int,
         frame_mono_ms: int, read_mono_ms: int, clock_epoch: object, observe_frame: bool = True,
+        check_frame: Callable[[], None] | None = None,
     ) -> bool:
         """Apply only edges reached by this frame. A new clock needs a fresh tracker observation."""
         assert cam.tracker is not None
@@ -3501,6 +3810,8 @@ class AiPortService:
             # Buffered notifications from the previous clock or the reconnect gap cannot
             # establish an interval on this timeline. Wait for fresh sensor evidence.
             await self._interrupt_motion_timeline(cam, read_mono_ms)
+            if check_frame:
+                check_frame()
         cam.motion_frame_clocks = (wall_ms, stream_ms, clock_epoch)
         if changed or reconnect:
             return True
@@ -3532,6 +3843,8 @@ class AiPortService:
                     cam.basic_motion.begin(None)
                 for _, payload in messages:
                     await self._emit_smart_event(cam, payload)
+                if check_frame:
+                    check_frame()
         if (sample and not cam.exclude_zones and key in self._motion_policies
                 and frame_mono_ms >= cam.basic_policy_since_ms
                 and (cam.tracker.camera_motion is not None or cam.motion_subscription == "subscribed")):
@@ -3547,6 +3860,8 @@ class AiPortService:
                 cam.basic_motion.clear()
                 break
             cam.basic_motion_events += 1
+            if check_frame:
+                check_frame()
         return False
 
     def _ensure_analyzer(self, cam: PairedCameraState) -> None:
@@ -4073,6 +4388,10 @@ class AiPortService:
         await self._close_camera_flv_sinks(cam)
         await self._stop_motion_listener(cam)
         await self._stop_audio_vad(cam)
+        analysis_task, cam.analysis_task = cam.analysis_task, None
+        if analysis_task is not None:
+            analysis_task.cancel()
+            await join_cancelled_task(analysis_task)
         task = cam.analyzer_task
         cam.analyzer_task = None
         if task is not None:
@@ -4097,7 +4416,7 @@ class AiPortService:
         if retry_task is not None:
             retry_task.cancel()
             await join_cancelled_task(retry_task)
-        await self._stop_substream_relay(cam)
+        await self._stop_substream_relay(cam, force=True)
         if cam.relay is not None:
             await cam.relay.stop()
             cam.relay = None
@@ -4113,7 +4432,8 @@ class AiPortService:
         return (cam.frames_analyzed - cam.last_face_scan_frame) >= stride
 
     async def _maybe_scan_faces(
-        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float
+        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float,
+        *, check_frame: Callable[[], None] | None = None,
     ) -> list[DetectedFace] | None:
         """Throttled native face extraction while a person is visible (shared FaceRecognizer)."""
         recognizer = self.face_recognizer
@@ -4142,6 +4462,8 @@ class AiPortService:
         except Exception as exc:
             LOG.debug("AI Port face scan failed for %s: %s", cam.device_id, exc)
             return None
+        if check_frame:
+            check_frame()
         if faces:
             cam.faces_detected += len(faces)
             self.total_faces += len(faces)
@@ -4190,7 +4512,10 @@ class AiPortService:
             and cam.tracker is not None
         )
 
-    async def _run_lpr(self, cam: PairedCameraState, frame: bytes, wall_ms: int) -> None:
+    async def _run_lpr(
+        self, cam: PairedCameraState, frame: bytes, wall_ms: int,
+        *, check_frame: Callable[[], None] | None = None,
+    ) -> None:
         """Read plates on this frame's moving vehicle tracks that have no locked plate yet."""
         assert self.lpr is not None and cam.tracker is not None
         candidates = cam.tracker.lpr_candidates(wall_ms, lock_conf=LPR_LOCK_CONFIDENCE)
@@ -4202,6 +4527,8 @@ class AiPortService:
         for stale_tid in [tid for tid in cam.plate_votes if tid not in active_tids]:
             cam.plate_votes.pop(stale_tid, None)
         plates = await self._scan_plates(cam, frame, wall_ms, candidates)
+        if check_frame:
+            check_frame()
         for plate in plates:
             tid = plate.vehicle_tracker_id
             if tid is None:
@@ -4214,6 +4541,8 @@ class AiPortService:
             chosen = voter.consensus() or plate
             if cam.tracker.set_plate(tid, chosen.text, chosen.confidence, chosen.candidates):
                 await self._record_plate(cam, chosen)
+                if check_frame:
+                    check_frame()
 
     async def _scan_plates(
         self, cam: PairedCameraState, frame: bytes, wall_ms: int,
@@ -4314,6 +4643,7 @@ class AiPortService:
         now_mono: float,
         *,
         has_motion: bool = True,
+        check_frame: Callable[[], None] | None = None,
     ) -> list[Any]:
         """Throttled lazy D-FINE + optional CLIP package scan with arrival-only suppression."""
         if not self._package_enabled_for(cam):
@@ -4345,6 +4675,8 @@ class AiPortService:
                 LOG.debug("AI Port package scan failed for %s: %s", cam.device_id, exc)
             return []
 
+        if check_frame:
+            check_frame()
         arrivals = pkg_state.filter_arrivals(verified, now_mono)
         if arrivals:
             cam.packages_detected += len(arrivals)
@@ -4419,24 +4751,33 @@ class AiPortService:
     async def _detect_objects(
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
         crops: MotionCrops | None = None,
+        *, check_frame: Callable[[], None] | None = None,
     ) -> list[Detection]:
         cam.detector_frames += 1
         threshold = self._camera_confidence_threshold(cam.device_id)
         detections = await self.detector.detect(frame, confidence_threshold=threshold)
+        if check_frame:
+            check_frame()
         verify = "animal" in cam.enabled_types and cam.tracker is not None
         verify_frame = crops.image if crops is not None else frame
         if verify and detections:
             detections = await self.animal_verifier.filter(
                 verify_frame, detections, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
             )
+            if check_frame:
+                check_frame()
         if crops is not None:
             extra = await self._detect_in_motion_crops(
-                cam, crops, detections, confidence_threshold=threshold
+                cam, crops, detections, confidence_threshold=threshold, check_frame=check_frame,
             )
+            if check_frame:
+                check_frame()
             if verify and extra:
                 extra = await self.animal_verifier.filter(
                     verify_frame, extra, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
                 )
+                if check_frame:
+                    check_frame()
             detections += extra
         return detections
 
@@ -4447,6 +4788,7 @@ class AiPortService:
         found: list[Detection],
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
+        check_frame: Callable[[], None] | None = None,
     ) -> list[Detection]:
         """Scan snapshot-resolution crops around unexplained compact foreground motion."""
         limit = self.config.aiport.motion_crops
@@ -4486,6 +4828,8 @@ class AiPortService:
                 raw = await self.detector.detect_crops(
                     crops.image, crop_rects, confidence_threshold=confidence_threshold
                 )
+                if check_frame:
+                    check_frame()
                 nms_thresh = self.detector.nms_threshold
                 for d in raw:
                     if d.object_type not in crops.types:
@@ -4520,6 +4864,8 @@ class AiPortService:
                             crops.image, crops.quiet_ref, unexplained, img_size=img_size,
                         )
                     )
+                    if check_frame:
+                        check_frame()
 
         self.motion_crop_hits += len(extra)
         return extra
@@ -4542,7 +4888,7 @@ class AiPortService:
         videotoolbox_format = "nv12"
         retrying_videotoolbox_format = False
         assert cam.tracker is not None
-        use_camera_clock = self._uses_camera_clock(cam)
+        use_camera_clock = self._uses_camera_clock(cam) and cam.analysis_stream == "follow"
         camera_clock_retry_at = 0.0
         camera_clock_backoff = 1.0
         read_clock_epoch = object()
@@ -4566,10 +4912,11 @@ class AiPortService:
                     read_clock_epoch = object()
                     read_clock_offset_ms = wall_offset_ms
                 calibration = read_clock_epoch
-            if not cam.motion_uses_relay_clock or cam.relay is None:
+            if (not cam.motion_uses_relay_clock and cam.analysis_stream == "follow") or cam.relay is None:
                 return calibration
             generation = cam.motion_video.epoch if cam.motion_video else cam.relay.restarts
-            stamp = (cam.relay, generation, calibration)
+            source = cam.analysis_relay if cam.analysis_stream != "follow" else None
+            stamp = (cam.relay, generation, calibration, source, source.restarts if source else None)
             if recording is None:
                 recording_epoch = calibration
             elif stamp != recording:
@@ -4588,6 +4935,21 @@ class AiPortService:
         configured_crop_types = frozenset(self.config.aiport.motion_crop_types)
 
         while self._cameras.get(cam.device_id) is cam:
+            independent = cam.analysis_stream != "follow"
+            if independent:
+                source = cam.analysis_relay
+                source_fps = source.observed_video_fps if source else None
+                if not source or not source.stream_established or not source_fps or not cam.relay or not cam.relay.stream_established:
+                    await asyncio.sleep(1)
+                    continue
+                detect_fps = min(self.config.aiport.detect_fps, source_fps)
+                recording_relay = cam.relay
+                recording_generation = cam.relay.restarts
+                source_generation = source.restarts
+                shared_source = source is cam.substream_relay
+            else:
+                detect_fps = self.config.aiport.detect_fps
+            cam.analysis_fps = detect_fps
             video = cam.motion_video if cam.camera_motion_selected else None
             replay = None
             if video is not None:
@@ -4628,7 +4990,14 @@ class AiPortService:
             snapshot_frames: AnalyzerSnapshotFrames | None = None
             frame_reader: _AnalyzerFrameReader | None = None
             hwaccel, vaapi_device = await self._analyzer_hwaccel(cam)
-            relay = self._local_flv_relay(cam)
+            if independent and (
+                cam.relay is not recording_relay or recording_relay.restarts != recording_generation
+                or not recording_relay.stream_established or cam.analysis_relay is not source
+                or source.restarts != source_generation or not source.stream_established
+                or (shared_source and cam.substream_relay is not source)
+            ):
+                continue
+            relay = cam.analysis_relay if independent else self._local_flv_relay(cam)
             local = relay.subscribe_local() if relay is not None and replay is None else None
             decoder_input = replay or local
             local_generation = relay.restarts if local is not None else None
@@ -4638,9 +5007,15 @@ class AiPortService:
             probe_task = None
             probe_transport = None
             camera_clock = None
+            sample_clock = None
+            sample_origin_ms = None
+            sample_previous_ms = None
+            sample_previous_index = None
+            sample_timing_failed = False
             probe_fds: tuple[int, ...] = ()
             probe_read = None
             failure = ""
+            stale_frame = False
             network_timeout = False
             direct_overflowed = False
             rc = None
@@ -4648,6 +5023,7 @@ class AiPortService:
             try:
                 if snapshot_width:
                     snapshot_frames = cam.snapshot_frames = AnalyzerSnapshotFrames()
+                dimensions = source.video_dimensions if independent else (cam.width, cam.height)
                 args = build_analyzer_ffmpeg_args(
                     ffmpeg_path=self.config.ffmpeg_path,
                     stream_url="pipe:0" if replay else cam.stream_url,
@@ -4659,10 +5035,15 @@ class AiPortService:
                     videotoolbox_format=videotoolbox_format,
                     snapshot_max_width=snapshot_width,
                     snapshot_fd=snapshot_frames.write_fd if snapshot_frames else None,
-                    stream_width=cam.width,
-                    stream_height=cam.height,
+                    stream_width=dimensions[0] if dimensions else None,
+                    stream_height=dimensions[1] if dimensions else None,
                     stdin_flv=local is not None,
+                    nonduplicating=independent,
                 )
+                if independent:
+                    sample_clock = CameraClock()
+                    sample_clock.max_output_pts_gap_ms = max(10000, 3000 / detect_fps)
+                    args = sample_clock.frame_stats_args(args)
                 if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
                     camera_clock = CameraClock()
                     if local is not None:
@@ -4699,7 +5080,8 @@ class AiPortService:
                     probe_task = asyncio.create_task(camera_clock.read_probe(probe_stream, cam.device_id))
                 assert proc.stdout is not None
                 if (stderr := getattr(proc, "stderr", None)) is not None:
-                    read_stderr = camera_clock.read_stderr if camera_clock else _stderr_tail
+                    timing_clock = sample_clock or camera_clock
+                    read_stderr = timing_clock.read_stderr if timing_clock else _stderr_tail
                     stderr_task = asyncio.create_task(read_stderr(stderr))
                 if replay is None and isinstance(proc.stdout, asyncio.StreamReader):
                     def on_drop(
@@ -4707,7 +5089,7 @@ class AiPortService:
                         arrival_mono: float,
                         *,
                         snapshots: AnalyzerSnapshotFrames | None = snapshot_frames,
-                        pts_clock: CameraClock | None = camera_clock,
+                        pts_clock: CameraClock | None = sample_clock or camera_clock,
                     ) -> None:
                         cam.record_analyzer_drop(arrival_mono)
                         if snapshots is not None:
@@ -4717,7 +5099,7 @@ class AiPortService:
 
                     frame_reader = _AnalyzerFrameReader(
                         proc.stdout, arrival_clocks, on_drop, local=local, feeder=feeder,
-                        camera_clock=camera_clock, detect_fps=detect_fps,
+                        camera_clock=sample_clock or camera_clock, detect_fps=detect_fps,
                     )
                 # Measuring decoder lag requires arrival times independent of inference.
                 direct_lag = (
@@ -4733,6 +5115,13 @@ class AiPortService:
                 run_timeline_start_ms = cam.analyzer_timeline_ms
 
                 while self._cameras.get(cam.device_id) is cam and not park:
+                    if sample_timing_failed:
+                        break
+                    if independent and (cam.relay is not recording_relay or not recording_relay.stream_established
+                                        or recording_relay.restarts != recording_generation
+                                        or cam.analysis_relay is not source or source.restarts != source_generation
+                                        or (local and local.closed)):
+                        break
                     if local is not None and local.overflowed:
                         break
                     read_started_at = time.monotonic()
@@ -4759,9 +5148,50 @@ class AiPortService:
                     read_wait_ms += chunk_wait_ms
                     frame_read_wait_ms += chunk_wait_ms
                     read_started_at = None
+                    # A relay can reconnect while the reader is awaiting a frame.
+                    if independent and (
+                        cam.relay is not recording_relay or recording_relay.restarts != recording_generation
+                        or not recording_relay.stream_established or cam.analysis_relay is not source
+                        or source.restarts != source_generation or (local and local.closed)
+                    ):
+                        break
                     for sample in samples:
                         if local is not None and local.overflowed:
                             break
+                        check_frame = None
+                        if independent:
+                            offset = sample.arrival_wall_ms - sample.arrival_mono_ms
+                            recording_video = cam.motion_video
+                            video_epoch = recording_video.epoch if recording_video is not None else None
+
+                            def check_frame(
+                                recording_relay=recording_relay, recording_generation=recording_generation,
+                                source=source, source_generation=source_generation, shared_source=shared_source,
+                                recording_video=recording_video, video_epoch=video_epoch, local=local, offset=offset,
+                            ) -> None:
+                                task = asyncio.current_task()
+                                if task is not None and task.cancelling():
+                                    raise asyncio.CancelledError
+                                current_offset = (
+                                    int(time.time() * 1000) + self._clock_offset_ms
+                                    - int(time.monotonic() * 1000)
+                                )
+                                if (
+                                    self._cameras.get(cam.device_id) is not cam or cam.stopping_pipelines
+                                    or cam.relay is not recording_relay or not recording_relay.stream_established
+                                    or recording_relay.restarts != recording_generation
+                                    or cam.analysis_relay is not source or not source.stream_established
+                                    or source.restarts != source_generation
+                                    or (shared_source and cam.substream_relay is not source)
+                                    or cam.motion_video is not recording_video
+                                    or (recording_video is not None and recording_video.epoch is not video_epoch)
+                                    or (local is not None and (local.closed or local.overflowed))
+                                    or abs(current_offset - offset) > CLOCK_STEP_TOLERANCE_MS
+                                ):
+                                    raise _StaleAnalysisFrame
+
+                            check_frame()
+                        frame_checks = {"check_frame": check_frame} if independent else {}
                         frame_index, frame, now_mono = sample.frame_index, sample.frame, sample.arrival_mono
                         if frames_this_run == 0:
                             zero_frame_failures = 0
@@ -4783,13 +5213,44 @@ class AiPortService:
                         # A queued burst can cover the same interval as a read stall.
                         # Compare cumulative times so the two clocks do not add up.
                         sampled_ms = (frame_index - 1) * 1000 / detect_fps
+                        if sample_clock is not None:
+                            pts = await sample_clock.take_frame_pts(frame_index)
+                            if check_frame:
+                                check_frame()
+                            if pts is None:
+                                sample_timing_failed = True
+                                break
+                            if getattr(sample_clock, "output_discontinuous", False) or (
+                                sample_previous_ms is not None and (
+                                    pts <= sample_previous_ms
+                                    or (frame_index == sample_previous_index + 1
+                                        and pts - sample_previous_ms > max(10000, 3000 / detect_fps))
+                                )
+                            ):
+                                read_clock_epoch = object()
+                                sample_timing_failed = True
+                                break
+                            sample_previous_ms = pts
+                            sample_previous_index = frame_index
+                            if sample_origin_ms is None:
+                                sample_origin_ms = pts
+                            sampled_ms = max(0, pts - sample_origin_ms)
                         wall_ms, stream_ms, read_mono_ms = (
                             sample.arrival_wall_ms, sample.arrival_stream_ms, sample.arrival_mono_ms
                         )
                         read_wall_ms = wall_ms
                         timing = sample.relay_timing
                         current_lag_ms = 0
-                        if timing is not None:
+                        if independent:
+                            frame_wall = local.frame_wall_ms(pts) if local is not None else None
+                            clocks = _recording_frame_clocks(read_wall_ms, stream_ms, frame_wall)
+                            if clocks is None:
+                                continue
+                            # Map the secondary frame's wall anchor onto the recording clock.
+                            wall_ms, stream_ms = clocks
+                            current_lag_ms = read_wall_ms - wall_ms
+                            timing = None
+                        elif timing is not None:
                             current_lag_ms = timing[1]
                         elif replay is None:
                             if frames_this_run == 1 or frame_read_wait_ms >= 50.0:
@@ -4834,7 +5295,7 @@ class AiPortService:
                         if clock_epoch is not None and timing is None:
                             current_lag_ms = max(current_lag_ms, read_wall_ms - wall_ms)
                         current_lag_ms += queue_ms
-                        if timing is not None or clock_epoch is not None:
+                        if independent or timing is not None or clock_epoch is not None:
                             cam.record_analyzer_lag(current_lag_ms, analysis_mono)
                         if clock_epoch is None:
                             last_wall_ms = cam.tracker.last_frame_wall_ms
@@ -4892,8 +5353,10 @@ class AiPortService:
                         if cam.motion_listener is not None or cam.motion_edges or cam.basic_motion.pending:
                             motion_clock_changed = await self._apply_motion_edges(
                                 cam, wall_ms=wall_ms, stream_ms=stream_ms, clock_epoch=clock_epoch,
-                                frame_mono_ms=frame_mono_ms, read_mono_ms=read_mono_ms,
+                                frame_mono_ms=frame_mono_ms, read_mono_ms=read_mono_ms, **frame_checks,
                             )
+                            if check_frame:
+                                check_frame()
                         camera_motion = cam.tracker.camera_motion
                         camera_idle = cam.current_motion_level is not None and camera_motion is False
                         package_followup_due = self._package_followup_due(cam, now_mono)
@@ -4924,7 +5387,9 @@ class AiPortService:
                             last_forced_infer = now_mono
                             if not camera_idle and camera_motion is not True and not motion_clock_changed:
                                 with self._live_detection():
-                                    dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
+                                    dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, **frame_checks)
+                                if check_frame:
+                                    check_frame()
                                 cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
                                 if (
                                     self.animal_spotter.enabled
@@ -4932,6 +5397,8 @@ class AiPortService:
                                     and not any(d.object_type == "animal" for d in dets)
                                 ):
                                     base_hi = await snapshot_frames.frame(frame_index) if snapshot_frames else None
+                                    if check_frame:
+                                        check_frame()
                                     quiet_ref = base_hi or frame
                                     quiet_ref_at = now_mono
                                 schedule.checked(now_mono)
@@ -4996,6 +5463,8 @@ class AiPortService:
                         if not (should_infer or tracking or cam.tracker.hold_due(wall_ms, stream_ms, clock_epoch)):
                             if quiet_ref_due:
                                 quiet_hi = await snapshot_frames.frame(frame_index) if snapshot_frames else None
+                                if check_frame:
+                                    check_frame()
                                 quiet_ref = quiet_hi or frame
                                 quiet_ref_at = now_mono
                             continue
@@ -5014,6 +5483,8 @@ class AiPortService:
                                 if crop_types:
                                     if snapshot_frames is not None:
                                         hi_res = await snapshot_frames.frame(frame_index)
+                                        if check_frame:
+                                            check_frame()
                                         snapshot_fetched = True
                                     crop_image = hi_res or frame
                                     img_size = jpeg_dimensions(crop_image)
@@ -5032,7 +5503,9 @@ class AiPortService:
                                             zone_mask,
                                             quiet_ref or None,
                                         )
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, crops)
+                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, crops, **frame_checks)
+                                if check_frame:
+                                    check_frame()
                                 if (
                                     crop_types
                                     and quiet_ref_due
@@ -5050,7 +5523,10 @@ class AiPortService:
                                     frame,
                                     now_mono,
                                     has_motion=has_motion,
+                                    **frame_checks,
                                 )
+                                if check_frame:
+                                    check_frame()
                                 all_dets = dets + pkg_dets
 
                                 has_vehicle = any(d.object_type == "vehicle" for d in dets)
@@ -5066,9 +5542,16 @@ class AiPortService:
                                         snapshot_frame = hi_res or frame
                                     elif snapshot_frames is not None:
                                         snapshot_frame = await snapshot_frames.frame(frame_index) or frame
-                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono)
+                                        if check_frame:
+                                            check_frame()
+                                faces = await self._maybe_scan_faces(cam, dets, snapshot_frame, now_mono, **frame_checks)
+                                if check_frame:
+                                    check_frame()
                                 if scan_standalone_plates:
-                                    for plate in await self._scan_plates(cam, snapshot_frame, wall_ms, []):
+                                    plates = await self._scan_plates(cam, snapshot_frame, wall_ms, [])
+                                    if check_frame:
+                                        check_frame()
+                                    for plate in plates:
                                         det = Detection(
                                             "licensePlate", plate.det_score, plate.box_1000,
                                             plate.box_norm, plate=plate,
@@ -5076,6 +5559,10 @@ class AiPortService:
                                         if cam.tracker.matches_zone(det):
                                             all_dets.append(det)
                                             await self._record_plate(cam, plate)
+                                            if check_frame:
+                                                check_frame()
+                            if check_frame:
+                                check_frame()
                             events = cam.tracker.update(
                                 all_dets,
                                 snapshot_frame,
@@ -5101,6 +5588,8 @@ class AiPortService:
                                         media_clock.calibrated and not (camera_clock is not None and camera_clock.failed),
                                     )
                                 await self._emit_smart_event(cam, ev_payload)
+                            if check_frame:
+                                check_frame()
                             if (
                                 now_mono - cam.lpr_last_mono >= LPR_MIN_INTERVAL_S
                                 and has_vehicle
@@ -5108,11 +5597,14 @@ class AiPortService:
                             ):
                                 tracked_wall_ms = cam.tracker.last_frame_wall_ms
                                 assert tracked_wall_ms is not None
-                                await self._run_lpr(cam, snapshot_frame, tracked_wall_ms)
+                                await self._run_lpr(cam, snapshot_frame, tracked_wall_ms, **frame_checks)
                     if direct_overflowed:
                         break
             except asyncio.CancelledError:
                 raise
+            except _StaleAnalysisFrame:
+                stale_frame = True
+                baseline_seeded = False
             except Exception as exc:
                 failure = str(exc)
                 network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
@@ -5171,7 +5663,8 @@ class AiPortService:
                         await feeder
                 if snapshot_frames is not None:
                     snapshot_frames.close()
-                    cam.snapshot_frames = None
+                    if cam.snapshot_frames is snapshot_frames:
+                        cam.snapshot_frames = None
                 if probe_task is not None:
                     await probe_task
                 if probe_transport is not None:
@@ -5191,7 +5684,7 @@ class AiPortService:
                     cam.motion_uses_relay_clock and cam.relay is not None and
                     (same_local_reader or cam.relay.running or (cam.camera_motion_selected and cam.motion_video is not None))
                 )
-                if not park and not recording_owns_clock and (cam.motion_listener is not None or cam.motion_edges or cam.motion_frame_clocks is not None):
+                if not stale_frame and not park and not recording_owns_clock and (cam.motion_listener is not None or cam.motion_edges or cam.motion_frame_clocks is not None):
                     read_clock_epoch = object()
                     await self._interrupt_motion_timeline(cam, int(time.monotonic() * 1000))
 
@@ -5201,6 +5694,8 @@ class AiPortService:
                 raise asyncio.CancelledError
             if self._cameras.get(cam.device_id) is not cam:
                 break
+            if stale_frame:
+                continue
             if (source_ended or direct_overflowed) and not decoder_stalled:
                 # An upstream restart, or a decoder that fell behind after producing frames, ends
                 # this decoder's input. Neither implies a fault with hardware decode or the clock.

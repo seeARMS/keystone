@@ -9186,3 +9186,500 @@ def test_aiport_smart_detect_settings_silent_when_zones_have_no_object_types(
         )
     assert cam.enabled_types == set()
     assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("reconnect", [None, "recording", "analysis"])
+async def test_independent_analysis_records_lag_and_rejects_old_relay_frames(tmp_path, monkeypatch, reconnect):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 2
+    svc.config.aiport.snapshot_max_width = 0
+    cam.width, cam.height = 2560, 1440
+    cam.analysis_stream = "substream"
+    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    local = SimpleNamespace(
+        closed=False, overflowed=False, source_ended=True, feed=AsyncMock(), close=Mock(),
+        frame_wall_ms=lambda pts: {9000: 99_750, 9500: 100_250}[pts],
+    )
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=3, observed_video_fps=5,
+        video_dimensions=(640, 360), subscribe_local=lambda: local,
+    )
+    now = 100.125
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    clock = SimpleNamespace(frame_stats_args=lambda args: args, take_frame_pts=AsyncMock(side_effect=[9000, 9500]))
+    monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=[]))
+    builder = Mock(wraps=aiport.build_analyzer_ffmpeg_args)
+    monkeypatch.setattr(aiport, "build_analyzer_ffmpeg_args", builder)
+    proc = _analyzer_stream_process()
+    proc.wait.side_effect = svc._cameras.clear
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.index = 0
+
+        async def next_frame(self):
+            nonlocal now
+            self.index += 1
+            if self.index > 2:
+                return None
+            if self.index == 2 and reconnect:
+                (recording if reconnect == "recording" else source).restarts += 1
+                svc._cameras.clear()
+            offset = (self.index - 1) * 500
+            now = 100.125 + offset / 1000
+            return SimpleNamespace(
+                frame_index=self.index, frame=_make_jpeg(), arrival_mono=now - .125,
+                arrival_wall_ms=100_000 + offset, arrival_stream_ms=42_000 + offset,
+                arrival_mono_ms=100_000 + offset, relay_timing=None, relay_wall_ms=None,
+            )
+
+        def discard_pending(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiport, "_AnalyzerFrameReader", Reader)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert builder.call_args.kwargs["stream_width"] == 640
+    assert builder.call_args.kwargs["stream_height"] == 360
+    assert cam.frames_analyzed == (1 if reconnect else 2)
+    assert cam.recent_analyzer_lag_ms(now) == 375  # 250 ms source lag + 125 ms queue
+    assert cam.recent_analyzer_lag_ms(now + aiport.ANALYZER_LAG_WINDOW_S) == 0
+    cam.record_analyzer_lag(50, now + aiport.ANALYZER_LAG_WINDOW_S + 1)
+    assert cam.recent_analyzer_lag_ms(now + aiport.ANALYZER_LAG_WINDOW_S + 1) == 50
+
+
+@pytest.mark.parametrize("fault", [
+    "recording_restart", "analysis_restart", "recording_replace", "analysis_replace",
+    "video_epoch", "source_unavailable", "wall_step", "cancel",
+])
+@pytest.mark.parametrize("boundary", ["pts", "detect", "snapshot"])
+async def test_independent_frame_revalidated_after_await(tmp_path, monkeypatch, fault, boundary):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 2
+    svc.config.aiport.analyze_max_width = 640
+    svc.config.aiport.snapshot_max_width = 1280 if boundary == "snapshot" else 0
+    svc.config.aiport.motion_crop_types = ["animal"]
+    svc.animal_spotter = SimpleNamespace(enabled=True)
+    cam.enabled_types = {"animal"}
+    cam.analysis_stream = "substream"
+    recording = cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    video = SimpleNamespace(epoch=object())
+    # The loop only consults the video buffer when camera motion is selected.
+    cam.motion_video = video
+    entered, release = asyncio.Event(), asyncio.Event()
+    wall = [100.0]
+
+    async def wait_at_boundary(name, result):
+        if name == boundary:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                if fault != "cancel":
+                    raise
+                # Simulate an external inference backend that returns after cancellation.
+        return result
+
+    local = SimpleNamespace(
+        closed=False, overflowed=False, source_ended=True, camera_clock=None,
+        feed=AsyncMock(), close=Mock(), frame_wall_ms=lambda pts: 100_000,
+    )
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=3, observed_video_fps=5,
+        video_dimensions=(640, 360), subscribe_local=lambda: local,
+    )
+    cam.substream_relay = source
+    clock = SimpleNamespace(
+        frame_stats_args=lambda args: args,
+        take_frame_pts=lambda index: wait_at_boundary("pts", 9000),
+    )
+    snapshots = SimpleNamespace(
+        write_fd=99, start=AsyncMock(), retain=Mock(), close=Mock(),
+        frame=lambda index: wait_at_boundary("snapshot", b"old snapshot"),
+    )
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: 100.0, time=lambda: wall[0]))
+    monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    monkeypatch.setattr(aiport, "AnalyzerSnapshotFrames", lambda: snapshots)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc, "_detect_objects", lambda *args, **kwargs: wait_at_boundary("detect", []))
+    seed = cam.tracker.seed_baseline = Mock(wraps=cam.tracker.seed_baseline)
+    update = cam.tracker.update = Mock(wraps=cam.tracker.update)
+    emit = AsyncMock()
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+    proc = _analyzer_stream_process()
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock(side_effect=lambda proc: svc._cameras.clear()))
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.read = False
+
+        async def next_frame(self):
+            if self.read:
+                return None
+            self.read = True
+            return SimpleNamespace(
+                frame_index=1, frame=_make_jpeg(), arrival_mono=100.0,
+                arrival_wall_ms=100_000, arrival_stream_ms=42_000,
+                arrival_mono_ms=100_000, relay_timing=None, relay_wall_ms=None,
+            )
+
+        def discard_pending(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiport, "_AnalyzerFrameReader", Reader)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    task = asyncio.create_task(svc._analyze_camera_loop(cam))
+    await asyncio.wait_for(entered.wait(), 3)
+    if fault == "recording_restart":
+        recording.restarts += 1
+    elif fault == "analysis_restart":
+        source.restarts += 1
+    elif fault == "recording_replace":
+        cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    elif fault == "analysis_replace":
+        cam.analysis_relay = SimpleNamespace(stream_established=True, restarts=3)
+    elif fault == "video_epoch":
+        video.epoch = object()
+    elif fault == "source_unavailable":
+        source.stream_established = False
+    elif fault == "wall_step":
+        wall[0] += 5
+    elif fault == "cancel":
+        task.cancel()
+    cam.latest_frame = b"new snapshot"
+    release.set()
+    result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+    if fault == "cancel":
+        assert isinstance(result[0], asyncio.CancelledError)
+    else:
+        assert result == [None]
+    assert seed.call_count == (1 if boundary == "snapshot" else 0)
+    update.assert_not_called()
+    emit.assert_not_awaited()
+    assert cam.latest_frame == b"new snapshot"
+    local.close.assert_called_once()
+
+
+async def test_shared_substream_survives_protect_channel_changes_and_stops_on_unpair(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", Mock())
+    cam.substream_url = "rtsp://192.0.2.1/sub"
+    cam.substream_ready = True
+    cam.relay = svc._create_camera_relay(cam)
+    sub = cam.substream_relay = svc._create_substream_relay(cam, cam.substream_url)
+    cam.analysis_relay = sub
+    subscription = sub.subscribe_local()
+    factory = Mock(wraps=svc._create_substream_relay)
+    monkeypatch.setattr(svc, "_create_substream_relay", factory)
+    sink = {"avSerializer": {"destinations": ["tcp://192.0.2.2:7550"]}}
+    close = {"avSerializer": {"destinations": ["file:///dev/null"]}}
+    try:
+        await svc._handle_change_video_settings({
+            "deviceID": cam.device_id, "video": {"video1": sink, "video2": sink, "video3": sink},
+        })
+        for channel in ("video2", "video3"):
+            await svc._handle_change_video_settings({"deviceID": cam.device_id, "video": {channel: close}})
+            assert cam.substream_relay is sub
+            assert sub.has_local_consumers and not sub._stopped
+        assert not sub.active_channels
+        await svc._handle_change_video_settings({
+            "deviceID": cam.device_id, "video": {"video2": sink, "video3": sink},
+        })
+        assert cam.substream_relay is sub
+        assert set(sub.active_channels) == {"video2", "video3"}
+        assert set(cam.relay.active_channels) == {"video1"}
+        factory.assert_not_called()
+        cam.analysis_task = asyncio.create_task(asyncio.Event().wait())
+        cam.analyzer_task = asyncio.create_task(asyncio.Event().wait())
+        tasks = (cam.analysis_task, cam.analyzer_task)
+        await svc._stop_camera_pipelines(cam)
+        assert all(task.done() for task in tasks)
+        assert cam.relay is None and cam.substream_relay is None
+        assert sub._stopped and not sub.stream_established
+        assert subscription.closed
+    finally:
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_substream_probe_survives_channel_changes_and_recovers(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", Mock())
+    monkeypatch.setattr(svc, "_schedule_substream_recovery", Mock())
+    monkeypatch.setattr(svc, "_ensure_analyzer", Mock())
+    cam.relay = svc._create_camera_relay(cam)
+    cam.relay._stream_established = True
+    cam.substream_url = "rtsp://192.0.2.1/sub"
+    cam.substream_ready = True
+    sub = cam.substream_relay = svc._create_substream_relay(cam, cam.substream_url)
+    cam.analysis_stream = "substream"
+    cam.analysis_relay = sub
+    sink = {"avSerializer": {"destinations": ["tcp://192.0.2.2:7550"]}}
+    close = {"avSerializer": {"destinations": ["file:///dev/null"]}}
+    await svc._handle_change_video_settings({
+        "deviceID": cam.device_id, "video": {"video1": sink, "video2": sink, "video3": sink},
+    })
+    await svc._fallback_substream_to_main(cam, sub)
+    assert sub._stopped and cam.substream_relay is None
+    assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+    await svc._set_analysis_source(cam, None, active=None, reason="source unavailable")
+    assert cam.analysis_relay is None and cam.analysis_fallback == "retry"
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def ready(self, **kwargs):
+        entered.set()
+        await release.wait()
+        return True
+
+    selected = SimpleNamespace(url=cam.stream_url.replace("gate", "sub"), profile_token="sub",
+                               width=640, height=360, fps=5)
+    monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=selected))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "wait_until_ready", ready)
+    probe = asyncio.create_task(svc._discover_and_attach_substream(cam, cam.stream_url))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        recovering = cam.substream_relay
+        assert recovering is not None and recovering.has_local_consumers
+        for channel in ("video2", "video3"):
+            await svc._handle_change_video_settings({"deviceID": cam.device_id, "video": {channel: close}})
+        assert cam.substream_relay is recovering
+        await svc._handle_change_video_settings({
+            "deviceID": cam.device_id, "video": {"video2": sink, "video3": sink},
+        })
+        assert cam.substream_relay is recovering
+        release.set()
+        assert await asyncio.wait_for(probe, 3)
+        assert cam.substream_relay is recovering and cam.substream_ready
+        assert set(recovering.active_channels) == {"video2", "video3"}
+        assert set(cam.relay.active_channels) == {"video1"}
+        await svc._set_analysis_source(cam, recovering, active="profile", profile="sub")
+        assert cam.analysis_relay is recovering
+    finally:
+        release.set()
+        await asyncio.gather(probe, return_exceptions=True)
+        await svc._stop_camera_pipelines(cam)
+
+
+async def test_distinct_analysis_profile_releases_only_its_relay(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "start", Mock())
+    monkeypatch.setattr(svc, "_ensure_analyzer", Mock())
+    cam.relay = svc._create_camera_relay(cam)
+    cam.relay._stream_established = True
+    cam.substream_url = "rtsp://192.0.2.1/preview"
+    cam.substream_ready = True
+    preview = cam.substream_relay = svc._create_substream_relay(cam, cam.substream_url)
+    cam.analysis_stream = "profile:other"
+    selected = SimpleNamespace(url="rtsp://192.0.2.1/other", profile_token="other",
+                               width=640, height=360, fps=5)
+    monkeypatch.setattr(aiport, "discover_onvif_substream", AsyncMock(return_value=selected))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "wait_until_ready", AsyncMock(return_value=True))
+    monkeypatch.setattr(aiport_flv.FlvStreamRelay, "observed_video_fps", property(lambda self: 5))
+    original_factory = svc._create_substream_relay
+    created = []
+
+    def create(*args, **kwargs):
+        relay = original_factory(*args, **kwargs)
+        relay._stream_established = True
+        relay.video_dimensions = (640, 360)
+        created.append(relay)
+        return relay
+
+    monkeypatch.setattr(svc, "_create_substream_relay", create)
+    active = asyncio.Event()
+    original_set = svc._set_analysis_source
+
+    async def set_source(*args, **kwargs):
+        await original_set(*args, **kwargs)
+        active.set()
+
+    monkeypatch.setattr(svc, "_set_analysis_source", set_source)
+    task = asyncio.create_task(svc._manage_analysis_stream(cam))
+    try:
+        await asyncio.wait_for(active.wait(), 3)
+        assert len(created) == 1 and cam.analysis_relay is created[0]
+        assert cam.substream_relay is preview and not preview._stopped
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert created[0]._stopped
+        assert not cam.relay._stopped and not preview._stopped
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await svc._stop_camera_pipelines(cam)
+
+
+@pytest.mark.parametrize("step", ["objects", "packages", "faces", "plates"])
+async def test_late_recognition_results_do_not_mutate_state(tmp_path, monkeypatch, step):
+    svc, cam = _analyzer_camera(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    valid = True
+
+    async def result(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return [object()]
+
+    def check_frame():
+        if not valid:
+            raise aiport._StaleAnalysisFrame
+
+    if step == "objects":
+        svc.detector = SimpleNamespace(detect=result)
+        task = asyncio.create_task(svc._detect_objects(cam, b"frame", 100, [], check_frame=check_frame))
+    elif step == "packages":
+        state = SimpleNamespace(should_scan=Mock(return_value=True), mark_scanned=Mock(), filter_arrivals=Mock())
+        monkeypatch.setattr(svc, "_package_enabled_for", Mock(return_value=True))
+        monkeypatch.setattr(svc, "_get_package_state", Mock(return_value=state))
+        svc.package_detector = SimpleNamespace(detect=result)
+        task = asyncio.create_task(svc._maybe_scan_packages(cam, [], b"frame", 100, check_frame=check_frame))
+    elif step == "faces":
+        monkeypatch.setattr(AiPortService, "native_faces_enabled", property(lambda self: True))
+        svc.face_recognizer = SimpleNamespace(ready=True, detect_faces_in_frame=Mock())
+        cam.enabled_types = {"face"}
+        monkeypatch.setattr(aiport, "person_face_regions", Mock(return_value=[(0, 0, 1, 1)]))
+        monkeypatch.setattr(cam.tracker, "needs_face_scan", Mock(return_value=True))
+        monkeypatch.setattr(svc, "_face_scan_due", Mock(return_value=True))
+        monkeypatch.setattr(asyncio, "to_thread", result)
+        task = asyncio.create_task(svc._maybe_scan_faces(cam, [], b"frame", 100, check_frame=check_frame))
+    else:
+        svc.lpr = SimpleNamespace()
+        monkeypatch.setattr(cam.tracker, "lpr_candidates", Mock(return_value=[(1, (0, 0, 1, 1))]))
+        monkeypatch.setattr(cam.tracker, "note_lpr_attempt", Mock())
+        monkeypatch.setattr(cam.tracker, "set_plate", Mock())
+        monkeypatch.setattr(svc, "_scan_plates", result)
+        task = asyncio.create_task(svc._run_lpr(cam, b"frame", 100, check_frame=check_frame))
+    await asyncio.wait_for(entered.wait(), 3)
+    valid = False
+    release.set()
+    with pytest.raises(aiport._StaleAnalysisFrame):
+        await task
+    assert cam.packages_detected == 0 and cam.faces_detected == 0
+    if step == "packages":
+        state.filter_arrivals.assert_not_called()
+    if step == "plates":
+        cam.tracker.set_plate.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_pts", [None, 9000, 8999, 30_000])
+async def test_independent_pts_discontinuity_releases_decoder(tmp_path, monkeypatch, bad_pts):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 2
+    svc.config.aiport.snapshot_max_width = 0
+    cam.analysis_stream = "substream"
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    local = SimpleNamespace(
+        closed=False, overflowed=False, source_ended=True, camera_clock=None,
+        feed=AsyncMock(), close=Mock(), frame_wall_ms=lambda pts: 100_000,
+    )
+    cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, observed_video_fps=5,
+        video_dimensions=(640, 360), subscribe_local=lambda: local,
+    )
+    clock = SimpleNamespace(frame_stats_args=lambda args: args, take_frame_pts=AsyncMock(side_effect=[9000, bad_pts]))
+    now = [100.0]
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    detect = AsyncMock(return_value=[])
+    monkeypatch.setattr(svc, "_detect_objects", detect)
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock(side_effect=lambda proc: svc._cameras.clear()))
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.index = 0
+
+        async def next_frame(self):
+            self.index += 1
+            now[0] = 100 + (self.index - 1) * .5
+            stamp = round(now[0] * 1000)
+            return SimpleNamespace(
+                frame_index=self.index, frame=_make_jpeg(), arrival_mono=now[0],
+                arrival_wall_ms=stamp, arrival_mono_ms=stamp,
+                arrival_stream_ms=42_000 + stamp - 100_000, relay_timing=None, relay_wall_ms=None,
+            )
+
+        def discard_pending(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiport, "_AnalyzerFrameReader", Reader)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=_analyzer_stream_process()))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert cam.frames_analyzed == 1
+    assert detect.await_count == 1
+    local.close.assert_called_once()
+
+
+async def test_committed_event_batch_finishes_before_stale_frame_is_discarded(tmp_path, monkeypatch):
+    svc, cam = _analyzer_camera(tmp_path)
+    svc.config.aiport.detect_fps = 2
+    svc.config.aiport.snapshot_max_width = 0
+    svc.config.aiport.motion_crops = 0
+    cam.analysis_stream = "substream"
+    cam.relay = SimpleNamespace(stream_established=True, restarts=1)
+    local = SimpleNamespace(
+        closed=False, overflowed=False, source_ended=True, camera_clock=None,
+        feed=AsyncMock(), close=Mock(), frame_wall_ms=lambda pts: 100_000 + pts - 9000,
+    )
+    source = cam.analysis_relay = SimpleNamespace(
+        stream_established=True, restarts=1, observed_video_fps=5,
+        video_dimensions=(640, 360), subscribe_local=lambda: local,
+    )
+    clock = SimpleNamespace(frame_stats_args=lambda args: args, take_frame_pts=AsyncMock(side_effect=[9000, 9500]))
+    now = [100.0]
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]))
+    monkeypatch.setattr(aiport, "CameraClock", lambda: clock)
+    monkeypatch.setattr(aiport, "MotionGate", lambda **kw: SimpleNamespace(
+        has_motion=lambda frame: True, scene_transition=False,
+        box_has_motion=lambda *a: False, box_has_foreground=lambda *a: False,
+    ))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(svc, "_detect_objects", AsyncMock(return_value=[]))
+    monkeypatch.setattr(cam.tracker, "seed_baseline", Mock())
+    events = [{"edgeType": "enter"}, {"edgeType": "moving"}]
+    monkeypatch.setattr(cam.tracker, "update", Mock(return_value=events))
+    emitted = []
+
+    async def emit(cam, payload):
+        emitted.append(payload)
+        source.restarts += 1
+
+    monkeypatch.setattr(svc, "_emit_smart_event", emit)
+    monkeypatch.setattr(aiport, "terminate_process", AsyncMock(side_effect=lambda proc: svc._cameras.clear()))
+
+    class Reader:
+        def __init__(self, *args, **kwargs):
+            self.index = 0
+
+        async def next_frame(self):
+            self.index += 1
+            now[0] = 100 + (self.index - 1) * .5
+            stamp = round(now[0] * 1000)
+            return SimpleNamespace(
+                frame_index=self.index, frame=_make_jpeg(), arrival_mono=now[0],
+                arrival_wall_ms=stamp, arrival_mono_ms=stamp,
+                arrival_stream_ms=42_000 + stamp - 100_000, relay_timing=None, relay_wall_ms=None,
+            )
+
+        def discard_pending(self):
+            pass
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(aiport, "_AnalyzerFrameReader", Reader)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=_analyzer_stream_process()))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert emitted == events
+    assert cam.tracker.update.call_count == 1
