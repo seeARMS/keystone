@@ -1571,10 +1571,13 @@ async def test_complete_reasoning_retry_tracks_backends_separately():
         async def send(budget: int):
             budgets.append(budget)
             if len(budgets) == 1:
-                return "", "reasoning"
-            return "done", None
+                return {"text": "", "cut_off": "reasoning"}
+            return {"text": "done", "cut_off": None}
 
         return send
+
+    def _decode(data):
+        return data["text"], data["cut_off"]
 
     def _endpoint(model: str, base_url: str):
         return VisionConfig(
@@ -1584,19 +1587,19 @@ async def test_complete_reasoning_retry_tracks_backends_separately():
     # Each model gets its own first attempt at the small budget plus one retry;
     # a reasoning retry for one model must not poison the other model's budget.
     budgets_a: list[int] = []
-    assert await client._complete(_send_factory(budgets_a), 10, _endpoint("model-a", "http://127.0.0.1:9")) == "done"
+    assert await client._complete(_send_factory(budgets_a), _decode, 10, _endpoint("model-a", "http://127.0.0.1:9")) == "done"
     assert budgets_a == [10, 2048]
     budgets_b: list[int] = []
-    assert await client._complete(_send_factory(budgets_b), 10, _endpoint("model-b", "http://127.0.0.1:9")) == "done"
+    assert await client._complete(_send_factory(budgets_b), _decode, 10, _endpoint("model-b", "http://127.0.0.1:9")) == "done"
     assert budgets_b == [10, 2048]
 
     # The same model ID on a different backend is a different backend: it
     # must start at the small budget again, not inherit the learned budget.
     budgets_c: list[int] = []
-    assert await client._complete(_send_factory(budgets_c), 10, _endpoint("shared-model", "http://192.0.2.20:1234/v1")) == "done"
+    assert await client._complete(_send_factory(budgets_c), _decode, 10, _endpoint("shared-model", "http://192.0.2.20:1234/v1")) == "done"
     assert budgets_c == [10, 2048]
     budgets_d: list[int] = []
-    assert await client._complete(_send_factory(budgets_d), 10, _endpoint("shared-model", "http://192.0.2.30:1234/v1")) == "done"
+    assert await client._complete(_send_factory(budgets_d), _decode, 10, _endpoint("shared-model", "http://192.0.2.30:1234/v1")) == "done"
     assert budgets_d == [10, 2048]
 
 
