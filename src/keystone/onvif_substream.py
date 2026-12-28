@@ -980,7 +980,9 @@ async def _discover_on_port(
             bitrate_kbps=profile.bitrate_kbps,
         )
     if strict_origin:
-        LOG.debug("Configured ONVIF substream rejected: no compatible secondary for the paired input")
+        LOG.debug(
+            "Configured ONVIF substream rejected: no compatible secondary for the paired input"
+        )
     return True, None
 
 
