@@ -19,6 +19,9 @@ from dataclasses import dataclass
 from xml.sax.saxutils import escape as _xml_escape
 
 import aiohttp
+from yarl import URL
+
+from .onvif_events import onvif_endpoint_url
 
 _SOAP_ENV_NS = "http://www.w3.org/2003/05/soap-envelope"
 _TDS_NS = "http://www.onvif.org/ver10/device/wsdl"
@@ -227,19 +230,24 @@ def _parse_system_utc(xml_text: str) -> str | None:
     return None
 
 
-def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
+def _parse_profiles(xml_text: str, *, strict_source: bool = False) -> list[OnvifProfile]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
         return []
 
     profiles: list[OnvifProfile] = []
+    source_configs: dict[str, str] = {}
     for el in root.iter():
         if _local_name(el.tag) != "Profiles":
             continue
         token = el.attrib.get("token", "").strip()
         if not token:
+            if strict_source:
+                return []
             continue
+        if strict_source and any(profile.token == token for profile in profiles):
+            return []
 
         vec = next(
             (
@@ -250,6 +258,8 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             None,
         )
         if vec is None:
+            if strict_source:
+                return []
             continue
 
         source_token = ""
@@ -261,7 +271,18 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
             ),
             None,
         )
-        if vsc is not None:
+        if strict_source:
+            sources = [sub for sub in el.iter() if _local_name(sub.tag) == "VideoSourceConfiguration"]
+            if len(sources) != 1:
+                return []
+            tokens = [(item.text or "").strip() for item in sources[0].iter() if _local_name(item.tag) == "SourceToken"]
+            if len(tokens) != 1 or not tokens[0]:
+                return []
+            source_token = tokens[0]
+            config_token = sources[0].attrib.get("token", "").strip()
+            if config_token and source_configs.setdefault(config_token, source_token) != source_token:
+                return []
+        elif vsc is not None:
             for item in vsc.iter():
                 if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
                     source_token = item.text.strip()
@@ -299,6 +320,8 @@ def _parse_profiles(xml_text: str) -> list[OnvifProfile]:
                 except ValueError:
                     pass
 
+        if strict_source and not (encoding and width > 0 and height > 0):
+            return []
         if encoding and width > 0 and height > 0:
             profiles.append(
                 OnvifProfile(
@@ -378,8 +401,24 @@ def _normalize_endpoint_url(
     return f"{scheme}://{host}:{port}{path}{query}"
 
 
-def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str | None:
-    parsed = urllib.parse.urlparse(raw_uri)
+def _build_rtsp_url(
+    raw_uri: str, main_parsed: urllib.parse.ParseResult, *, ignore_advertised_credentials: bool = False,
+    strict_origin: bool = False,
+) -> str | None:
+    try:
+        if strict_origin and (not raw_uri or "\\" in raw_uri or any(c.isspace() or ord(c) < 32 for c in raw_uri)):
+            return None
+        parsed = urllib.parse.urlparse(raw_uri)
+        if strict_origin and (
+            parsed.fragment or not parsed.hostname or parsed.scheme.lower() != main_parsed.scheme.lower()
+            or URL.build(host=parsed.hostname).host != URL.build(host=main_parsed.hostname or "").host
+            or parsed.port == 0
+            or (parsed.port or _default_port_for_scheme(parsed.scheme))
+            != (main_parsed.port or _default_port_for_scheme(main_parsed.scheme))
+        ):
+            return None
+    except (ValueError, UnicodeError):
+        return None
     scheme = parsed.scheme.lower()
     main_scheme = main_parsed.scheme.lower()
     if scheme not in ("rtsp", "rtsps") or not main_parsed.hostname:
@@ -401,7 +440,7 @@ def _build_rtsp_url(raw_uri: str, main_parsed: urllib.parse.ParseResult) -> str 
     host_fmt = f"[{host}]" if ":" in host else host
     port_part = f":{effective_port}" if effective_port else ""
 
-    if parsed.username is not None:
+    if parsed.username is not None and not ignore_advertised_credentials:
         userinfo = f"{parsed.username}:{parsed.password or ''}@"
     elif (
         main_parsed.username is not None
@@ -516,18 +555,22 @@ async def _authenticated_soap(
     timeout: float,
     nonce_counts: dict[str, int],
     wsse_created: str | None,
+    initial_response: tuple[int, str] | None = None,
 ) -> tuple[int, str, str | None]:
     # Try HTTP Digest without WSSE first (some cameras reject WSSE with 400).
     if wsse_created is None:
-        status, text = await _post_soap(
-            session,
-            url,
-            body,
-            username=username,
-            password=password,
-            timeout=timeout,
-            nonce_counts=nonce_counts,
-        )
+        if initial_response is None:
+            status, text = await _post_soap(
+                session,
+                url,
+                body,
+                username=username,
+                password=password,
+                timeout=timeout,
+                nonce_counts=nonce_counts,
+            )
+        else:
+            status, text = initial_response
         if status == 200 or not username or status not in (400, 401, 403, 500):
             return status, text, None
         # Fall back to WSSE PasswordDigest using camera UTC when valid, else host UTC.
@@ -596,6 +639,8 @@ async def _fetch_profile_uri(
     nonce_counts: dict[str, int],
     wsse_created: str | None,
     uri_cache: dict[str, str | None],
+    ignore_advertised_credentials: bool = False,
+    strict_origin: bool = False,
 ) -> tuple[str | None, str | None]:
     if profile_token in uri_cache:
         return uri_cache[profile_token], wsse_created
@@ -618,7 +663,13 @@ async def _fetch_profile_uri(
         uri_cache[profile_token] = None
         return None, wsse_created
     raw_uri = _parse_stream_uri(uri_xml)
-    sub_url = _build_rtsp_url(raw_uri, main_parsed) if raw_uri else None
+    sub_url = (
+        _build_rtsp_url(
+            raw_uri, main_parsed, ignore_advertised_credentials=ignore_advertised_credentials,
+            strict_origin=strict_origin,
+        )
+        if raw_uri else None
+    )
     uri_cache[profile_token] = sub_url
     return sub_url, wsse_created
 
@@ -637,6 +688,7 @@ async def _discover_on_port(
     password: str,
     timeout: float,
     nonce_counts: dict[str, int],
+    strict_origin: bool = False,
 ) -> tuple[bool, OnvifSubstream | None]:
     """Probe one ONVIF port. Returns ``(found_onvif_profiles, substream)``."""
     require_https = scheme == "https"
@@ -646,54 +698,72 @@ async def _discover_on_port(
     media_v1_url: str | None = None
     media_v2_url: str | None = None
 
+    async def device_soap(body: str, wsse: str | None) -> tuple[int, str, str | None]:
+        if strict_origin:
+            return await _authenticated_soap(
+                session, device_url, body, device_url=device_url, username=username,
+                password=password, timeout=min(timeout, 2.0), nonce_counts=nonce_counts,
+                wsse_created=wsse,
+            )
+        # Preserve the existing port-probe behaviour for unconfigured cameras.
+        status, text = await _post_soap(
+            session, device_url, body, username=username, password=password,
+            timeout=min(timeout, 2.0), nonce_counts=nonce_counts,
+        )
+        return status, text, None
+
+    def media_endpoint(xaddr: str) -> str | None:
+        if strict_origin:
+            try:
+                return str(onvif_endpoint_url(xaddr, URL(device_url)))
+            except ValueError:
+                return None
+        return _normalize_endpoint_url(xaddr, host, port, require_https=require_https)
+
     # Query GetServices first (advertises both Media v1 and Media2 endpoints).
     try:
-        status, svc_xml = await _post_soap(
-            session,
-            device_url,
+        status, svc_xml, wsse_created = await device_soap(
             f'<GetServices xmlns="{_TDS_NS}"><IncludeCapability>false</IncludeCapability></GetServices>',
-            username=username,
-            password=password,
-            timeout=min(timeout, 2.0),
-            nonce_counts=nonce_counts,
+            wsse_created,
         )
     except (OSError, aiohttp.ClientError, TimeoutError):
         return False, None
 
+    if strict_origin and 300 <= status < 400:
+        return False, None
     if status == 200:
         services = _parse_service_xaddrs(svc_xml)
         if _TRT_NS in services:
-            media_v1_url = _normalize_endpoint_url(
-                services[_TRT_NS], host, port, require_https=require_https
-            )
+            media_v1_url = media_endpoint(services[_TRT_NS])
+            if strict_origin and media_v1_url is None:
+                return False, None
         if _TR2_NS in services:
-            media_v2_url = _normalize_endpoint_url(
-                services[_TR2_NS], host, port, require_https=require_https
-            )
+            media_v2_url = media_endpoint(services[_TR2_NS])
+            if strict_origin and media_v2_url is None:
+                return False, None
 
     # Fallback to GetCapabilities for devices that don't implement GetServices.
     if media_v1_url is None and media_v2_url is None:
         try:
-            cap_status, cap_xml = await _post_soap(
-                session,
-                device_url,
+            cap_status, cap_xml, wsse_created = await device_soap(
                 f'<GetCapabilities xmlns="{_TDS_NS}"><Category>Media</Category></GetCapabilities>',
-                username=username,
-                password=password,
-                timeout=min(timeout, 2.0),
-                nonce_counts=nonce_counts,
+                wsse_created if status == 200 else None,
             )
         except (OSError, aiohttp.ClientError, TimeoutError):
+            return False, None
+        if strict_origin and 300 <= cap_status < 400:
             return False, None
         if cap_status == 200:
             xaddr = _parse_media_xaddr(cap_xml)
             if xaddr:
-                media_v1_url = _normalize_endpoint_url(
-                    xaddr, host, port, require_https=require_https
-                )
+                media_v1_url = media_endpoint(xaddr)
+                if strict_origin and media_v1_url is None:
+                    return False, None
         elif status not in (200, 400, 401) and cap_status not in (200, 400, 401):
             # Neither GetServices nor GetCapabilities spoke ONVIF on this port.
             return False, None
+        if cap_status != 200:
+            wsse_created = None
 
     media_attempts: list[tuple[str, str, str]] = []
     if media_v1_url is not None:
@@ -732,7 +802,7 @@ async def _discover_on_port(
         except (OSError, aiohttp.ClientError, TimeoutError):
             continue
         if p_status == 200:
-            found = _parse_profiles(p_xml)
+            found = _parse_profiles(p_xml, strict_source=strict_origin)
             if found:
                 profiles = found
                 media_url = endpoint
@@ -744,34 +814,73 @@ async def _discover_on_port(
 
     uri_cache: dict[str, str | None] = {}
 
-    # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
-    # stream_url to its video source token so we never attach another camera's substream.
-    distinct_sources = {p.source_token for p in profiles if p.source_token}
-    if len(distinct_sources) > 1 or (distinct_sources and any(not p.source_token for p in profiles)):
-        matched_sources: set[str] = set()
+    if strict_origin:
+        # Fetch every advertised profile before selecting one. A shared URI can
+        # otherwise conceal conflicting source identities on a bridge.
         for profile in profiles:
             prof_url, wsse_created = await _fetch_profile_uri(
-                session,
-                media_url=media_url,
-                media_ns=media_ns,
-                profile_token=profile.token,
-                main_parsed=main_parsed,
-                device_url=device_url,
-                username=username,
-                password=password,
-                timeout=timeout,
-                nonce_counts=nonce_counts,
-                wsse_created=wsse_created,
-                uri_cache=uri_cache,
+                session, media_url=media_url, media_ns=media_ns, profile_token=profile.token,
+                main_parsed=main_parsed, device_url=device_url, username=username, password=password,
+                timeout=timeout, nonce_counts=nonce_counts, wsse_created=wsse_created,
+                uri_cache=uri_cache, ignore_advertised_credentials=True, strict_origin=True,
             )
-            if prof_url and _same_stream_target(prof_url, stream_url):
-                if not profile.source_token:
-                    return True, None
-                matched_sources.add(profile.source_token)
-        if len(matched_sources) != 1:
+            if not prof_url:
+                return True, None
+        main_sources = {
+            profile.source_token for profile in profiles
+            if _same_stream_target(uri_cache[profile.token], stream_url)
+        }
+        if len(main_sources) != 1:
             return True, None
-        target_source = next(iter(matched_sources))
-        profiles = [p for p in profiles if p.source_token == target_source]
+        target_source = next(iter(main_sources))
+        # Reject any URI advertised for more than one input, including the primary.
+        for profile in profiles:
+            if profile.source_token != target_source and any(
+                _same_stream_target(uri_cache[profile.token], uri_cache[other.token])
+                for other in profiles if other.source_token == target_source
+            ):
+                return True, None
+        profiles = [profile for profile in profiles if profile.source_token == target_source]
+    else:
+        # On multi-source devices (dual-lens cameras, ONVIF NVRs/bridges), match the paired
+        # stream_url to its video source token so we never attach another camera's substream.
+        distinct_sources = {p.source_token for p in profiles if p.source_token}
+        multiple_sources = len(distinct_sources) > 1 or bool(
+            distinct_sources and any(not p.source_token for p in profiles)
+        )
+        if strict_origin or multiple_sources:
+            matched_sources: set[str] = set()
+            main_matched = False
+            for profile in profiles:
+                prof_url, wsse_created = await _fetch_profile_uri(
+                    session,
+                    media_url=media_url,
+                    media_ns=media_ns,
+                    profile_token=profile.token,
+                    main_parsed=main_parsed,
+                    device_url=device_url,
+                    username=username,
+                    password=password,
+                    timeout=timeout,
+                    nonce_counts=nonce_counts,
+                    wsse_created=wsse_created,
+                    uri_cache=uri_cache,
+                    ignore_advertised_credentials=strict_origin,
+                )
+                if prof_url and _same_stream_target(prof_url, stream_url):
+                    main_matched = True
+                    if not multiple_sources:
+                        break
+                    if not profile.source_token:
+                        return True, None
+                    matched_sources.add(profile.source_token)
+            if not main_matched:
+                return True, None
+            if multiple_sources:
+                if len(matched_sources) != 1:
+                    return True, None
+                target_source = next(iter(matched_sources))
+                profiles = [p for p in profiles if p.source_token == target_source]
 
     candidates = select_substream_profiles(profiles, main_width=main_width)
     for profile in candidates:
@@ -788,6 +897,7 @@ async def _discover_on_port(
             nonce_counts=nonce_counts,
             wsse_created=wsse_created,
             uri_cache=uri_cache,
+            ignore_advertised_credentials=strict_origin,
         )
         if not sub_url or _same_stream_target(sub_url, stream_url):
             continue
@@ -809,6 +919,9 @@ async def discover_onvif_substream(
     timeout: float = 3.0,
     ports: tuple[int, ...] | None = None,
     session: aiohttp.ClientSession | None = None,
+    source_url: str | None = None,
+    onvif_username: str = "",
+    onvif_password: str = "",
 ) -> OnvifSubstream | None:
     """Discover a lower-resolution H.264 RTSP sub-stream from an ONVIF camera.
 
@@ -819,6 +932,8 @@ async def discover_onvif_substream(
     rtsp_scheme = parsed.scheme.lower()
     ok_port, _ = _parse_port(parsed)
     if rtsp_scheme not in ("rtsp", "rtsps") or not parsed.hostname or not ok_port:
+        return None
+    if source_url is not None and parsed.port == 0:
         return None
 
     host = parsed.hostname
@@ -833,6 +948,21 @@ async def discover_onvif_substream(
         if ports is not None
         else (_DEFAULT_ONVIF_HTTPS_PORTS if onvif_scheme == "https" else _DEFAULT_ONVIF_HTTP_PORTS)
     )
+
+    if source_url is not None:
+        # An explicitly configured Events endpoint identifies the ONVIF origin for
+        # this paired camera. Never fall back to probing another port on failure.
+        try:
+            source = onvif_endpoint_url(source_url)
+            if source.host != URL.build(host=host).host or (
+                rtsp_scheme == "rtsps" and source.scheme != "https"
+            ):
+                return None
+            onvif_scheme = source.scheme
+            probe_ports = (source.port,)
+        except (ValueError, UnicodeError):
+            return None
+        username, password = onvif_username, onvif_password
 
     owns_session = session is None
     if session is None:
@@ -854,6 +984,7 @@ async def discover_onvif_substream(
                 password=password,
                 timeout=timeout,
                 nonce_counts=nonce_counts,
+                strict_origin=source_url is not None,
             )
             if found_onvif:
                 return substream

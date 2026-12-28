@@ -297,6 +297,24 @@ Sub-stream relay is on by default. For paired ONVIF cameras, Keystone queries th
 
 Keystone looks for the ONVIF service on ports 80, 8000, 8080 and 2020 (TP-Link Tapo), or 443 and 8443 for cameras paired over `rtsps://`. If discovery finds no matching sub-stream or the sub-stream fails to start, Keystone automatically keeps `video2`/`video3` on the main relay. If an active sub-stream drops later (for example during a Wi-Fi or camera outage), Keystone falls back to the main relay and automatically retries sub-stream discovery once the main stream recovers, backing off (5 minutes, 15 minutes, then 1 hour) if the sub-stream fails while the main stream is healthy.
 
+For cameras on a different ONVIF port or with separate ONVIF credentials, opt in under the camera's `aiport.onvif_motion_sources` entry. The Events URL supplies the origin for `/onvif/device_service` and the advertised Media service, even when camera motion events are off. Its host must match the paired RTSP host. Keystone requires the advertised primary to match the paired stream and the secondary to have the same video source. Media addresses must stay on the configured origin. ONVIF credentials are used for SOAP, including HTTP Digest or WS-Security, and RTSP credentials come from the paired stream.
+
+The example uses an illustrative address and camera ID. Set the named environment variable to the ONVIF password in your deployment's secret configuration. See [Camera motion events](/docs/reference/configuration/aiport/#aiport-camera-motion) for the other fields.
+
+```yaml title="config.yaml"
+aiport:
+  camera_motion_events: "off"
+  substream_discovery: true
+  onvif_motion_sources:
+    "020000000001":
+      events_url: "http://192.0.2.10:12345/onvif/events_service"
+      username: "<ONVIF_USERNAME>"
+      password_env: "ONVIF_PASSWORD"
+      use_for_substream_discovery: true
+```
+
+`use_for_substream_discovery` defaults to `false`. When omitted or false, an Events mapping leaves the usual port probes and paired RTSP login unchanged. An explicit opt-in still honours the global and per-camera discovery settings. If Keystone cannot verify the source or start the sub-stream, Medium and Low stay on the main relay. After a running sub-stream fails, both return to the main relay and discovery retries as described above. Recording and local analysis continue to use their existing streams.
+
 Set `aiport.substream_discovery: false` (or `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY=false`) to disable discovery globally. To skip discovery for a single camera, set `substream_discovery: false` under its MAC address in `cameras`. A per-camera `true` enables discovery even when the global setting is off.
 
 ```yaml title="config.yaml"

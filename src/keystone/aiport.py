@@ -2805,11 +2805,25 @@ class AiPortService:
         self, cam: PairedCameraState, stream_url: str
     ) -> bool:
         try:
-            sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            source = self.config.aiport.onvif_motion_sources.get(normalize_camera_id(cam.device_id))
+            if source is None or not source.use_for_substream_discovery:
+                sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            else:
+                password = os.environ.get(source.password_env) if source.password_env else ""
+                if password is None:
+                    LOG.warning("ONVIF substream credentials unavailable for %s", cam.device_id)
+                    return False
+                sub = await discover_onvif_substream(
+                    stream_url,
+                    main_width=cam.width,
+                    source_url=source.events_url,
+                    onvif_username=source.username,
+                    onvif_password=password,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            LOG.debug("ONVIF substream discovery failed for %s: %s", cam.device_id, exc)
+            LOG.debug("ONVIF substream discovery failed for %s (%s)", cam.device_id, type(exc).__name__)
             return False
 
         if sub is None:
