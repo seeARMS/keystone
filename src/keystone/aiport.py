@@ -2823,10 +2823,15 @@ class AiPortService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            LOG.debug("ONVIF substream discovery failed for %s (%s)", cam.device_id, type(exc).__name__)
+            LOG.debug(
+                "ONVIF substream discovery failed for %s (%s)", cam.device_id, type(exc).__name__
+            )
             return False
 
         if sub is None:
+            LOG.debug(
+                "ONVIF substream discovery found no usable stream; keeping video2/video3 on main"
+            )
             return False
 
         # Probe the substream relay for a valid H.264 sequence header + keyframe before
@@ -2871,14 +2876,20 @@ class AiPortService:
                         return False
 
                     if not ready or probe_relay.avc_incompatible or probe_relay.unavailable:
+                        reason = (
+                            "incompatible codec"
+                            if probe_relay.avc_incompatible
+                            else "relay unavailable"
+                            if probe_relay.unavailable
+                            else "readiness timeout"
+                        )
                         LOG.warning(
-                            "AI Port ONVIF substream for %s (%dx%d, profile=%s) failed readiness probe (%s); "
+                            "AI Port ONVIF substream for %s (%dx%d) failed readiness probe (%s); "
                             "keeping video2/video3 on main relay",
                             cam.device_id,
                             sub.width,
                             sub.height,
-                            sub.profile_token,
-                            probe_relay.last_error or "timeout",
+                            reason,
                         )
                         await self._stop_substream_relay(cam)
                         self._clear_substream_state(cam)

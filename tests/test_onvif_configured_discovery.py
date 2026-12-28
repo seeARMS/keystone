@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import logging
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from urllib.request import parse_http_list, parse_keqv_list
@@ -448,6 +449,9 @@ async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
             sub = cam.substream_relay
             assert main is not None and sub is not None
             assert main.rtsp_url == _MAIN
+            # The analyzer subscribes to _local_flv_relay, which remains the main relay.
+            assert svc._local_flv_relay(cam) is main
+            assert cam.stream_url == _MAIN
             assert set(main.active_channels) == {"video1"}
             assert set(sub.active_channels) == {"video2", "video3"}
             assert sub._on_unavailable is not None
@@ -455,10 +459,12 @@ async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
             assert cam.substream_fallback_task is not None
             await cam.substream_fallback_task
             assert cam.relay is main and cam.substream_relay is None
+            assert svc._local_flv_relay(cam) is main and cam.stream_url == _MAIN
             assert set(main.active_channels) == {"video1", "video2", "video3"}
             cam.substream_recovery_failures = 1
             await svc._recover_substream_after_fallback(cam, _MAIN, coincident_outage=False)
             assert cam.relay is main and cam.substream_relay is not None
+            assert svc._local_flv_relay(cam) is main and cam.stream_url == _MAIN
             assert set(main.active_channels) == {"video1"}
             assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
             assert sum(op == "GetProfiles" for _, op in requests) == 2
@@ -560,3 +566,89 @@ def test_rtsps_default_port_matches_project_convention():
         "rtsps://192.0.2.10:322/sub"
     )
     assert _build_rtsp_url("rtsps://192.0.2.10:554/sub", main, strict_origin=True) is None
+
+
+@pytest.mark.parametrize(
+    ("profiles", "expected"),
+    [
+        ([("main", None, _MAIN), ("sub", "input-1", _SUB)], "no usable Media profiles"),
+        ([("main", "input-1", _OTHER), ("sub", "input-1", _SUB)], "paired primary source"),
+        (
+            [("main", "input-1", _MAIN), ("sub", "input-1", _SUB), ("alias", "input-2", _SUB)],
+            "stream URI is shared",
+        ),
+        (
+            [("main", "input-1", _MAIN), ("sub", "input-1", "rtsp://127.0.0.2:554/sub")],
+            "outside paired origin",
+        ),
+    ],
+)
+async def test_rejection_diagnostics_do_not_expose_credentials(profiles, expected, caplog):
+    with caplog.at_level(logging.DEBUG, logger="keystone.onvif_substream"):
+        async with _bridge(profiles=profiles) as (origin, _, _):
+            assert (
+                await discover_onvif_substream(
+                    _MAIN,
+                    main_width=2560,
+                    source_url=origin,
+                    onvif_username=_USER,
+                    onvif_password=_PASSWORD,
+                )
+                is None
+            )
+    assert expected in caplog.text
+    for sensitive in (_USER, _PASSWORD, "paired-test-password", _MAIN, origin):
+        assert sensitive not in caplog.text
+
+
+async def test_discovery_exception_does_not_log_credentials(tmp_path, monkeypatch, caplog):
+    async def fail(*args, **kwargs):
+        raise ValueError(f"failed to connect to {_MAIN}")
+
+    monkeypatch.setattr("keystone.aiport.discover_onvif_substream", fail)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda *_: None)
+    monkeypatch.setattr(AiPortService, "_relay_vaapi_transcode", lambda *_: None)
+    cfg = _config(tmp_path, "http://192.0.2.1/onvif/events_service")
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=object())
+    try:
+        with caplog.at_level(logging.DEBUG, logger="keystone.aiport"):
+            await svc._handle_onvif_stream_control(
+                {"deviceID": _MAC, "streamUrl": _MAIN, "width": 2560}
+            )
+            task = svc._cameras[_MAC].substream_task
+            assert task is not None
+            await task
+        assert "ValueError" in caplog.text
+        assert _MAIN not in caplog.text and "paired-test-password" not in caplog.text
+    finally:
+        await svc.stop()
+
+
+async def test_readiness_failure_does_not_log_remote_details(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("TEST_BRIDGE_PASSWORD", _PASSWORD)
+    monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda *_: None)
+    monkeypatch.setattr(AiPortService, "_relay_vaapi_transcode", lambda *_: None)
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda *_: None)
+
+    async def fail_ready(relay, **kwargs):
+        relay.last_error = f"remote error {_MAIN}"
+        return False
+
+    monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", fail_ready)
+    profiles = [("main", "input-1", _MAIN), ("sensitive-profile", "input-1", _SUB)]
+    async with _bridge(profiles=profiles) as (origin, _, _):
+        cfg = _config(tmp_path, origin, opt_in=True)
+        svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=object())
+        try:
+            await svc._handle_onvif_stream_control(
+                {"deviceID": _MAC, "streamUrl": _MAIN, "width": 2560}
+            )
+            task = svc._cameras[_MAC].substream_task
+            assert task is not None
+            await task
+            assert not svc._cameras[_MAC].substream_ready
+            assert "failed readiness probe" in caplog.text
+            for sensitive in (_MAIN, "paired-test-password", "sensitive-profile", _PASSWORD):
+                assert sensitive not in caplog.text
+        finally:
+            await svc.stop()
