@@ -574,6 +574,8 @@ def test_camera_motion_events_modes(tmp_path, yaml_value, mode):
     path.write_text(f"aiport:\n  camera_motion_events: {yaml_value}\n")
     assert load_config(use_env=False).aiport.camera_motion_events == "off"
     assert load_config(path, use_env=False).aiport.camera_motion_events == mode
+    assert load_config(use_env=False).aiport.basic_motion_events == "never"
+    assert load_config(path, use_env=False).aiport.basic_motion_events == ("auto" if mode == "auto" else "never")
 
 
 @pytest.mark.parametrize("value", ["on", "true", "sometimes", "0"])
@@ -582,3 +584,25 @@ def test_invalid_camera_motion_mode(tmp_path, value):
     path.write_text(f"aiport:\n  camera_motion_events: {value}\n")
     with pytest.raises(ValueError, match="camera_motion_events"):
         load_config(path, use_env=False)
+
+
+@pytest.mark.parametrize("value", ["never", " NEVER ", "auto", " AUTO ", "always", " ALWAYS "])
+def test_basic_motion_modes(tmp_path, monkeypatch, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  basic_motion_events: {value!r}\n")
+    assert load_config(path, use_env=False).aiport.basic_motion_events == value.strip().lower()
+    monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", value)
+    path.write_text("aiport:\n  basic_motion_events: null\n")
+    assert load_config(path, use_env=False).aiport.basic_motion_events == "never"
+    assert load_config(path).aiport.basic_motion_events == value.strip().lower()
+
+
+@pytest.mark.parametrize("value", ["false", "true", "on", '"off"', "sometimes", "0", "[]"])
+def test_invalid_basic_motion_mode(tmp_path, monkeypatch, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  basic_motion_events: {value}\n")
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config(path, use_env=False)
+    monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", value)
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config()

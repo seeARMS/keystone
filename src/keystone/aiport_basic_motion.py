@@ -1,4 +1,4 @@
-"""Translate complete sensor-only intervals into Protect's ordinary motion confirmations."""
+"""Translate complete sensor-only intervals into Protect's basic motion confirmations."""
 
 import logging
 from collections import deque
@@ -140,7 +140,7 @@ class BasicMotionDelivery:
             try:
                 preview = _preview(sample)
             except (OSError, ValueError):
-                LOG.warning("Could not encode ordinary motion preview")
+                LOG.warning("Could not encode basic motion preview")
         self._pending.append((confirmed_start, confirmed_stop, preview))
 
     def ready(

@@ -2249,7 +2249,8 @@ class AiPortService:
                 return {"status": "error", "description": "device reset"}
             key = normalize_camera_id(str(payload.get("deviceID") or ""))
             if self.config.aiport.camera_motion_events == "auto" and key:
-                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload))
+                zones = () if self.config.aiport.basic_motion_events == "never" else _full_frame_motion_zones(payload)
+                policy = BasicMotionPolicy.from_settings(payload, zones)
                 if self._motion_policies.get(key) != policy:
                     if policy is None:
                         self._motion_policies.pop(key, None)
@@ -2259,7 +2260,7 @@ class AiPortService:
                         if normalize_camera_id(cam.device_id) == key:
                             cam.basic_motion.clear()
                             cam.basic_policy_since_ms = int(time.monotonic() * 1000)
-                    LOG.info("ONVIF ordinary motion policy cam=%s policy=%s", key, policy)
+                    LOG.info("ONVIF basic motion policy cam=%s policy=%s", key, policy)
             return payload
 
         if fn in {"UpdateSmartDetectSettings", "ChangeSmartDetectSettings"}:
@@ -3518,20 +3519,22 @@ class AiPortService:
             age = frame_mono_ms - occurrence_ms
             edge_wall, edge_stream = wall_ms - age, max(0, stream_ms - age)
             was_active = cam.tracker.camera_motion is True
-            messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream)
+            always = self.config.aiport.basic_motion_events == "always"
+            messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream, motion_with_smart=always)
             policy = None if cam.exclude_zones else self._motion_policies.get(key)
             if active is None:
                 cam.basic_motion.discard_unconfirmed(edge_wall, edge_stream)
             elif not was_active and cam.tracker.camera_motion is True:
                 cam.basic_motion.begin(policy if occurrence_ms >= cam.basic_policy_since_ms else None)
             if messages and messages[0][0] == "EventSmartMotion":
-                (_, start), (_, stop) = messages
+                (_, start), (_, stop), *messages = messages
                 last_edge = not cam.motion_edges or cam.motion_edges[0][1] > frame_mono_ms
                 current = sample if last_edge and frame_mono_ms >= cam.basic_policy_since_ms else None
                 cam.basic_motion.enqueue(start, stop, policy, current)
             else:
                 if active is False and cam.tracker.camera_motion is False:
                     cam.basic_motion.begin(None)
+            if messages:
                 for _, payload in messages:
                     await self._emit_smart_event(cam, payload)
         if (sample and not cam.exclude_zones and key in self._motion_policies

@@ -89,7 +89,7 @@ The relay buffers four seconds of compressed H.264 and the preceding keyframe, c
 
 ### Events in Protect [#motion-events-in-protect]
 
-One camera motion interval can group several classified objects and their snapshots into a single smart event. With no classified object, Keystone can deliver ordinary motion if Protect enables a full-frame motion zone. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Ordinary events also honor its minimum trigger duration and confirmation delays.
+One camera motion interval can group several classified objects and their snapshots into a single smart event. With `aiport.camera_motion_events: auto`, Keystone can deliver basic motion by default when no qualifying smart event occurred and Protect enables a full-frame motion zone. With `aiport.basic_motion_events: always`, eligible camera alarm intervals also produce basic motion alongside smart events. Set it to `never` to suppress basic motion. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Basic motion events also honor its minimum trigger duration and confirmation delays.
 
 ### Discovery and verification [#motion-discovery]
 

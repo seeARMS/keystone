@@ -1,4 +1,4 @@
-"""Protect receives ordinary motion confirmation times; the sensor retains its original edges."""
+"""Protect receives basic motion confirmation times; the sensor retains its original edges."""
 
 import pytest
 
@@ -96,7 +96,7 @@ def test_invalidated_policy_never_replays_queued_or_unfinished_pair():
     assert not delivery.pending
 
 
-def test_ordinary_interval_before_first_media_timestamp():
+def test_basic_motion_interval_before_first_media_timestamp():
     tracker = SmartDetectTracker(device_id="00005E005301", snapshots=SnapshotRingBuffer())
     tracker.set_camera_motion(True, wall_ms=10000, stream_ms=0)
     ((_, start), (_, stop)) = tracker.set_camera_motion(False, wall_ms=15000, stream_ms=0)
