@@ -261,29 +261,29 @@ def test_select_crop_items_recovers_moving_subject_from_rain_and_keeps_pure_moti
 
     cands = [
         MotionCandidate(0, 0.0, {"x": 0.63, "y": 0.05, "w": 0.14, "h": 0.60}, 86.0, 1),
-        MotionCandidate(4, 2.0, {"x": 0.05, "y": 0.50, "w": 0.04, "h": 0.40}, 63.0, 2),
+        MotionCandidate(3, 1.5, {"x": 0.74, "y": 0.59, "w": 0.10, "h": 0.29}, 81.0, 2),
         MotionCandidate(8, 4.0, {"x": 0.52, "y": 0.38, "w": 0.12, "h": 0.62}, 118.0, 3),
-        MotionCandidate(16, 8.0, {"x": 0.45, "y": 0.62, "w": 0.05, "h": 0.10}, 50.0, 4),
     ]
-    jpegs = {0: b"f0", 4: b"f4", 8: b"f8", 16: b"f16"}
+    jpegs = {0: b"f0", 3: b"f3", 8: b"f8"}
     dets = {
         0: [parked_van, person_t0],
-        4: [parked_van, person_t2],
+        3: [parked_van, person_t2],
         8: [parked_van],
-        16: [parked_van, person_t8],
     }
-    picked = select_crop_items(cands, jpegs, dets, max_crops=3)
-    assert [item[2] for item in picked] == [0.0, 2.0, 8.0]
-    assert [item[3] for item in picked] == ["detector", "detector", "detector"]
-    # None of the picked boxes are the stationary parked van (x=0.45).
-    assert all(item[1]["x"] >= 0.60 for item in picked)
+    picked = select_crop_items(cands, jpegs, dets)
+    assert [item[2] for item in picked] == [0.0, 1.5, 4.0]
+    assert [item[3] for item in picked] == ["detector", "detector", "motion"]
+    # Direct match (0.0s) and same-frame moving recovery (1.5s) target the person; 4.0s stays motion, not the parked van.
+    assert picked[0][1]["x"] >= 0.60
+    assert picked[1][1]["x"] >= 0.70
+    assert picked[2][1] == cands[2].box
 
-    # Pure motion clips with no detections fall back to motion candidates cleanly.
-    pure = select_crop_items(cands[:2], jpegs, {0: [], 4: []}, max_crops=2)
+    # Pure motion clips with no detections preserve all motion slots 1-to-1.
+    pure = select_crop_items(cands[:2], jpegs, {0: [], 3: []})
     assert [item[3] for item in pure] == ["motion", "motion"]
 
 
-def test_select_crop_items_preserves_same_frame_subjects_and_motion_track_diversity():
+def test_select_crop_items_preserves_same_frame_subjects_and_non_coco_motion_slots():
     # Two distinct moving subjects at the same timestamp both keep their detector crops.
     left_det = {"kind": "person", "label": "person", "confidence": 0.9, "x1": 0.10, "y1": 0.20, "x2": 0.22, "y2": 0.60}
     right_det = {"kind": "animal", "label": "dog", "confidence": 0.85, "x1": 0.70, "y1": 0.45, "x2": 0.85, "y2": 0.65}
@@ -291,22 +291,18 @@ def test_select_crop_items_preserves_same_frame_subjects_and_motion_track_divers
         MotionCandidate(0, 0.0, {"x": 0.10, "y": 0.20, "w": 0.12, "h": 0.40}, 80.0, 1),
         MotionCandidate(0, 0.0, {"x": 0.70, "y": 0.45, "w": 0.15, "h": 0.20}, 45.0, 2),
     ]
-    same_frame_picked = select_crop_items(same_frame_cands, {0: b"f0"}, {0: [left_det, right_det]}, max_crops=2)
+    same_frame_picked = select_crop_items(same_frame_cands, {0: b"f0"}, {0: [left_det, right_det]})
     assert len(same_frame_picked) == 2
     assert [item[3] for item in same_frame_picked] == ["detector", "detector"]
     assert sorted(round(item[1]["x"], 2) for item in same_frame_picked) == [0.10, 0.70]
 
-    # When no detections exist, distinct motion tracks get one view each before a strong track gets repeat views.
-    motion_only_cands = [
-        MotionCandidate(0, 0.0, {"x": 0.10, "y": 0.20, "w": 0.10, "h": 0.20}, 100.0, 1),
-        MotionCandidate(4, 2.0, {"x": 0.15, "y": 0.20, "w": 0.10, "h": 0.20}, 95.0, 1),
-        MotionCandidate(8, 4.0, {"x": 0.20, "y": 0.20, "w": 0.10, "h": 0.20}, 90.0, 1),
-        MotionCandidate(12, 6.0, {"x": 0.25, "y": 0.20, "w": 0.10, "h": 0.20}, 85.0, 1),
-        MotionCandidate(6, 3.0, {"x": 0.75, "y": 0.50, "w": 0.08, "h": 0.12}, 20.0, 2),
+    # Non-COCO motion slots (e.g. a front door closing after a person enters) stay intact alongside detector hits.
+    door_cands = [
+        MotionCandidate(22, 11.0, {"x": 0.70, "y": 0.45, "w": 0.12, "h": 0.12}, 36.0, 1),
+        MotionCandidate(43, 21.5, {"x": 0.85, "y": 0.00, "w": 0.15, "h": 0.36}, 134.0, 2),
+        MotionCandidate(43, 21.5, {"x": 0.90, "y": 0.63, "w": 0.10, "h": 0.37}, 45.0, 3),
     ]
-    jpegs = {cand.frame_index: f"f{cand.frame_index}".encode() for cand in motion_only_cands}
-    motion_picked = select_crop_items(motion_only_cands, jpegs, {idx: [] for idx in jpegs}, max_crops=3)
-    assert len(motion_picked) == 3
-    # Track 2 (x=0.75, t=3.0) must be retained alongside Track 1's best (t=0.0) and farthest view (t=6.0).
-    assert any(item[1]["x"] == 0.75 for item in motion_picked)
-    assert [item[2] for item in motion_picked] == [0.0, 3.0, 6.0]
+    person_det = {"kind": "person", "label": "person", "confidence": 0.84, "x1": 0.68, "y1": 0.42, "x2": 0.86, "y2": 0.87}
+    door_picked = select_crop_items(door_cands, {22: b"f22", 43: b"f43"}, {22: [person_det], 43: []})
+    assert [item[2] for item in door_picked] == [11.0, 21.5, 21.5]
+    assert [item[3] for item in door_picked] == ["detector", "motion", "motion"]

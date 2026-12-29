@@ -330,81 +330,16 @@ def match_detector_box(
     return matched[1] if matched is not None else None
 
 
-@dataclass(frozen=True)
-class _CropItem:
-    jpeg: bytes
-    box: dict[str, float]
-    timestamp_sec: float
-    source: str
-    strength: float
-    group_key: tuple[object, ...]
-    priority: int = 0
-
-
-def _pick_diverse(pool: Sequence[_CropItem], limit: int, picked: list[_CropItem]) -> None:
-    if not pool or len(picked) >= limit:
-        return
-    chosen_ids = {id(item) for item in picked}
-    seen_groups = {item.group_key for item in picked}
-    chosen_times = [item.timestamp_sec for item in picked]
-
-    groups: dict[tuple[object, ...], list[_CropItem]] = {}
-    for item in pool:
-        if item.group_key not in seen_groups:
-            groups.setdefault(item.group_key, []).append(item)
-
-    # Pass 1: one best view per unseen subject/track group, preserving track & same-frame diversity.
-    reps = [max(items, key=lambda item: (item.priority, item.strength)) for items in groups.values()]
-    while len(picked) < limit and reps:
-        if not chosen_times:
-            best = max(reps, key=lambda item: (item.priority, item.strength))
-        else:
-            top_prio = max(item.priority for item in reps)
-            tier = [item for item in reps if item.priority == top_prio]
-            if top_prio > 0 or all(item.source == "motion" for item in tier):
-                best = max(tier, key=lambda item: item.strength)
-            else:
-                best = max(
-                    tier,
-                    key=lambda item: (min(abs(item.timestamp_sec - t) for t in chosen_times), item.strength),
-                )
-        picked.append(best)
-        chosen_ids.add(id(best))
-        seen_groups.add(best.group_key)
-        chosen_times.append(best.timestamp_sec)
-        reps.remove(best)
-
-    # Pass 2: fill remaining budget with views furthest in time from already-chosen timestamps.
-    remaining = [item for item in pool if id(item) not in chosen_ids]
-    while len(picked) < limit and remaining:
-        if not chosen_times:
-            best = max(remaining, key=lambda item: (item.priority, item.strength))
-        else:
-            best = max(
-                remaining,
-                key=lambda item: (
-                    min(abs(item.timestamp_sec - t) for t in chosen_times),
-                    item.priority,
-                    item.strength,
-                ),
-            )
-        picked.append(best)
-        chosen_ids.add(id(best))
-        chosen_times.append(best.timestamp_sec)
-        remaining.remove(best)
-
-
 def select_crop_items(
     candidates: Sequence[MotionCandidate],
     jpegs: dict[int, bytes],
     detections_by_index: dict[int, list[dict[str, float | str]]],
     *,
     kind: str | None = None,
-    max_crops: int = 3,
 ) -> list[tuple[bytes, dict[str, float], float, str, float]]:
-    """Refine motion candidates with non-stationary detector hits and select up to ``max_crops`` views."""
+    """Refine each motion candidate 1-to-1 with non-stationary detector hits, preserving temporal/track slots."""
     unique_indices = sorted({cand.frame_index for cand in candidates if cand.frame_index in jpegs})
-    if not unique_indices or max_crops < 1:
+    if not unique_indices:
         return []
     frame_times_by_idx = {cand.frame_index: cand.timestamp_sec for cand in candidates}
     frame_dets = [detections_by_index.get(idx, []) for idx in unique_indices]
@@ -413,13 +348,12 @@ def select_crop_items(
         zip(unique_indices, stationary_detection_indices(frame_dets, frame_times), strict=True)
     )
 
-    det_items: list[_CropItem] = []
-    motion_items: list[_CropItem] = []
+    ordered = sorted(enumerate(candidates), key=lambda pair: (-pair[1].strength, pair[1].timestamp_sec))
     used_det: set[tuple[int, int]] = set()
-    unmatched_frames: dict[int, tuple[bytes, float, float]] = {}
-    for cand in sorted(candidates, key=lambda c: (-c.strength, c.timestamp_sec)):
-        jpeg = jpegs.get(cand.frame_index)
-        if jpeg is None:
+    matched_by_cand: dict[int, tuple[dict[str, float], str]] = {}
+    # Pass 1: direct motion-to-detector overlaps strongest-first so distraction blobs cannot steal real hits.
+    for cand_idx, cand in ordered:
+        if cand.frame_index not in jpegs:
             continue
         dets = detections_by_index.get(cand.frame_index, [])
         stationary = stationary_per_idx[cand.frame_index]
@@ -430,43 +364,43 @@ def select_crop_items(
         if matched is not None:
             didx, det_box = matched
             used_det.add((cand.frame_index, didx))
-            box = align_crop_box(det_box, cand.box)
-            det_items.append(
-                _CropItem(jpeg, box, cand.timestamp_sec, "detector", cand.strength, ("track", cand.track_id), 1)
-            )
-        else:
-            motion_items.append(
-                _CropItem(jpeg, cand.box, cand.timestamp_sec, "motion", cand.strength, ("track", cand.track_id), 0)
-            )
-            prev = unmatched_frames.get(cand.frame_index)
-            if prev is None or cand.strength > prev[2]:
-                unmatched_frames[cand.frame_index] = (jpeg, cand.timestamp_sec, cand.strength)
+            matched_by_cand[cand_idx] = (align_crop_box(det_box, cand.box), "detector")
 
-    # Recover non-stationary subjects on frames whose strongest motion blob was rain/glare.
-    for frame_index, (jpeg, ts, strength) in unmatched_frames.items():
-        dets = detections_by_index.get(frame_index, [])
-        stationary = stationary_per_idx[frame_index]
-        for didx, det in enumerate(dets):
-            if didx in stationary or (frame_index, didx) in used_det:
-                continue
-            if kind is not None and det["kind"] != kind:
-                continue
+    # Pass 2: refine each motion slot 1-to-1. Substitute an unused non-stationary subject on the same
+    # frame when a motion blob was a reflection/glare; otherwise keep the motion box (e.g. doors, lids).
+    items: list[tuple[bytes, dict[str, float], float, str, float]] = []
+    for cand_idx, cand in ordered:
+        jpeg = jpegs.get(cand.frame_index)
+        if jpeg is None:
+            continue
+        if cand_idx in matched_by_cand:
+            box, source = matched_by_cand[cand_idx]
+            items.append((jpeg, box, cand.timestamp_sec, source, cand.strength))
+            continue
+        dets = detections_by_index.get(cand.frame_index, [])
+        stationary = stationary_per_idx[cand.frame_index]
+        unclaimed = [
+            (didx, det)
+            for didx, det in enumerate(dets)
+            if didx not in stationary
+            and (cand.frame_index, didx) not in used_det
+            and (kind is None or det["kind"] == kind)
+        ]
+        chosen_det = None
+        if unclaimed:
+            didx, det = max(unclaimed, key=lambda pair: float(pair[1]["confidence"]))
             x1, y1, x2, y2 = (float(det[k]) for k in ("x1", "y1", "x2", "y2"))
             w, h = round(x2 - x1, 6), round(y2 - y1, 6)
-            if w <= 0 or h <= 0:
-                continue
-            used_det.add((frame_index, didx))
-            det_box = {"x": round(x1, 6), "y": round(y1, 6), "w": w, "h": h}
-            det_items.append(
-                _CropItem(jpeg, det_box, ts, "detector", strength * 0.9, ("det", frame_index, didx), 0)
-            )
+            if w > 0 and h > 0:
+                used_det.add((cand.frame_index, didx))
+                chosen_det = {"x": round(x1, 6), "y": round(y1, 6), "w": w, "h": h}
+        if chosen_det is not None:
+            items.append((jpeg, chosen_det, cand.timestamp_sec, "detector", cand.strength))
+        else:
+            items.append((jpeg, cand.box, cand.timestamp_sec, "motion", cand.strength))
 
-    picked: list[_CropItem] = []
-    _pick_diverse(det_items, max_crops, picked)
-    _pick_diverse(motion_items, max_crops, picked)
-
-    picked.sort(key=lambda item: (item.timestamp_sec, -item.strength))
-    return [(item.jpeg, item.box, item.timestamp_sec, item.source, item.strength) for item in picked]
+    items.sort(key=lambda item: (item[2], -item[4]))
+    return items
 
 
 async def scan_motion_candidates(

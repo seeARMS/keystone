@@ -424,9 +424,8 @@ async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_
         path = Path(directory) / "clip.mp4"
         await asyncio.to_thread(path.write_bytes, video)
         duration = await media_duration(path)
-        pool_limit = min(max_crops * 2, 6) if max_crops > 1 else max_crops
         candidates, fps = await scan_motion_candidates(
-            run_process, ffmpeg, path, duration, max_crops=pool_limit, exclude=exclude
+            run_process, ffmpeg, path, duration, max_crops=max_crops, exclude=exclude
         )
         unique_indices = sorted({cand.frame_index for cand in candidates})
         jpegs = await extract_sampled_frames(
@@ -444,13 +443,7 @@ async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_
                 idx: list(subject_boxes(dets)) for idx, dets in zip(ordered, all_dets, strict=True)
             }
             detect_kind = kind if kind in DETECTABLE_KINDS else None
-            items = select_crop_items(
-                candidates,
-                jpegs,
-                detections_by_index,
-                kind=detect_kind,
-                max_crops=max_crops,
-            )
+            items = select_crop_items(candidates, jpegs, detections_by_index, kind=detect_kind)
             return None, items
 
         extracted = await extract_timed_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
