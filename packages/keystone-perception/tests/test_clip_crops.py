@@ -2,10 +2,14 @@ import numpy as np
 
 from keystone_perception.clip_crops import (
     MOTION_MAX_FRAMES,
+    MotionCandidate,
+    align_crop_box,
     find_motion_candidates,
     match_detector_box,
     sample_fps,
+    select_crop_items,
     split_jpegs,
+    stationary_detection_indices,
     thin_indices,
 )
 
@@ -145,3 +149,135 @@ def test_match_detector_box_refines_subject_without_hijacking_huge_background_ca
     }
     matched = match_detector_box([parked_car, fox], motion_box, kind=None)
     assert matched == {"x": 0.4, "y": 0.52, "w": 0.12, "h": 0.14}
+
+
+def test_match_detector_box_rejects_disjoint_and_grazing_stationary_boxes():
+    # A vertical raindrop streak below a parked van has zero overlap and must not match.
+    rain_streak = {"x": 0.52, "y": 0.38, "w": 0.12, "h": 0.62}
+    parked_van = {
+        "kind": "vehicle",
+        "label": "van",
+        "confidence": 0.93,
+        "x1": 0.45,
+        "y1": 0.13,
+        "x2": 0.72,
+        "y2": 0.34,
+    }
+    assert match_detector_box([parked_van], rain_streak) is None
+
+    # A stationary vehicle grazing the edge of a moving person's motion box is skipped
+    # when its overlap covers < 50% of the motion box, letting the moving person win.
+    person_motion = {"x": 0.63, "y": 0.05, "w": 0.14, "h": 0.60}
+    courier = {
+        "kind": "person",
+        "label": "person",
+        "confidence": 0.82,
+        "x1": 0.68,
+        "y1": 0.16,
+        "x2": 0.77,
+        "y2": 0.52,
+    }
+    assert match_detector_box([parked_van, courier], person_motion, stationary_indices=frozenset({0})) == {
+        "x": 0.68,
+        "y": 0.16,
+        "w": 0.09,
+        "h": 0.36,
+    }
+
+    # A stationary perched bird whose internal motion is covered (>= 50%) still matches.
+    bird = {
+        "kind": "animal",
+        "label": "bird",
+        "confidence": 0.85,
+        "x1": 0.40,
+        "y1": 0.30,
+        "x2": 0.55,
+        "y2": 0.50,
+    }
+    head_motion = {"x": 0.44, "y": 0.32, "w": 0.06, "h": 0.08}
+    assert match_detector_box([bird], head_motion, stationary_indices=frozenset({0})) == {
+        "x": 0.40,
+        "y": 0.30,
+        "w": 0.15,
+        "h": 0.20,
+    }
+
+
+def test_align_crop_box_preserves_bounded_adjacent_motion():
+    person = {"x": 0.68, "y": 0.20, "w": 0.08, "h": 0.30}
+    # Motion extends rightward (carried package / bin lid) and far upward (rain streak).
+    motion = {"x": 0.66, "y": 0.00, "w": 0.16, "h": 0.80}
+    aligned = align_crop_box(person, motion)
+    # Rightward reach includes adjacent action within reach_x (0.05); vertical streak is clamped.
+    assert aligned["x"] == 0.66
+    assert aligned["x"] + aligned["w"] == 0.81
+    assert aligned["y"] == 0.095
+    assert aligned["y"] + aligned["h"] == 0.605
+
+
+def test_select_crop_items_recovers_moving_subject_from_rain_and_keeps_pure_motion():
+    parked_van = {
+        "kind": "vehicle",
+        "label": "van",
+        "confidence": 0.93,
+        "x1": 0.45,
+        "y1": 0.13,
+        "x2": 0.72,
+        "y2": 0.34,
+    }
+    person_t0 = {
+        "kind": "person",
+        "label": "person",
+        "confidence": 0.82,
+        "x1": 0.68,
+        "y1": 0.16,
+        "x2": 0.77,
+        "y2": 0.52,
+    }
+    person_t2 = {
+        "kind": "person",
+        "label": "person",
+        "confidence": 0.84,
+        "x1": 0.77,
+        "y1": 0.25,
+        "x2": 0.86,
+        "y2": 0.57,
+    }
+    person_t8 = {
+        "kind": "person",
+        "label": "person",
+        "confidence": 0.80,
+        "x1": 0.74,
+        "y1": 0.21,
+        "x2": 0.81,
+        "y2": 0.53,
+    }
+    # Stationary check flags only the parked van across all 4 frames.
+    stat = stationary_detection_indices(
+        [[parked_van, person_t0], [parked_van, person_t2], [parked_van], [parked_van, person_t8]],
+        [0.0, 2.0, 4.0, 8.0],
+    )
+    assert stat == [frozenset({0}), frozenset({0}), frozenset({0}), frozenset({0})]
+
+    cands = [
+        MotionCandidate(0, 0.0, {"x": 0.63, "y": 0.05, "w": 0.14, "h": 0.60}, 86.0, 1),
+        MotionCandidate(4, 2.0, {"x": 0.05, "y": 0.50, "w": 0.04, "h": 0.40}, 63.0, 2),
+        MotionCandidate(8, 4.0, {"x": 0.52, "y": 0.38, "w": 0.12, "h": 0.62}, 118.0, 3),
+        MotionCandidate(16, 8.0, {"x": 0.45, "y": 0.62, "w": 0.05, "h": 0.10}, 50.0, 4),
+    ]
+    jpegs = {0: b"f0", 4: b"f4", 8: b"f8", 16: b"f16"}
+    dets = {
+        0: [parked_van, person_t0],
+        4: [parked_van, person_t2],
+        8: [parked_van],
+        16: [parked_van, person_t8],
+    }
+    picked = select_crop_items(cands, jpegs, dets, max_crops=3)
+    assert [item[2] for item in picked] == [0.0, 2.0, 8.0]
+    assert [item[3] for item in picked] == ["detector", "detector", "detector"]
+    # None of the picked boxes are the stationary parked van (x=0.45).
+    assert all(item[1]["x"] >= 0.60 for item in picked)
+
+    # Pure motion clips with no detections fall back to motion candidates cleanly.
+    pure = select_crop_items(cands[:2], jpegs, {0: [], 4: []}, max_crops=2)
+    assert [item[3] for item in pure] == ["motion", "motion"]
