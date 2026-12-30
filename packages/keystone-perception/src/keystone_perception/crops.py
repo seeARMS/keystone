@@ -126,14 +126,21 @@ class TrackObservation(NamedTuple):
     area: float | None = None  # Tie-break between equally confident boxes; defaults to box area
 
 
+_MIN_POSITION_HINT_SPAN = 0.03
+
+
 @dataclass(slots=True)
 class CaptionEvidence:
     details: dict[int, Region] = field(default_factory=dict)
     single_subject: str | None = None
     centers: dict[int, float] = field(default_factory=dict)
+    vertical_centers: dict[int, float] = field(default_factory=dict)
 
     def _xs(self, timestamps: Sequence[int]) -> list[float]:
         return [self.centers[ts] for ts in timestamps if ts in self.centers]
+
+    def _ys(self, timestamps: Sequence[int]) -> list[float]:
+        return [self.vertical_centers[ts] for ts in timestamps if ts in self.vertical_centers]
 
     def direction(self, timestamps: Sequence[int]) -> str | None:
         """'left to right' or 'right to left' when a single track moves steadily on screen."""
@@ -146,7 +153,15 @@ class CaptionEvidence:
 
     def position_hint(self, timestamps: Sequence[int]) -> str:
         """Describe a single track's on-screen movement from image coordinates alone."""
-        if len(self._xs(timestamps)) < 2:
+        xs = self._xs(timestamps)
+        if len(xs) < 2:
+            return ""
+        ys = self._ys(timestamps)
+        span_x = max(xs) - min(xs)
+        span_y = (max(ys) - min(ys)) if len(ys) >= 2 else 0.0
+        if span_x < _MIN_POSITION_HINT_SPAN and span_y < _MIN_POSITION_HINT_SPAN:
+            # A stationary box across frames does not risk cross-frame double counting, and
+            # asserting "track one subject" nudges the VLM to hallucinate a person on static FPs.
             return ""
         # A single track supplies image coordinates, never an inferred arrival or departure.
         hint = "These observations track one subject. Count others only if clearly visible together."
@@ -179,6 +194,7 @@ def select_caption_evidence(
     if best and len(tracks) == 1:
         evidence.single_subject = next(iter(tracks))[0]
         evidence.centers = {ts: (box[0] + box[2]) / 2 for ts, (_, _, _, box) in best.items()}
+        evidence.vertical_centers = {ts: (box[1] + box[3]) / 2 for ts, (_, _, _, box) in best.items()}
     # Skip boxes whose padded extent already has at least as many pixels in the overview.
     limit = min(detail_size, max_side) / (max(1, max_side) * detail_padding)
     small = [ts for ts, (_, _, _, (x, y, right, bottom)) in best.items() if max(right - x, bottom - y) < limit]

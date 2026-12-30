@@ -54,6 +54,7 @@ from .aiport_basic_motion import BasicMotionDelivery, BasicMotionPolicy, MotionS
 from .aiport_camera_clock import CLOCK_STEP_TOLERANCE_MS, CameraClock, frame_clock_changed
 from .aiport_detector import (
     MOTION_GRID_SHAPE,
+    BackgroundFixture,
     Detection,
     MotionGate,
     MotionZoneMask,
@@ -4422,9 +4423,23 @@ class AiPortService:
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
         crops: MotionCrops | None = None,
     ) -> list[Detection]:
+        detections, _ = await self._detect_objects_with_fixtures(
+            cam, frame, now_mono, animal_decisions, crops
+        )
+        return detections
+
+    async def _detect_objects_with_fixtures(
+        self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
+        crops: MotionCrops | None = None,
+    ) -> tuple[list[Detection], list[BackgroundFixture] | None]:
         cam.detector_frames += 1
         threshold = self._camera_confidence_threshold(cam.device_id)
-        detections = await self.detector.detect(frame, confidence_threshold=threshold)
+        detect_with_fixtures = getattr(self.detector, "detect_with_fixtures", None)
+        if detect_with_fixtures is not None:
+            detections, fixtures = await detect_with_fixtures(frame, confidence_threshold=threshold)
+        else:
+            detections = await self.detector.detect(frame, confidence_threshold=threshold)
+            fixtures = None
         verify = "animal" in cam.enabled_types and cam.tracker is not None
         verify_frame = crops.image if crops is not None else frame
         if verify and detections:
@@ -4440,7 +4455,7 @@ class AiPortService:
                     verify_frame, extra, animal_decisions, now_mono, filter_fn=cam.tracker.tracks_detection,
                 )
             detections += extra
-        return detections
+        return detections, fixtures
 
     async def _detect_in_motion_crops(
         self,
@@ -4926,8 +4941,10 @@ class AiPortService:
                             last_forced_infer = now_mono
                             if not camera_idle and camera_motion is not True and not motion_clock_changed:
                                 with self._live_detection():
-                                    dets = await self._detect_objects(cam, frame, now_mono, animal_decisions)
-                                cam.tracker.seed_baseline(dets, wall_ms=wall_ms)
+                                    dets, seed_fixtures = await self._detect_objects_with_fixtures(
+                                        cam, frame, now_mono, animal_decisions
+                                    )
+                                cam.tracker.seed_baseline(dets, wall_ms=wall_ms, fixtures=seed_fixtures or ())
                                 if (
                                     self.animal_spotter.enabled
                                     and "animal" in (cam.enabled_types & configured_crop_types)
@@ -5004,6 +5021,7 @@ class AiPortService:
 
                         with self._live_detection() if should_infer else contextlib.nullcontext():
                             all_dets = []
+                            fixtures: list[BackgroundFixture] | None = None
                             faces = None
                             has_vehicle = False
                             snapshot_frame = frame
@@ -5034,7 +5052,9 @@ class AiPortService:
                                             zone_mask,
                                             quiet_ref or None,
                                         )
-                                dets = await self._detect_objects(cam, frame, now_mono, animal_decisions, crops)
+                                dets, fixtures = await self._detect_objects_with_fixtures(
+                                    cam, frame, now_mono, animal_decisions, crops
+                                )
                                 if (
                                     crop_types
                                     and quiet_ref_due
@@ -5089,6 +5109,7 @@ class AiPortService:
                                 box_motion_fn=motion_gate.box_has_motion,
                                 box_foreground_fn=motion_gate.box_has_foreground,
                                 faces=faces,
+                                fixtures=fixtures,
                             )
                             if should_infer:
                                 schedule.checked(now_mono, camera_active=camera_motion is True, tracking=cam.tracker.needs_inference)

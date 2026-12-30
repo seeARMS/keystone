@@ -4915,11 +4915,19 @@ class WorkerService:
                 wildlife_species[species] = match
         wildlife_by_crop = {**reconciled_wildlife.by_crop, **extra_wildlife_by_crop}
 
-        # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
-        # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.
-        exclude_tags = ("person",) if vlm_result.subjects == [] else ()
+        # Map VLM output onto Protect's 5,375-tag ramTags vocabulary.
+        # When the VLM explicitly lists subjects (including [] for an empty scene),
+        # exclude absent subject classes so negations ("No vehicle or person visible")
+        # or stale Protect ROIs do not leak false class tags.
+        if vlm_result.subjects is not None:
+            present_subjects = set(vlm_result.subjects)
+            if wildlife_species:
+                present_subjects.add("animal")
+            absent_subjects = tuple(s for s in SUBJECT_TYPES if s not in present_subjects)
+        else:
+            absent_subjects = ()
         scene_ram_tags = self.vocab.map_event_tags(
-            exclude_tags=exclude_tags,
+            exclude_tags=absent_subjects,
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
@@ -4977,7 +4985,7 @@ class WorkerService:
                         else {}
                     )
                     obj_tags = self.vocab.map_event_tags(
-                        exclude_tags=exclude_tags,
+                        exclude_tags=absent_subjects if (vlm_result.subjects == [] or inherit_caption) else (),
                         candidate_tags=vlm_result.tags if (inherit_caption and single_class_scene) else None,
                         attributes=obj_attrs,
                         description=vlm_result.description if (inherit_caption and single_class_scene) else "",

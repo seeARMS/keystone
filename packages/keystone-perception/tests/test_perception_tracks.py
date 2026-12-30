@@ -79,6 +79,23 @@ def test_a_reversal_across_the_view_starts_a_new_track_and_claims_no_direction()
     assert "moves" not in evidence.position_hint(range(4))
 
 
+def test_stationary_track_omits_position_hint_while_vertical_motion_keeps_it():
+    stationary = CaptionEvidence(
+        single_subject="person",
+        centers={0: 0.646, 1: 0.648},
+        vertical_centers={0: 0.242, 1: 0.244},
+    )
+    assert stationary.position_hint([0, 1]) == ""
+
+    approaching = CaptionEvidence(
+        single_subject="person",
+        centers={0: 0.500, 1: 0.502},
+        vertical_centers={0: 0.200, 1: 0.320},
+    )
+    assert approaching.position_hint([0, 1]).startswith("These observations track one subject.")
+    assert "moves" not in approaching.position_hint([0, 1])
+
+
 def test_timestamps_bound_a_wide_step_and_stay_optional():
     per_frame = [[_car(0.20)], [_car(0.91)]]
     assert _tracks(per_frame, [0, 2_790]) == [[1], [1]]

@@ -7,11 +7,14 @@ from PIL import Image, ImageDraw
 
 from keystone import aiport_detector
 from keystone.aiport_detector import (
+    BackgroundFixture,
     Detection,
     SmartDetectTracker,
     SmartLine,
     SmartZone,
     SnapshotRingBuffer,
+    YoloxDetector,
+    box_norm_to_1000,
     crop_detection_jpeg,
     parse_protect_lines,
 )
@@ -716,3 +719,184 @@ def test_reanchoring_on_monochrome_confirm_preserves_reentry_appearance():
     evs_return = tracker.update([_person(0.85)], color_frame, wall_ms=6500, stream_ms=6500)
     assert [e["edgeType"] for e in evs_return] == ["moving"]
     assert evs_return[0]["descriptors"][0]["trackerID"] == tid
+
+
+def _box_det(object_type: str, conf: float, box: tuple[float, float, float, float]) -> Detection:
+    return Detection(object_type, conf, box_norm_to_1000(box), box)
+
+
+def test_yolox_detect_with_fixtures_emits_background_fixtures_without_breaking_detect(tmp_path):
+    """YoloxDetector.detect_with_fixtures returns static COCO fixtures while detect() stays unchanged."""
+    detector = YoloxDetector(model_dir=tmp_path, variant="yolox_s", auto_download=False, confidence_threshold=0.60)
+    num_anchors = detector._grids.shape[1]
+    raw = np.zeros((1, num_anchors, 85), dtype=np.float32)
+
+    # Anchor 0: person (class 0) at 0.72 -> kept by both detect() and detect_with_fixtures().
+    raw[0, 0, :4] = [20.0, 20.0, 1.8, 2.5]
+    raw[0, 0, 4] = 0.80
+    raw[0, 0, 5 + 0] = 0.90
+    # Anchor 10: umbrella (class 25) at 0.54 (below person 0.60 threshold, above 0.45 fixture floor).
+    raw[0, 10, :4] = [40.0, 15.0, 1.8, 2.5]
+    raw[0, 10, 4] = 0.60
+    raw[0, 10, 5 + 25] = 0.90
+    # Anchor 20: chair (class 56) at 0.81 -> returned as fixture only.
+    raw[0, 20, :4] = [10.0, 30.0, 1.8, 2.2]
+    raw[0, 20, 4] = 0.90
+    raw[0, 20, 5 + 56] = 0.90
+    # Anchor 30: low-confidence person (0.50 < 0.60 threshold) must stay filtered out even with fixtures enabled.
+    raw[0, 30, :4] = [50.0, 30.0, 1.8, 2.5]
+    raw[0, 30, 4] = 0.55
+    raw[0, 30, 5 + 0] = 0.91
+
+    class _FakeSession:
+        def run(self, _outputs, _inputs):
+            return [raw]
+
+    detector._session = _FakeSession()
+    frame = _frame("gray")
+
+    plain = detector._detect_sync(frame)
+    dets, fixtures = detector._detect_with_fixtures_sync(frame)
+    assert [(d.object_type, round(d.confidence, 2)) for d in plain] == [("person", 0.72)]
+    assert [(d.object_type, round(d.confidence, 2)) for d in dets] == [("person", 0.72)]
+    assert sorted(fx.label for fx in fixtures) == ["chair", "umbrella"]
+
+
+def test_persistent_coco_fixture_suppresses_flailing_umbrella_and_preserves_real_people():
+    """A persistent patio umbrella suppresses in-place person class flips without blocking real walkers."""
+    frame = _frame("gray")
+    umbrella_calm = (0.615, 0.142, 0.666, 0.348)
+    umbrella_sway = (0.589, 0.145, 0.650, 0.335)
+    gust_boxes = [
+        (0.583, 0.138, 0.651, 0.349, 0.772),
+        (0.590, 0.143, 0.654, 0.339, 0.745),
+        (0.612, 0.145, 0.667, 0.340, 0.693),
+        (0.608, 0.146, 0.670, 0.341, 0.821),  # above instant_confirm_conf
+    ]
+
+    # 1. Runtime promotion over >=4s without seed_baseline suppresses the entire wind gust.
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    for t_ms in (500, 2500, 5000):
+        assert tracker.update([], frame, wall_ms=t_ms, stream_ms=t_ms, fixtures=[BackgroundFixture("umbrella", 0.90, umbrella_calm)]) == []
+    assert tracker.update([], frame, wall_ms=6500, stream_ms=6500, fixtures=[BackgroundFixture("umbrella", 0.77, umbrella_sway)]) == []
+    for i, (x1, y1, x2, y2, conf) in enumerate(gust_boxes):
+        t_ms = 7000 + i * 500
+        assert tracker.update(
+            [_box_det("person", conf, (x1, y1, x2, y2))],
+            frame, wall_ms=t_ms, stream_ms=t_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True, fixtures=[],
+        ) == []
+
+    # 2. A real person emerging from behind the umbrella confirms on the same track as soon as they step clear.
+    tracker.update([], frame, wall_ms=13000, stream_ms=13000, fixtures=[BackgroundFixture("umbrella", 0.88, umbrella_calm)])
+    assert tracker.update(
+        [_box_det("person", 0.82, (0.610, 0.145, 0.668, 0.344))],
+        frame, wall_ms=14000, stream_ms=14000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True, fixtures=[],
+    ) == []
+    emerge = tracker.update(
+        [_box_det("person", 0.72, (0.530, 0.148, 0.588, 0.346))],
+        frame, wall_ms=14500, stream_ms=14500,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True, fixtures=[],
+    )
+    assert [e["edgeType"] for e in emerge] == ["enter"]
+    assert emerge[0]["descriptors"][0]["firstShownTimeMs"] == 14000
+
+    # 3. A real person approaching from outside the fixture keeps their confirmed track onto it.
+    tracker2 = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    tracker2.seed_baseline([], wall_ms=0, fixtures=[BackgroundFixture("umbrella", 0.90, umbrella_calm)])
+    enter = tracker2.update(
+        [_box_det("person", 0.85, (0.400, 0.150, 0.460, 0.360))],
+        frame, wall_ms=1000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True, fixtures=[BackgroundFixture("umbrella", 0.90, umbrella_calm)],
+    )
+    assert [e["edgeType"] for e in enter] == ["enter"]
+    onto_fixture = tracker2.update(
+        [_box_det("person", 0.84, (0.595, 0.145, 0.655, 0.350))],
+        frame, wall_ms=1500, stream_ms=1500,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True, fixtures=[],
+    )
+    assert [e["edgeType"] for e in onto_fixture] == ["moving"]
+
+
+def test_handheld_umbrella_on_walking_person_never_promotes_fixture():
+    """A person carrying a handheld umbrella across the frame alerts immediately and seeds no fixture."""
+    frame = _frame("gray")
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    xs = [0.15, 0.28, 0.41, 0.54]
+    edges = []
+    for i, x in enumerate(xs):
+        t_ms = 1000 + i * 1500
+        person_box = (x, 0.25, x + 0.08, 0.55)
+        umb_box = (x - 0.01, 0.20, x + 0.09, 0.34)
+        evs = tracker.update(
+            [_box_det("person", 0.84, person_box)],
+            frame, wall_ms=t_ms, stream_ms=t_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+            fixtures=[BackgroundFixture("umbrella", 0.88, umb_box)],
+        )
+        edges.extend(e["edgeType"] for e in evs)
+    assert edges[0] == "enter"
+    assert not any(fx.persistent for fx in tracker._fixtures)
+
+
+def test_narrow_person_box_lateral_sway_does_not_count_as_moved():
+    """Small lateral sway of a narrow vertical box must not reset stationary_timeout_ms."""
+    frame = _frame("gray")
+    tracker = SmartDetectTracker(
+        device_id="CAM", snapshots=SnapshotRingBuffer(), stationary_timeout_ms=4000,
+    )
+    sway_a = (0.583, 0.138, 0.651, 0.349)
+    sway_b = (0.612, 0.145, 0.667, 0.340)
+    assert not tracker._person_translated_beyond_sway(sway_a, sway_b)
+    # Real distant walker step or clear perspective growth still counts as moved.
+    assert tracker._person_translated_beyond_sway((0.20, 0.20, 0.23, 0.29), (0.22, 0.20, 0.25, 0.29))
+    assert tracker._person_translated_beyond_sway(sway_a, (0.573, 0.110, 0.661, 0.380))
+
+    # Oscillating between sway_a and sway_b must still go stationary and close the event.
+    all_edges = []
+    for i in range(12):
+        t_ms = 1000 + i * 500
+        box = sway_a if i % 2 == 0 else sway_b
+        evs = tracker.update(
+            [_box_det("person", 0.82, box)],
+            frame, wall_ms=t_ms, stream_ms=t_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+        )
+        all_edges.extend(e["edgeType"] for e in evs)
+    assert "enter" in all_edges and "leave" in all_edges
+
+
+def test_unmoved_hotspot_memory_suppresses_repeated_non_coco_flailers_until_translation():
+    """Repeated in-place person flickers without a COCO fixture arm a hotspot that clears on real motion."""
+    frame = _frame("gray")
+    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), leave_grace_ms=1000)
+    spot = (0.615, 0.144, 0.675, 0.342)
+
+    # Two brief in-place bursts without translating arm the hotspot.
+    for burst, base_ms in enumerate((1000, 10_000)):
+        evs = tracker.update(
+            [_box_det("person", 0.82, spot)], frame, wall_ms=base_ms, stream_ms=base_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+        )
+        assert [e["edgeType"] for e in evs] == ["enter"], f"burst {burst}"
+        leave = tracker.update([], frame, wall_ms=base_ms + 2500, stream_ms=base_ms + 2500)
+        assert [e["edgeType"] for e in leave] == ["leave"]
+
+    # Third in-place burst (even >= instant_confirm_conf) stays suppressed.
+    for i in range(4):
+        t_ms = 20_000 + i * 500
+        assert tracker.update(
+            [_box_det("person", 0.85, spot)], frame, wall_ms=t_ms, stream_ms=t_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+        ) == []
+
+    # Real person stepping clear of the hotspot confirms on the same track and clears the hotspot.
+    clear = tracker.update(
+        [_box_det("person", 0.72, (0.575, 0.146, 0.635, 0.344))],
+        frame, wall_ms=22_000, stream_ms=22_000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [e["edgeType"] for e in clear] == ["enter"]
+    assert clear[0]["descriptors"][0]["firstShownTimeMs"] == 20_000
+    assert not tracker._hotspots

@@ -446,7 +446,8 @@ def build_focus_line(focus_objects: list[str] | None, *, grounded: bool = False)
     if "person" in kinds:
         return (
             "Check the frames for a possible person, including in the background. "
-            "If a person is visible, describe them and any visible action. "
+            "If a person is visible, describe them and any visible action; "
+            "do not mistake swaying inanimate objects or furniture for a person. "
             + ("If nobody is visible, omit person tags." if grounded
                else "If nobody is visible, describe the scene and omit person tags.")
         )
