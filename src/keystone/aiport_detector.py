@@ -35,7 +35,7 @@ from .brand import USER_AGENT
 from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
-from .native_face import build_face_track_attributes, face_mask, link_person_tracker
+from .native_face import build_face_track_attributes, face_mask, link_person_tracker, preferred_face
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -1201,7 +1201,7 @@ def parse_protect_loiter_zones(raw_zones: Any) -> list[SmartLoiterZone]:
 
 
 _FACE_FIELDS = (
-    "face", "face_tracker_id", "face_first_ms", "face_best_wall_ms", "face_best_stream_ms", "face_seen_ms", "face_box_1000",
+    "face", "face_retry_used", "face_peak_quality", "face_tracker_id", "face_first_ms", "face_best_wall_ms", "face_best_stream_ms", "face_seen_ms", "face_box_1000",
 )
 
 
@@ -1254,6 +1254,8 @@ class _Track:
     idle_since_ms: int = 0
     # Native Protect face linked to this person track (best quality face seen during the event)
     face: DetectedFace | None = None
+    face_peak_quality: int = 0
+    face_retry_used: bool = False
     face_tracker_id: int = 0
     face_first_ms: int = 0
     face_best_wall_ms: int = 0
@@ -1310,6 +1312,8 @@ class _Track:
     def reset_face(self) -> None:
         # Keep in step with _FACE_FIELDS.
         self.face = None
+        self.face_peak_quality = 0
+        self.face_retry_used = False
         self.face_tracker_id = 0
         self.face_first_ms = 0
         self.face_best_wall_ms = 0
@@ -1647,16 +1651,21 @@ class SmartDetectTracker:
         """Include candidates used only by a tripwire or loiter rule."""
         return self.matches_zone(det) or self._line_or_loiter_eligible(det)
 
-    def needs_face_scan(self) -> bool:
-        """False once every moving person track already holds a sharp, frontal face."""
+    def needs_face_scan(self, *, has_gallery: bool = False) -> bool:
+        """Reserve one more rate-limited scan for a sharp but unmatched face."""
         persons = [
             tr for tr in self._tracks.values() if tr.object_type == "person" and not tr.stationary
         ]
         if not persons:
             return True  # a person in this frame may not be tracked yet
-        return any(
-            tr.face is None or tr.face.quality_score < self.face_good_quality for tr in persons
-        )
+        scan = False
+        for tr in persons:
+            if tr.face is None or tr.face_peak_quality < self.face_good_quality:
+                scan = True
+            elif has_gallery and tr.face.match is None and not tr.face_retry_used:
+                tr.face_retry_used = True
+                scan = True
+        return scan
 
     def _attach_faces(
         self,
@@ -1685,12 +1694,14 @@ class SmartDetectTracker:
             if tr is None:
                 continue
             tr.face_seen_ms = wall_ms
+            # A matched near-tie below the scan threshold must not restart sampling.
+            tr.face_peak_quality = max(tr.face_peak_quality, face.quality_score)
             tr.face_box_1000 = face.box_1000()
             if tr.face is None:
                 tr.face_tracker_id = self._next_id
                 self._next_id += 1
                 tr.face_first_ms = wall_ms
-            elif face.quality_score <= tr.face.quality_score:
+            elif preferred_face((tr.face, face)) is tr.face:
                 continue
             if tr.face_best_wall_ms != wall_ms:
                 updated.add(tr.tracker_id)
@@ -2734,7 +2745,9 @@ class SmartDetectTracker:
         for chain in chains:
             best = max(chain, key=lambda tr: (bool(tr.best_frame_bytes), tr.best_conf))
             if len(chain) > 1:
-                faced = max(chain, key=lambda tr: tr.face.quality_score if tr.face is not None else -1)
+                faces = [tr.face for tr in chain if tr.face is not None]
+                chosen = preferred_face(faces) if faces else None
+                faced = next(tr for tr in chain if tr.face is chosen)
                 plated = max(chain, key=lambda tr: (bool(tr.plate_text), tr.plate_conf))
                 best = replace(
                     best,

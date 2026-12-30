@@ -68,3 +68,31 @@ def test_prepare_requires_notes_before_release_and_a_newer_version(tree):
     for version in ("9.9.9", "1.0", APP_VERSION):
         with pytest.raises(ValueError):
             release["prepare"](version, root=tree)
+
+
+def test_committed_bundle_matches_fresh_web_build():
+    """Regression guard (captain round 14): the committed dashboard bundle must
+    be the product of web/ -- a merge that resolves src/keystone/ui/index.html
+    to the upstream side without rebuilding silently ships a dashboard that
+    cannot list, enable, adopt or disconnect a site."""
+    import subprocess
+
+    bundle = ROOT / "src" / "keystone" / "ui" / "index.html"
+    assert bundle.is_file(), "committed bundle missing"
+    text = bundle.read_text(encoding="utf-8")
+    # The Sites-panel strings must be present: they exist in web/src since
+    # the multi-site work and only the single-file build puts them in here.
+    for needle in ("keystone.adminToken", "api/sites", "x-token"):
+        assert needle in text, f"committed bundle lacks {needle!r} - rebuild with `npm run build` in web/ and commit"
+
+    # Deterministic rebuild: a fresh build from the same web/ source must
+    # leave the committed bundle unchanged (byte-identical).
+    subprocess.run(
+        ["npm", "run", "build"], cwd=ROOT / "web", check=True,
+        capture_output=True, text=True, timeout=300,
+    )
+    rebuilt = bundle.read_text(encoding="utf-8")
+    assert rebuilt == text, (
+        "committed bundle differs from a fresh web build - run `npm run build` "
+        "in web/ and commit the regenerated src/keystone/ui/index.html"
+    )

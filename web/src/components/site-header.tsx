@@ -275,7 +275,7 @@ function useActiveSection(ids: string[]): string | null {
 function SectionNav({ sections }: { sections: NavSection[] }) {
   const active = useActiveSection(sections.map((s) => s.id))
   return (
-    <nav aria-label="Sections" className="ml-4 hidden h-full items-stretch md:flex">
+    <nav aria-label="Sections" className="-mx-1 ml-2 flex h-full items-stretch overflow-x-auto md:ml-4 md:overflow-visible">
       {sections.map((s) => (
         <a
           key={s.id}

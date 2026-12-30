@@ -275,4 +275,3 @@ def test_workers_ai_rest_url():
     assert workers_ai_base_url(" acct ") == "https://api.cloudflare.com/client/v4/accounts/acct/ai/run"
     with pytest.raises(ValueError):
         workers_ai_base_url("")
-

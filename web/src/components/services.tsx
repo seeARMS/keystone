@@ -158,7 +158,7 @@ function ServiceBody({ s, expanded = false }: { s: ServiceView; expanded?: boole
         <div
           className={cn(
             "grid gap-px overflow-hidden rounded-md border bg-border",
-            s.stats.length === 4 ? "grid-cols-4" : s.stats.length === 2 ? "grid-cols-2" : "grid-cols-3",
+            s.stats.length === 4 ? "grid-cols-2 sm:grid-cols-4" : s.stats.length === 2 ? "grid-cols-2" : "grid-cols-3 sm:grid-cols-3",
           )}
         >
           {s.stats.map((st) => (

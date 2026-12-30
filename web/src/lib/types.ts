@@ -14,6 +14,7 @@ export interface ProtectAiSettings {
 }
 
 export interface ControlStatus {
+  sitesConnected?: Record<string, boolean>
   enabled?: boolean
   adopted?: boolean
   connected?: boolean
@@ -307,6 +308,8 @@ export interface KeystoneStatus {
   mac?: string
   advertiseIp?: string
   controllerHost?: string
+  sites?: Site[]
+  sitesWritable?: boolean
   cameras?: Record<string, string | { name?: string }>
   acceleration?: AccelerationStatus
   control?: ControlStatus
@@ -379,6 +382,21 @@ export interface FeedEvent {
   captionSkipped?: string
   thumbnail?: string
   backend?: string
+  [key: string]: unknown
+}
+
+export interface Site {
+  adopted?: boolean
+  id: string
+  enabled?: boolean
+  controller_host?: string
+  controller_ips?: string[]
+  attach_mac?: string
+  topology_locked?: boolean
+  removable?: boolean
+  trusted_peers?: string[]
+  mask_prefix?: string
+  aliases?: string[]
   [key: string]: unknown
 }
 
