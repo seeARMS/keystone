@@ -114,7 +114,6 @@ _FIXTURE_MIN_CONFIDENCE = 0.45
 _FIXTURE_PROMOTE_HITS = 3
 _FIXTURE_PROMOTE_MS = 4_000
 _FIXTURE_MATCH_IOU = 0.35
-_FIXTURE_LAST_MATCH_IOU = 0.45
 _FIXTURE_OVERLAP_IOU = 0.30
 _FIXTURE_CLEAR_IOU = 0.25
 _FIXTURE_UNPROMOTED_EXPIRE_FRAMES = 3
@@ -124,11 +123,9 @@ _FIXTURE_PERSISTENT_EXPIRE_MS = 300_000
 _FIXTURE_MAX_COUNT = 32
 _PERSON_MOVE_SIZE_FRAC = 0.35
 _PERSON_MOVE_SCALE_RATIO = 1.25
-_HOTSPOT_MATCH_IOU = 0.45
-_HOTSPOT_ARM_COUNT = 2
-_HOTSPOT_TTL_MS = 900_000
-_HOTSPOT_MAX_EVENT_MS = 20_000
-_HOTSPOT_MAX_COUNT = 32
+_STATIONARY_ANCHOR_MATCH_IOU = 0.45
+_STATIONARY_ANCHOR_TTL_MS = 900_000
+_STATIONARY_ANCHOR_MAX_COUNT = 32
 _SUPPRESSIBLE_OBJECT_TYPES = frozenset({"person", "animal"})
 
 
@@ -593,51 +590,52 @@ class YoloxDetector:
         left, top, right, bottom = bounds
         margin = 0.01 * max(crop_w, crop_h)
 
-        for obj_type, indices in grouped.items():
-            idx_arr = np.array(indices, dtype=np.int64)
-            keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
-            for k in keep:
-                orig_idx = int(idx_arr[k])
-                bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
-                if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
-                    continue
-                if ((left > 0 and bx1 <= margin) or (top > 0 and by1 <= margin)
+        def _iter_nms_boxes(
+            groups: Mapping[str, list[int]],
+        ) -> list[tuple[str, int, Box]]:
+            accepted: list[tuple[str, int, Box]] = []
+            for label, indices in groups.items():
+                idx_arr = np.array(indices, dtype=np.int64)
+                keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
+                for k in keep:
+                    orig_idx = int(idx_arr[k])
+                    bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
+                    if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
+                        continue
+                    if (
+                        (left > 0 and bx1 <= margin)
+                        or (top > 0 and by1 <= margin)
                         or (right < orig_w and bx2 >= crop_w - margin)
-                        or (bottom < orig_h and by2 >= crop_h - margin)):
-                    continue  # cut by a crop edge inside the frame
-                nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
-                nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
-                box_1000 = box_norm_to_1000((nx1, ny1, nx2, ny2))
-                _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
-                out.append(
-                    Detection(
-                        object_type=obj_type,
-                        confidence=float(scores_f[orig_idx]),
-                        box_1000=box_1000,
-                        box_norm=(nx1, ny1, nx2, ny2),
-                        vehicle_type=subtype if obj_type == "vehicle" else None,
-                        subclass=subtype if obj_type == "animal" else None,
-                        from_crop=from_crop,
+                        or (bottom < orig_h and by2 >= crop_h - margin)
+                    ):
+                        continue  # cut by a crop edge inside the frame
+                    accepted.append(
+                        (label, orig_idx, ((bx1 + left) / orig_w, (by1 + top) / orig_h, (bx2 + left) / orig_w, (by2 + top) / orig_h))
                     )
-                )
+            return accepted
 
-        for fixture_label, indices in fixture_grouped.items():
-            idx_arr = np.array(indices, dtype=np.int64)
-            keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
-            for k in keep:
-                orig_idx = int(idx_arr[k])
-                bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
-                if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
-                    continue
-                nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
-                nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
-                fixtures.append(
-                    BackgroundFixture(
-                        label=fixture_label,
-                        confidence=float(scores_f[orig_idx]),
-                        box_norm=(nx1, ny1, nx2, ny2),
-                    )
+        for obj_type, orig_idx, box_norm in _iter_nms_boxes(grouped):
+            _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
+            out.append(
+                Detection(
+                    object_type=obj_type,
+                    confidence=float(scores_f[orig_idx]),
+                    box_1000=box_norm_to_1000(box_norm),
+                    box_norm=box_norm,
+                    vehicle_type=subtype if obj_type == "vehicle" else None,
+                    subclass=subtype if obj_type == "animal" else None,
+                    from_crop=from_crop,
                 )
+            )
+
+        for fixture_label, orig_idx, box_norm in _iter_nms_boxes(fixture_grouped):
+            fixtures.append(
+                BackgroundFixture(
+                    label=fixture_label,
+                    confidence=float(scores_f[orig_idx]),
+                    box_norm=box_norm,
+                )
+            )
         return out, fixtures
 
 
@@ -1485,7 +1483,6 @@ class _Fixture:
     label: str
     anchor_box: Box
     envelope_box: Box
-    last_box: Box
     first_seen_ms: int
     last_seen_ms: int
     hits: int = 1
@@ -1494,11 +1491,10 @@ class _Fixture:
 
 
 @dataclass
-class _Hotspot:
+class _StationaryAnchor:
     object_type: str
     box_norm: Box
     last_seen_ms: int
-    count: int = 1
 
 
 @dataclass
@@ -1548,7 +1544,7 @@ class SmartDetectTracker:
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
     _fixtures: list[_Fixture] = field(default_factory=list)
-    _hotspots: list[_Hotspot] = field(default_factory=list)
+    _stationary_anchors: list[_StationaryAnchor] = field(default_factory=list)
     _event_open: bool = False
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
@@ -1917,7 +1913,6 @@ class SmartDetectTracker:
                     label=fx.label,
                     anchor_box=fx.box_norm,
                     envelope_box=fx.box_norm,
-                    last_box=fx.box_norm,
                     first_seen_ms=wall_ms,
                     last_seen_ms=wall_ms,
                     hits=_FIXTURE_PROMOTE_HITS,
@@ -1961,21 +1956,16 @@ class SmartDetectTracker:
                 if i in matched or fx.label != obs.label:
                     continue
                 iou_anchor = _iou_norm(fx.anchor_box, obs.box_norm)
-                iou_last = _iou_norm(fx.last_box, obs.box_norm)
-                if iou_anchor >= _FIXTURE_MATCH_IOU or iou_last >= _FIXTURE_LAST_MATCH_IOU:
-                    score = max(iou_anchor, iou_last)
-                    if score > best_iou:
-                        best_iou = score
-                        best_idx = i
+                if iou_anchor >= _FIXTURE_MATCH_IOU and iou_anchor > best_iou:
+                    best_iou = iou_anchor
+                    best_idx = i
             overlaps_subject = any(_iou_norm(obs.box_norm, b) >= 0.25 for b in active_subjects)
             if best_idx is not None:
                 matched.add(best_idx)
                 fx = self._fixtures[best_idx]
-                fx.last_box = obs.box_norm
                 fx.last_seen_ms = wall_ms
                 fx.absent_frames = 0
-                if _iou_norm(fx.anchor_box, obs.box_norm) >= _FIXTURE_MATCH_IOU:
-                    fx.envelope_box = _bounded_envelope(fx.anchor_box, fx.envelope_box, obs.box_norm)
+                fx.envelope_box = _bounded_envelope(fx.anchor_box, fx.envelope_box, obs.box_norm)
                 if not fx.persistent and not overlaps_subject:
                     fx.hits += 1
                     if fx.hits >= _FIXTURE_PROMOTE_HITS and wall_ms - fx.first_seen_ms >= _FIXTURE_PROMOTE_MS:
@@ -1986,7 +1976,6 @@ class SmartDetectTracker:
                         label=obs.label,
                         anchor_box=obs.box_norm,
                         envelope_box=obs.box_norm,
-                        last_box=obs.box_norm,
                         first_seen_ms=wall_ms,
                         last_seen_ms=wall_ms,
                     )
@@ -2015,39 +2004,45 @@ class SmartDetectTracker:
             kept = kept[:_FIXTURE_MAX_COUNT]
         self._fixtures = kept
 
-    def _record_unmoved_hotspot(self, tr: _Track, wall_ms: int) -> None:
-        """Remember spots where a person/animal repeatedly flickers in place without translating."""
-        if tr.object_type not in _SUPPRESSIBLE_OBJECT_TYPES or tr.ever_translated:
+    def _record_stationary_anchor(self, tr: _Track, wall_ms: int) -> None:
+        """Retain the location of a track that proved stationary without translating or showing a face."""
+        if (
+            not tr.stationary
+            or tr.ever_translated
+            or tr.face is not None
+            or tr.object_type not in _SUPPRESSIBLE_OBJECT_TYPES
+        ):
             return
-        if not tr.stationary and not (tr.confirmed and tr.last_seen_ms - tr.first_seen_ms <= _HOTSPOT_MAX_EVENT_MS):
-            return
-        add = _HOTSPOT_ARM_COUNT if tr.stationary else 1
-        for hs in self._hotspots:
-            if hs.object_type == tr.object_type and _iou_norm(hs.box_norm, tr.first_box_norm) >= _HOTSPOT_MATCH_IOU:
-                hs.count = min(_HOTSPOT_ARM_COUNT + 4, hs.count + add)
-                hs.last_seen_ms = wall_ms
+        for anchor in self._stationary_anchors:
+            if (
+                anchor.object_type == tr.object_type
+                and _iou_norm(anchor.box_norm, tr.anchor_box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU
+            ):
+                anchor.last_seen_ms = wall_ms
                 return
-        self._hotspots.append(
-            _Hotspot(
+        self._stationary_anchors.append(
+            _StationaryAnchor(
                 object_type=tr.object_type,
-                box_norm=tr.first_box_norm,
+                box_norm=tr.anchor_box_norm,
                 last_seen_ms=wall_ms,
-                count=add,
             )
         )
-        if len(self._hotspots) > _HOTSPOT_MAX_COUNT:
-            self._hotspots.sort(key=lambda hs: hs.last_seen_ms, reverse=True)
-            self._hotspots = self._hotspots[:_HOTSPOT_MAX_COUNT]
+        if len(self._stationary_anchors) > _STATIONARY_ANCHOR_MAX_COUNT:
+            self._stationary_anchors.sort(key=lambda a: a.last_seen_ms, reverse=True)
+            self._stationary_anchors = self._stationary_anchors[:_STATIONARY_ANCHOR_MAX_COUNT]
 
-    def _clear_translated_hotspots(self, object_type: str, start_box: Box) -> None:
-        """Clear any unmoved hotspot once a real subject genuinely translates out of it."""
-        self._hotspots = [
-            hs for hs in self._hotspots
-            if not (hs.object_type == object_type and _iou_norm(hs.box_norm, start_box) >= _HOTSPOT_MATCH_IOU)
+    def _clear_translated_anchors(self, object_type: str, box: Box) -> None:
+        """Clear any retained stationary anchor once a real subject translates out or shows a face."""
+        self._stationary_anchors = [
+            anchor for anchor in self._stationary_anchors
+            if not (
+                anchor.object_type == object_type
+                and _iou_norm(anchor.box_norm, box) >= _STATIONARY_ANCHOR_MATCH_IOU
+            )
         ]
 
     def _suppress_box_for(self, object_type: str, box: Box, wall_ms: int) -> Box | None:
-        """Return the persistent fixture or armed unmoved hotspot overlapping ``box``, if any."""
+        """Return the persistent fixture or stationary-proven anchor overlapping ``box``, if any."""
         if object_type not in _SUPPRESSIBLE_OBJECT_TYPES:
             return None
         for fx in self._fixtures:
@@ -2055,18 +2050,16 @@ class SmartDetectTracker:
                 continue
             if (
                 _iou_norm(box, fx.anchor_box) >= _FIXTURE_OVERLAP_IOU
-                or _iou_norm(box, fx.last_box) >= _FIXTURE_OVERLAP_IOU
                 or _iou_norm(box, fx.envelope_box) >= _FIXTURE_OVERLAP_IOU
             ):
                 return fx.envelope_box
-        for hs in self._hotspots:
+        for anchor in self._stationary_anchors:
             if (
-                hs.count >= _HOTSPOT_ARM_COUNT
-                and hs.object_type == object_type
-                and wall_ms - hs.last_seen_ms <= _HOTSPOT_TTL_MS
-                and _iou_norm(box, hs.box_norm) >= _HOTSPOT_MATCH_IOU
+                anchor.object_type == object_type
+                and wall_ms - anchor.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS
+                and _iou_norm(box, anchor.box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU
             ):
-                return hs.box_norm
+                return anchor.box_norm
         return None
 
     def _matching_zones(self, det: Detection) -> list[int]:
@@ -2520,8 +2513,8 @@ class SmartDetectTracker:
             for fx in self._fixtures:
                 fx.first_seen_ms += clock_offset_ms
                 fx.last_seen_ms += clock_offset_ms
-            for hs in self._hotspots:
-                hs.last_seen_ms += clock_offset_ms
+            for anchor in self._stationary_anchors:
+                anchor.last_seen_ms += clock_offset_ms
         else:
             wall_ms = max(wall_ms, previous_wall_ms)
             stream_ms = max(stream_ms, previous_stream_ms)
@@ -2540,8 +2533,10 @@ class SmartDetectTracker:
 
         if fixtures is not None:
             self._observe_fixtures(fixtures, detections, wall_ms)
-        if self._hotspots:
-            self._hotspots = [hs for hs in self._hotspots if wall_ms - hs.last_seen_ms <= _HOTSPOT_TTL_MS]
+        if self._stationary_anchors:
+            self._stationary_anchors = [
+                a for a in self._stationary_anchors if wall_ms - a.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS
+            ]
 
         was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
@@ -2578,7 +2573,12 @@ class SmartDetectTracker:
                         or box_motion_fn is None
                         or box_motion_fn(det.box_norm)
                     )
-                    if clip_moving and not resize_only and (
+                    sway_only = (
+                        tr.object_type == "person"
+                        and not tr.ever_translated
+                        and not self._person_translated_beyond_sway(tr.anchor_box_norm, det.box_norm)
+                    )
+                    if clip_moving and not resize_only and not sway_only and (
                         iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift
                     ):
                         tr.wake_hits += 1
@@ -2642,11 +2642,15 @@ class SmartDetectTracker:
                 self._observe_geometry(tr, wall_ms)
                 if not tr.ever_translated and _cleared_suppress_box(tr.first_box_norm, det.box_norm):
                     tr.ever_translated = True
-                    self._clear_translated_hotspots(tr.object_type, tr.first_box_norm)
-                if tr.anchored_suppress_box is not None and _cleared_suppress_box(
-                    tr.anchored_suppress_box, det.box_norm
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
+                if tr.anchored_suppress_box is not None and (
+                    _cleared_suppress_box(tr.anchored_suppress_box, det.box_norm) or tr.pending_crossings
                 ):
+                    cleared_box = tr.anchored_suppress_box
                     tr.anchored_suppress_box = None
+                    tr.ever_translated = True
+                    self._clear_translated_anchors(tr.object_type, cleared_box)
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
                 moved = not resize_only and (
                     iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 )
@@ -2790,11 +2794,21 @@ class SmartDetectTracker:
             elif not tr.confirmed or wall_ms - tr.last_seen_ms > self.leave_grace_ms:
                 expired.append(tid)
         for tid in expired:
-            self._record_unmoved_hotspot(self._tracks[tid], wall_ms)
+            self._record_stationary_anchor(self._tracks[tid], wall_ms)
             del self._tracks[tid]
 
         if faces:
             best_updated.update(self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms))
+            # A verified face inside a suppressed person candidate is affirmative human evidence.
+            for tid in matched_tids:
+                tr = self._tracks.get(tid)
+                if tr is not None and tr.anchored_suppress_box is not None and tr.face is not None:
+                    cleared_box = tr.anchored_suppress_box
+                    tr.anchored_suppress_box = None
+                    tr.ever_translated = True
+                    tr.confirmed = True
+                    self._clear_translated_anchors(tr.object_type, cleared_box)
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
 
         if self._held_until_ms is not None:
             live = [tr for tr in self._live_tracks() if not tr.reentry_pending]

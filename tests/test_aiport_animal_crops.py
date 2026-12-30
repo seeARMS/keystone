@@ -320,7 +320,7 @@ async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_veri
     hi_res = _scene((0.7, 0.4, 30), size=(1920, 1080))
     crops = MotionCrops(gate, hi_res, SIZE, (1920, 1080), frozenset({"animal"}))
 
-    dets = await svc._detect_objects(cam, b"lowres-960", 1.0, [], crops)
+    dets, _ = await svc._detect_objects(cam, b"lowres-960", 1.0, [], crops)
     assert [d.box_norm for d in dets] == [hen.box_norm, SQUIRREL]
     assert seen_verify_frames == [hi_res, hi_res]
 
@@ -335,7 +335,7 @@ async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_veri
         return [d for d in candidates if d.from_crop]
 
     svc_fp.animal_verifier.filter = reject_whole_only  # type: ignore[method-assign]
-    found_after_fp = await svc_fp._detect_objects(cam_fp, b"lowres-960", 1.0, [], crops)
+    found_after_fp, _ = await svc_fp._detect_objects(cam_fp, b"lowres-960", 1.0, [], crops)
     assert [d.box_norm for d in found_after_fp] == [SQUIRREL]
     assert detector_fp.detect_crops.await_count == 1
 

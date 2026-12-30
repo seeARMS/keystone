@@ -64,11 +64,13 @@ Enable the smart detections you want on each camera. Package detection and all 9
 </Step>
 </Steps>
 
-## Parked vehicles [#parked-vehicles]
+## Parked vehicles and background fixtures [#parked-vehicles]
 
 Keystone stops reporting a vehicle after it stays still for `aiport.stationary_timeout_seconds` (12 seconds by default). Rain, glare or a passing object can hide part of a parked vehicle. If a corner stays in place as the detection box changes size, Keystone treats that as a change in visibility. It also checks for background detail that remains visible through changes in lighting.
 
 Keystone tracks each vehicle separately, so another vehicle can still trigger an event nearby. If the detector loses sight of a vehicle for long enough to forget it, seeing it again can start a new event.
+
+For people and animals, Keystone also tracks persistent static background fixtures that YOLOX already sees in calm frames—such as patio umbrellas, chairs, benches, potted plants and fire hydrants—as well as locations where an unmoved detection stayed stationary for `aiport.stationary_timeout_seconds` without showing a face (remembered for up to 15 minutes). If wind or night-vision noise causes a candidate to appear directly on top of one of those fixtures, Keystone waits until the subject moves clear of the fixture, crosses a tripwire line or shows a face before alerting. People walking into view from outside a fixture, or carrying a moving umbrella, are unaffected.
 
 ## Camera motion events [#camera-motion-events]
 

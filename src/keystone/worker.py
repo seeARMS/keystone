@@ -4985,7 +4985,7 @@ class WorkerService:
                         else {}
                     )
                     obj_tags = self.vocab.map_event_tags(
-                        exclude_tags=absent_subjects if (vlm_result.subjects == [] or inherit_caption) else (),
+                        exclude_tags=absent_subjects if inherit_caption else (),
                         candidate_tags=vlm_result.tags if (inherit_caption and single_class_scene) else None,
                         attributes=obj_attrs,
                         description=vlm_result.description if (inherit_caption and single_class_scene) else "",

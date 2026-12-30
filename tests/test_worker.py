@@ -1141,6 +1141,26 @@ async def test_absent_subjects_excluded_from_negated_caption_tags(
     assert not (expected_absent & thumb_tags)
 
 
+async def test_empty_caption_preserves_out_of_window_thumbnail_class_tag(worker, long_recognize_event):
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "person"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="No vehicle or person visible in driveway.",
+        subjects=[],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "person" not in tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
 async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
     worker.wildlife.classify = AsyncMock(
         return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))

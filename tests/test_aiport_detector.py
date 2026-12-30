@@ -820,15 +820,16 @@ def test_persistent_coco_fixture_suppresses_flailing_umbrella_and_preserves_real
 
 
 def test_handheld_umbrella_on_walking_person_never_promotes_fixture():
-    """A person carrying a handheld umbrella across the frame alerts immediately and seeds no fixture."""
+    """A person carrying a handheld umbrella across the frame—even slowly—never seeds a fixture."""
     frame = _frame("gray")
+    # Slow 1 FPS walk (10%-wide umbrella moving 3%/s with consecutive overlap) must not chain-promote.
     tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
-    xs = [0.15, 0.28, 0.41, 0.54]
     edges = []
-    for i, x in enumerate(xs):
-        t_ms = 1000 + i * 1500
+    for i in range(6):
+        x = 0.20 + i * 0.03
+        t_ms = 1000 + i * 1000
         person_box = (x, 0.25, x + 0.08, 0.55)
-        umb_box = (x - 0.01, 0.20, x + 0.09, 0.34)
+        umb_box = (x - 0.01, 0.14, x + 0.09, 0.28)
         evs = tracker.update(
             [_box_det("person", 0.84, person_box)],
             frame, wall_ms=t_ms, stream_ms=t_ms,
@@ -840,8 +841,8 @@ def test_handheld_umbrella_on_walking_person_never_promotes_fixture():
     assert not any(fx.persistent for fx in tracker._fixtures)
 
 
-def test_narrow_person_box_lateral_sway_does_not_count_as_moved():
-    """Small lateral sway of a narrow vertical box must not reset stationary_timeout_ms."""
+def test_narrow_person_box_lateral_sway_stays_stationary_without_rewaking():
+    """Small lateral sway closes a narrow box once and must not re-wake it on continued sway."""
     frame = _frame("gray")
     tracker = SmartDetectTracker(
         device_id="CAM", snapshots=SnapshotRingBuffer(), stationary_timeout_ms=4000,
@@ -853,9 +854,9 @@ def test_narrow_person_box_lateral_sway_does_not_count_as_moved():
     assert tracker._person_translated_beyond_sway((0.20, 0.20, 0.23, 0.29), (0.22, 0.20, 0.25, 0.29))
     assert tracker._person_translated_beyond_sway(sway_a, (0.573, 0.110, 0.661, 0.380))
 
-    # Oscillating between sway_a and sway_b must still go stationary and close the event.
+    # Oscillating for 25s (well past stationary_timeout_ms) must emit exactly one enter and one leave.
     all_edges = []
-    for i in range(12):
+    for i in range(50):
         t_ms = 1000 + i * 500
         box = sway_a if i % 2 == 0 else sway_b
         evs = tracker.update(
@@ -864,39 +865,110 @@ def test_narrow_person_box_lateral_sway_does_not_count_as_moved():
             box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
         )
         all_edges.extend(e["edgeType"] for e in evs)
-    assert "enter" in all_edges and "leave" in all_edges
+    assert all_edges.count("enter") == 1
+    assert all_edges.count("leave") == 1
 
 
-def test_unmoved_hotspot_memory_suppresses_repeated_non_coco_flailers_until_translation():
-    """Repeated in-place person flickers without a COCO fixture arm a hotspot that clears on real motion."""
+def test_stationary_proven_anchor_suppresses_flicker_while_faces_lines_and_translation_confirm():
+    """Brief repeat visits never suppress arrivals; stationary-proven anchors clear on motion, face, or line."""
+    from keystone.face import DetectedFace, FaceDetection
+
     frame = _frame("gray")
-    tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), leave_grace_ms=1000)
     spot = (0.615, 0.144, 0.675, 0.342)
 
-    # Two brief in-place bursts without translating arm the hotspot.
-    for burst, base_ms in enumerate((1000, 10_000)):
-        evs = tracker.update(
+    # 1. Two brief visits (never reaching stationary_timeout_ms) must NOT suppress a 3rd visitor.
+    brief = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), leave_grace_ms=1000)
+    for base_ms in (1000, 10_000, 20_000):
+        evs = brief.update(
             [_box_det("person", 0.82, spot)], frame, wall_ms=base_ms, stream_ms=base_ms,
             box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
         )
-        assert [e["edgeType"] for e in evs] == ["enter"], f"burst {burst}"
-        leave = tracker.update([], frame, wall_ms=base_ms + 2500, stream_ms=base_ms + 2500)
+        assert [e["edgeType"] for e in evs] == ["enter"]
+        leave = brief.update([], frame, wall_ms=base_ms + 2500, stream_ms=base_ms + 2500)
         assert [e["edgeType"] for e in leave] == ["leave"]
+    assert not brief._stationary_anchors
 
-    # Third in-place burst (even >= instant_confirm_conf) stays suppressed.
+    # 2. A track that stays motionless past stationary_timeout_ms and later expires retains an anchor.
+    tracker = SmartDetectTracker(
+        device_id="CAM",
+        snapshots=SnapshotRingBuffer(),
+        stationary_timeout_ms=2000,
+        stationary_expire_frames=2,
+        stationary_expire_ms=1000,
+    )
+    for i in range(6):
+        t_ms = 1000 + i * 500
+        tracker.update(
+            [_box_det("person", 0.82, spot)], frame, wall_ms=t_ms, stream_ms=t_ms,
+            box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+        )
+    # Expire the stationary track after detector drops it.
+    tracker.update([], frame, wall_ms=6000, stream_ms=6000)
+    tracker.update([], frame, wall_ms=7500, stream_ms=7500)
+    assert len(tracker._stationary_anchors) == 1
+
+    # Flickering back on at the stationary anchor (even >= instant_confirm_conf) stays suppressed.
     for i in range(4):
-        t_ms = 20_000 + i * 500
+        t_ms = 10_000 + i * 500
         assert tracker.update(
             [_box_det("person", 0.85, spot)], frame, wall_ms=t_ms, stream_ms=t_ms,
             box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
         ) == []
 
-    # Real person stepping clear of the hotspot confirms on the same track and clears the hotspot.
-    clear = tracker.update(
-        [_box_det("person", 0.72, (0.575, 0.146, 0.635, 0.344))],
-        frame, wall_ms=22_000, stream_ms=22_000,
+    # Stepping slightly off-center clears the anchor even before clearing its own first_box_norm
+    # and must remove the anchor (never strengthen it on later expiry).
+    tracker.update([], frame, wall_ms=13_000, stream_ms=13_000)
+    assert tracker.update(
+        [_box_det("person", 0.72, (0.630, 0.144, 0.690, 0.342))],
+        frame, wall_ms=14_000, stream_ms=14_000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    ) == []
+    cleared = tracker.update(
+        [_box_det("person", 0.72, (0.655, 0.144, 0.715, 0.342))],
+        frame, wall_ms=14_500, stream_ms=14_500,
         box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
     )
-    assert [e["edgeType"] for e in clear] == ["enter"]
-    assert clear[0]["descriptors"][0]["firstShownTimeMs"] == 20_000
-    assert not tracker._hotspots
+    assert [e["edgeType"] for e in cleared] == ["enter"]
+    assert not tracker._stationary_anchors
+
+    # 3. A verified face inside a suppressed fixture candidate confirms immediately.
+    face_tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer())
+    face_tracker.seed_baseline([], wall_ms=0, fixtures=[BackgroundFixture("chair", 0.90, spot)])
+    face = DetectedFace(
+        detection=FaceDetection(
+            bbox=(198.0, 28.0, 214.0, 46.0),
+            score=0.92,
+            landmarks=np.zeros((5, 2), dtype=np.float32),
+            image_size=(320, 180),
+            embedding=np.ones(512, dtype=np.float32),
+            quality_ok=True,
+        ),
+        image=frame,
+    )
+    face_evs = face_tracker.update(
+        [_box_det("person", 0.78, spot)],
+        frame, wall_ms=1000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+        faces=[face],
+    )
+    assert [e["edgeType"] for e in face_evs] == ["enter"]
+    assert {d["objectType"] for d in face_evs[0]["descriptors"]} == {"person", "face"}
+
+    # 4. A tripwire line crossing lifts fixture suppression and reports the crossing.
+    line = SmartLine(
+        line_id=1, p1=(640.0, 0.0), p2=(640.0, 1000.0), point_a=(500.0, 500.0), direction="none",
+    )
+    line_tracker = SmartDetectTracker(device_id="CAM", snapshots=SnapshotRingBuffer(), lines=[line])
+    line_tracker.seed_baseline([], wall_ms=0, fixtures=[BackgroundFixture("chair", 0.90, spot)])
+    assert line_tracker.update(
+        [_box_det("person", 0.72, (0.600, 0.144, 0.660, 0.342))],
+        frame, wall_ms=1000, stream_ms=1000,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    ) == []
+    cross_evs = line_tracker.update(
+        [_box_det("person", 0.72, (0.625, 0.144, 0.685, 0.342))],
+        frame, wall_ms=1500, stream_ms=1500,
+        box_motion_fn=lambda _: True, box_foreground_fn=lambda _: True,
+    )
+    assert [e["edgeType"] for e in cross_evs] == ["enter"]
+    assert cross_evs[0]["linesStatus"]["1"]["person"]["crosslineA2BAdd"] == 1

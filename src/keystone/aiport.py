@@ -4422,15 +4422,6 @@ class AiPortService:
     async def _detect_objects(
         self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
         crops: MotionCrops | None = None,
-    ) -> list[Detection]:
-        detections, _ = await self._detect_objects_with_fixtures(
-            cam, frame, now_mono, animal_decisions, crops
-        )
-        return detections
-
-    async def _detect_objects_with_fixtures(
-        self, cam: PairedCameraState, frame: bytes, now_mono: float, animal_decisions: list[AnimalDecision],
-        crops: MotionCrops | None = None,
     ) -> tuple[list[Detection], list[BackgroundFixture] | None]:
         cam.detector_frames += 1
         threshold = self._camera_confidence_threshold(cam.device_id)
@@ -4941,7 +4932,7 @@ class AiPortService:
                             last_forced_infer = now_mono
                             if not camera_idle and camera_motion is not True and not motion_clock_changed:
                                 with self._live_detection():
-                                    dets, seed_fixtures = await self._detect_objects_with_fixtures(
+                                    dets, seed_fixtures = await self._detect_objects(
                                         cam, frame, now_mono, animal_decisions
                                     )
                                 cam.tracker.seed_baseline(dets, wall_ms=wall_ms, fixtures=seed_fixtures or ())
@@ -5052,7 +5043,7 @@ class AiPortService:
                                             zone_mask,
                                             quiet_ref or None,
                                         )
-                                dets, fixtures = await self._detect_objects_with_fixtures(
+                                dets, fixtures = await self._detect_objects(
                                     cam, frame, now_mono, animal_decisions, crops
                                 )
                                 if (
