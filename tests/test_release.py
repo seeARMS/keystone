@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 release = runpy.run_path(str(ROOT / "scripts" / "release.py"))
 SHA = "abcdef0" + "1" * 33
 NOTES = (
-    "Cameras recover faster.\n\n### Fixes\n\n"
+    f"Cameras recover faster. <!-- refs: {SHA[:7]} -->\n\n### Fixes\n\n"
     f"- A stalled camera reconnects without a restart. [`{SHA[:7]}`]({release['COMMITS']}{SHA})"
 )
 
@@ -113,9 +113,45 @@ def test_prepare_requires_notes_before_release_and_a_newer_version(tree):
     ],
 )
 def test_preflight_rejects_bad_links_or_sections_before_editing(tree, bad):
+    before = {path: (tree / path).read_bytes() for path in release["VERSIONED_FILES"]}
     with pytest.raises(ValueError):
         release["prepare"]("9.9.9", bad, root=tree)
-    assert release["read_version"](tree) == APP_VERSION
+    assert before == {path: (tree / path).read_bytes() for path in before}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        NOTES.replace("a restart.", f"[a restart]({release['RELEASES']}/tag/v0.1.0)."),
+        NOTES.replace("Cameras", f"[Cameras]({release['COMMITS']}{SHA})"),
+        NOTES.replace("### Fixes", f"- **[Watch]({release['COMMITS']}{SHA}) clips. <!-- refs: 1234567 -->\n\n### Fixes")
+        + f"\n- Watch clips. [`1234567`]({release['COMMITS']}1234567{'a' * 33})",
+        NOTES.replace(" <!-- refs: abcdef0 -->", ""),
+        NOTES.replace(". <!-- refs: abcdef0 -->", ""),
+    ],
+)
+def test_planning_preparation_and_rendering_reject_the_same_notes(history, tree, bad):
+    before = {path: (tree / path).read_bytes() for path in release["VERSIONED_FILES"]}
+    expected = set(re.findall(r"/commit/([0-9a-f]{40})", bad))
+    with pytest.raises(ValueError):
+        history.check_coverage(bad, expected)
+    with pytest.raises(ValueError):
+        release["prepare"]("9.9.9", bad, root=tree)
+    assert all((tree / path).read_bytes() == content for path, content in before.items())
+
+    release["prepare"]("9.9.9", NOTES, root=tree)
+    file = tree / release["CHANGELOG"]
+    file.write_text(file.read_text().replace(NOTES, bad))
+    with pytest.raises(ValueError):
+        release["release_body"]("9.9.9", tree)
+
+
+def test_hosted_transcription_notice_survives_alongside_shutdown_notice():
+    body = release["release_body"]("0.1.12")
+    assert "two minutes" in body
+    assert "whisper-1" in body and "February 26, 2027" in body
+    assert "stt.window_seconds: 5" in body and "approximate" in body
+    assert "https://keystone.armstr.ng/docs/features/speech-and-audio/#stt-openai" in body
 
 
 def test_duplicate_version_cannot_reuse_an_old_body(tree):
@@ -183,7 +219,7 @@ def test_history_uses_all_pages_peeled_tags_and_complete_ranges(history, tmp_pat
         ): f"{second} merge",
     }
     monkeypatch.setattr(history, "run", lambda *args: responses[args])
-    releases, _ = history.published(planning=True)
+    releases, _, _ = history.published(planning=True)
     (tmp_path / "v0.1.0.md").write_text(NOTES)
     (tmp_path / "v0.1.1.md").write_text(NOTES.replace(SHA, second).replace(SHA[:7], second[:7]))
     omissions = tmp_path / "omissions"
@@ -287,10 +323,9 @@ def test_preview_never_prepares_a_version(tree):
 
 
 def test_single_outcome_has_no_filler_or_empty_list(tree):
-    one = NOTES.replace("Cameras recover faster.", "Camera recovery <!-- refs: abcdef0 -->")
+    one = NOTES.replace("Cameras recover faster.", "Camera recovery")
     release["prepare"]("9.9.9", one, root=tree)
     assert release["release_body"]("9.9.9", tree).startswith("**Camera recovery**\n\n[Full changelog]")
-
 
 
 def test_release_footers_follow_the_published_sequence(tree, history, monkeypatch):
@@ -324,3 +359,121 @@ def test_release_footers_follow_the_published_sequence(tree, history, monkeypatc
         file.write_text(malformed)
         with pytest.raises(ValueError):
             release["release_body"]("1.0.0", tree)
+
+
+@pytest.fixture
+def candidate(tree, history, monkeypatch):
+    """One published base, two changes, then a squash release, all in a private repo."""
+    monkeypatch.setattr(history, "ROOT", tree)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    for key in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
+        monkeypatch.delenv(key, raising=False)
+    real_run = history.run
+    published = [f"v{APP_VERSION}"]
+
+    def service(*args):
+        if args[:2] == ("gh", "api"):
+            return json.dumps([[
+                dict(tag_name=tag, published_at="2026-01-01T00:00:00Z", draft=False, prerelease=False)
+                for tag in published
+            ]])
+        if args[:3] == ("git", "remote", "get-url"):
+            return f"https://github.com/{history.REPO}.git"
+        if args[:2] == ("git", "ls-remote"):
+            return real_run("git", "ls-remote", ".", *args[3:])
+        return real_run(*args)
+
+    monkeypatch.setattr(history, "run", service)
+
+    def git(*args):
+        return real_run("git", *args)
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    file = tree / release["CHANGELOG"]
+    preamble, latest, _ = file.read_text().split("\n## ", 2)
+    file.write_text(preamble + "\n## " + latest)
+    git("add", ".")
+    git("commit", "-qm", "Published version")
+    git("tag", "-a", published[0], "-m", "Base")
+    changes = []
+    for change in ("camera", "audio"):
+        (tree / change).write_text("change")
+        git("add", change)
+        git("commit", "-qm", change)
+        changes.append(git("rev-parse", "HEAD"))
+    first, second = changes
+    notes = NOTES.replace(SHA, first).replace(SHA[:7], first[:7])
+    notes += f"\n- Audio resumes. [`{second[:7]}`]({release['COMMITS']}{second})"
+    release["prepare"]("9.9.9", notes, root=tree)
+    git("commit", "-qam", "Release 9.9.9")
+    return git, published, changes
+
+
+def test_publish_once_and_resume_the_exact_tested_tag(candidate, history, tree):
+    git, published, _ = candidate
+    target = git("rev-parse", "HEAD")
+    assert history.verify_publication(target) == "new"
+    assert release["release_body"]("9.9.9", tree).endswith(f"/compare/v{APP_VERSION}...v9.9.9)")
+    git("tag", "-a", "v9.9.9", "-m", "Release", target)
+    assert history.verify_publication(target) == "tagged"
+    published.append("v9.9.9")
+    assert history.verify_publication(target) == "published"
+    git("commit", "--allow-empty", "-qm", "An ordinary main push")
+    assert history.verify_publication(git("rev-parse", "HEAD")) == "published"
+    with pytest.raises(ValueError, match="tested main SHA"):
+        history.verify_publication(target)
+
+
+def test_publication_rechecks_final_history_and_all_full_ids(candidate, history, tree):
+    git, _, (first, second) = candidate
+    file = tree / release["CHANGELOG"]
+    text = file.read_text()
+    missing_base = text.split(f"## {APP_VERSION}\n")[0]
+    changed_id = first[:7] + "0" * 33
+    gap = "\n".join(line for line in text.split("\n") if second not in line)
+    for bad, reason in [
+        (missing_base, "Changelog versions"),
+        (text.replace(first, changed_id), "Missing"),
+        (missing_base.replace(first, changed_id), "Changelog versions"),
+        (gap, "Missing"),
+        (text.replace(f" <!-- refs: {first[:7]} -->", ""), "supporting commits"),
+        (text.replace("Cameras recover faster.", "![Image](image.svg)"), "artwork"),
+    ]:
+        file.write_text(bad)
+        git("commit", "--amend", "-qam", "Release 9.9.9")
+        with pytest.raises(ValueError, match=reason):
+            history.verify_publication(git("rev-parse", "HEAD"))
+    file.write_text(text)
+    (tree / release["BRAND"]).write_text((tree / release["BRAND"]).read_text() + "\nother = 1\n")
+    git("commit", "--amend", "-qam", "Unexpected source edit")
+    with pytest.raises(ValueError, match="Unexpected edits"):
+        history.verify_publication(git("rev-parse", "HEAD"))
+    (tree / "camera").write_text("late edit")
+    git("commit", "--amend", "-qam", "Combined edits")
+    with pytest.raises(ValueError, match="Unexpected files"):
+        history.verify_publication(git("rev-parse", "HEAD"))
+
+
+def test_publication_rejects_wrong_or_missing_tags(candidate, history):
+    git, published, (first, second) = candidate
+    target = git("rev-parse", "HEAD")
+    git("tag", "v9.9.9", second)
+    with pytest.raises(ValueError, match="tested SHA"):
+        history.verify_publication(target)
+    published.append("v9.9.9")
+    with pytest.raises(ValueError, match="Wrong published"):
+        history.verify_publication(target)
+    published.pop()
+    git("tag", "-d", "v9.9.9", published[0])
+    with pytest.raises(ValueError, match="Missing or mismatched"):
+        history.verify_publication(target)
+    git("tag", published[0], first)
+    with pytest.raises(ValueError, match="Wrong predecessor"):
+        history.verify_publication(target)
+    published.clear()
+    with pytest.raises(ValueError, match="No published base"):
+        history.verify_publication(target)

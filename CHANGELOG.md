@@ -127,6 +127,8 @@ Protect can trigger a face alarm while the visitor is still there <!-- refs: 8e9
 
 > **Upgrade.** Your previous version still handles this shutdown. If you see repeated disconnect warnings, allow up to two minutes for streams to recover before restarting.
 
+> **Hosted transcription.** OpenAI shuts down `whisper-1` on February 26, 2027. Local Whisper is unaffected. Changing only the model to `gpt-transcribe` fails because Keystone still requests segment timestamps that the model doesn’t support. Set `stt.window_seconds: 5` to send speech in short windows and get approximate cue times. See the [speech setup guide](https://keystone.armstr.ng/docs/features/speech-and-audio/#stt-openai).
+
 - **AI Port reconnects more reliably** after a restart by closing old streams and spacing out retries. <!-- refs: 01eb98e 82cbc25 -->
 - **Use your camera’s own motion alarms** to mark when an AI Port event starts and stops. <!-- refs: cb2b4db -->
 

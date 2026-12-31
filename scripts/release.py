@@ -63,7 +63,7 @@ def changelog(root: Path = ROOT) -> dict[str, str]:
         if entries and version_key(version) >= version_key(next(reversed(entries))):
             raise ValueError(f"Order {CHANGELOG} newest first")
         header, _, notes = body.strip().partition("\n\n")
-        if header != metadata(version, date.fromisoformat(header[:10])) or RELEASES in notes:
+        if header != metadata(version, date.fromisoformat(header[:10])):
             raise ValueError(f"Check the date and GitHub link for {version} in {CHANGELOG}.")
         entries[version] = notes
     return entries
@@ -89,29 +89,27 @@ def release_notes(version: str, root: Path = ROOT) -> str:
 REFERENCE = re.compile(r" <!-- refs: ([0-9a-f]{7,12}(?: [0-9a-f]{7,12})*) -->$", re.M)
 
 
-def reader_groups(notes: str) -> list[tuple[str, list[str]]]:
-    """Return the headline and highlights with their supporting short SHAs."""
+def reader_groups(notes: str) -> list[list[str]]:
+    """Return the supporting short SHAs for each headline and highlight."""
     intro = notes.partition("\n### ")[0]
-    if any(marker in intro for marker in (DOCS, RELEASES, f"{GITHUB}/compare/", "![", "<img")):
+    if any(marker in intro for marker in (DOCS, "/commit/", f"{GITHUB}/compare/", "![", "<img")):
         raise ValueError("Keep generated links and artwork out of the reader summary.")
     lines = [line for line in intro.splitlines() if line]
     if not lines or lines[0].startswith(("#", "-", ">")):
         raise ValueError("Start with a headline.")
     groups = []
     for i, line in enumerate(lines):
-        if i and line.startswith("> ") and len(groups) <= 1:
+        if i and line.startswith("> ") and len(groups) == 1:
             continue
         match = REFERENCE.search(line)
         if not match:
-            if not i and line.endswith(".") and "<!--" not in line:
-                continue  # Legacy release with a summary and no highlights.
             raise ValueError(f"Missing supporting commits for {line}")
         text = line[:match.start()]
         if not text.strip() or "<!--" in text:
             raise ValueError("Expected one reference list after the text.")
-        if i and (not groups or not text.startswith("- **") or not text.endswith(".")):
+        if i and (not text.startswith("- **") or not text.endswith(".")):
             raise ValueError("Put notices first, then short highlights with a bold lead.")
-        groups.append((text.removeprefix("- "), match[1].split()))
+        groups.append(match[1].split())
     if len(groups) > 6:
         raise ValueError("Keep at most five highlights.")
     return groups
@@ -129,7 +127,9 @@ def release_body(version: str, root: Path = ROOT) -> str:
 
 
 def note_commits(notes: str) -> set[str]:
-    """Require one ledger bullet per commit and check the optional reader layer against it."""
+    """Validate the shared notes before planning, writing or rendering them."""
+    if RELEASES in notes or "/releases/tag/" in notes:
+        raise ValueError("The release link belongs in the generated metadata.")
     groups = reader_groups(notes)
     _, boundary, details = notes.partition("\n### ")
     lines = (boundary + details).splitlines()
@@ -149,7 +149,7 @@ def note_commits(notes: str) -> set[str]:
         match = re.fullmatch(
             rf"- (.+\.) \[`([a-f0-9]{{7,12}})`\]\({re.escape(COMMITS)}([a-f0-9]{{40}})\)", line
         )
-        if section == -1 or not match or not match[3].startswith(match[2]) or COMMITS in match[1]:
+        if section == -1 or not match or not match[3].startswith(match[2]) or "/commit/" in match[1]:
             raise ValueError(f"Expected one sentence and a matching commit link: {line}")
         if match[3] in commits:
             raise ValueError(f"Duplicate commit: {match[3]}")
@@ -158,7 +158,7 @@ def note_commits(notes: str) -> set[str]:
     if empty or not commits:
         raise ValueError("Each section needs at least one commit.")
     used = set()
-    for _, refs in groups:
+    for refs in groups:
         for ref in refs:
             hits = [sha for sha in commits if sha.startswith(ref)]
             if len(hits) != 1 or hits[0] in used:
@@ -189,38 +189,43 @@ def prepare(version: str, notes: str = "", root: Path = ROOT) -> None:
     if notes:
         note_commits(notes)
     header = metadata(version, datetime.now(UTC).date())
+    files = {path: (root / path).read_text(encoding="utf-8") for path in VERSIONED_FILES}
+    updates = version_updates(files, current, version, f"{header}\n\n{notes or NOTES_PLACEHOLDER}")
+    for path, text in updates.items():
+        (root / path).write_text(text, encoding="utf-8")
 
-    _replace_line(root / BRAND, _APP_VERSION, f'APP_VERSION = "{version}"')
-    _replace_line(root / HA_CONFIG, re.compile(r'^version: "[^"]*"$', re.M), f'version: "{version}"')
-    _replace_line(root / DEMO_FIXTURE, re.compile(r'^  "version": "[^"]*",$', re.M), f'  "version": "{version}",')
-    pin = re.compile(rf"^  release=v{re.escape(current)}$", re.M)
-    _replace_line(root / INSTALL_DOCS, pin, f"  release=v{version}", count=2)
-    _add_section(root / CHANGELOG, version, f"{header}\n\n{notes or NOTES_PLACEHOLDER}")
-    _add_section(
-        root / HA_CHANGELOG,
-        version,
-        f"- Runs Keystone {version}. See its [release notes]({RELEASES}/tag/v{version}).",
-    )
+
+def version_updates(files: dict[Path, str], current: str, version: str, entry: str) -> dict[Path, str]:
+    """Derive the exact preparation diff, also checked against the tested commit before tagging."""
+
+    def replace(path: Path, pattern: str, line: str, count: int = 1) -> str:
+        text, matches = re.subn(pattern, line, files[path], flags=re.M)
+        if matches != count:
+            raise ValueError(f"{path}: expected {count} lines matching {pattern}, found {matches}")
+        return text
+
+    def prepend(path: Path, body: str) -> str:
+        text = files[path]
+        first = re.search(r"^## ", text, re.M)
+        at = first.start() if first else len(text)
+        return f"{text[:at]}## {version}\n\n{body}\n\n{text[at:]}"
+
+    old = re.escape(current)
+    return {
+        BRAND: replace(BRAND, rf'^APP_VERSION = "{old}"$', f'APP_VERSION = "{version}"'),
+        HA_CONFIG: replace(HA_CONFIG, rf'^version: "{old}"$', f'version: "{version}"'),
+        DEMO_FIXTURE: replace(DEMO_FIXTURE, rf'^  "version": "{old}",$', f'  "version": "{version}",'),
+        INSTALL_DOCS: replace(INSTALL_DOCS, rf"^  release=v{old}$", f"  release=v{version}", 2),
+        CHANGELOG: prepend(CHANGELOG, entry),
+        HA_CHANGELOG: prepend(
+            HA_CHANGELOG,
+            f"- Runs Keystone {version}. See its [release notes]({RELEASES}/tag/v{version}).",
+        ),
+    }
 
 
 def version_key(version: str) -> tuple[int, ...]:
     return tuple(int(part) for part in version.split("."))
-
-
-def _replace_line(path: Path, pattern: re.Pattern[str], line: str, count: int = 1) -> None:
-    text, matches = pattern.subn(line, path.read_text(encoding="utf-8"), count=count)
-    if matches != count:
-        raise ValueError(f"{path}: expected {count} lines matching {pattern.pattern}, found {matches}")
-    path.write_text(text, encoding="utf-8")
-
-
-def _add_section(path: Path, version: str, body: str) -> None:
-    """Insert ``## version`` above the newest section."""
-    text = path.read_text(encoding="utf-8")
-    section = f"## {version}\n\n{body}\n\n"
-    first = re.search(r"^## ", text, re.M)
-    at = first.start() if first else len(text)
-    path.write_text(text[:at] + section + text[at:], encoding="utf-8")
 
 
 def main() -> None:

@@ -13,15 +13,19 @@ from datetime import date
 from pathlib import Path
 
 from release import (
+    BRAND,
+    CHANGELOG,
     REPO,
     ROOT,
     VERSION,
+    VERSIONED_FILES,
     changelog,
     check_version,
     metadata,
     note_commits,
     read_version,
     version_key,
+    version_updates,
 )
 
 OMISSIONS = ROOT / ".agents/skills/release/omissions.txt"
@@ -31,7 +35,10 @@ def run(*args: str) -> str:
     return subprocess.check_output(args, cwd=ROOT, text=True).strip()
 
 
-def published(planning: bool) -> tuple[dict[str, date], str]:
+def published(
+    planning: bool, candidate: str | None = None
+) -> tuple[dict[str, date], str, dict[str, str]]:
+    """Read releases, main and peeled remote tag targets. Only the tested tag may be pending."""
     origin = run("git", "remote", "get-url", "origin").removesuffix(".git")
     if origin not in (f"https://github.com/{REPO}", f"git@github.com:{REPO}"):
         raise ValueError(f"Expected origin to be {REPO}")
@@ -59,21 +66,24 @@ def published(planning: bool) -> tuple[dict[str, date], str]:
     for line in run("git", "ls-remote", "origin", "refs/heads/main", "refs/tags/*").splitlines():
         sha, ref = line.split()
         refs[ref] = sha
-    for tag in releases:
+    tags = {
+        ref.removeprefix("refs/tags/"): refs.get(ref + "^{}", sha)
+        for ref, sha in refs.items()
+        if ref.startswith("refs/tags/v") and "^" not in ref
+    }
+    required = set(releases)
+    if candidate and candidate in tags:
+        required.add(candidate)
+    for tag in required:
         ref = f"refs/tags/{tag}"
-        target = refs.get(ref + "^{}", refs.get(ref))
-        if not target or run("git", "rev-parse", "--verify", ref + "^{commit}") != target:
+        if tag not in tags or run("git", "rev-parse", "--verify", ref + "^{commit}") != tags[tag]:
             raise ValueError(f"Missing or mismatched tag {tag}")
     if planning:
-        tags = {
-            r.removeprefix("refs/tags/")
-            for r in refs
-            if r.startswith("refs/tags/v") and "^" not in r
-        }
-        if tags != releases.keys():
-            raise ValueError(f"Unpublished tag(s): {sorted(tags - releases.keys())}")
+        pending = tags.keys() - releases.keys() - {candidate}
+        if pending:
+            raise ValueError(f"Unpublished tag(s): {sorted(pending)}")
     ordered = sorted(releases, key=lambda tag: version_key(tag[1:]))
-    return {tag: releases[tag] for tag in ordered}, refs["refs/heads/main"]
+    return {tag: releases[tag] for tag in ordered}, refs["refs/heads/main"], tags
 
 
 def history(previous: str, target: str) -> dict[str, str]:
@@ -146,6 +156,67 @@ def plan(
         print(sha, subject)
 
 
+def verify_publication(target: str) -> str:
+    """Validate the exact CI checkout before any tag or release write."""
+    if target != run("git", "rev-parse", "HEAD") or run("git", "status", "--porcelain"):
+        raise ValueError("Check out the clean, tested main SHA")
+    version = read_version(ROOT)
+    if not VERSION.fullmatch(version):
+        raise ValueError("Invalid APP_VERSION")
+    tag = f"v{version}"
+    releases, main, tags = published(planning=True, candidate=tag)
+    run("git", "merge-base", "--is-ancestor", target, main)
+
+    # Later main pushes can finish missing artifact builds for an already published tag.
+    # A matching tag name alone does not prove it points to the version change.
+    base = next(reversed(releases))
+    if tag in releases:
+        if version_commit(target, version) != tags[tag]:
+            raise ValueError(f"Wrong published tag target for {tag}")
+        return "published"
+
+    check_version(version, base[1:])
+    if tag in tags and tags[tag] != target:
+        raise ValueError(f"{tag} does not point to the tested SHA. Check the original Release run.")
+    recorded = changelog(ROOT)
+    if list(recorded) != [version] + [t[1:] for t in reversed(releases)]:
+        raise ValueError("Changelog versions differ from the candidate and published releases")
+
+    # Keystone squash-merges a dedicated preparation PR. Only that one commit is
+    # absent from its own notes. Reconstruct it from its parent to prove the boundary.
+    parents = run("git", "show", "-s", "--format=%P", target).split()
+    if len(parents) != 1:
+        raise ValueError("Expected one release preparation commit with one parent")
+    parent = parents[0]
+    if version_commit(parent, base[1:]) != tags[base]:
+        raise ValueError(f"Wrong predecessor tag target for {base}")
+    commits = history(tags[base], parent)
+    check_coverage(recorded[version], set(commits))
+
+    changes = run("git", "diff", "--name-only", "--no-renames", parent, target).splitlines()
+    artwork = {"docs/src/lib/release-art.json", "docs/scripts/release-art.mjs"}
+    unexpected = set(changes) - set(map(str, VERSIONED_FILES)) - artwork
+    if unexpected:
+        raise ValueError(f"Unexpected files in release preparation: {sorted(unexpected)}")
+    original = {
+        path: subprocess.check_output(["git", "show", f"{parent}:{path}"], cwd=ROOT).decode()
+        for path in VERSIONED_FILES
+    }
+    text = (ROOT / CHANGELOG).read_text(encoding="utf-8")
+    header = text.partition(f"## {version}\n")[2].lstrip().splitlines()[0]
+    entry = f"{header}\n\n{recorded[version]}"
+    for path, expected in version_updates(original, base[1:], version, entry).items():
+        if (ROOT / path).read_bytes() != expected.encode():
+            raise ValueError(f"Unexpected edits in release preparation: {path}")
+    return "tagged" if tag in tags else "new"
+
+
+def version_commit(target: str, version: str) -> str:
+    """Find the main commit that introduced the version even if brand.py changed later."""
+    change = f'-SAPP_VERSION = "{version}"'
+    return run("git", "log", "-1", "--first-parent", "--format=%H", change, target, "--", str(BRAND))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -156,6 +227,7 @@ def main() -> None:
         "--replay", action="store_true", help="Check all release ranges and print CHANGELOG.md"
     )
     mode.add_argument("--plan", metavar="X.Y.Z", help="List commits since the published base")
+    mode.add_argument("--verify-publish", metavar="SHA", help="Check the tested main commit without writing")
     parser.add_argument("--target", help="Full origin/main SHA for --plan")
     parser.add_argument("--notes", type=Path, help="Validate proposed Markdown for --plan")
     parser.add_argument(
@@ -171,7 +243,10 @@ def main() -> None:
         or (args.drafts and not args.replay)
     ):
         parser.error("Use --target and optional --notes with --plan, and --drafts with --replay")
-    releases, main_sha = published(bool(args.plan))
+    if args.verify_publish is not None:
+        print(verify_publication(args.verify_publish))
+        return
+    releases, main_sha, _ = published(bool(args.plan))
     if args.plan:
         plan(releases, main_sha, args.plan, args.target, args.notes)
     elif args.replay:
