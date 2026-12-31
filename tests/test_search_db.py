@@ -115,6 +115,44 @@ async def test_server_restart_rebaselines_writes(monitor):
     assert db.status()["lastWriteSecondsAgo"] == 0
 
 
+async def test_server_restart_requires_a_new_protect_session(monitor):
+    db, clock, control, run = monitor
+    control.connected_since = 5
+    clock.now = 30
+    run.return_value = (0, "1|100|reset1|server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+
+    # A statistics reset keeps the server and its sessions, so the latched
+    # session evidence still counts while Protect's pool is idle.
+    clock.now = 45
+    run.return_value = (0, "0|10|reset2|server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 15
+
+    # A new postmaster has none of the old sessions. With no Protect backend
+    # on the new server the monitor waits out a fresh connect grace, then
+    # reports unreachable instead of staying connected on stale evidence.
+    clock.now = 60
+    run.return_value = (0, "0|500|reset2|server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] is None
+    clock.now = 239
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    clock.now = 240
+    await db.poll(control)
+    assert db.status()["state"] == "unreachable"
+
+    clock.now = 250
+    run.return_value = (0, "1|500|reset2|server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
+
+
 async def test_backend_counts_only_after_control_connects(monitor):
     db, clock, control, run = monitor
     run.return_value = (0, "1|200||server1", "")

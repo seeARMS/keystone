@@ -59,6 +59,7 @@ class SearchDbMonitor:
         self._control_since: float | None = None
         self._session_seen = False
         self._last_session: float | None = None
+        self._connect_grace_until: float | None = None
         self._last_write: float | None = None
         self._last_delivery: float | None = None
         self._outstanding: list[float] = []
@@ -147,6 +148,19 @@ class SearchDbMonitor:
         if control_since != self._control_since:
             self._control_since = control_since
             self._session_seen = False
+            self._last_session = None
+            self._connect_grace_until = (
+                None if control_since is None else control_since + _CONNECT_GRACE_SECONDS
+            )
+        if previous is not None and stats.epoch[1] != previous.epoch[1]:
+            # A new postmaster means every session on the old server is gone, so
+            # latched session evidence no longer proves Protect can save results.
+            # A statistics reset alone (same start time) keeps the evidence.
+            self._session_seen = False
+            self._last_session = None
+            self._connect_grace_until = max(
+                self._connect_grace_until or 0, now + _CONNECT_GRACE_SECONDS
+            )
 
         new_write = False
         if previous is None or stats.epoch != previous.epoch or stats.writes < previous.writes:
@@ -166,7 +180,7 @@ class SearchDbMonitor:
         if control_since is None:
             self._set_state("waiting", "Waiting for the Protect control connection.")
         elif not self._session_seen:
-            if now - control_since < _CONNECT_GRACE_SECONDS:
+            if self._connect_grace_until is not None and now < self._connect_grace_until:
                 self._set_state("waiting", "Waiting for Protect to connect to the search database.")
             else:
                 self._set_state("unreachable", self._unreachable_message(control.postgres_password_sync_pending))
