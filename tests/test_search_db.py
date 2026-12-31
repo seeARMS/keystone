@@ -55,7 +55,8 @@ def assert_unreachable(db, caplog, *, password_pending=False):
     assert status["state"] == "unreachable"
     message = status["message"]
     assert message.startswith("PostgreSQL password sync is pending") == password_pending
-    assert "Keystone hasn't observed a Protect session on the current search database server" in message
+    assert "Keystone hasn't observed a new Protect session" in message
+    assert "since the last control connection or PostgreSQL restart" in message
     assert "Find Anything results may be unavailable" in message
     assert "TCP 5432" in message
     assert "firewall rules" in message
@@ -94,10 +95,18 @@ async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     control.connected_since = 230
     await db.poll(control)
     assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] == 20
     clock.now = 410
     control.postgres_password_sync_pending = True
     await db.poll(control)
+    assert db.status()["lastSessionSecondsAgo"] == 190
     assert_unreachable(db, caplog, password_pending=True)
+
+    clock.now = 420
+    run.return_value = (0, "1|200||server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
 
     cmd, env, sql = run.call_args.args
     assert "postgresql://admin@192.0.2.1/postgres" in cmd

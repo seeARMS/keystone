@@ -148,8 +148,8 @@ class SearchDbMonitor:
         control_since = control.connected_since
         if control_since != self._control_since:
             self._control_since = control_since
+            # Require fresh evidence while keeping this server's last observation for status.
             self._session_seen = False
-            self._last_session = None
             self._connect_grace_until = (
                 None if control_since is None else control_since + _CONNECT_GRACE_SECONDS
             )
@@ -198,10 +198,10 @@ class SearchDbMonitor:
     def _unreachable_message(password_pending: bool) -> str:
         password = "PostgreSQL password sync is pending after a failed sync. " if password_pending else ""
         return (
-            f"{password}Keystone hasn't observed a Protect session on the current search database "
-            "server (TCP 5432). Find Anything results may be unavailable. Check firewall rules, "
+            f"{password}Keystone hasn't observed a new Protect session on the search database "
+            "(TCP 5432) since the last control connection or PostgreSQL restart. "
+            "Find Anything results may be unavailable. Check firewall rules, "
             "UniFi intrusion prevention (signature 2010939), and whether Protect's source address "
             "is allowed in controller.trusted_peers or pg_hba.conf when the console routes "
-            "Keystone's VLAN. Fix it, then restart Keystone, because Protect stops retrying "
-            "a few minutes after the AI Key connects."
+            "Keystone's VLAN. After fixing the issue, restart Keystone so Protect reconnects."
         )
