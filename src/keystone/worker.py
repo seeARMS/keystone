@@ -1245,7 +1245,7 @@ class _VehicleEvidence:
         return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items())
 
     def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:
-        """Require an unpadded owner at this time. Untimed competitors can coincide with any read."""
+        """Require an owner at this time. Any possibly coincident box can disprove ownership."""
         owner_found = False
         times = self.by_time if ts is None else (ts, None)
         for time_ms in times:
@@ -1258,9 +1258,9 @@ class _VehicleEvidence:
                 if tid != tracker:
                     if any(_contains_plate(box, p) for p in plate_boxes):
                         return False
+                elif not all(_contains_plate(box, p) for p in plate_boxes):
+                    return False
                 elif time_ms == ts:
-                    if not all(_contains_plate(box, p) for p in plate_boxes):
-                        return False
                     owner_found = True
         return owner_found
 
@@ -1330,7 +1330,7 @@ def _protect_vehicle_name_filter(
     enabled: bool,
     dropped_plates: Sequence[PlateDetection],
     local_plate_aliases: Sequence[PlateDetection],
-    rejected_texts: Iterable[str] = (),
+    reader_texts: Iterable[str] = (),
 ) -> _VehicleNameFilter | None:
     """Check each raw name against this job's plate detections before display-name mapping."""
     suppressed = result.suppressed_plates if result else []
@@ -1343,7 +1343,7 @@ def _protect_vehicle_name_filter(
         # Keep evidence from both sides of the optional second read.
         reads = [*result.plates, *dropped_plates, *local_plate_aliases]
         conflicting_texts = {p.text for p in reads}
-        conflicting_texts.update(rejected_texts)
+        conflicting_texts.update(reader_texts)
         kept_trackers = {p.vehicle_tracker_id for p in reads}
         for read in reads:
             kept_trackers.update(read._other_trackers)
@@ -4765,16 +4765,20 @@ class WorkerService:
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
         dropped_plates: list[PlateDetection] = []
         local_plate_aliases: list[PlateDetection] = []
-        rejected_texts: set[str] = set()
+        filter_protect = self.config.lpr.stationary_apply_to_protect
+        reader_texts: set[str] = set()
         if plate_result is not None:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
             if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
                 local_reads = plate_result.plates
+                # Capture vetoes separately from acceptance. A batch timeout keeps the local
+                # uploads, but must not discard a legible reply from any completed crop.
+                on_legible = reader_texts.add if filter_protect and plate_result.suppressed_plates else None
                 budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
                 try:
                     async with asyncio.timeout(budget):
                         results = await asyncio.gather(
-                            *(self.lpr_reader.read_with_evidence(plate) for plate in local_reads)
+                            *(self.lpr_reader.read_with_evidence(plate, on_legible=on_legible) for plate in local_reads)
                         )
                 except TimeoutError:
                     LOG.warning(
@@ -4784,8 +4788,6 @@ class WorkerService:
                     plate_result.plates = []
                     for local, result in zip(local_reads, results, strict=True):
                         if result.plate is None:
-                            # Rejected replies can only veto suppression, never become a read.
-                            rejected_texts.update(result.legible)
                             dropped_plates.append(local)
                             continue
                         plate_result.plates.append(result.plate)
@@ -4808,10 +4810,10 @@ class WorkerService:
             skip_vehicle_name=_protect_vehicle_name_filter(
                 body,
                 plate_result,
-                enabled=self.config.lpr.stationary_apply_to_protect,
+                enabled=filter_protect,
                 dropped_plates=dropped_plates,
                 local_plate_aliases=local_plate_aliases,
-                rejected_texts=rejected_texts,
+                reader_texts=reader_texts,
             ),
         )
         direct_identities = self._merge_identities(

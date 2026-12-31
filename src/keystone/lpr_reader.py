@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 from collections import Counter
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -100,7 +101,10 @@ class OpenAIPlateReader:
     async def read(self, local: PlateDetection) -> PlateDetection | None:
         return (await self.read_with_evidence(local)).plate
 
-    async def read_with_evidence(self, local: PlateDetection) -> PlateReadResult:
+    async def read_with_evidence(
+        self, local: PlateDetection, *, on_legible: Callable[[str], None] | None = None,
+    ) -> PlateReadResult:
+        """Report normalized crop texts as they arrive, even if the final vote is cancelled."""
         crops = local.vote_crops or ((local.crop_jpeg,) if local.crop_jpeg else ())
         if not crops:
             return PlateReadResult(local)
@@ -109,7 +113,7 @@ class OpenAIPlateReader:
             nullcontext(self._session) if self._session is not None else self._new_session()
         ) as session:
             results = await asyncio.gather(
-                *(self._read_crop(session, crop) for crop in crops[: self.config.openai_max_crops])
+                *(self._read_crop(session, crop, on_legible) for crop in crops[: self.config.openai_max_crops])
             )
         errors = [error for _, error in results if error]
         legible = frozenset(text for text, _ in results if text)
@@ -142,7 +146,7 @@ class OpenAIPlateReader:
         return PlateReadResult(plate, legible)
 
     async def _read_crop(
-        self, session: aiohttp.ClientSession, crop: bytes
+        self, session: aiohttp.ClientSession, crop: bytes, on_legible: Callable[[str], None] | None,
     ) -> tuple[str, str | None]:
         payload = {
             "model": self.config.openai_model,
@@ -179,9 +183,11 @@ class OpenAIPlateReader:
                         text, error = await self._parse_plate(reply)
                         self._last_url = url
                         self._fixes.update(fixes)
-                        if error is None:
-                            return text, None
-                        break
+                        if error is not None:
+                            break
+                        if text and on_legible is not None:
+                            on_legible(text)
+                        return text, None
                     if reply.status == 404 and fallback_url is not None:
                         url, fallback_url = fallback_url, None
                         continue

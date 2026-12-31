@@ -1411,7 +1411,7 @@ def named_parked_vehicle():
     return body, parked
 
 
-async def _run_stationary_protect_event(worker, body, parked, url, *, enabled=True):
+async def _run_stationary_protect_event(worker, body, parked, url, *, enabled=True, deadline=1e12):
     worker.config.lpr.stationary_apply_to_protect = enabled
     worker._stationary_plates.record_plates(body["camera"], [parked])
     if worker.lpr_reader is not None:
@@ -1419,7 +1419,7 @@ async def _run_stationary_protect_event(worker, body, parked, url, *, enabled=Tr
     try:
         async with aiohttp.ClientSession() as session:
             worker._session = session
-            await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+            await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, deadline))
     finally:
         await worker.stop()
 
@@ -1754,6 +1754,39 @@ async def test_stationary_protect_owner_at_read_time(
     _assert_parked_identity(worker, vision, parked, case != "inside")
 
 
+@pytest.mark.parametrize("late_name", [False, True], ids=["box", "name"])
+@pytest.mark.parametrize("offset,x,keep", [
+    pytest.param(None, 268, True, id="unknown"),
+    pytest.param(0, 268, True, id="same"),
+    pytest.param(1000, 268, False, id="different"),
+    pytest.param(None, 265, False, id="contained"),
+])
+async def test_stationary_protect_possible_owner_times(
+    tmp_path, lpr_callback_server, named_parked_vehicle, late_name, offset, x, keep,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    parked = _plate_at(parked, [266, 525, 110, 55])
+    # The second box shifts the center by only 34 units but can exclude the plate's left edge.
+    box = {"trackerId": roi["trackerId"], "coord": [x, 250, 700 - x, 600], "objectType": "vehicle"}
+    entry = {"roi": [box]}
+    body["roiMeta"] = [entry]
+    ts = first["ts"]
+    if late_name:
+        ts += 1000
+        entry["ts"] = ts
+        entry = {"roi": [dict(roi)]}
+        del roi["matchedName"]
+        body["vehicleMeta"].append(entry)
+    if offset is not None:
+        entry["ts"] = ts + offset
+
+    worker, _, vision = _lpr_worker(tmp_path, [parked])
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    _assert_parked_identity(worker, vision, parked, keep)
+
+
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("same_track,text,x,keep", [
     pytest.param(True, "ABC1234", 480, True, id="moved"),
@@ -2062,6 +2095,60 @@ async def test_stationary_protect_rejected_crop_evidence(
     assert worker._stationary_plates.is_stationary(body["camera"], visitor)
     assert not worker._stationary_plates.is_stationary(body["camera"], dataclasses.replace(visitor, text=parked.text))
     _assert_parked_identity(worker, vision, parked, keep)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("case,keep", [
+    ("conflict", True), ("corrected", True), ("partial", True), ("unrelated", False),
+])
+async def test_stationary_protect_reader_deadline(
+    tmp_path, lpr_callback_server, openai_plate_server, named_parked_vehicle, native, case, keep,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    first["roi"].extend([
+        {"trackerId": 77, "coord": [0, 0, 300, 300]},
+        {"trackerId": 88, "coord": [700, 0, 300, 300]},
+    ])
+    crops = [_jpeg((width, 48)) for width in (160, 170, 180)]
+    visitor = _plate_at(
+        _plate("XYZ9876", 0.9, 77, first["ts"]), [100, 100, 100, 80],
+        vote_crops=tuple(crops[:1] if case == "corrected" else crops[:2]),
+    )
+    third = _plate_at(_plate("VIS789", 0.9, 88, first["ts"]), [750, 100, 100, 80], crop_jpeg=crops[2])
+    slow_crop = crops[1 if case == "partial" else 2]
+    replies = [visitor.text if case == "unrelated" else parked.text, "ALT456", third.text]
+    release = asyncio.Event()
+
+    async def answer(payload):
+        _, crop = _reader_image(payload)
+        if crop == slow_crop:
+            await release.wait()
+        return json.dumps({"plate": replies[crops.index(crop)]})
+
+    base, requests = openai_plate_server(answer)
+    url, received = lpr_callback_server
+    worker, _, vision = _lpr_worker(tmp_path, [parked, visitor, third], native=native, openai_url=base)
+    deadline = time.monotonic() + _PLATE_READER_HEADROOM_S + 0.3
+    try:
+        await _run_stationary_protect_event(worker, body, parked, url, deadline=deadline)
+    finally:
+        release.set()
+
+    assert len(requests) == len(visitor.vote_crops) + 1
+    outcome = {"partial": "confirmed", "unrelated": "conflict"}.get(case, case)
+    assert worker.lpr_reader.status()["openaiOutcomes"] == {outcome: 1}
+    recent = worker.recent_events[0]
+    assert [p["plate"] for p in recent["plates"]["plates"]] == [visitor.text, third.text]
+    parts = received[0]["parts"]
+    if native:
+        attrs = json.loads(parts["lpr"]["data"])["lprAttrs"]
+        assert (attrs["77"]["matchedName"], attrs["88"]["matchedName"]) == (visitor.text, third.text)
+    else:
+        assert set(parts) == {"ram"}
+    name = worker.config.vehicles[parked.text]
+    assert ({"name": name, "kind": "vehicle", "source": "protect"} in recent["identities"]) is keep
+    assert (f"{name} (vehicle identified by UniFi Protect license plate)" in vision.calls[-1]["vehicles"]) is keep
 
 
 async def test_protect_vehicle_roi_debug_is_bounded_and_private(tmp_path, lpr_callback_server, caplog):
