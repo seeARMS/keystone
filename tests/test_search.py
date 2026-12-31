@@ -97,6 +97,33 @@ def test_since_rolls_back_when_clock_is_later_than_now():
     )
 
 
+@pytest.mark.parametrize(
+    "phrase,start",
+    [
+        ("since monday", "2026-11-30 00:00"),
+        ("since yesterday", "2026-12-01 00:00"),
+        ("since yesterday afternoon", "2026-12-01 12:00"),
+        ("since november 28", "2026-11-28 00:00"),
+        ("since 2 days ago", "2026-11-30 00:00"),
+        ("since last week", "2026-11-23 00:00"),
+        # Nothing to extend: today already ends now.
+        ("since today", "2026-12-02 00:00"),
+    ],
+)
+def test_since_a_day_or_period_runs_until_now(phrase, start):
+    result = parse_time_window(f"red car {phrase}", NOW_3PM, TZ.key)
+    assert result["visualQuery"] == "red car"
+    assert (result["startTime"], result["endTime"]) == (ms(start), ms("2026-12-02 15:00"))
+
+
+def test_day_without_since_still_ends_with_that_day():
+    result = parse_time_window("red car on monday", NOW_3PM, TZ.key)
+    assert (result["startTime"], result["endTime"]) == (
+        ms("2026-11-30 00:00"),
+        ms("2026-12-01 00:00"),
+    )
+
+
 def test_protected_visual_compounds_not_eaten_as_time():
     r1 = parse_time_window("night vision deer", NOW, TZ.key)
     assert r1 == {"visualQuery": "night vision deer"}

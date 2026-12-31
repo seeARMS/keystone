@@ -1296,6 +1296,11 @@ def parse_time_window(
     else:
         remaining_tokens = [tok for tok, used in zip(tokens, consumed, strict=True) if not used]
     visual = _clean_visual_tokens(remaining_tokens, stripped_time=any(consumed))
+    # "since monday" or "since last week" runs up to now, as "since 6pm" does, not to the
+    # end of the named day or period. Other languages handle this with their own cutoffs.
+    if language is None and not tag.endswith("range") and start is not None and start < now:
+        if any(tok.norm == "since" and used for tok, used in zip(tokens, consumed[1:], strict=False)):
+            end = now
     result: dict[str, Any] = {
         "visualQuery": language.strip_command(visual) if language is not None else visual
     }
