@@ -633,7 +633,7 @@ class PlateObservation:
         owners = read._other_trackers | {read.vehicle_tracker_id}
         return cls(read.timestamp_ms, read.box_norm, voted_text or read.text, owners)
 
-    def ownership(self, plate: PlateDetection) -> Literal["support", "conflict", "unrelated"]:
+    def ownership(self, plate: PlateDetection) -> Literal["support", "veto_only", "conflict", "unrelated"]:
         """Assess the raw read before discarding other locations or weaker spellings."""
         anchor = plate._stationary_anchor or plate.box_norm
         same_tracker = plate.vehicle_tracker_id in self.trackers
@@ -642,7 +642,11 @@ class PlateObservation:
             return "conflict" if same_tracker and self.text == plate.text else "unrelated"
         if not same_tracker:
             return "conflict" if same_plate_text(self.text, plate.text) else "unrelated"
-        return "support" if len(self.trackers) == 1 else "conflict"
+        if len(self.trackers) != 1:
+            return "conflict"
+        # A losing read near the anchor can reveal another owner, but only the
+        # target text (including its vote contributors) locates this plate.
+        return "support" if self.text == plate.text else "veto_only"
 
 
 @dataclass
@@ -655,6 +659,7 @@ class PlateEventResult:
     pre_process_ms: int = 0
     elapsed_ms: int = 0
     _observations: list[PlateObservation] = field(default_factory=list, init=False, repr=False, compare=False)
+    unreliable_timestamps: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
 
     def ownership_observations(self) -> list[PlateObservation] | None:
         """Keep both pre-vote detections and the timed contributors under their voted text."""
@@ -669,6 +674,12 @@ class PlateEventResult:
             else:
                 owners = frozenset({plate.vehicle_tracker_id})
                 observations[PlateObservation(plate.timestamp_ms, plate.box_norm, plate.text, owners)] = None
+        if self.unreliable_timestamps:
+            # Keep the requested timestamps on local detections and uploads.
+            return [
+                replace(obs, timestamp_ms=None) if obs.timestamp_ms in self.unreliable_timestamps else obs
+                for obs in observations
+            ]
         return list(observations)
 
     @property

@@ -1225,7 +1225,9 @@ class _VehicleEvidence:
         if tracker is None or len(self.observations) > self.ownership_checks:
             return False
         self.ownership_checks -= len(self.observations)
-        readings: dict[int | None, set[_Box]] = {}
+        readings: dict[int, set[_Box]] = {}
+        support_times: set[int] = set()
+        positions: set[_Box] = set()
         for observation in self.observations:
             ownership = observation.ownership(plate)
             if ownership == "unrelated":
@@ -1233,16 +1235,18 @@ class _VehicleEvidence:
             if ownership == "conflict" or observation.timestamp_ms is None:
                 return False
             readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)
+            if ownership == "support":
+                support_times.add(observation.timestamp_ms)
+                positions.add(observation.box_norm)
 
         name_times = self.name_times[plate.text, tracker]
-        if not readings or not name_times:
+        if not positions or not name_times:
             return False
-        # At a named time with no local read (e.g. after lock), any observed
-        # position could apply. At a known read time use that frame's positions.
-        positions = set().union(*readings.values())
-        for ts in name_times:
-            readings.setdefault(ts, positions)
-        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items())
+        # Check every relevant read. At a name time without a supporting read,
+        # every known position of the target plate is still possible.
+        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items()) and all(
+            self._owns_at(tracker, ts, positions) for ts in name_times if ts not in support_times
+        )
 
     def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:
         """Require an owner at this time. Any possibly coincident box can disprove ownership."""
@@ -2554,6 +2558,7 @@ class WorkerService:
         else:
             timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
         frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        unreliable_timestamps: set[int] = set()
         camera_id = str(body.get("camera") or "")
         is_stationary = (
             partial(self._stationary_plates.is_stationary, camera_id)
@@ -2570,11 +2575,14 @@ class WorkerService:
                     data = await self._extract_frame(
                         mp4_bytes, (ts - clip_start) / 1000.0, max_side=2560
                     )
+                if isinstance(data, _EndOfClipFrame) or self._clip_frame_ts(mp4_bytes, clip_start, ts) != ts:
+                    unreliable_timestamps.add(ts)
                 regions = [(tracker, box) for tracker, box, _conf in regions_by_ts.get(ts, [])]
                 frames.append((ts, data, regions))
             if not frames:
                 return None
             result = await self.lpr.analyze_frames(frames, is_stationary=is_stationary)
+            result.unreliable_timestamps = unreliable_timestamps
         except Exception as exc:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
