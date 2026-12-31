@@ -5098,7 +5098,7 @@ class AiPortService:
                                 frame_timeline_ms=round(cam.analyzer_timeline_ms),
                                 camera_source=cam.has_selected_motion_subscription,
                                 box_motion_fn=motion_gate.box_has_motion,
-                                box_foreground_fn=motion_gate.box_has_foreground,
+                                box_foreground_fn=motion_gate.box_foreground,
                                 faces=faces,
                                 fixtures=fixtures,
                             )

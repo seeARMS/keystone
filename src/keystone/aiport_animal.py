@@ -65,14 +65,34 @@ _SPOTTER_MIN_REF_MARGIN_GAIN = 0.020
 # strong animal match so static rocks, railings, and shadows cannot trigger blindly.
 _SPOTTER_UNREF_MIN_POS = 0.24
 _SPOTTER_UNREF_MIN_MARGIN = 0.050
-# CLIP spotting targets small non-COCO wildlife YOLOX misses; larger blobs are usually lighting
-# shifts, lens flare, or close-up spiderwebs (common large animals are detected by YOLOX directly).
-_SPOTTER_MAX_AREA_FRAC = 0.04
+# CLIP spotting targets small non-COCO wildlife YOLOX misses; larger or elongated blobs are
+# usually lighting shifts, lens flare, or close-up spiderwebs (common large animals are caught by YOLOX).
+# Bounding each dimension to 20% also keeps candidate area at or below 4% of the frame.
+_SPOTTER_MAX_DIM_FRAC = 0.20
+_SPOTTER_MAX_ASPECT_RATIO = 3.5
+_SPOTTER_GEOM_EPS = 1e-6
 _SPOTTER_MIN_CROP_PX = 112
 _SPOTTER_PAD_SCALE = 1.5
 # Cap below SmartDetectTracker.instant_confirm_conf (0.80) so CLIP-only finds always need 2 frames.
 _SPOTTER_CONF_FLOOR = 0.58
 _SPOTTER_CONF_CEIL = 0.75
+
+
+def _is_spotter_candidate_box(box: Box, img_size: tuple[int, int]) -> bool:
+    """Return True when ``box`` matches compact small-wildlife geometry (not a tall/thin filament)."""
+    dx = box[2] - box[0]
+    dy = box[3] - box[1]
+    if dx <= 0.0 or dy <= 0.0:
+        return False
+    if max(dx, dy) > _SPOTTER_MAX_DIM_FRAC + _SPOTTER_GEOM_EPS:
+        return False
+    img_w, img_h = img_size
+    if img_w > 0 and img_h > 0:
+        w_px, h_px = dx * img_w, dy * img_h
+        if max(w_px, h_px) > _SPOTTER_MAX_ASPECT_RATIO * min(w_px, h_px) * (1.0 + _SPOTTER_GEOM_EPS):
+            return False
+    return True
+
 
 def _square_context_crop(
     box: Box, img_size: tuple[int, int], *, pad_scale: float = _SPOTTER_PAD_SCALE, min_px: int = _SPOTTER_MIN_CROP_PX,
@@ -320,7 +340,7 @@ class ClipAnimalSpotter:
             return []
         batch: list[Box] = []
         for box in boxes:
-            if max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1]) > _SPOTTER_MAX_AREA_FRAC:
+            if not _is_spotter_candidate_box(box, img_size):
                 self.checked += 1
                 self.rejected += 1
             else:

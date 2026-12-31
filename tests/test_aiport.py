@@ -32,7 +32,9 @@ from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_basic_motion import BasicMotionPolicy
 from keystone.aiport_detector import (
     MOTION_GRID_SHAPE,
+    BackgroundFixture,
     Detection,
+    ForegroundLevel,
     MotionGate,
     SmartDetectTracker,
     SnapshotRingBuffer,
@@ -1421,6 +1423,153 @@ def test_motion_gate_box_has_foreground_rejects_streak_over_static_patch():
         box_foreground_fn=close_gate.box_has_foreground,
     )
     assert [e["edgeType"] for e in ev_pause] == ["moving"]
+
+
+def test_partial_foreground_defers_single_frame_person_confirm_but_keeps_consecutive_person():
+    """Partial foreground avoids 1-frame streak person alerts while still confirming real people."""
+    from PIL import ImageDraw
+
+    def _scene(*, with_streak: bool = False, person_rect: tuple[int, int, int, int] | None = None) -> bytes:
+        img = Image.new("RGB", (320, 180), (30, 30, 30))
+        draw = ImageDraw.Draw(img)
+        # Tall static vertical tree trunk in the middle of the frame.
+        draw.rectangle((134, 4, 152, 112), fill=(85, 85, 85))
+        if with_streak:
+            # Defocused bright IR spiderweb slicing across ~42% of the tall box's interior core
+            # while leaving over half of the core as unchanged tree trunk + dark background.
+            draw.line((142, 46, 168, 108), fill=(235, 235, 235), width=12)
+        if person_rect is not None:
+            draw.rectangle(person_rect, fill=(185, 185, 185))
+        return _encode_jpeg(img)
+
+    trunk_box = (0.415, 0.034, 0.535, 0.615)
+    gate = MotionGate(threshold=1.8)
+    base = _scene()
+    for _ in range(6):
+        gate.has_motion(base)
+
+    streak_frame = _scene(with_streak=True)
+    assert gate.has_motion(streak_frame) is True
+    assert gate.box_has_motion(trunk_box) is True
+    assert gate.box_foreground(trunk_box) is ForegroundLevel.PARTIAL
+    assert gate.box_has_foreground(trunk_box) is True
+
+    # A single-frame >= instant_confirm_conf person hallucination over partial foreground must not
+    # instant-confirm, and its tentative track expires as soon as the next frame misses it.
+    tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    hallucination = Detection("person", 0.81, (415, 34, 120, 581), trunk_box)
+    assert (
+        tracker.update(
+            [hallucination],
+            streak_frame,
+            wall_ms=1000,
+            stream_ms=0,
+            box_motion_fn=gate.box_has_motion,
+            box_foreground_fn=gate.box_foreground,
+        )
+        == []
+    )
+    assert tracker.needs_inference is True
+    assert tracker.update([], base, wall_ms=1500, stream_ms=500) == []
+    assert tracker.needs_inference is False
+
+    # A genuine high-confidence person whose foreground is only partial (e.g. dark clothing matching
+    # asphalt over half the core) confirms on frame 2 even if they pause motionless after arriving.
+    edge_box = (0.70, 0.76, 0.92, 1.0)
+    edge_person = Detection("person", 0.90, (700, 760, 220, 240), edge_box)
+    paused_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    assert (
+        paused_tracker.update(
+            [edge_person],
+            streak_frame,
+            wall_ms=1000,
+            stream_ms=0,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+        )
+        == []
+    )
+    paused_events = paused_tracker.update(
+        [edge_person],
+        streak_frame,
+        wall_ms=1500,
+        stream_ms=500,
+        box_motion_fn=lambda _: False,
+        box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+    )
+    assert [e["edgeType"] for e in paused_events] == ["enter"]
+
+    # Weak people (< instant_confirm_conf) still drop on a motionless second frame.
+    weak_person = Detection("person", 0.71, (700, 760, 220, 240), edge_box)
+    weak_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    assert (
+        weak_tracker.update(
+            [weak_person],
+            streak_frame,
+            wall_ms=1000,
+            stream_ms=0,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+        )
+        == []
+    )
+    assert (
+        weak_tracker.update(
+            [weak_person],
+            streak_frame,
+            wall_ms=1500,
+            stream_ms=500,
+            box_motion_fn=lambda _: False,
+            box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+        )
+        == []
+    )
+    assert weak_tracker.needs_inference is False
+
+    # A persistent background fixture with partial foreground stays unconfirmed and drops if paused.
+    fixture_tracker = SmartDetectTracker(device_id="camera", snapshots=SnapshotRingBuffer())
+    fixture_tracker.seed_baseline([], wall_ms=0, fixtures=[BackgroundFixture("umbrella", 0.90, edge_box)])
+    assert (
+        fixture_tracker.update(
+            [edge_person],
+            streak_frame,
+            wall_ms=1000,
+            stream_ms=0,
+            box_motion_fn=lambda _: True,
+            box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+            fixtures=[],
+        )
+        == []
+    )
+    assert (
+        fixture_tracker.update(
+            [edge_person],
+            streak_frame,
+            wall_ms=1500,
+            stream_ms=500,
+            box_motion_fn=lambda _: False,
+            box_foreground_fn=lambda _: ForegroundLevel.PARTIAL,
+            fixtures=[],
+        )
+        == []
+    )
+    assert fixture_tracker.needs_inference is False
+
+    # A genuine strong-foreground person arrival still confirms immediately on frame 1.
+    person_box = (0.62, 0.35, 0.75, 0.90)
+    person_frame = _scene(person_rect=(198, 63, 240, 162))
+    assert gate.has_motion(person_frame) is True
+    assert gate.box_foreground(person_box) is ForegroundLevel.STRONG
+    person_det = Detection("person", 0.84, (620, 350, 130, 550), person_box)
+    ev = tracker.update(
+        [person_det],
+        person_frame,
+        wall_ms=2000,
+        stream_ms=1000,
+        box_motion_fn=gate.box_has_motion,
+        box_foreground_fn=gate.box_foreground,
+    )
+    assert [e["edgeType"] for e in ev] == ["enter"]
 
 
 def test_static_background_patch_never_confirms_without_foreground_or_translation():
@@ -4479,7 +4628,10 @@ async def test_analyzer_keeps_elapsed_time_when_restarted_with_the_same_tracker(
     monkeypatch.setattr(
         aiport, "MotionGate",
         lambda **_kwargs: SimpleNamespace(
-            has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+            has_motion=lambda _: True,
+            box_has_motion=lambda _: True,
+            box_has_foreground=lambda _: True,
+            box_foreground=lambda _: ForegroundLevel.STRONG,
             scene_transition=False,
         ),
     )
@@ -4582,6 +4734,7 @@ async def test_analyzer_closes_quiet_reentry_hold_without_inference(
         has_motion=lambda _: now == 101.0,
         box_has_motion=lambda _: True,
         box_has_foreground=lambda _: True,
+        box_foreground=lambda _: ForegroundLevel.STRONG,
         scene_transition=False,
     ))
 
@@ -5018,7 +5171,10 @@ async def test_live_analyzer_keeps_snapshot_and_pts_alignment(
     monkeypatch.setattr(
         aiport, "MotionGate",
         lambda **_kwargs: SimpleNamespace(
-            has_motion=lambda _: True, box_has_motion=lambda _: True, box_has_foreground=lambda _: True,
+            has_motion=lambda _: True,
+            box_has_motion=lambda _: True,
+            box_has_foreground=lambda _: True,
+            box_foreground=lambda _: ForegroundLevel.STRONG,
             scene_transition=False,
         ),
     )
@@ -8718,8 +8874,13 @@ async def test_one_sensor_interval_across_first_recording_clock(tmp_path, monkey
     monkeypatch.setattr(aiport, "listen_motion", listen)
     monkeypatch.setattr(aiport, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    gate = SimpleNamespace(scene_transition=False, has_motion=lambda _: True,
-                           box_has_motion=lambda _: True, box_has_foreground=lambda _: True)
+    gate = SimpleNamespace(
+        scene_transition=False,
+        has_motion=lambda _: True,
+        box_has_motion=lambda _: True,
+        box_has_foreground=lambda _: True,
+        box_foreground=lambda _: ForegroundLevel.STRONG,
+    )
     monkeypatch.setattr(aiport, "MotionGate", lambda **_kwargs: gate)
     vehicle = Detection("vehicle", .97, (100, 100, 300, 400), (.1, .1, .4, .5))
     monkeypatch.setattr(svc.detector, "detect", AsyncMock(side_effect=lambda _, **_kwargs: [vehicle] if now > 100 else []))

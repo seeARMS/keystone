@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -664,6 +665,28 @@ class MotionZoneMask(NamedTuple):
     exclude: np.ndarray | None = None
 
 
+class ForegroundLevel(Enum):
+    """Strength of interior foreground contrast against the static background model."""
+
+    NONE = "none"
+    PARTIAL = "partial"
+    STRONG = "strong"
+
+
+def _foreground_level(
+    box_foreground_fn: Callable[[Box], bool | ForegroundLevel] | None,
+    box_norm: Box,
+    *,
+    exempt: bool,
+) -> ForegroundLevel:
+    if exempt or box_foreground_fn is None:
+        return ForegroundLevel.STRONG
+    result = box_foreground_fn(box_norm)
+    if isinstance(result, ForegroundLevel):
+        return result
+    return ForegroundLevel.STRONG if result else ForegroundLevel.NONE
+
+
 class MotionGate:
     """Downsampled frame differencing and background model for motion/foreground gating."""
 
@@ -817,20 +840,20 @@ class MotionGate:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
 
-    def box_has_foreground(
+    def box_foreground(
         self,
         box_norm: tuple[float, float, float, float],
         *,
         pixel_delta: float = 14.0,
         min_core_fraction: float = 0.35,
         min_core_median: float = 8.0,
-    ) -> bool:
-        """Return True if the interior core of box_norm differs materially from the static background."""
+    ) -> ForegroundLevel:
+        """Classify how strongly the interior core of box_norm differs from the static background."""
         if self.scene_transition:
-            return False
+            return ForegroundLevel.NONE
         delta = self._last_bg_delta
         if delta is None:
-            return True
+            return ForegroundLevel.STRONG
         bounds = _roi_bounds(delta.shape, box_norm)
         x1, y1, x2, y2 = bounds
         mx = int((x2 - x1) * 0.2)
@@ -840,26 +863,46 @@ class MotionGate:
         # Exclude the candidate so a close-up object cannot cancel its own contrast.
         bg_shift = _outside_exposure_shift(delta, bounds)
         core_diff = np.abs(core - bg_shift)
-        if (
-            float(np.median(core_diff)) < min_core_median
-            and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction
-        ):
-            return False
+        strong = float(np.median(core_diff)) >= min_core_median
+        if not strong and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction:
+            return ForegroundLevel.NONE
+        level = ForegroundLevel.STRONG if strong else ForegroundLevel.PARTIAL
         # Local lighting and haze can change brightness while preserving detail.
         # Tiny or flat patches can't establish that the background is unchanged.
         changed = core_diff >= min_core_median
         count = np.count_nonzero(changed)
         if self._prev is None or count < 64:
-            return True
+            return level
         current = self._prev[interior]
         background = current - core  # before this frame blended into the background
         # Check the changed cells separately so a fixed highlight can't hide a real arrival.
         now, before = (current, background) if count == core.size else (current[changed], background[changed])
         if min(now.std(), before.std()) < 8.0:
-            return True
+            return level
         if count < core.size and np.corrcoef(now, before)[0, 1] < 0.80:
-            return True
-        return bool(np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90)
+            return level
+        if np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90:
+            return level
+        return ForegroundLevel.NONE
+
+    def box_has_foreground(
+        self,
+        box_norm: tuple[float, float, float, float],
+        *,
+        pixel_delta: float = 14.0,
+        min_core_fraction: float = 0.35,
+        min_core_median: float = 8.0,
+    ) -> bool:
+        """Return True if the interior core of box_norm differs materially from the static background."""
+        return (
+            self.box_foreground(
+                box_norm,
+                pixel_delta=pixel_delta,
+                min_core_fraction=min_core_fraction,
+                min_core_median=min_core_median,
+            )
+            is not ForegroundLevel.NONE
+        )
 
     def motion_blobs(
         self,
@@ -2475,7 +2518,7 @@ class SmartDetectTracker:
         clock_epoch: object | None = None,
         frame_timeline_ms: int | None = None,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
-        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
+        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool | ForegroundLevel] | None = None,
         faces: Sequence[DetectedFace] | None = None,
         camera_source: bool | None = None,
         fixtures: Sequence[BackgroundFixture] | None = None,
@@ -2595,6 +2638,12 @@ class SmartDetectTracker:
                     tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
                 else:
                     tr.motion.correct(det.box_norm, motion_ms)
+                prev_high_conf_fg_person = (
+                    not tr.confirmed
+                    and tr.object_type == "person"
+                    and tr.hits >= 1
+                    and tr.confidence >= self.instant_confirm_conf
+                )
                 tr.box_norm = det.box_norm
                 tr.box_1000 = det.box_1000
                 tr.confidence = det.confidence
@@ -2657,16 +2706,26 @@ class SmartDetectTracker:
                 anchor_locked = False
                 if not tr.confirmed:
                     has_fg = (
-                        exempt
-                        or box_foreground_fn is None
-                        or box_foreground_fn(det.box_norm)
+                        _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
+                        is not ForegroundLevel.NONE
                     )
                     has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
-                    # A small object first spotted moving in a YOLOX crop can pause before frame 2
-                    # confirms it; CLIP-only blob spots do not localize shapes and must show motion.
-                    if not has_motion and not (
-                        was_from_crop and det.from_crop and not det.clip_verified and has_fg
-                    ):
+                    # A small object first spotted moving in a YOLOX crop, or a high-confidence
+                    # person deferred on frame 1 because foreground was only partial, can pause
+                    # motionless before frame 2 confirms it; CLIP-only spots must still show motion.
+                    pause_allowed = (
+                        has_fg
+                        and not det.clip_verified
+                        and (
+                            (was_from_crop and det.from_crop)
+                            or (
+                                prev_high_conf_fg_person
+                                and tr.anchored_suppress_box is None
+                                and det.confidence >= self.instant_confirm_conf
+                            )
+                        )
+                    )
+                    if not has_motion and not pause_allowed:
                         del self._tracks[best_tid]
                         continue
                     if tr.anchored_suppress_box is not None:
@@ -2734,14 +2793,22 @@ class SmartDetectTracker:
                 ):
                     # Ignore static background false positives that show no local pixel motion
                     continue
-                has_fg = exempt or box_foreground_fn is None or box_foreground_fn(det.box_norm)
+                fg_level = _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
+                has_fg = fg_level is not ForegroundLevel.NONE
+                instant_fg = (
+                    fg_level is ForegroundLevel.STRONG
+                    if det.object_type == "person"
+                    else has_fg
+                )
                 suppress_box = None if exempt else self._suppress_box_for(det.object_type, det.box_norm, wall_ms)
                 tid = self._next_id
                 self._next_id += 1
                 confirmed = exempt or (
                     suppress_box is None
-                    and has_fg
-                    and (det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1)
+                    and (
+                        (instant_fg and det.confidence >= self.instant_confirm_conf)
+                        or (has_fg and self.confirm_hits <= 1)
+                    )
                 )
                 tr = _Track(
                     tracker_id=tid,
