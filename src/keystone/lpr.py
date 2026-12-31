@@ -288,6 +288,8 @@ class PlateDetection:
     region: str = ""  # OCR region head label (OCR_REGIONS), "" when unavailable
     region_confidence: float = 0.0
     vote_crops: tuple[bytes, ...] = field(default=(), repr=False, compare=False)
+    # Other origins of this detection, for the Protect name filter only.
+    _other_trackers: frozenset[int | None] = field(default_factory=frozenset, repr=False, compare=False, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1021,7 +1023,14 @@ def _aggregate_event_plates(
             read.crop_jpeg for read in sorted(best_by_frame.values(), key=_vote_weight, reverse=True)
             if read.crop_jpeg
         )
-        yield replace(winner, vote_crops=vote_crops)
+        # Include duplicates and reads that lost the per-frame vote.
+        trackers = set()
+        for _, reads in group:
+            for read in reads.values():
+                trackers.add(read.vehicle_tracker_id)
+                trackers.update(read._other_trackers)
+        trackers.discard(winner.vehicle_tracker_id)
+        yield replace(winner, vote_crops=vote_crops, _other_trackers=frozenset(trackers))
 
 
 class LicensePlateRecognizer:
@@ -1255,7 +1264,7 @@ class LicensePlateRecognizer:
         else:
             regions.append(((0.0, 0.0, 1.0, 1.0), None))
 
-        found: list[tuple[tuple[float, float, float, float], float, int | None]] = []
+        found: list[tuple[tuple[float, float, float, float], float, int | None, set[int | None]]] = []
         for region, tid in regions:
             rx1, ry1, rx2, ry2 = _px_box(region, fw, fh)
             if rx2 - rx1 < 16 or ry2 - ry1 < 16:
@@ -1271,17 +1280,19 @@ class LicensePlateRecognizer:
                     continue
                 dup = next((i for i, f in enumerate(found) if _iou(f[0], norm) > _PLATE_NMS_IOU), None)
                 if dup is not None:
-                    if score > found[dup][1]:
-                        found[dup] = (norm, score, found[dup][2] if found[dup][2] is not None else tid)
+                    _, previous_score, previous_tid, trackers = found[dup]
+                    trackers.add(tid)
+                    if score > previous_score:
+                        found[dup] = (norm, score, previous_tid if previous_tid is not None else tid, trackers)
                     continue
-                found.append((norm, score, tid))
+                found.append((norm, score, tid, {tid}))
         self.frames_scanned += 1
         if not found:
             return []
         self.plates_detected += len(found)
 
         crops: list[Image.Image] = []
-        for norm, _score, _tid in found:
+        for norm, _score, _tid, _trackers in found:
             padded = _pad_box(norm, _PLATE_PAD_X, _PLATE_PAD_Y)
             crops.append(frame.crop(_px_box(padded, fw, fh)))
         small = [i for i, crop in enumerate(crops) if is_small_plate_crop(crop)]
@@ -1295,7 +1306,7 @@ class LicensePlateRecognizer:
                 reads[i] = alt
 
         out: list[PlateDetection] = []
-        for (norm, score, tid), crop, read in zip(found, crops, reads, strict=True):
+        for (norm, score, tid, trackers), crop, read in zip(found, crops, reads, strict=True):
             cands = read.candidates
             if not cands or cands[0][1] < float(self.config.min_ocr_confidence):
                 continue
@@ -1315,6 +1326,7 @@ class LicensePlateRecognizer:
                     crop_quality=_crop_quality(crop),
                     timestamp_ms=timestamp_ms,
                     vehicle_tracker_id=tid,
+                    _other_trackers=frozenset(trackers - {tid}),
                     char_probs=read.char_probs,
                     region=read.region,
                     region_confidence=read.region_confidence,

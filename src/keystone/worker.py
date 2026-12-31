@@ -81,7 +81,18 @@ from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .event_clips import EventClips
-from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .face import (
+    _MAX_META_ENTRIES,
+    _MAX_ROIS_PER_ENTRY,
+    _VEHICLE_META_SOURCES,
+    FaceEventResult,
+    FaceRecognizer,
+    Identity,
+    _meta_rois,
+    _vehicle_roi_kind,
+    _VehicleNameFilter,
+    extract_native_identities,
+)
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
@@ -986,19 +997,18 @@ def extract_meta_regions(
             malformed["source"] += 1
         return []
     regions: list[tuple[int, int, list[float], str | None, float]] = []
-    for item in meta[:256]:
+    for item in meta[:_MAX_META_ENTRIES]:
         if not isinstance(item, dict):
             if malformed is not None:
                 malformed["entry"] += 1
             continue
         ts = item.get("ts")
-        rois = item.get("roi")
-        roi_list = rois if isinstance(rois, list) else [rois]
+        roi_list = _meta_rois(item)
         if type(ts) is not int:
             if malformed is not None:
-                malformed["timestamp"] += min(len(roi_list), 64)
+                malformed["timestamp"] += min(len(roi_list), _MAX_ROIS_PER_ENTRY)
             continue
-        for roi in roi_list[:64]:
+        for roi in roi_list[:_MAX_ROIS_PER_ENTRY]:
             if not isinstance(roi, dict):
                 if malformed is not None:
                     malformed["roi"] += 1
@@ -1183,32 +1193,61 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
     return not kinds or bool(kinds & {"person", "face"})
 
 
-_VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+# Enough for every pair of 128 distinct positions, shared across the whole event.
+_MAX_VEHICLE_MOTION_PAIRS = 8192
 
 
-def _vehicle_roi_tracker(source: str, roi: dict[str, Any]) -> int | None:
-    """Require an unambiguous vehicle and tracker on the name-bearing ROI itself."""
-    attrs = roi.get("attributes")
-    nested = attrs.get("objectType") if isinstance(attrs, dict) else None
-    kinds = [kind for kind in (roi.get("objectType"), nested) if kind is not None]
-    if not kinds and source != "vehicleMeta":
-        return None
-    if any(not isinstance(kind, str) or kind.lower() != "vehicle" for kind in kinds):
-        return None
-    tracker = _meta_tracker_id(roi.get("trackerId", roi.get("trackerID")))
-    if "trackerID" in roi and _meta_tracker_id(roi["trackerID"]) != tracker:
-        return None
-    return tracker
+def _roi_tracker_ids(roi: dict[str, Any]) -> set[int | None]:
+    return {_meta_tracker_id(roi[key]) for key in ("trackerId", "trackerID") if key in roi}
 
 
-def _contains_plate(coord: list[float], plate: PlateDetection) -> bool:
-    left, top, width, height = coord
-    x, y, w, h = plate.box_1000
-    return (
-        w > 0 and h > 0
-        and left <= x and x + w <= left + width
-        and top <= y and y + h <= top + height
-    )
+def _contains_plate(bounds: tuple[float, float, float, float], plate: PlateDetection) -> bool:
+    left, top, right, bottom = bounds
+    x1, y1, x2, y2 = plate.box_norm
+    return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom
+
+
+def _vehicle_positions(
+    body: dict[str, Any], trackers: set[int],
+) -> dict[int, set[tuple[float, float, float, float]]]:
+    """Collect all positions before sampling, including undated and lower-confidence ROIs."""
+    positions = {tid: set() for tid in trackers}
+    for source in _VEHICLE_META_SOURCES:
+        if source not in body:
+            continue
+        meta = body[source]
+        if not isinstance(meta, list) or len(meta) > _MAX_META_ENTRIES:
+            return {}
+        for entry in meta:
+            if not isinstance(entry, dict):
+                return {}
+            rois = _meta_rois(entry)
+            if len(rois) > _MAX_ROIS_PER_ENTRY:
+                return {}
+            for roi in rois:
+                if not isinstance(roi, dict):
+                    return {}
+                kind = _vehicle_roi_kind(source, roi)
+                if kind in _SNAPSHOT_TYPES and kind != "vehicle":
+                    continue
+                ids = _roi_tracker_ids(roi)
+                if not ids or ids == {None}:
+                    return {}
+                if len(ids) > 1:
+                    for tid in ids:
+                        positions.pop(tid, None)
+                    continue
+                (tid,) = ids
+                if tid not in positions:
+                    continue
+                raw = roi.get("coord")
+                coord = _clip_meta_coord(raw)
+                # A clipped or ambiguous box cannot certify this tracker's position.
+                if coord is None or coord != raw or kind != "vehicle":
+                    del positions[tid]
+                    continue
+                positions[tid].add(_pad_xywh_1000(coord, margin=0))
+    return positions
 
 
 def _protect_vehicle_name_filter(
@@ -1218,46 +1257,73 @@ def _protect_vehicle_name_filter(
     enabled: bool,
     dropped_plates: Sequence[PlateDetection],
     local_plate_aliases: Sequence[PlateDetection],
-) -> Callable[[str, str, str, dict[str, Any]], bool] | None:
-    """Check each raw name against this job's plate crops before display-name mapping."""
+) -> _VehicleNameFilter | None:
+    """Check each raw name against this job's plate detections before display-name mapping."""
     suppressed = result.suppressed_plates if result else []
     debug = LOG.isEnabledFor(logging.DEBUG)
     if not debug and not (enabled and suppressed):
         return None
-    candidates: set[tuple[str, int]] = set()
+    suppressed_texts = {p.text for p in suppressed} if debug else set()
+    candidates: dict[str, dict[int, list[PlateDetection]]] = {}
     if enabled and result is not None and suppressed:
         # Keep evidence from both sides of the optional second read.
         reads = [*result.plates, *dropped_plates, *local_plate_aliases]
         kept_texts = {p.text for p in reads}
         kept_trackers = {p.vehicle_tracker_id for p in reads}
-        candidates = {
-            (p.text, p.vehicle_tracker_id)
-            for p in suppressed
-            if p.vehicle_tracker_id is not None
-            and p.text not in kept_texts
-            and p.vehicle_tracker_id not in kept_trackers
-        }
-    moving = _moving_vehicle_trackers(body, {tracker for _, tracker in candidates})
+        for read in reads:
+            kept_trackers.update(read._other_trackers)
+        for plate in suppressed:
+            tid = plate.vehicle_tracker_id
+            if tid is None or plate._other_trackers or plate.text in kept_texts or tid in kept_trackers:
+                continue
+            candidates.setdefault(plate.text, {}).setdefault(tid, []).append(plate)
+
+    positions = None
+    stationary: dict[int, bool] = {}
+    remaining = _MAX_VEHICLE_MOTION_PAIRS
     logged = 0
 
-    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool:
+    def is_stationary(tracker: int) -> bool:
+        nonlocal positions, remaining
+        if tracker in stationary:
+            return stationary[tracker]
+        if positions is None:
+            trackers = {tid for by_tracker in candidates.values() for tid in by_tracker}
+            positions = _vehicle_positions(body, trackers)
+        boxes = positions.get(tracker)
+        cost = math.comb(len(boxes), 2) if boxes else 0
+        if not boxes or cost > remaining:
+            stationary[tracker] = False
+            return False
+        remaining -= cost
+        stationary[tracker] = not any(
+            vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2)
+        )
+        return stationary[tracker]
+
+    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool | None:
         nonlocal logged
         if source not in _VEHICLE_META_SOURCES:
-            return False
-        matches = [p for p in suppressed if p.text == raw]
+            return None
+        by_tracker = candidates.get(raw, {})
         log_roi = debug and logged < 16
-        if not log_roi and not (enabled and matches):
-            return False
+        if not log_roi and not by_tracker:
+            return None
         raw_coord = roi.get("coord")
         coord = _clip_meta_coord(raw_coord)
         if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
             coord = None
-        tracker = _vehicle_roi_tracker(source, roi) if enabled and matches else None
-        omit = (
-            coord is not None and tracker is not None
-            and (raw, tracker) in candidates and tracker not in moving
-            and any(p.vehicle_tracker_id == tracker and _contains_plate(coord, p) for p in matches)
-        )
+        tracker = None
+        if by_tracker and _vehicle_roi_kind(source, roi) == "vehicle":
+            ids = _roi_tracker_ids(roi)
+            if len(ids) == 1:
+                (tracker,) = ids
+        omit = None
+        if tracker is not None and (plates := by_tracker.get(tracker)):
+            omit = False
+            if coord is not None and coord == raw_coord:
+                bounds = _pad_xywh_1000(coord, margin=0)
+                omit = any(_contains_plate(bounds, p) for p in plates) and is_stationary(tracker)
         if log_roi:
             if coord is None:
                 position = "invalid" if "coord" in roi else "missing"
@@ -1265,7 +1331,7 @@ def _protect_vehicle_name_filter(
                 position = ", ".join(f"{v:g}" for v in coord)
             LOG.debug(
                 "Protect vehicle ROI source=%s key=%s coord=%s local_suppressed=%s action=%s",
-                source, key, position, bool(matches), "skip" if omit else "keep",
+                source, key, position, raw in suppressed_texts, "skip" if omit else "keep",
             )
             logged += 1
         return omit
@@ -1281,20 +1347,6 @@ def _iter_vehicle_regions(
         for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
             if source == "vehicleMeta" or (kind or "").lower() == "vehicle":
                 yield tracker, ts, coord, conf
-
-
-def _moving_vehicle_trackers(body: dict[str, Any], trackers: set[int]) -> set[int]:
-    if not trackers:
-        return set()
-    positions: dict[int, set[tuple[float, float, float, float]]] = {tid: set() for tid in trackers}
-    for tracker, _ts, coord, _conf in _iter_vehicle_regions(body):
-        if tracker in positions:
-            positions[tracker].add(_pad_xywh_1000(coord, margin=0))
-    return {
-        tracker
-        for tracker, boxes in positions.items()
-        if any(vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2))
-    }
 
 
 def collect_vehicle_regions(

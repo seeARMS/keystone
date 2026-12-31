@@ -21,10 +21,12 @@ from aiohttp import web
 from PIL import Image
 
 from keystone import lpr as lpr_mod
+from keystone import worker as worker_mod
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_detector import Detection, SmartDetectTracker, SnapshotRingBuffer
 from keystone.config import Config, LprConfig, load_config
 from keystone.control import ControlService, DeviceStateStore
+from keystone.face import extract_native_identities
 from keystone.lpr import (
     LPR_LOCK_CONFIDENCE,
     LPR_TRACKER_ID_BASE,
@@ -1422,6 +1424,16 @@ async def _run_stationary_protect_event(worker, body, parked, url):
         await worker.stop()
 
 
+def _assert_parked_identity(worker, vision, parked, keep):
+    assert worker.recent_events[0]["plates"]["plates"] == []
+    name = worker.config.vehicles[parked.text]
+    identity = {"name": name, "kind": "vehicle", "source": "protect"}
+    label = f"{name} (vehicle identified by UniFi Protect license plate)"
+    assert (worker.recent_events[0]["identities"], vision.calls[-1]["vehicles"]) == (
+        ([identity], [label]) if keep else ([], [])
+    )
+
+
 @pytest.mark.parametrize(
     "case, offset, coord, keep",
     [
@@ -1453,13 +1465,197 @@ async def test_stationary_protect_vehicle_motion(
     if offset and case != "unsampled":
         expected_ts.append(first["ts"] + offset)
     assert [ts for ts, _, _ in recognizer.frames] == expected_ts
-    assert worker.recent_events[0]["plates"]["plates"] == []
-    name = worker.config.vehicles[parked.text]
-    identity = {"name": name, "kind": "vehicle", "source": "protect"}
-    label = f"{name} (vehicle identified by UniFi Protect license plate)"
-    assert (worker.recent_events[0]["identities"], vision.calls[-1]["vehicles"]) == (
-        ([identity], [label]) if keep else ([], [])
+    _assert_parked_identity(worker, vision, parked, keep)
+
+
+@pytest.mark.parametrize("edge,bound", [(0, 0.2), (1, 0.25), (2, 0.7), (3, 0.85)])
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_stationary_protect_containment(
+    tmp_path, lpr_callback_server, named_parked_vehicle, edge, bound, overflow,
+):
+    body, parked = named_parked_vehicle
+    box = list(parked.box_norm)
+    box[edge] = bound
+    if overflow:
+        box[edge] += 0.0004 if edge >= 2 else -0.0004
+    parked = dataclasses.replace(parked, box_norm=tuple(box), box_1000=lpr_mod._box_to_1000(box))
+    worker, _, vision = _lpr_worker(tmp_path, [parked])
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    _assert_parked_identity(worker, vision, parked, overflow)
+
+
+@pytest.mark.parametrize(
+    "case,roi_fields,keep",
+    [
+        ("missing_time", {"name": " vehicle "}, True),
+        ("string_time", {"attributes": {"objectType": " Vehicle "}}, True),
+        ("jitter", {"objectType": "Vehicle", "coord": [205, 250, 500, 600]}, False),
+        ("endpoints", {"objectType": "vehicle"}, True),
+        ("other_kind", {"objectType": "person"}, False),
+        ("mixed_types", {"objectType": "person", "attributes": {"objectType": "vehicle"}}, True),
+        ("name_fallback", {"name": "person"}, True),
+        ("aliases", {"objectType": "vehicle", "trackerId": 77}, True),
+        ("bad_geometry", {"objectType": "vehicle", "coord": [200, 250, 970, 600]}, True),
+        ("unattributed", {"objectType": "vehicle", "trackerId": None}, True),
+        ("other_gap", {"objectType": "vehicle", "trackerId": 77, "coord": None}, False),
+        ("entry_overflow", {"objectType": "vehicle"}, True),
+        ("region_overflow", {"objectType": "vehicle"}, True),
+    ],
+)
+async def test_stationary_protect_evidence(
+    tmp_path, lpr_callback_server, named_parked_vehicle, case, roi_fields, keep,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    named = first["roi"][0]
+    other = {"trackerId": parked.vehicle_tracker_id, "coord": [340, 250, 500, 600], **roi_fields}
+    entry = {"roi": [other]}
+    body["roiMeta"] = [entry]
+    if case == "string_time":
+        entry["ts"] = str(first["ts"])
+    elif case == "jitter":
+        named["objectType"] = " VEHICLE "
+    elif case == "endpoints":
+        entry["roi"] = [{**other, "coord": [x, 250, 500, 600]} for x in (170, 230)]
+    elif case == "name_fallback":
+        named.update(roi_fields)
+        body.pop("roiMeta")
+    elif case == "aliases":
+        other["trackerID"] = parked.vehicle_tracker_id
+    elif case == "entry_overflow":
+        body["roiMeta"] = [{"roi": []}] * 256 + [entry]
+    elif case == "region_overflow":
+        entry["roi"] = [{**other, "coord": named["coord"]}] * 64 + [other]
+
+    worker, recognizer, vision = _lpr_worker(tmp_path, [parked])
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    assert [ts for ts, _, _ in recognizer.frames] == [first["ts"]]
+    _assert_parked_identity(worker, vision, parked, keep)
+
+
+@pytest.mark.parametrize(
+    "kind", [{"objectType": " Vehicle "}, {"attributes": {"objectType": " VEHICLE "}}, {"name": "vehicle"}],
+)
+@pytest.mark.parametrize("source", ["roiMeta", "thumbnailMeta", "vehicleMeta"])
+@pytest.mark.parametrize(
+    "changes, keep",
+    [
+        pytest.param({}, False, id="parked"),
+        pytest.param({"coord": [340, 250, 500, 600]}, True, id="moving"),
+        pytest.param({"coord": None}, True, id="missing_box"),
+    ],
+)
+async def test_stationary_protect_normalized_vehicle_name(
+    tmp_path, lpr_callback_server, named_parked_vehicle, kind, source, changes, keep,
+):
+    body, parked = named_parked_vehicle
+    roi = body["vehicleMeta"][0]["roi"][0]
+    body.setdefault(source, []).append({"roi": [{**roi, **kind, **changes}]})
+    del roi["matchedName"]
+    worker, _, vision = _lpr_worker(tmp_path, [parked])
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    _assert_parked_identity(worker, vision, parked, keep)
+    assert vision.calls[-1]["people"] == []
+
+
+@pytest.mark.parametrize(
+    "enabled, changes",
+    [
+        (False, {}),
+        (True, {"trackerId": 77}),
+        (True, {"matchedName": "abc1234"}),
+    ],
+)
+def test_stationary_protect_unmatched_normalized_name(caplog, named_parked_vehicle, enabled, changes):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
+    body, parked = named_parked_vehicle
+    body["roiMeta"] = body.pop("vehicleMeta")
+    named = body["roiMeta"][0]["roi"][0]
+    named.update(name="vehicle", **changes)
+    skip = worker_mod._protect_vehicle_name_filter(
+        body, PlateEventResult(suppressed_plates=[parked]), enabled=enabled,
+        dropped_plates=[], local_plate_aliases=[],
     )
+    identities = extract_native_identities(
+        body, known_vehicles={parked.text: "Parked van"}, skip_vehicle_name=skip,
+    )
+    assert [i.to_dict() for i in identities] == [{"name": named["matchedName"], "source": "protect"}]
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["duplicate_detection", "merged_reads"])
+async def test_stationary_protect_ambiguous_trackers(
+    tmp_path, lpr_callback_server, named_parked_vehicle, overlap,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    worker, _, vision = _lpr_worker(tmp_path, [])
+    worker.lpr = _ready_recognizer()
+    worker.config.lpr.stationary_apply_to_protect = True
+    url, _ = lpr_callback_server
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+        assert len(worker.recent_events[0]["plates"]["plates"]) == 1
+        body["event"] = "repeat"
+        other = {"trackerId": 77, "coord": first["roi"][0]["coord"]}
+        if overlap:
+            first["roi"].append(other)
+        else:
+            body["vehicleMeta"].append({"ts": first["ts"] + 1000, "roi": [other]})
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", body, url, 0.0, 1e12))
+    await worker.stop()
+    assert worker.lpr._det_session.calls == 3
+    assert worker.recent_events[0]["plates"]["detections"] == (1 if overlap else 2)
+    _assert_parked_identity(worker, vision, parked, True)
+
+
+@pytest.mark.parametrize(
+    "case", ["disabled", "unnamed", "wrong_text", "wrong_tracker", "outside", "conflict", "repeated", "dense"],
+)
+def test_stationary_protect_lazy_comparisons(monkeypatch, named_parked_vehicle, case):
+    body, parked = named_parked_vehicle
+    named = body["vehicleMeta"][0]["roi"][0]
+    body["vehicleMeta"] = [
+        {"ts": i, "roi": [{**named, "coord": [200 + i / 100, 250, 500, 600]}]} for i in range(100)
+    ]
+    result = PlateEventResult(suppressed_plates=[parked])
+    for entry in body["vehicleMeta"]:
+        roi = entry["roi"][0]
+        if case == "unnamed":
+            del roi["matchedName"]
+        elif case == "wrong_text":
+            roi["matchedName"] = parked.text.lower()
+        elif case == "wrong_tracker":
+            roi["trackerId"] = 77
+        elif case == "outside":
+            roi["coord"][2] = 350
+    if case == "conflict":
+        result.plates.append(dataclasses.replace(parked, text="VIS789"))
+    elif case == "dense":
+        other = dataclasses.replace(parked, vehicle_tracker_id=77, text="VIS789")
+        result.suppressed_plates.append(other)
+        for entry in body["vehicleMeta"]:
+            entry["roi"].append({**entry["roi"][0], "trackerId": 77, "matchedName": other.text})
+
+    calls = 0
+    motion = worker_mod.vehicle_boxes_show_motion
+
+    def count(a, b):
+        nonlocal calls
+        calls += 1
+        return motion(a, b)
+
+    monkeypatch.setattr(worker_mod, "vehicle_boxes_show_motion", count)
+    skip = worker_mod._protect_vehicle_name_filter(
+        body, result, enabled=case != "disabled", dropped_plates=[], local_plate_aliases=[],
+    )
+    identities = extract_native_identities(body, skip_vehicle_name=skip)
+    if case == "dense":
+        assert calls <= 8192
+        assert len(identities) >= 1
+    else:
+        assert bool(identities) is (case not in {"unnamed", "repeated"})
+        assert calls == (math.comb(100, 2) if case == "repeated" else 0)
 
 
 @pytest.mark.parametrize(

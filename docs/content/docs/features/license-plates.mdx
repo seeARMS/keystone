@@ -62,9 +62,11 @@ Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECON
 Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all four conditions hold.
 
 - Keystone suppressed a local plate in this event and its text exactly matches the raw `matchedName`, `plateName` or `licensePlateName` on the vehicle or its attributes.
-- The named vehicle box contains the whole plate crop and the tracker IDs match.
-- The vehicle boxes for that tracker show no movement across the full event. Keystone checks lower-confidence boxes at the same timestamp, frames it skipped and frames with no readable plate. Movement on other trackers has no effect.
+- The named vehicle box contains the entire plate detection, including its edges. Keystone uses the unrounded detection before padding the OCR crop. The plate must belong to one matching vehicle tracker. Overlapping detections or merged reads from different trackers leave the name in place.
+- Every pair of distinct vehicle positions for that tracker shows no movement. Keystone includes lower-confidence boxes at the same timestamp, unsampled frames and boxes with missing or string timestamps. Movement on other trackers has no effect.
 - No other read that passed the cooldown shares the plate text or tracker. Keystone checks both the original local reads and the results of the optional second reader. It keeps the Protect name even if the second reader corrects or rejects a conflicting local read.
+
+Keystone keeps the name if that tracker has conflicting types or IDs, missing boxes or invalid coordinates. It also keeps names when a box has no identifiable tracker or the event exceeds 256 entries per metadata source or 64 regions per entry. Keystone checks up to 8,192 pairs per event and keeps the name if the remaining budget can't cover all pairs for its tracker.
 
 Protect-only names still appear when local recognition is disabled, the plate is unreadable or the position is uncertain. Different capitalization, punctuation and friendly names can also keep the vehicle in the caption. This setting applies with either value of `lpr.native_protect`.
 
