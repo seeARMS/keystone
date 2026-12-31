@@ -42,6 +42,8 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 
 The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
 
+When Keystone first detects a PostgreSQL restart, the **Find Anything** card shows **Waiting for Protect** for up to three minutes. If Keystone hasn't seen a new Protect session by then, it marks the database as `unreachable` and warns that search results may be unavailable. The warning clears automatically when Keystone sees a new Protect session.
+
 <Callout title="Not seeing descriptions or transcripts?">
 
 Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect**, or reporting an error.

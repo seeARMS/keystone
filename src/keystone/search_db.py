@@ -29,7 +29,8 @@ _STALLED_DELIVERIES = 3
 _STATS_SQL = """\
 SELECT (SELECT count(*) FROM pg_stat_activity
         WHERE datname = 'unifi-protect' AND usename = 'unifi-protect'),
-       tup_inserted + tup_updated, COALESCE(stats_reset::text, ''), pg_postmaster_start_time()
+       tup_inserted + tup_updated, COALESCE(stats_reset::text, ''),
+       EXTRACT(EPOCH FROM pg_postmaster_start_time())
 FROM pg_stat_database
 WHERE datname = 'unifi-protect';
 """
@@ -197,8 +198,8 @@ class SearchDbMonitor:
     def _unreachable_message(password_pending: bool) -> str:
         password = "PostgreSQL password sync is pending after a failed sync. " if password_pending else ""
         return (
-            f"{password}Protect hasn't connected to Keystone's search database on TCP 5432 since "
-            "the AI Key connected, so Find Anything can't return results. Check firewall rules, "
+            f"{password}Keystone hasn't observed a Protect session on the current search database "
+            "server (TCP 5432). Find Anything results may be unavailable. Check firewall rules, "
             "UniFi intrusion prevention (signature 2010939), and whether Protect's source address "
             "is allowed in controller.trusted_peers or pg_hba.conf when the console routes "
             "Keystone's VLAN. Fix it, then restart Keystone, because Protect stops retrying "
