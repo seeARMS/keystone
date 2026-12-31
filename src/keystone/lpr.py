@@ -784,6 +784,12 @@ def same_plate_text(first: str, second: str) -> bool:
     return previous[-1] <= limit
 
 
+def vehicle_boxes_show_motion(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    return _iou(a, b) < 0.80 or _box_center_shift(a, b) >= 0.035
+
+
 def _tracker_moves_later(
     frames: Sequence[FrameInput],
     start_idx: int,
@@ -792,9 +798,7 @@ def _tracker_moves_later(
 ) -> bool:
     for _ts, _data, later_regions in frames[start_idx + 1 :]:
         for later_tid, later_box in later_regions:
-            if later_tid == tid and (
-                _iou(cur_box, later_box) < 0.80 or _box_center_shift(cur_box, later_box) >= 0.035
-            ):
+            if later_tid == tid and vehicle_boxes_show_motion(cur_box, later_box):
                 return True
     return False
 

@@ -59,11 +59,12 @@ On the AI Key, exact and near-identical local reads at the same position on the 
 
 Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds (default `3600`). Set it to `0` to disable suppression.
 
-Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all three conditions hold.
+Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all four conditions hold.
 
 - Keystone suppressed a local plate in this event and its text exactly matches the raw `matchedName`, `plateName` or `licensePlateName` on the vehicle or its attributes.
 - The named vehicle box contains the whole plate crop and the tracker IDs match.
-- No kept local read has the same text or tracker.
+- The vehicle boxes for that tracker show no movement across the full event. Keystone checks lower-confidence boxes at the same timestamp, frames it skipped and frames with no readable plate. Movement on other trackers has no effect.
+- No other read that passed the cooldown shares the plate text or tracker. Keystone checks both the original local reads and the results of the optional second reader. It keeps the Protect name even if the second reader corrects or rejects a conflicting local read.
 
 Protect-only names still appear when local recognition is disabled, the plate is unreadable or the position is uncertain. Different capitalization, punctuation and friendly names can also keep the vehicle in the caption. This setting applies with either value of `lpr.native_protect`.
 

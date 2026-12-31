@@ -93,6 +93,7 @@ from .lpr import (
     build_lpr_inference_payload,
     same_plate_text,
     vehicle_attrs_from_vlm,
+    vehicle_boxes_show_motion,
 )
 from .lpr_reader import OpenAIPlateReader
 from .native_face import build_face_inference_payload, deduplicate_event_faces
@@ -1211,14 +1212,32 @@ def _contains_plate(coord: list[float], plate: PlateDetection) -> bool:
 
 
 def _protect_vehicle_name_filter(
-    result: PlateEventResult | None, *, enabled: bool
+    body: dict[str, Any],
+    result: PlateEventResult | None,
+    *,
+    enabled: bool,
+    dropped_plates: Sequence[PlateDetection],
+    local_plate_aliases: Sequence[PlateDetection],
 ) -> Callable[[str, str, str, dict[str, Any]], bool] | None:
     """Check each raw name against this job's plate crops before display-name mapping."""
     suppressed = result.suppressed_plates if result else []
     debug = LOG.isEnabledFor(logging.DEBUG)
     if not debug and not (enabled and suppressed):
         return None
-    kept = result.plates if result else []
+    candidates: set[tuple[str, int]] = set()
+    if enabled and result is not None and suppressed:
+        # Keep evidence from both sides of the optional second read.
+        reads = [*result.plates, *dropped_plates, *local_plate_aliases]
+        kept_texts = {p.text for p in reads}
+        kept_trackers = {p.vehicle_tracker_id for p in reads}
+        candidates = {
+            (p.text, p.vehicle_tracker_id)
+            for p in suppressed
+            if p.vehicle_tracker_id is not None
+            and p.text not in kept_texts
+            and p.vehicle_tracker_id not in kept_trackers
+        }
+    moving = _moving_vehicle_trackers(body, {tracker for _, tracker in candidates})
     logged = 0
 
     def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool:
@@ -1236,8 +1255,8 @@ def _protect_vehicle_name_filter(
         tracker = _vehicle_roi_tracker(source, roi) if enabled and matches else None
         omit = (
             coord is not None and tracker is not None
+            and (raw, tracker) in candidates and tracker not in moving
             and any(p.vehicle_tracker_id == tracker and _contains_plate(coord, p) for p in matches)
-            and not any(p.text == raw or p.vehicle_tracker_id == tracker for p in kept)
         )
         if log_roi:
             if coord is None:
@@ -1254,6 +1273,30 @@ def _protect_vehicle_name_filter(
     return skip
 
 
+def _iter_vehicle_regions(
+    body: dict[str, Any],
+) -> Iterable[tuple[int, int, list[float], float]]:
+    """Yield vehicle boxes before clip filtering or confidence deduplication."""
+    for source in _VEHICLE_META_SOURCES:
+        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+            if source == "vehicleMeta" or (kind or "").lower() == "vehicle":
+                yield tracker, ts, coord, conf
+
+
+def _moving_vehicle_trackers(body: dict[str, Any], trackers: set[int]) -> set[int]:
+    if not trackers:
+        return set()
+    positions: dict[int, set[tuple[float, float, float, float]]] = {tid: set() for tid in trackers}
+    for tracker, _ts, coord, _conf in _iter_vehicle_regions(body):
+        if tracker in positions:
+            positions[tracker].add(_pad_xywh_1000(coord, margin=0))
+    return {
+        tracker
+        for tracker, boxes in positions.items()
+        if any(vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2))
+    }
+
+
 def collect_vehicle_regions(
     body: dict[str, Any], start_ms: int, end_ms: int
 ) -> dict[int, list[tuple[int, tuple[float, float, float, float], float]]]:
@@ -1263,17 +1306,12 @@ def collect_vehicle_regions(
     their objectType is ``vehicle``. One box per (ts, tracker), keeping the most confident.
     """
     best: dict[tuple[int, int], tuple[tuple[float, float, float, float], float]] = {}
-    for source in _VEHICLE_META_SOURCES:
-        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
-            if not start_ms <= ts <= end_ms:
-                continue
-            if source != "vehicleMeta" and (kind or "").lower() != "vehicle":
-                continue
-            x, y, w, h = coord
-            box = (x / 1000.0, y / 1000.0, min(1.0, (x + w) / 1000.0), min(1.0, (y + h) / 1000.0))
-            key = (ts, tracker)
-            if key not in best or conf > best[key][1]:
-                best[key] = (box, conf)
+    for tracker, ts, coord, conf in _iter_vehicle_regions(body):
+        if not start_ms <= ts <= end_ms:
+            continue
+        key = (ts, tracker)
+        if key not in best or conf > best[key][1]:
+            best[key] = (_pad_xywh_1000(coord, margin=0), conf)
     out: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] = {}
     for (ts, tracker), (box, conf) in sorted(best.items()):
         out.setdefault(ts, []).append((tracker, box, conf))
@@ -4643,7 +4681,11 @@ class WorkerService:
             body,
             known_vehicles=self.config.vehicles,
             skip_vehicle_name=_protect_vehicle_name_filter(
-                plate_result, enabled=self.config.lpr.stationary_apply_to_protect
+                body,
+                plate_result,
+                enabled=self.config.lpr.stationary_apply_to_protect,
+                dropped_plates=dropped_plates,
+                local_plate_aliases=local_plate_aliases,
             ),
         )
         direct_identities = self._merge_identities(

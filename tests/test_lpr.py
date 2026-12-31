@@ -1399,6 +1399,105 @@ async def test_stationary_protect_preserves_independent_evidence(tmp_path, lpr_c
         }
 
 
+@pytest.fixture
+def named_parked_vehicle():
+    body = _vehicle_body()
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    parked = _plate("ABC1234", 0.93, roi["trackerId"], ts=first["ts"])
+    roi["matchedName"] = parked.text
+    return body, parked
+
+
+async def _run_stationary_protect_event(worker, body, parked, url):
+    worker.config.lpr.stationary_apply_to_protect = True
+    worker._stationary_plates.record_plates(body["camera"], [parked])
+    if worker.lpr_reader is not None:
+        worker.lpr_reader.start()
+    try:
+        async with aiohttp.ClientSession() as session:
+            worker._session = session
+            await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+    finally:
+        await worker.stop()
+
+
+@pytest.mark.parametrize(
+    "case, offset, coord, keep",
+    [
+        ("pullout", 2000, [750, 250, 200, 600], True),
+        ("unsampled", 2000, [300, 250, 500, 600], True),
+        ("same_timestamp", 0, [750, 250, 200, 600], True),
+        ("stationary", 2000, [205, 250, 500, 600], False),
+        ("unrelated", 2000, [750, 250, 200, 600], False),
+    ],
+)
+async def test_stationary_protect_vehicle_motion(
+    tmp_path, lpr_callback_server, named_parked_vehicle, case, offset, coord, keep,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    later = {"trackerId": parked.vehicle_tracker_id, "coord": coord, "confidence": 0.5}
+    if case == "unrelated":
+        later["trackerId"] = 77
+        first["roi"].append({**later, "coord": [0, 250, 150, 600]})
+    if case == "unsampled":
+        later["matchedName"] = parked.text
+    body["vehicleMeta"].append({"ts": first["ts"] + offset, "roi": [later]})
+
+    worker, recognizer, vision = _lpr_worker(tmp_path, [parked])
+    worker.config.lpr.max_frames = 1 if case == "unsampled" else 2
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+
+    expected_ts = [first["ts"]]
+    if offset and case != "unsampled":
+        expected_ts.append(first["ts"] + offset)
+    assert [ts for ts, _, _ in recognizer.frames] == expected_ts
+    assert worker.recent_events[0]["plates"]["plates"] == []
+    name = worker.config.vehicles[parked.text]
+    identity = {"name": name, "kind": "vehicle", "source": "protect"}
+    label = f"{name} (vehicle identified by UniFi Protect license plate)"
+    assert (worker.recent_events[0]["identities"], vision.calls[-1]["vehicles"]) == (
+        ([identity], [label]) if keep else ([], [])
+    )
+
+
+@pytest.mark.parametrize(
+    "local_text, model_text",
+    [
+        pytest.param("ABC1234", "XYZ9876", id="corrected"),
+        pytest.param("ABC1234", None, id="rejected"),
+        pytest.param("XYZ9876", "ABC1234", id="introduced"),
+    ],
+)
+async def test_stationary_protect_second_reader_conflict(
+    tmp_path, lpr_callback_server, openai_plate_server, named_parked_vehicle, local_text, model_text,
+):
+    async def answer(_payload):
+        return json.dumps({"plate": model_text})
+
+    base, requests = openai_plate_server(answer)
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    visitor = dataclasses.replace(
+        _plate(local_text, 0.9, 77, ts=first["ts"]),
+        box_norm=(0.1, 0.1, 0.2, 0.2), box_1000=(100, 100, 100, 100),
+    )
+    first["roi"].append({"trackerId": visitor.vehicle_tracker_id, "coord": [0, 0, 300, 300]})
+    worker, _, vision = _lpr_worker(tmp_path, [parked, visitor], openai_url=base)
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+
+    assert len(requests) == 1
+    recent = worker.recent_events[0]
+    assert [p["plate"] for p in recent["plates"]["plates"]] == ([model_text] if model_text else [])
+    name = worker.config.vehicles[parked.text]
+    identity = {"name": name, "kind": "vehicle", "source": "protect"}
+    labels = [f"{name} (vehicle identified by UniFi Protect license plate)"]
+    if model_text and model_text != parked.text:
+        labels.append(f"the vehicle with license plate {model_text} (read by license plate recognition)")
+    assert (recent["identities"][:1], vision.calls[-1]["vehicles"]) == ([identity], labels)
+
+
 async def test_protect_vehicle_roi_debug_is_bounded_and_private(tmp_path, lpr_callback_server, caplog):
     worker, _, _ = _lpr_worker(tmp_path, [], native=False)
     worker.config.lpr.enabled = False
