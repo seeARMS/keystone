@@ -88,3 +88,121 @@ html > body[data-scroll-locked] {
 .prose div[id]:empty {
   @apply scroll-m-28;
 }
+
+.changelog {
+  section + section {
+    @apply mt-6 border-t pt-9;
+  }
+
+  header {
+    @apply flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.8125rem] text-fd-muted-foreground sm:gap-x-3 sm:text-sm;
+  }
+
+  h2 {
+    @apply m-0 font-mono text-[0.94rem] font-semibold tracking-tight text-fd-foreground;
+    scroll-margin-top: 7rem;
+  }
+
+  header > a {
+    @apply ms-auto font-normal text-fd-muted-foreground underline-offset-4;
+  }
+
+  p[data-release] {
+    @apply mt-2 mb-4 text-[1.375rem] leading-tight font-semibold tracking-tight text-fd-foreground sm:text-[1.625rem];
+    text-wrap: balance;
+  }
+
+  img.release-art {
+    @apply block h-auto w-full rounded-xl object-cover;
+    margin: 0 0 1.125rem;
+  }
+
+  @media (max-width: 540px) {
+    img.release-art {
+      aspect-ratio: 3.05;
+    }
+  }
+
+  blockquote {
+    @apply my-4 border-s-2 border-fd-warning ps-3 text-sm leading-relaxed font-normal not-italic;
+    background: color-mix(in srgb, var(--color-fd-warning) 5%, transparent);
+    padding-block: 0.6rem;
+    padding-inline-end: 0.75rem;
+    quotes: none;
+
+    p {
+      margin: 0;
+    }
+
+    strong:first-child {
+      @apply font-semibold text-fd-warning;
+    }
+  }
+
+  section > ul {
+    @apply my-4 list-none p-0 text-[0.95rem] leading-relaxed;
+  }
+
+  section > ul > li {
+    @apply relative my-2 ps-4;
+  }
+
+  section > ul > li::before {
+    content: '';
+    @apply absolute start-0 top-[0.67em] size-[5px] rounded-full bg-fd-primary;
+  }
+
+  li {
+    text-wrap: pretty;
+  }
+
+  section > ul strong {
+    @apply font-semibold text-fd-foreground;
+  }
+
+  summary {
+    @apply flex min-h-11 w-fit cursor-pointer list-none items-center gap-2 rounded-sm text-sm font-medium text-fd-foreground;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  summary::before {
+    content: '';
+    @apply ms-0.5 me-1 size-2 -rotate-45 border-e-2 border-b-2 border-fd-primary;
+  }
+
+  details[open] summary::before {
+    @apply rotate-45;
+  }
+
+  summary span {
+    @apply font-normal text-fd-muted-foreground;
+  }
+
+  summary:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.25rem;
+  }
+
+  summary:focus-visible {
+    @apply outline-2 outline-offset-2 outline-fd-ring;
+  }
+
+  h3 {
+    @apply mt-5 mb-2 text-base font-semibold;
+  }
+
+  details ul {
+    @apply my-2 text-[0.925rem] leading-relaxed;
+  }
+
+  a[href*="/commit/"] {
+    @apply text-fd-muted-foreground no-underline hover:text-fd-primary hover:underline;
+
+    code {
+      @apply border-0 bg-transparent px-0 font-normal text-[0.875em] text-inherit;
+    }
+  }
+}

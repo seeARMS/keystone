@@ -26,6 +26,10 @@ export const gitConfig = {
   contentDir: 'docs/content/docs',
 };
 
+export function contentPath(pagePath: string) {
+  return pagePath === 'changelog.mdx' ? 'CHANGELOG.md' : `${gitConfig.contentDir}/${pagePath}`;
+}
+
 export const repoUrl = `https://github.com/${gitConfig.user}/${gitConfig.repo}`;
 
 /** The page's Markdown twin, which the Worker serves at `<page>.md`. */

@@ -1,9 +1,12 @@
+import { resolve } from 'node:path';
 import { createMDX } from 'fumadocs-mdx/next';
 
 const withMDX = createMDX();
 
 /** @type {import('next').NextConfig} */
 const config = {
+  // The changelog page includes the repository's CHANGELOG.md.
+  turbopack: { root: resolve(import.meta.dirname, '..') },
   // Plain files in out/, served by the Worker in worker/ at keystone.armstr.ng/docs.
   output: 'export',
   trailingSlash: true,

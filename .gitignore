@@ -27,6 +27,7 @@ web/node_modules/
 docs/node_modules/
 docs/.next/
 docs/out/
+docs/public/docs/images/releases/
 docs/.wrangler/
 docs/.dev.vars
 docs/next-env.d.ts

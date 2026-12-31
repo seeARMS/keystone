@@ -1,0 +1,4 @@
+interface:
+  display_name: "Keystone Release"
+  short_description: "Preview, replay or publish Keystone release notes"
+  default_prompt: "Use $release to preview the next Keystone release without publishing."

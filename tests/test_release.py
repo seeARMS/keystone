@@ -2,6 +2,8 @@ import json
 import re
 import runpy
 import shutil
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -12,6 +14,11 @@ from keystone.brand import APP_VERSION
 
 ROOT = Path(__file__).resolve().parents[1]
 release = runpy.run_path(str(ROOT / "scripts" / "release.py"))
+SHA = "abcdef0" + "1" * 33
+NOTES = (
+    "Cameras recover faster.\n\n### Fixes\n\n"
+    f"- A stalled camera reconnects without a restart. [`{SHA[:7]}`]({release['COMMITS']}{SHA})"
+)
 
 
 def test_version_has_one_source():
@@ -32,7 +39,23 @@ def test_home_assistant_app_runs_this_release():
 
 
 def test_this_release_has_notes():
-    assert release["release_notes"](APP_VERSION)
+    assert next(iter(release["changelog"]())) == APP_VERSION
+    assert release["release_body"](APP_VERSION)
+
+
+def test_github_summaries_match_each_changelog_entry():
+    previous = None
+    for version, notes in reversed(release["changelog"]().items()):
+        body = release["release_body"](version)
+        footer = f"[Full changelog](https://keystone.armstr.ng/docs/changelog/#v{version})"
+        if previous:
+            footer += f" · [Compare changes](https://github.com/seeARMS/keystone/compare/v{previous}...v{version})"
+        assert body.splitlines()[-1] == footer
+        assert body.count("[Full changelog]") == 1
+        assert body.count("[Compare changes]") == int(previous is not None)
+        assert re.findall(r"^> .+$", body, re.M) == re.findall(r"^> .+$", notes, re.M)
+        assert all(marker not in body for marker in ("<!--", "/commit/", "/releases/tag/", "![", "<img"))
+        previous = version
 
 
 @pytest.fixture
@@ -45,16 +68,23 @@ def tree(tmp_path):
 
 
 def test_prepare_writes_every_copy_of_the_version(tree):
-    release["prepare"]("9.9.9", "Adds a feature. (#1)\n", root=tree)
+    release["prepare"]("9.9.9", NOTES + "\n", root=tree)
 
     assert release["read_version"](tree) == "9.9.9"
     assert re.findall(r"^  release=(.*)$", (tree / release["INSTALL_DOCS"]).read_text(), re.M) == ["v9.9.9"] * 2
     assert yaml.safe_load((tree / release["HA_CONFIG"]).read_text())["version"] == "9.9.9"
     assert json.loads((tree / release["DEMO_FIXTURE"]).read_text())["status"]["version"] == "9.9.9"
-    assert release["release_notes"]("9.9.9", tree) == "Adds a feature. (#1)"
-    body = release["release_body"]("9.9.9", tree)
-    assert body.startswith("Adds a feature. (#1)\n\n") and "`:9.9`" in body and "`:9.9.9-intel`" in body and "`:9.9.9-cuda`" in body
-    assert body.endswith(f"[support it]({release['SUPPORT_URL']}) with a tip or a GitHub sponsorship.")
+    assert release["release_notes"]("9.9.9", tree) == NOTES
+    script = tree / "scripts" / "release.py"
+    script.parent.mkdir()
+    shutil.copy(ROOT / "scripts" / "release.py", script)
+    body = subprocess.check_output([sys.executable, script, "--release-body"], text=True)
+    assert body == subprocess.check_output([sys.executable, script, "--preview-body", "9.9.9"], text=True)
+    assert body == (
+        "**Cameras recover faster.**\n\n"
+        "[Full changelog](https://keystone.armstr.ng/docs/changelog/#v9.9.9) · "
+        f"[Compare changes](https://github.com/seeARMS/keystone/compare/v{APP_VERSION}...v9.9.9)\n"
+    )
     for changelog in (release["CHANGELOG"], release["HA_CHANGELOG"]):
         text = (tree / changelog).read_text()
         assert text.index("## 9.9.9") < text.index(f"## {APP_VERSION}"), changelog
@@ -68,3 +98,229 @@ def test_prepare_requires_notes_before_release_and_a_newer_version(tree):
     for version in ("9.9.9", "1.0", APP_VERSION):
         with pytest.raises(ValueError):
             release["prepare"](version, root=tree)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        NOTES + "\n" + NOTES.splitlines()[-1],
+        NOTES.replace("Cameras", "![Camera](camera.svg) Cameras"),
+        NOTES.replace("Cameras", "[Full changelog](https://keystone.armstr.ng/docs/changelog/#v9.9.9) Cameras"),
+        NOTES.replace(SHA[:7] + "`", "1234567`"),
+        NOTES.replace("### Fixes", "### Maintenance\n\n### Features"),
+        NOTES + "\n\n### Maintenance",
+        NOTES.replace(SHA, "1234567"),
+    ],
+)
+def test_preflight_rejects_bad_links_or_sections_before_editing(tree, bad):
+    with pytest.raises(ValueError):
+        release["prepare"]("9.9.9", bad, root=tree)
+    assert release["read_version"](tree) == APP_VERSION
+
+
+def test_duplicate_version_cannot_reuse_an_old_body(tree):
+    changelog = tree / release["CHANGELOG"]
+    changelog.write_text(changelog.read_text() + "\n## 9.9.9\n\nOld notes.\n")
+    with pytest.raises(ValueError, match="already appears"):
+        release["prepare"]("9.9.9", NOTES, root=tree)
+    assert release["read_version"](tree) == APP_VERSION
+
+
+@pytest.fixture
+def history(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import release_history
+
+    return release_history
+
+
+def test_history_uses_all_pages_peeled_tags_and_complete_ranges(history, tmp_path, monkeypatch):
+    second = "1234567" + "0" * 33
+    pages = [
+        [
+            dict(
+                tag_name=f"v0.1.{n}",
+                published_at=f"2026-01-0{n + 1}T20:00:00Z",
+                prerelease=False,
+                draft=False,
+            )
+        ]
+        for n in (1, 0)
+    ]
+    refs = (
+        f"{second} refs/heads/main\n{SHA} refs/tags/v0.1.0\n"
+        f"{'1' * 40} refs/tags/v0.1.1\n{second} refs/tags/v0.1.1^{{}}"
+    )
+    responses = {
+        ("git", "remote", "get-url", "origin"): "https://github.com/seeARMS/keystone.git",
+        ("git", "rev-parse", "--is-shallow-repository"): "false",
+        (
+            "gh",
+            "api",
+            "--paginate",
+            "--slurp",
+            "repos/seeARMS/keystone/releases?per_page=100",
+        ): json.dumps(pages),
+        ("git", "ls-remote", "origin", "refs/heads/main", "refs/tags/*"): refs,
+        ("git", "rev-parse", "--verify", "refs/tags/v0.1.0^{commit}"): SHA,
+        ("git", "rev-parse", "--verify", "refs/tags/v0.1.1^{commit}"): second,
+        ("git", "merge-base", "--is-ancestor", "refs/tags/v0.1.0", "refs/tags/v0.1.1"): "",
+        (
+            "git",
+            "log",
+            "--topo-order",
+            "--reverse",
+            "--format=%H %s",
+            "refs/tags/v0.1.0",
+        ): f"{SHA} root",
+        (
+            "git",
+            "log",
+            "--topo-order",
+            "--reverse",
+            "--format=%H %s",
+            "refs/tags/v0.1.0..refs/tags/v0.1.1",
+        ): f"{second} merge",
+    }
+    monkeypatch.setattr(history, "run", lambda *args: responses[args])
+    releases, _ = history.published(planning=True)
+    (tmp_path / "v0.1.0.md").write_text(NOTES)
+    (tmp_path / "v0.1.1.md").write_text(NOTES.replace(SHA, second).replace(SHA[:7], second[:7]))
+    omissions = tmp_path / "omissions"
+    omissions.write_text("")
+    result = history.replay(releases, tmp_path, omissions)
+    assert result == history.replay(releases, tmp_path, omissions)
+    assert result.index("2026-01-02") < result.index("2026-01-01")
+    assert result.count(NOTES) == 1
+    (tmp_path / "v0.1.1.md").write_text(NOTES)
+    with pytest.raises(ValueError, match="Missing"):
+        history.replay(releases, tmp_path, omissions)
+
+    remote = ("git", "ls-remote", "origin", "refs/heads/main", "refs/tags/*")
+    responses[remote] = refs + f"\n{second} refs/tags/v0.1.2"
+    with pytest.raises(ValueError, match="Unpublished"):
+        history.published(planning=True)
+    responses[remote] = refs.replace(f"{second} refs/tags", f"{SHA} refs/tags")
+    with pytest.raises(ValueError, match="mismatched"):
+        history.published(planning=True)
+    pages[0][0]["draft"] = True
+    responses[next(k for k in responses if k[0] == "gh")] = json.dumps(pages)
+    with pytest.raises(ValueError, match="draft"):
+        history.published(planning=True)
+
+
+def test_plan_requires_a_clean_current_published_base(history, monkeypatch, tmp_path):
+    from datetime import date
+
+    releases = {"v0.1.0": date(2026, 1, 1)}
+    responses = {
+        ("git", "status", "--porcelain"): "",
+        ("git", "rev-parse", "HEAD"): SHA,
+        ("git", "rev-parse", "origin/main"): SHA,
+        ("git", "tag", "--list", "v0.1.1"): "",
+    }
+    monkeypatch.setattr(history, "run", lambda *args: responses[args])
+    monkeypatch.setattr(history, "read_version", lambda: "0.1.0")
+    monkeypatch.setattr(history, "ROOT", tmp_path)
+    monkeypatch.setattr(history, "history", lambda previous, target: {SHA: "change"})
+    notes = tmp_path / "notes.md"
+    notes.write_text(NOTES)
+    (tmp_path / "CHANGELOG.md").write_text(
+        f"## 0.1.0\n\n{release['metadata']('0.1.0', releases['v0.1.0'])}\n\n{NOTES}\n"
+    )
+    history.plan(releases, SHA, "0.1.1", SHA, notes)
+    with pytest.raises(ValueError, match="not newer"):
+        history.plan(releases, SHA, "0.1.0", SHA, notes)
+    with pytest.raises(ValueError, match="current origin/main"):
+        history.plan(releases, SHA, "0.1.1", SHA[:7], notes)
+    responses[("git", "tag", "--list", "v0.1.1")] = "v0.1.1"
+    with pytest.raises(ValueError, match="already exists"):
+        history.plan(releases, SHA, "0.1.1", SHA, notes)
+    responses[("git", "status", "--porcelain")] = " M CHANGELOG.md"
+    with pytest.raises(ValueError, match="clean branch"):
+        history.plan(releases, SHA, "0.1.1", SHA, notes)
+
+
+def test_reader_preview_reuses_the_highlights_and_keeps_notices(tree, history):
+    second = "bcdef00" + "2" * 33
+    full = (
+        f"Live video recovers after a stall <!-- refs: {SHA[:7]} -->\n\n"
+        "> **Upgrade.** Check your camera settings.\n\n"
+        f"- **Pick a stream** for each camera. <!-- refs: {second[:7]} -->\n\n"
+        "### Features\n\n"
+        f"- You can select the stream. [`{second[:7]}`]({release['COMMITS']}{second})\n\n"
+        + NOTES.partition("\n\n")[2]
+    )
+    release["prepare"]("9.9.9", full, root=tree)
+    assert release["release_notes"]("9.9.9", tree) == full
+    assert release["release_body"]("9.9.9", tree) == (
+        "**Live video recovers after a stall**\n\n"
+        "> **Upgrade.** Check your camera settings.\n\n"
+        "- **Pick a stream** for each camera.\n\n"
+        "[Full changelog](https://keystone.armstr.ng/docs/changelog/#v9.9.9) · "
+        f"[Compare changes](https://github.com/seeARMS/keystone/compare/v{APP_VERSION}...v9.9.9)"
+    )
+    history.check_coverage(full, {SHA, second})
+    with pytest.raises(ValueError, match="Missing"):
+        history.check_coverage(full, {SHA, second, "e" * 40})
+    for invalid in [
+        full.replace("refs: abcdef0", "refs: deadbee"),
+        full.replace("refs: abcdef0", "refs: bcdef00"),
+        full.replace(" <!-- refs: bcdef00 -->", ""),
+        full.replace("refs: abcdef0", "refs: abcdef0 abcdef0"),
+        full.replace("### Fixes", "> **Upgrade.** Misplaced notice.\n\n### Fixes"),
+        full + "\n" + NOTES.splitlines()[-1],
+    ]:
+        with pytest.raises(ValueError):
+            release["note_commits"](invalid)
+
+
+def test_preview_never_prepares_a_version(tree):
+    script = tree / "scripts/release.py"
+    script.parent.mkdir()
+    shutil.copy(ROOT / "scripts/release.py", script)
+    before = [(tree / path).read_bytes() for path in release["VERSIONED_FILES"]]
+    command = [sys.executable, script, "--preview-body", APP_VERSION]
+    assert subprocess.check_output(command, text=True) == release["release_body"](APP_VERSION, tree) + "\n"
+    assert subprocess.run([*command, "9.9.9"], capture_output=True).returncode != 0
+    assert [(tree / path).read_bytes() for path in release["VERSIONED_FILES"]] == before
+
+
+def test_single_outcome_has_no_filler_or_empty_list(tree):
+    one = NOTES.replace("Cameras recover faster.", "Camera recovery <!-- refs: abcdef0 -->")
+    release["prepare"]("9.9.9", one, root=tree)
+    assert release["release_body"]("9.9.9", tree).startswith("**Camera recovery**\n\n[Full changelog]")
+
+
+
+def test_release_footers_follow_the_published_sequence(tree, history, monkeypatch):
+    from datetime import date
+
+    versions = ["1.0.0", "0.9.8", "0.8.2"]
+    published = {f"v{v}": date(2026, 1, 1) for v in reversed(versions)}
+    file = tree / "CHANGELOG.md"
+    sections = [
+        f"## {v}\n\n{release['metadata'](v, published['v' + v])}\n\n{NOTES}\n\n"
+        for v in versions
+    ]
+    file.write_text("".join(sections))
+    assert release["release_body"]("0.9.8", tree).endswith(
+        "[Full changelog](https://keystone.armstr.ng/docs/changelog/#v0.9.8) · "
+        "[Compare changes](https://github.com/seeARMS/keystone/compare/v0.8.2...v0.9.8)"
+    )
+    assert release["release_body"]("0.8.2", tree) == (
+        "**Cameras recover faster.**\n\n[Full changelog](https://keystone.armstr.ng/docs/changelog/#v0.8.2)"
+    )
+    monkeypatch.setattr(history, "ROOT", tree)
+    file.write_text(sections[0] + sections[2])
+    with pytest.raises(ValueError, match="differ from published"):
+        history.replay(published, None, history.OMISSIONS)
+    for malformed in [
+        sections[0] + sections[0],
+        "".join(reversed(sections)),
+        sections[0].replace("/tag/v1.0.0", "/tag/v0.9.8"),
+        sections[0] + "[GitHub release](https://github.com/seeARMS/keystone/releases/tag/v1.0.0)",
+    ]:
+        file.write_text(malformed)
+        with pytest.raises(ValueError):
+            release["release_body"]("1.0.0", tree)

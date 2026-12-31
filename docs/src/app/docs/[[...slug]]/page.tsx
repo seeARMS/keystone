@@ -1,3 +1,6 @@
+import type { ComponentProps } from 'react';
+import { ReleaseAnchor } from '@/components/release-anchor';
+import art from '@/lib/release-art.json';
 import { source } from '@/lib/source';
 import {
   DocsBody,
@@ -14,7 +17,30 @@ import { getMDXComponents } from '@/components/mdx';
 import type { Metadata } from 'next';
 import { createRelativeLink } from 'fumadocs-ui/mdx';
 import { buildPageSchema } from '@/lib/schema';
-import { AUTHOR, SITE, gitConfig, markdownUrl, repoUrl } from '@/lib/shared';
+import { AUTHOR, SITE, contentPath, gitConfig, markdownUrl, repoUrl } from '@/lib/shared';
+
+const illustrations = new Map(Object.entries(art));
+
+function ReleaseParagraph({ latest, ...props }: ComponentProps<'p'> & { latest: string; 'data-release'?: string }) {
+  const tag = props['data-release'];
+  const image = tag && illustrations.get(tag);
+  return (
+    <>
+      <p {...props} />
+      {image && (
+        <img
+          className="release-art"
+          src={`/docs/images/releases/${tag}.svg`}
+          alt={image[1]}
+          width={900}
+          height={222}
+          decoding="async"
+          loading={latest === `#${tag}` ? 'eager' : 'lazy'}
+        />
+      )}
+    </>
+  );
+}
 
 export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const params = await props.params;
@@ -23,7 +49,10 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
 
   const { body: MDX, toc } = await page.data.load();
   const md = markdownUrl(page.url);
-  const file = `${gitConfig.contentDir}/${page.path}`;
+  const changelog = page.path === 'changelog.mdx';
+  const Link = createRelativeLink(source, page);
+  const latest = toc.find((item) => item.depth === 2)?.url ?? '';
+  const file = contentPath(page.path);
   const schema = buildPageSchema({
     url: page.url,
     slugs: page.slugs,
@@ -34,24 +63,43 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
     hasPage: (slugs) => Boolean(source.getPage(slugs)),
   });
 
+  const actions = (
+    <div className={changelog ? 'flex items-center gap-2' : 'flex flex-row flex-wrap items-center gap-2 border-b pb-6'}>
+      <MarkdownCopyButton markdownUrl={md} />
+      <ViewOptionsPopover
+        markdownUrl={md}
+        githubUrl={`${repoUrl}/blob/${gitConfig.branch}/${file}`}
+        pageUrl={`${SITE}${page.url}/`}
+      />
+    </div>
+  );
+
   return (
-    <DocsPage toc={toc} full={page.data.full}>
+    <DocsPage toc={changelog ? toc.filter((item) => item.depth === 2) : toc} full={page.data.full}>
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(schema).replace(/</g, '\\u003c') }}
       />
-      <DocsTitle>{page.data.title}</DocsTitle>
-      <DocsDescription className="mb-0">{page.data.description}</DocsDescription>
-      <div className="flex flex-row flex-wrap items-center gap-2 border-b pb-6">
-        <MarkdownCopyButton markdownUrl={md} />
-        <ViewOptionsPopover
-          markdownUrl={md}
-          githubUrl={`${repoUrl}/blob/${gitConfig.branch}/${file}`}
-          pageUrl={`${SITE}${page.url}/`}
+      {changelog ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-5">
+          <DocsTitle id="changelog" className="mb-0">{page.data.title}</DocsTitle>
+          {actions}
+        </div>
+      ) : (
+        <>
+          <DocsTitle>{page.data.title}</DocsTitle>
+          <DocsDescription className="mb-0">{page.data.description}</DocsDescription>
+          {actions}
+        </>
+      )}
+      <DocsBody className={changelog ? 'changelog' : undefined}>
+        {changelog && <ReleaseAnchor />}
+        <MDX
+          components={getMDXComponents({
+            a: Link,
+            ...(changelog && { p: (props) => <ReleaseParagraph latest={latest} {...props} /> }),
+          })}
         />
-      </div>
-      <DocsBody>
-        <MDX components={getMDXComponents({ a: createRelativeLink(source, page) })} />
       </DocsBody>
       <PageAuthorFooter editLink={<EditOnGitHub href={`${repoUrl}/edit/${gitConfig.branch}/${file}`} />} />
     </DocsPage>

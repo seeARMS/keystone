@@ -28,6 +28,15 @@ for (const name of await readdir(docs, { recursive: true })) {
   pages.set(path, { ids, links });
 }
 
+// GitHub notes deep-link to the version. Each heading must link back to that release once.
+const changelog = await readFile(new URL('../../CHANGELOG.md', import.meta.url), 'utf8');
+const entryPage = pages.get('/docs/changelog/');
+assert.ok(entryPage, 'Missing the changelog page');
+const tags = [...changelog.matchAll(/^## (.+)$/gm)].map(([, version]) => `v${version}`);
+const releases = 'https://github.com/seeARMS/keystone/releases/tag/';
+assert.deepEqual(entryPage.links.filter((url) => url.startsWith(releases)), tags.map((tag) => releases + tag));
+for (const tag of tags) assert.ok(entryPage.ids.has(tag), `Missing changelog anchor #${tag}`);
+
 const broken = [];
 for (const [from, { links }] of pages) {
   for (const link of new Set(links)) {
