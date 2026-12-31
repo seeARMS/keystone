@@ -89,6 +89,7 @@ aiport:
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
   flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
   substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
+  h265_passthrough: false           # Send H.265 camera streams to Protect unchanged (needs FFmpeg 6.1+); H.264 is unaffected
   transcode_bitrate_kbps: 8000      # VA-API relay target in kbps (bitrate mode only)
   transcode_maxrate_kbps: 12000     # Maximum in kbps, at least the target
   # Optional second look at YOLOX animal candidates using the existing search CLIP encoder.

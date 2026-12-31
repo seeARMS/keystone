@@ -355,6 +355,11 @@ class PairedCameraState:
         return len(self.analyzer_drops)
 
     @property
+    def relays_hevc(self) -> bool:
+        """Whether the relay passes H.265 through, which the motion replay buffer cannot hold."""
+        return getattr(self.relay, "hevc", False) is True
+
+    @property
     def has_selected_motion_subscription(self) -> bool:
         return self.camera_motion_selected and self.motion_subscription == "subscribed"
 
@@ -2517,7 +2522,8 @@ class AiPortService:
         cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
-            cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
+            cam.motion_uses_relay_clock and not cam.relays_hevc
+            and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
         # Replay uses packet receipt times. Keep the RTCP clock on the live reader.
         use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam)
@@ -2617,12 +2623,31 @@ class AiPortService:
             local_consumers_wanted=local_consumers_wanted,
             local_only=cam.ui_stream,
             vaapi_transcode=self._relay_vaapi_transcode(),
+            h265_passthrough=self.config.aiport.h265_passthrough,
+            on_hevc=lambda: self._keep_frame_detection(cam),
         )
         for channel, (destination, stream_name) in cam.channels.items():
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):
                 relay.set_channel(channel, destination, stream_name)
         relay.motion_video = cam.motion_video
         return relay
+
+    def _keep_frame_detection(self, cam: PairedCameraState) -> None:
+        """Take detection back from the camera's alarm once its relay turns out to pass H.265 through.
+
+        The replay buffer holds H.264 only, so an alarm would leave the analyzer waiting with no
+        frames to replay. The saved selection stays for when the camera sends H.264 again.
+        """
+        if not cam.camera_motion_selected:
+            return
+        now_ms = self._motion_clocks(cam)[2]
+        cam.basic_motion.clear()
+        cam.motion_edges.clear()
+        cam.motion_edges.append((None, now_ms))  # End the alarm's level on the frame timeline.
+        cam.camera_motion_selected = False
+        if cam.motion_video is not None:
+            cam.motion_video.enabled = False
+            cam.motion_video.reset(now_ms)
 
     @staticmethod
     def _clear_substream_state(cam: PairedCameraState) -> None:
@@ -2651,6 +2676,7 @@ class AiPortService:
             camera_clock=False,
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
+            h265_passthrough=self.config.aiport.h265_passthrough,
         )
         relay_box.append(relay)
         return relay
@@ -2806,7 +2832,9 @@ class AiPortService:
         self, cam: PairedCameraState, stream_url: str
     ) -> bool:
         try:
-            sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            sub = await discover_onvif_substream(
+                stream_url, main_width=cam.width, allow_h265=self.config.aiport.h265_passthrough
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2816,9 +2844,9 @@ class AiPortService:
         if sub is None:
             return False
 
-        # Probe the substream relay for a valid H.264 sequence header + keyframe before
-        # moving video2/video3 off cam.relay so single-session or non-H.264 substreams
-        # never black out live view.
+        # Probe the substream relay for a valid sequence header + keyframe (H.264, or H.265 with
+        # h265_passthrough) before moving video2/video3 off cam.relay so single-session or
+        # unsupported substreams never black out live view.
         async with self._cameras_lock:
             if (
                 self._stopping
@@ -3421,6 +3449,10 @@ class AiPortService:
             nonlocal last_notice_ms
             if not self._is_current(epoch) or not self._camera_active(cam):
                 return False
+            if cam.relays_hevc and cam.motion_subscription == "ambiguous-source":
+                # Frames already drive detection. Forget the saved choice so H.264 doesn't restore it.
+                self.store.set_motion_source(normalize_camera_id(cam.device_id), False)
+                return active is None
             if active is None and not cam.camera_motion_selected and cam.motion_subscription != "subscribed":
                 return False  # The listener starts unknown, before it has seen any property.
             _, stream_ms, receipt_ms = self._motion_clocks(cam)
@@ -3429,7 +3461,7 @@ class AiPortService:
             if age > MAX_NOTIFICATION_AGE_MS or notice_ms < max(last_notice_ms, cam.motion_not_before_ms or 0):
                 return False
             last_notice_ms = notice_ms
-            if active is not True and not cam.camera_motion_selected:
+            if not cam.camera_motion_selected and (active is not True or cam.relays_hevc):
                 return True  # Accept the timestamp while frame detection remains in control.
             occurrence_ms = notice_ms if age <= stream_ms or cam.motion_uses_relay_clock else receipt_ms
             if cam.motion_video is not None:
