@@ -33,9 +33,9 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
-from itertools import chain, count
+from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from PIL import Image
@@ -633,12 +633,16 @@ class PlateObservation:
         owners = read._other_trackers | {read.vehicle_tracker_id}
         return cls(read.timestamp_ms, read.box_norm, voted_text or read.text, owners)
 
-    def at_stationary_plate(self, plate: PlateDetection) -> bool:
-        # Two reads can both match the parked position without matching each other.
+    def ownership(self, plate: PlateDetection) -> Literal["support", "conflict", "unrelated"]:
+        """Assess the raw read before discarding other locations or weaker spellings."""
         anchor = plate._stationary_anchor or plate.box_norm
-        return (
-            plate.vehicle_tracker_id in self.trackers or self.text == plate.text
-        ) and _is_stationary_plate_box(anchor, self.box_norm)
+        same_tracker = plate.vehicle_tracker_id in self.trackers
+        if not _is_stationary_plate_box(anchor, self.box_norm):
+            # Even a losing read can show the named plate moving on this track.
+            return "conflict" if same_tracker and self.text == plate.text else "unrelated"
+        if not same_tracker:
+            return "conflict" if same_plate_text(self.text, plate.text) else "unrelated"
+        return "support" if len(self.trackers) == 1 else "conflict"
 
 
 @dataclass
@@ -656,12 +660,16 @@ class PlateEventResult:
         """Keep both pre-vote detections and the timed contributors under their voted text."""
         if max(self.detections, len(self.suppressed_plates)) > MAX_PLATE_OWNERSHIP_CHECKS:
             return None
-        # Preserve frame order so the shared work budget doesn't depend on hash order.
-        suppressed = (
-            observation for plate in self.suppressed_plates
-            for observation in plate._contributors or (PlateObservation.from_read(plate),)
-        )
-        return list(dict.fromkeys(chain(self._observations, suppressed)))
+        # Only timed origins establish where each tracker actually saw the plate.
+        # A result's union of tracker IDs need not all belong to its chosen crop.
+        observations = dict.fromkeys(self._observations)
+        for plate in self.suppressed_plates:
+            if plate._contributors:
+                observations.update(dict.fromkeys(plate._contributors))
+            else:
+                owners = frozenset({plate.vehicle_tracker_id})
+                observations[PlateObservation(plate.timestamp_ms, plate.box_norm, plate.text, owners)] = None
+        return list(observations)
 
     @property
     def best(self) -> PlateDetection | None:
@@ -832,10 +840,17 @@ def same_plate_text(first: str, second: str) -> bool:
 def vehicle_boxes_show_motion(
     a: tuple[float, float, float, float], b: tuple[float, float, float, float]
 ) -> bool:
-    # Normalizing the edges and computing areas can put exact 80% overlap a few
-    # floating-point steps below the cutoff. Only vehicle motion uses this tolerance.
-    overlap = _iou(a, b)
-    if overlap < 0.80 and not math.isclose(overlap, 0.80, rel_tol=0, abs_tol=16 * math.ulp(1.0)):
+    # IoU < 4/5 iff 9 * intersection < 4 * (area A + area B). Bound roundoff
+    # in each area by the normalized edge precision times its width plus height.
+    # A fixed tolerance on the ratio loses precision as a box gets narrower.
+    iw = min(a[2], b[2]) - max(a[0], b[0])
+    ih = min(a[3], b[3]) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return True
+    aw, ah = a[2] - a[0], a[3] - a[1]
+    bw, bh = b[2] - b[0], b[3] - b[1]
+    area_error = math.ulp(1.0) * (9 * (iw + ih) + 4 * (aw + ah + bw + bh))
+    if 9 * iw * ih + area_error < 4 * (aw * ah + bw * bh):
         return True
     # Subtract corresponding edges first so reversing the boxes only changes the signs.
     dx = ((a[0] - b[0]) + (a[2] - b[2])) / 2

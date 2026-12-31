@@ -1215,7 +1215,7 @@ def _contains_plate(bounds: _Box, plate_box: _Box) -> bool:
 class _VehicleEvidence:
     observations: list[PlateObservation]
     positions: dict[int, set[_Box]]
-    names: dict[tuple[str, int], dict[int | None, set[_Box]]]
+    name_times: dict[tuple[str, int], set[int | None]]
     by_time: dict[int | None, set[tuple[int, _Box]]] = field(default_factory=dict)
     ownership_checks: int = MAX_PLATE_OWNERSHIP_CHECKS
     motion_pairs: int = _MAX_VEHICLE_MOTION_PAIRS
@@ -1226,39 +1226,43 @@ class _VehicleEvidence:
             return False
         self.ownership_checks -= len(self.observations)
         readings: dict[int | None, set[_Box]] = {}
-        owner = {tracker}
         for observation in self.observations:
-            if not observation.at_stationary_plate(plate):
+            ownership = observation.ownership(plate)
+            if ownership == "unrelated":
                 continue
-            if observation.trackers != owner:
+            if ownership == "conflict" or observation.timestamp_ms is None:
                 return False
             readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)
 
-        named = self.names[plate.text, tracker]
-        if not readings or not named:
+        name_times = self.name_times[plate.text, tracker]
+        if not readings or not name_times:
             return False
         # At a named time with no local read (e.g. after lock), any observed
         # position could apply. At a known read time use that frame's positions.
         positions = set().union(*readings.values())
-        for ts in named:
-            if ts is None or ts not in readings:
-                readings[ts] = positions
-        for ts, plate_boxes in readings.items():
-            # An untimed region could coincide with any read, and vice versa.
-            times = self.by_time if ts is None else (ts, None)
-            for time_ms in times:
-                group = self.by_time.get(time_ms, ())
-                cost = len(group) * len(plate_boxes)
-                if cost > self.ownership_checks:
-                    return False
-                self.ownership_checks -= cost
-                named_boxes = named.get(time_ms, ())
-                for tid, box in group:
-                    if tid != tracker and any(_contains_plate(box, p) for p in plate_boxes):
+        for ts in name_times:
+            readings.setdefault(ts, positions)
+        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items())
+
+    def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:
+        """Require an unpadded owner at this time. Untimed competitors can coincide with any read."""
+        owner_found = False
+        times = self.by_time if ts is None else (ts, None)
+        for time_ms in times:
+            group = self.by_time.get(time_ms, ())
+            cost = len(group) * len(plate_boxes)
+            if cost > self.ownership_checks:
+                return False
+            self.ownership_checks -= cost
+            for tid, box in group:
+                if tid != tracker:
+                    if any(_contains_plate(box, p) for p in plate_boxes):
                         return False
-                    if tid == tracker and box in named_boxes and not all(_contains_plate(box, p) for p in plate_boxes):
+                elif time_ms == ts:
+                    if not all(_contains_plate(box, p) for p in plate_boxes):
                         return False
-        return True
+                    owner_found = True
+        return owner_found
 
     def stationary(self, tracker: int) -> bool:
         boxes = self.positions.get(tracker)
@@ -1278,7 +1282,7 @@ def _vehicle_evidence(
     observations = result.ownership_observations()
     if observations is None:
         return None
-    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: {} for k in candidates})
+    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: set() for k in candidates})
     for source in _VEHICLE_META_SOURCES:
         if source not in body:
             continue
@@ -1314,8 +1318,8 @@ def _vehicle_evidence(
                     elif tid in evidence.positions:
                         evidence.positions[tid].add(box)
                         for name in _vehicle_names(roi):
-                            if (named := evidence.names.get((name, tid))) is not None:
-                                named.setdefault(ts, set()).add(box)
+                            if (times := evidence.name_times.get((name, tid))) is not None:
+                                times.add(ts)
     return evidence
 
 
@@ -1326,6 +1330,7 @@ def _protect_vehicle_name_filter(
     enabled: bool,
     dropped_plates: Sequence[PlateDetection],
     local_plate_aliases: Sequence[PlateDetection],
+    rejected_texts: Iterable[str] = (),
 ) -> _VehicleNameFilter | None:
     """Check each raw name against this job's plate detections before display-name mapping."""
     suppressed = result.suppressed_plates if result else []
@@ -1337,13 +1342,17 @@ def _protect_vehicle_name_filter(
     if enabled and result is not None and suppressed:
         # Keep evidence from both sides of the optional second read.
         reads = [*result.plates, *dropped_plates, *local_plate_aliases]
-        kept_texts = {p.text for p in reads}
+        conflicting_texts = {p.text for p in reads}
+        conflicting_texts.update(rejected_texts)
         kept_trackers = {p.vehicle_tracker_id for p in reads}
         for read in reads:
             kept_trackers.update(read._other_trackers)
         for plate in suppressed:
             tid = plate.vehicle_tracker_id
-            if tid is None or plate.text in kept_texts or tid in kept_trackers:
+            if tid is None or plate.text in conflicting_texts or tid in kept_trackers:
+                continue
+            if not plate._contributors and (plate._other_trackers or len(plate.observed_boxes) > 1):
+                # A summary alone cannot place multiple positions or origins in time.
                 continue
             candidates.setdefault(plate.text, {}).setdefault(tid, []).append(plate)
 
@@ -4756,6 +4765,7 @@ class WorkerService:
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
         dropped_plates: list[PlateDetection] = []
         local_plate_aliases: list[PlateDetection] = []
+        rejected_texts: set[str] = set()
         if plate_result is not None:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
             if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
@@ -4763,19 +4773,23 @@ class WorkerService:
                 budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
                 try:
                     async with asyncio.timeout(budget):
-                        reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                        results = await asyncio.gather(
+                            *(self.lpr_reader.read_with_evidence(plate) for plate in local_reads)
+                        )
                 except TimeoutError:
                     LOG.warning(
                         "OpenAI plate reader ran out of time for event=%s; keeping local reads", event_id
                     )
-                    reads = local_reads
-                plate_result.plates = []
-                for local, read in zip(local_reads, reads, strict=True):
-                    if read is None:
-                        dropped_plates.append(local)
-                    else:
-                        plate_result.plates.append(read)
-                        if local.text != read.text:
+                else:
+                    plate_result.plates = []
+                    for local, result in zip(local_reads, results, strict=True):
+                        if result.plate is None:
+                            # Rejected replies can only veto suppression, never become a read.
+                            rejected_texts.update(result.legible)
+                            dropped_plates.append(local)
+                            continue
+                        plate_result.plates.append(result.plate)
+                        if local.text != result.plate.text:
                             local_plate_aliases.append(local)
             self.lpr_plates += len(plate_result.plates)
         has_unreported_plates = bool(dropped_plates or (plate_result and plate_result.suppressed_plates))
@@ -4797,6 +4811,7 @@ class WorkerService:
                 enabled=self.config.lpr.stationary_apply_to_protect,
                 dropped_plates=dropped_plates,
                 local_plate_aliases=local_plate_aliases,
+                rejected_texts=rejected_texts,
             ),
         )
         direct_identities = self._merge_identities(

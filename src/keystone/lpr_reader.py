@@ -8,7 +8,7 @@ import json
 import logging
 from collections import Counter
 from contextlib import nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +48,14 @@ def _image_url(crop: bytes) -> str:
         buf = BytesIO()
         enhance_plate_crop(img).save(buf, format="PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@dataclass(frozen=True, slots=True)
+class PlateReadResult:
+    """The accepted read and the independent evidence from all legible crops."""
+
+    plate: PlateDetection | None
+    legible: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
 class OpenAIPlateReader:
@@ -90,9 +98,12 @@ class OpenAIPlateReader:
         )
 
     async def read(self, local: PlateDetection) -> PlateDetection | None:
+        return (await self.read_with_evidence(local)).plate
+
+    async def read_with_evidence(self, local: PlateDetection) -> PlateReadResult:
         crops = local.vote_crops or ((local.crop_jpeg,) if local.crop_jpeg else ())
         if not crops:
-            return local
+            return PlateReadResult(local)
         # Direct reads outside a started worker own their session for the duration of the read.
         async with (
             nullcontext(self._session) if self._session is not None else self._new_session()
@@ -101,7 +112,7 @@ class OpenAIPlateReader:
                 *(self._read_crop(session, crop) for crop in crops[: self.config.openai_max_crops])
             )
         errors = [error for _, error in results if error]
-        legible = {text for text, _ in results if text}
+        legible = frozenset(text for text, _ in results if text)
         plate = local
         if len(errors) == len(results):
             outcome = "fallback"
@@ -112,7 +123,7 @@ class OpenAIPlateReader:
             outcome = "conflict" if legible else "unreadable"
             plate = None
         else:
-            text = legible.pop()
+            (text,) = legible
             outcome = "confirmed" if text == local.text else "corrected"
             if text != local.text:
                 candidates = [(text, local.confidence), (local.text, local.confidence)]
@@ -128,7 +139,7 @@ class OpenAIPlateReader:
             LOG.info("OpenAI plate reader %s %s -> %s", outcome, local.text, plate.text)
         else:
             LOG.info("OpenAI plate reader %s for %s", outcome, local.text)
-        return plate
+        return PlateReadResult(plate, legible)
 
     async def _read_crop(
         self, session: aiohttp.ClientSession, crop: bytes

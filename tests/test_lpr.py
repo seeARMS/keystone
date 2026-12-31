@@ -1336,12 +1336,12 @@ async def test_stationary_protect_name(
     tmp_path, lpr_callback_server, caplog, enabled, key, raw, changes, skip,
 ):
     caplog.set_level(logging.DEBUG, logger="keystone.worker")
-    parked = _plate("ABC1234", 0.93, 12345)
+    body = _vehicle_body()
+    parked = _plate("ABC1234", 0.93, 12345, body["vehicleMeta"][0]["ts"])
     worker, _, vision = _lpr_worker(tmp_path, [parked], native=False)
     worker.config.vehicles[parked.text] = "Parked van"
     worker.config.lpr.stationary_apply_to_protect = enabled
     url, _ = lpr_callback_server
-    body = _vehicle_body()
     rois = body["vehicleMeta"][0]["roi"]
     async with aiohttp.ClientSession() as session:
         worker._session = session
@@ -1367,14 +1367,14 @@ async def test_stationary_protect_name(
 
 
 @pytest.mark.parametrize("conflict", ["other_roi", "kept_read", "kept_tracker", "person"])
-async def test_stationary_protect_preserves_independent_evidence(tmp_path, lpr_callback_server, conflict):
-    parked = _plate("ABC1234", 0.93, 12345)
+async def test_stationary_protect_preserves_independent_evidence(
+    tmp_path, lpr_callback_server, named_parked_vehicle, conflict,
+):
+    body, parked = named_parked_vehicle
     worker, recognizer, _ = _lpr_worker(tmp_path, [parked], native=False)
     worker.config.lpr.stationary_apply_to_protect = True
     url, _ = lpr_callback_server
-    body = _vehicle_body()
     rois = body["vehicleMeta"][0]["roi"]
-    rois[0]["matchedName"] = parked.text
     async with aiohttp.ClientSession() as session:
         worker._session = session
         await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
@@ -1411,8 +1411,8 @@ def named_parked_vehicle():
     return body, parked
 
 
-async def _run_stationary_protect_event(worker, body, parked, url):
-    worker.config.lpr.stationary_apply_to_protect = True
+async def _run_stationary_protect_event(worker, body, parked, url, *, enabled=True):
+    worker.config.lpr.stationary_apply_to_protect = enabled
     worker._stationary_plates.record_plates(body["camera"], [parked])
     if worker.lpr_reader is not None:
         worker.lpr_reader.start()
@@ -1431,6 +1431,12 @@ def _assert_parked_identity(worker, vision, parked, keep):
     label = f"{name} (vehicle identified by UniFi Protect license plate)"
     assert (worker.recent_events[0]["identities"], vision.calls[-1]["vehicles"]) == (
         ([identity], [label]) if keep else ([], [])
+    )
+
+
+def _plate_at(plate, coord, **changes):
+    return dataclasses.replace(
+        plate, box_norm=worker_mod._pad_xywh_1000(coord, margin=0), box_1000=tuple(coord), **changes,
     )
 
 
@@ -1723,6 +1729,73 @@ async def test_stationary_protect_name_after_lock(
 
 
 @pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("case", ["left", "right", "inside", "no_time", "no_owner"])
+async def test_stationary_protect_owner_at_read_time(
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, case,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    later = {**roi, "coord": [180 if case == "left" else 220, 250, 500, 600]}
+    del roi["matchedName"]
+    body["vehicleMeta"].append({"ts": first["ts"] + 1000, "roi": [later]})
+    # The first scan can see beyond the vehicle through the search padding.
+    x = {"left": 190, "right": 600}.get(case, 400)
+    parked = _plate_at(parked, [x, 560, 110, 75])
+    if case == "no_time":
+        parked.timestamp_ms = None
+    elif case == "no_owner":
+        parked.timestamp_ms -= 1000
+    worker, _, vision = _lpr_worker(tmp_path, [], native=native)
+    worker.lpr = _ready_recognizer()
+    monkeypatch.setattr(worker.lpr, "detect_plates_in_frame_sync", lambda *args, **kw: [parked])
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    assert worker.recent_events[0]["plates"]["framesScanned"] == 1
+    _assert_parked_identity(worker, vision, parked, case != "inside")
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("same_track,text,x,keep", [
+    pytest.param(True, "ABC1234", 480, True, id="moved"),
+    pytest.param(True, "ABC1234", 400, False, id="stationary"),
+    pytest.param(False, "ABC1234", 400, True, id="exact"),
+    pytest.param(False, "ABC123X", 400, True, id="near"),
+    pytest.param(False, "XYZ9876", 400, False, id="unrelated"),
+    pytest.param(False, "ABC123X", 480, False, id="near_elsewhere"),
+])
+async def test_stationary_protect_losing_read(
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, same_track, text, x, keep,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    ts = first["ts"] + 1000
+    tracker = parked.vehicle_tracker_id if same_track else 77
+    later = {"trackerId": tracker, "coord": roi["coord"]}
+    if same_track:
+        later["matchedName"] = roi.pop("matchedName")
+    body["vehicleMeta"].append({"ts": ts, "roi": [later]})
+
+    initial = _plate_at(parked, [400, 560, 100, 80], confidence=0.86)
+    loser = _plate_at(_plate(text, 0.76, tracker, ts), [x, 560, 100, 80])
+    rival = _plate_at(_plate("VIS789", 0.80, tracker, ts), [320, 350, 100, 80])
+    assert lpr_mod._vote_weight(loser) < lpr_mod._vote_weight(rival) < lpr_mod._vote_weight(initial)
+    reads = iter([[initial], [loser, rival]])
+    worker, _, vision = _lpr_worker(tmp_path, [], native=native)
+    worker.lpr = _ready_recognizer()
+    monkeypatch.setattr(worker.lpr, "detect_plates_in_frame_sync", lambda *args, **kw: next(reads))
+    url, received = lpr_callback_server
+    await _run_stationary_protect_event(worker, body, initial, url)
+    recent = worker.recent_events[0]
+    assert recent["plates"]["detections"] == 3
+    assert [p["plate"] for p in recent["plates"]["plates"]] == ([] if same_track else [rival.text])
+    assert ("lpr" in received[0]["parts"]) == (native and not same_track)
+    name = worker.config.vehicles[parked.text]
+    assert any(i["source"] == "protect" and i["name"] == name for i in recent["identities"]) == keep
+    assert (f"{name} (vehicle identified by UniFi Protect license plate)" in vision.calls[-1]["vehicles"]) == keep
+
+
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("case", ["enclosing", "outside", "different_time", "lower_confidence", "untimed"])
 async def test_stationary_protect_single_detection_ownership(
     tmp_path, lpr_callback_server, named_parked_vehicle, native, case,
@@ -1821,6 +1894,60 @@ def test_vehicle_motion_fractional_boundary():
         assert lpr_mod.vehicle_boxes_show_motion(start, end) is (dx > 0.02)
 
 
+@pytest.mark.parametrize("width", [16.79, 16.8, 16.81])
+@pytest.mark.parametrize("origin", [12, 496, 782])
+def test_narrow_vehicle_overlap(width, origin):
+    for axis in (0, 1):
+        wide = [250, 250, 40, 40]
+        wide[axis], wide[axis + 2] = origin, 21
+        narrow = wide.copy()
+        narrow[axis + 2] = width
+        a, b = (worker_mod._pad_xywh_1000(box, margin=0) for box in (wide, narrow))
+        assert lpr_mod.vehicle_boxes_show_motion(a, b) is (width < 16.8)
+        assert lpr_mod.vehicle_boxes_show_motion(b, a) is (width < 16.8)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("start,end,plate_box,shift,moving", [
+    ([200, 250, 300, 180], [200, 270, 300, 180], [300, 300, 70, 50], (0, 20), False),
+    ([170, 250, 500, 600], [205, 250, 500, 600], [350, 520, 70, 60], (35, 0), True),
+    *[([496, 250, 21, 40], [496, 250, w, 40], [498, 253, 12, 11], (0, 22), w < 16.8)
+      for w in (16.79, 16.8, 16.81)],
+])
+async def test_vehicle_motion_multipart_default_off(
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, reverse, start, end, plate_box, shift, moving,
+):
+    body, parked = named_parked_vehicle
+    x, y, w, h = plate_box
+    shifted = [x + shift[0], y + shift[1], w, h]
+    if reverse:
+        start, end = end, start
+        plate_box, shifted = shifted, plate_box
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    del roi["matchedName"]
+    roi["coord"] = start
+    ts = first["ts"] + 1000
+    body["vehicleMeta"].append({"ts": ts, "roi": [{**roi, "coord": end}]})
+    initial = _plate_at(parked, plate_box)
+    reads = iter([[initial], [_plate_at(parked, shifted, timestamp_ms=ts)]])
+    worker, _, _ = _lpr_worker(tmp_path, [])
+    assert not worker.config.lpr.stationary_apply_to_protect
+    worker.lpr = _ready_recognizer()
+    monkeypatch.setattr(worker.lpr, "detect_plates_in_frame_sync", lambda *args, **kw: next(reads))
+    url, received = lpr_callback_server
+    await _run_stationary_protect_event(worker, body, initial, url, enabled=False)
+    assert worker.recent_events[0]["plates"]["framesScanned"] == 1 + moving
+    parts = received[0]["parts"]
+    if moving:
+        assert set(parts) == {"ram", "lpr", "920001"}
+        assert parts["920001"]["data"].startswith(b"\xff\xd8")
+        payload = json.loads(parts["lpr"]["data"])
+        assert payload["lprAttrs"][str(parked.vehicle_tracker_id)]["matchedName"] == parked.text
+    else:
+        assert set(parts) == {"ram"}
+
+
 @pytest.mark.parametrize(
     "case", ["disabled", "unnamed", "wrong_text", "wrong_tracker", "outside", "conflict", "repeated", "dense"],
 )
@@ -1828,7 +1955,8 @@ def test_stationary_protect_lazy_comparisons(monkeypatch, named_parked_vehicle, 
     body, parked = named_parked_vehicle
     named = body["vehicleMeta"][0]["roi"][0]
     body["vehicleMeta"] = [
-        {"ts": i, "roi": [{**named, "coord": [200 + i / 100, 250, 500, 600]}]} for i in range(100)
+        {"ts": parked.timestamp_ms + i, "roi": [{**named, "coord": [200 + i / 100, 250, 500, 600]}]}
+        for i in range(100)
     ]
     result = PlateEventResult(suppressed_plates=[parked])
     for entry in body["vehicleMeta"]:
@@ -1904,6 +2032,36 @@ async def test_stationary_protect_second_reader_conflict(
     if model_text and model_text != parked.text:
         labels.append(f"the vehicle with license plate {model_text} (read by license plate recognition)")
     assert (recent["identities"][:1], vision.calls[-1]["vehicles"]) == ([identity], labels)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("replies,keep", [
+    (("XYZ9876", "ABC1234"), True), (("ABC1234", "XYZ9876"), True), (("XYZ9876", "VIS789"), False),
+])
+async def test_stationary_protect_rejected_crop_evidence(
+    tmp_path, lpr_callback_server, openai_plate_server, named_parked_vehicle, native, replies, keep,
+):
+    responses = iter(replies)
+
+    async def answer(_payload):
+        return json.dumps({"plate": next(responses)})
+
+    base, requests = openai_plate_server(answer)
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    first["roi"].append({"trackerId": 77, "coord": [0, 0, 300, 300]})
+    visitor = _plate_at(
+        _plate("XYZ9876", 0.9, 77, first["ts"]), [100, 100, 100, 100], vote_crops=(_jpeg(), _jpeg((72, 36))),
+    )
+    worker, _, vision = _lpr_worker(tmp_path, [parked, visitor], native=native, openai_url=base)
+    url, received = lpr_callback_server
+    await _run_stationary_protect_event(worker, body, parked, url)
+    assert len(requests) == 2
+    assert worker.lpr_reader.status()["openaiOutcomes"] == {"conflict": 1}
+    assert set(received[0]["parts"]) == {"ram"}
+    assert worker._stationary_plates.is_stationary(body["camera"], visitor)
+    assert not worker._stationary_plates.is_stationary(body["camera"], dataclasses.replace(visitor, text=parked.text))
+    _assert_parked_identity(worker, vision, parked, keep)
 
 
 async def test_protect_vehicle_roi_debug_is_bounded_and_private(tmp_path, lpr_callback_server, caplog):
