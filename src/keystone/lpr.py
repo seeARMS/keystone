@@ -33,7 +33,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
-from itertools import count
+from itertools import chain, count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +56,7 @@ USER_AGENT = "keystone-lpr/1.0"
 LPR_TRACKER_ID_BASE = 920_000
 # AI Port stops re-scanning a vehicle track once a read at least this confident is locked in.
 LPR_LOCK_CONFIDENCE = 0.88
+MAX_PLATE_OWNERSHIP_CHECKS = 8192
 LPR_TOP_K = 3
 STATIONARY_PLATE_IOU = 0.45
 STATIONARY_PLATE_MAX_SHIFT = 0.05
@@ -610,6 +611,26 @@ class PlateVoteTracker:
         return _consensus(list(self._votes), self._formats)
 
 
+@dataclass(frozen=True, slots=True)
+class PlateObservation:
+    """A plate's location and possible owners, without its crop or OCR tensors."""
+
+    timestamp_ms: int | None
+    box_norm: tuple[float, float, float, float]
+    text: str
+    trackers: frozenset[int | None]
+
+    @classmethod
+    def from_read(cls, read: PlateDetection) -> PlateObservation:
+        owners = read._other_trackers | {read.vehicle_tracker_id}
+        return cls(read.timestamp_ms, read.box_norm, read.text, owners)
+
+    def matches(self, plate: PlateDetection) -> bool:
+        return (
+            plate.vehicle_tracker_id in self.trackers or self.text == plate.text
+        ) and _is_stationary_plate_box(plate.box_norm, self.box_norm)
+
+
 @dataclass
 class PlateEventResult:
     plates: list[PlateDetection] = field(default_factory=list)
@@ -619,6 +640,15 @@ class PlateEventResult:
     infer_ms: int = 0
     pre_process_ms: int = 0
     elapsed_ms: int = 0
+    _observations: list[PlateObservation] = field(default_factory=list, init=False, repr=False, compare=False)
+
+    def ownership_observations(self) -> list[PlateObservation] | None:
+        """Include other suppressed results, even if the vote changed their text or origins."""
+        if max(self.detections, len(self.suppressed_plates)) > MAX_PLATE_OWNERSHIP_CHECKS:
+            return None
+        # Preserve frame order so the shared work budget doesn't depend on hash order.
+        suppressed = map(PlateObservation.from_read, self.suppressed_plates)
+        return list(dict.fromkeys(chain(self._observations, suppressed)))
 
     @property
     def best(self) -> PlateDetection | None:
@@ -789,7 +819,15 @@ def same_plate_text(first: str, second: str) -> bool:
 def vehicle_boxes_show_motion(
     a: tuple[float, float, float, float], b: tuple[float, float, float, float]
 ) -> bool:
-    return _iou(a, b) < 0.80 or _box_center_shift(a, b) >= 0.035
+    if _iou(a, b) < 0.80:
+        return True
+    # Subtract corresponding edges first so reversing the boxes only changes the signs.
+    dx = ((a[0] - b[0]) + (a[2] - b[2])) / 2
+    dy = ((a[1] - b[1]) + (a[3] - b[3])) / 2
+    shift = math.hypot(dx, dy)
+    # Normalized coordinates carry rounding error up to the scale of the full frame.
+    threshold = 0.035
+    return shift >= threshold or math.isclose(shift, threshold, rel_tol=0, abs_tol=math.ulp(1.0))
 
 
 def _tracker_moves_later(
@@ -1023,7 +1061,7 @@ def _aggregate_event_plates(
             read.crop_jpeg for read in sorted(best_by_frame.values(), key=_vote_weight, reverse=True)
             if read.crop_jpeg
         )
-        # Include duplicates and reads that lost the per-frame vote.
+        # Preserve origins of every member of the merged vote.
         trackers = set()
         for _, reads in group:
             for read in reads.values():
@@ -1396,6 +1434,9 @@ class LicensePlateRecognizer:
                 continue
             result.frames_scanned += 1
             result.detections += len(dets)
+            # A different plate can win this tracker's vote and discard a shared detection.
+            if result.detections <= MAX_PLATE_OWNERSHIP_CHECKS:
+                result._observations.extend(map(PlateObservation.from_read, dets))
             # Nearby vehicles can yield multiple boxes inside the same padded ROI.
             # Each frame may contribute at most one observation per group.
             frame_best: dict[int | str, PlateDetection] = {}
