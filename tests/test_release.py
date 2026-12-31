@@ -148,7 +148,7 @@ def test_planning_preparation_and_rendering_reject_the_same_notes(history, tree,
 
 def test_hosted_transcription_notice_survives_alongside_shutdown_notice():
     body = release["release_body"]("0.1.12")
-    assert "two minutes" in body
+    assert "AI Port" in body and "FLV sink … disconnected" in body and "two minutes" in body
     assert "whisper-1" in body and "February 26, 2027" in body
     assert "stt.window_seconds: 5" in body and "approximate" in body
     assert "https://keystone.armstr.ng/docs/features/speech-and-audio/#stt-openai" in body
@@ -256,7 +256,7 @@ def test_plan_requires_a_clean_current_published_base(history, monkeypatch, tmp_
         ("git", "tag", "--list", "v0.1.1"): "",
     }
     monkeypatch.setattr(history, "run", lambda *args: responses[args])
-    monkeypatch.setattr(history, "read_version", lambda: "0.1.0")
+    monkeypatch.setattr(history, "read_version", lambda root: "0.1.0")
     monkeypatch.setattr(history, "ROOT", tmp_path)
     monkeypatch.setattr(history, "history", lambda previous, target: {SHA: "change"})
     notes = tmp_path / "notes.md"
@@ -477,3 +477,161 @@ def test_publication_rejects_wrong_or_missing_tags(candidate, history):
     published.clear()
     with pytest.raises(ValueError, match="No published base"):
         history.verify_publication(target)
+
+
+def test_untagged_failure_revert_replan_and_retry(candidate, history, tree):
+    git, published, (_, late) = candidate
+    base = git("rev-parse", published[0] + "^{commit}")
+    source = tree / release["CHANGELOG"]
+    complete = release["release_notes"]("9.9.9", tree)
+    # A change reached main after planning but before the release squash.
+    source.write_text("\n".join(line for line in source.read_text().split("\n") if late not in line))
+    git("commit", "--amend", "-qam", "Release with stale notes")
+    failed = git("rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="Missing"):
+        history.verify_publication(failed)
+    git("revert", "--no-edit", failed)
+    restored = git("rev-parse", "HEAD")
+    assert git("rev-parse", "HEAD^{tree}") == git("rev-parse", failed + "^^{tree}")
+    assert history.verify_publication(restored) == "published"
+    git("tag", "-f", published[0], restored)
+    with pytest.raises(ValueError, match="Wrong published"):
+        history.verify_publication(restored)
+    git("tag", "-f", published[0], base)
+
+    git("update-ref", "refs/remotes/origin/main", restored)
+    releases, main, _ = history.published(planning=True)
+    notes = tree / ".git" / "notes.md"
+    notes.write_text(complete)
+    with pytest.raises(ValueError, match="Missing"):
+        history.plan(releases, main, "9.9.9", restored, notes)
+    for sha, summary in [(failed, "Prepared the update."), (restored, "Rolled back the update.")]:
+        complete += f"\n- {summary} [`{sha[:7]}`]({release['COMMITS']}{sha})"
+    notes.write_text(complete)
+    history.plan(releases, main, "9.9.9", restored, notes)
+    release["prepare"]("9.9.9", complete, root=tree)
+    git("commit", "-qam", "Retry release")
+    retry = git("rev-parse", "HEAD")
+    assert history.verify_publication(retry) == "new"
+    git("tag", "-a", "v9.9.9", "-m", "Retry", retry)
+    assert history.verify_publication(retry) == "tagged"
+    published.append("v9.9.9")
+    assert history.verify_publication(retry) == "published"
+    git("tag", "-f", "v9.9.9", failed)
+    with pytest.raises(ValueError, match="Wrong published"):
+        history.verify_publication(retry)
+
+
+def test_cannot_repair_an_unpublished_bump_in_a_later_commit(candidate, history):
+    git, _, _ = candidate
+    git("commit", "-qm", "Unrelated follow-up", "--allow-empty")
+    with pytest.raises(ValueError, match="Wrong predecessor"):
+        history.verify_publication(git("rev-parse", "HEAD"))
+
+
+def test_publication_requires_main_lineage(candidate, history):
+    git, published, _ = candidate
+    target = git("rev-parse", "HEAD")
+    git("switch", "-qc", "side", "HEAD^")
+    git("commit", "--allow-empty", "-qm", "Side branch")
+    side = git("rev-parse", "HEAD")
+    git("switch", "-q", "main")
+    git("merge", "-q", "--no-ff", "side", "-m", "Integration")
+    git("switch", "-q", "--detach", side)
+    with pytest.raises(ValueError, match="first-parent"):
+        history.verify_publication(side)
+    git("switch", "-q", "--detach", target)
+    git("tag", "-f", published[0], side)
+    with pytest.raises(ValueError, match="Wrong predecessor"):
+        history.verify_publication(target)
+
+
+def test_wait_for_deployed_release_only_before_writes(candidate, history, monkeypatch, capsys):
+    git, published, _ = candidate
+    target = git("rev-parse", "HEAD")
+    monkeypatch.setattr(sys, "argv", ["release_history.py", "--verify-publish", target, "--wait-for-docs"])
+    calls = []
+
+    def delayed(tag):
+        calls.append(tag)
+        if len(calls) == 1:
+            raise ValueError("Docs deployment failed")
+
+    monkeypatch.setattr(history, "wait_for_docs", delayed)
+    capsys.readouterr()
+    with pytest.raises(ValueError, match="Docs deployment failed"):
+        history.main()
+    assert not git("tag", "--list", "v9.9.9")
+    history.main()
+    assert capsys.readouterr().out.strip() == "new"
+    git("tag", "v9.9.9", target)
+    history.main()
+    assert capsys.readouterr().out.strip() == "tagged"
+    published.append("v9.9.9")
+    history.main()
+    assert capsys.readouterr().out.strip() == "published"
+    git("commit", "--allow-empty", "-qm", "Ordinary push")
+    monkeypatch.setattr(sys, "argv", [*sys.argv[:2], git("rev-parse", "HEAD"), "--wait-for-docs"])
+    history.main()
+    assert capsys.readouterr().out.strip() == "published"
+    assert calls == ["v9.9.9"] * 3
+
+
+def test_publish_rechecks_the_original_sha_after_deployment(candidate, history, monkeypatch):
+    git, _, changes = candidate
+    target = git("rev-parse", "HEAD")
+    monkeypatch.setattr(sys, "argv", ["release_history.py", "--verify-publish", target, "--wait-for-docs"])
+    monkeypatch.setattr(history, "wait_for_docs", lambda tag: git("tag", tag, changes[0]))
+    with pytest.raises(ValueError, match="tested SHA"):
+        history.main()
+
+
+@pytest.fixture
+def deployment(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import release_docs
+
+    pauses = []
+    monkeypatch.setattr(release_docs, "sleep", pauses.append)
+    return release_docs, pauses
+
+
+def test_docs_require_heading_and_exact_backlink_in_the_same_header(deployment, monkeypatch):
+    docs, pauses = deployment
+    tag = "v9.9.9"
+    href = f"{release['RELEASES']}/tag/{tag}"
+    link = f'<a href="{href}">GitHub release</a>'
+    heading = f'<h2 id="{tag}"><a href="#{tag}">{tag}</a></h2>'
+    ready = f'<header>{heading}<time>Jan 1</time>{link}</header>'
+    responses = iter([
+        "<html>previous export</html>",
+        ready.replace(tag, tag + "0"),
+        f"<header>{heading}</header><header>{link}</header>",
+        ready.replace(href, href + "0"),
+        f"<script>{ready}</script>",
+        ready,
+    ])
+
+    def fetch(command, **kwargs):
+        assert command[-1] == release["DOCS"]
+        assert "--max-time" in command
+        return next(responses)
+
+    monkeypatch.setattr(docs.subprocess, "check_output", fetch)
+    docs.wait_for_docs(tag)
+    assert len(pauses) == 5
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_missing_or_unavailable_deployment_times_out(deployment, monkeypatch, unavailable):
+    docs, pauses = deployment
+
+    def fetch(command, **kwargs):
+        if unavailable:
+            raise subprocess.CalledProcessError(22, command)
+        return '<header><h2 id="v9.9.9">v9.9.9</h2></header>'
+
+    monkeypatch.setattr(docs.subprocess, "check_output", fetch)
+    with pytest.raises(ValueError, match="Docs deployment.*original tested SHA"):
+        docs.wait_for_docs("v9.9.9")
+    assert 0 < sum(pauses) < 600

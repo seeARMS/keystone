@@ -17,18 +17,29 @@ const versionAnchors: Plugin<[], Markdown> = function () {
 
   return (tree, file) => {
     if (file.basename !== 'changelog.mdx') return;
-    // Editorial references belong in the source only. Keep search and Copy Markdown clean.
-    function stripRefs(parent: Parent) {
+    // Assign section IDs before indexing and Markdown export. Numbered slugs like
+    // "fixes-2" would move to another release each time we prepend an entry.
+    let tag: string | undefined;
+    function prepareChangelog(parent: Parent) {
       parent.children = parent.children.filter((node) => {
+        if (node.type === 'heading' && node.data?.hProperties) {
+          const props = node.data.hProperties;
+          const label = node.children[0];
+          if (node.depth === 2 && typeof props.id === 'string') tag = props.id;
+          if (node.depth === 3 && tag && label?.type === 'text') {
+            props.id = `${tag}-${label.value.toLowerCase()}`;
+          }
+        }
+        // Editorial references belong in the source only.
         if (node.type === 'html' && node.value.startsWith('<!-- refs: ')) {
           replaceSource(file, node, '');
           return false;
         }
-        if ('children' in node) stripRefs(node);
+        if ('children' in node) prepareChangelog(node);
         return true;
       });
     }
-    stripRefs(tree);
+    prepareChangelog(tree);
   };
 };
 

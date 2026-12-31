@@ -35,7 +35,16 @@ assert.ok(entryPage, 'Missing the changelog page');
 const tags = [...changelog.matchAll(/^## (.+)$/gm)].map(([, version]) => `v${version}`);
 const releases = 'https://github.com/seeARMS/keystone/releases/tag/';
 assert.deepEqual(entryPage.links.filter((url) => url.startsWith(releases)), tags.map((tag) => releases + tag));
-for (const tag of tags) assert.ok(entryPage.ids.has(tag), `Missing changelog anchor #${tag}`);
+const markdown = await readFile(join(docs, 'changelog.md'), 'utf8');
+const search = await readFile(join(docs, 'api/search'), 'utf8');
+let tag;
+for (const [, level, title] of changelog.matchAll(/^(##|###) (.+)$/gm)) {
+  if (level === '##') tag = `v${title}`;
+  const id = level === '##' ? tag : `${tag}-${title.toLowerCase()}`;
+  assert.ok(entryPage.ids.has(id) && entryPage.links.includes(`#${id}`), `Missing changelog anchor #${id}`);
+  assert.ok(markdown.includes(`${level} ${title} [#${id}]`), `Missing Markdown anchor #${id}`);
+  assert.ok(search.includes(`"/docs/changelog#${id}"`), `Missing search URL for #${id}`);
+}
 
 const broken = [];
 for (const [from, { links }] of pages) {

@@ -99,7 +99,7 @@ Lower memory use when Keystone starts on Intel <!-- refs: d251bcd 7e9b7a6 -->
 - Enable motion crops to spot small animals that are easy to miss in a wide shot. [`7028b42`](https://github.com/seeARMS/keystone/commit/7028b42323f0b19dc1fcffe3312648c3a7437bf6)
 - AI Port can time events from motion alarms on Nest cameras bridged through Scrypted. [`5a4f139`](https://github.com/seeARMS/keystone/commit/5a4f1391874903324102a838d49c379549833abd)
 - Find Anything understands Russian searches, including dates and times, offline. [`a4215b0`](https://github.com/seeARMS/keystone/commit/a4215b0e9a4c125bc23f8f10845ed88901f8ce17)
-- Search the new [Keystone manual](https://keystone.armstr.ng/docs/) or ask a setup question with Ask AI. [`11dcbfd`](https://github.com/seeARMS/keystone/commit/11dcbfd20b8a09ca8180a397a7bed7fd244284dd)
+- Search the [manual](https://keystone.armstr.ng/docs/) or ask a setup question with Ask AI. [`11dcbfd`](https://github.com/seeARMS/keystone/commit/11dcbfd20b8a09ca8180a397a7bed7fd244284dd)
 
 ### Fixes
 
@@ -125,7 +125,7 @@ Lower memory use when Keystone starts on Intel <!-- refs: d251bcd 7e9b7a6 -->
 
 Protect can trigger a face alarm while the visitor is still there <!-- refs: 8e990da -->
 
-> **Upgrade.** Your previous version still handles this shutdown. If you see repeated disconnect warnings, allow up to two minutes for streams to recover before restarting.
+> **AI Port upgrade.** The old version closes AI Port streams during the update. If `FLV sink … disconnected` warnings repeat, wait up to two minutes for streams to recover before restarting Keystone.
 
 > **Hosted transcription.** OpenAI shuts down `whisper-1` on February 26, 2027. Local Whisper is unaffected. Changing only the model to `gpt-transcribe` fails because Keystone still requests segment timestamps that the model doesn’t support. Set `stt.window_seconds: 5` to send speech in short windows and get approximate cue times. See the [speech setup guide](https://keystone.armstr.ng/docs/features/speech-and-audio/#stt-openai).
 

@@ -42,10 +42,14 @@ _APP_VERSION = re.compile(r'^APP_VERSION = "([^"]*)"$', re.M)
 
 
 def read_version(root: Path = ROOT) -> str:
-    match = _APP_VERSION.search((root / BRAND).read_text(encoding="utf-8"))
-    if not match:
-        raise ValueError(f"{BRAND} has no APP_VERSION line")
-    return match[1]
+    return parse_version((root / BRAND).read_text(encoding="utf-8"))
+
+
+def parse_version(source: str) -> str:
+    versions = _APP_VERSION.findall(source)
+    if len(versions) != 1 or not VERSION.fullmatch(versions[0]):
+        raise ValueError(f"Expected one valid APP_VERSION in {BRAND}")
+    return versions[0]
 
 
 def metadata(version: str, published: date) -> str:

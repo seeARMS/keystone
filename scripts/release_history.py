@@ -23,10 +23,12 @@ from release import (
     check_version,
     metadata,
     note_commits,
+    parse_version,
     read_version,
     version_key,
     version_updates,
 )
+from release_docs import wait_for_docs
 
 OMISSIONS = ROOT / ".agents/skills/release/omissions.txt"
 
@@ -139,7 +141,7 @@ def plan(
     ):
         raise ValueError("Use a clean branch at the exact, current origin/main SHA")
     base = next(reversed(releases))
-    current = read_version()
+    current = read_version(ROOT)
     if base != f"v{current}":
         raise ValueError("APP_VERSION does not match the latest published release")
     check_version(version, current)
@@ -161,11 +163,10 @@ def verify_publication(target: str) -> str:
     if target != run("git", "rev-parse", "HEAD") or run("git", "status", "--porcelain"):
         raise ValueError("Check out the clean, tested main SHA")
     version = read_version(ROOT)
-    if not VERSION.fullmatch(version):
-        raise ValueError("Invalid APP_VERSION")
     tag = f"v{version}"
     releases, main, tags = published(planning=True, candidate=tag)
-    run("git", "merge-base", "--is-ancestor", target, main)
+    if target not in run("git", "rev-list", "--first-parent", main).splitlines():
+        raise ValueError("Expected the tested SHA on main’s first-parent history")
 
     # Later main pushes can finish missing artifact builds for an already published tag.
     # A matching tag name alone does not prove it points to the version change.
@@ -188,7 +189,7 @@ def verify_publication(target: str) -> str:
     if len(parents) != 1:
         raise ValueError("Expected one release preparation commit with one parent")
     parent = parents[0]
-    if version_commit(parent, base[1:]) != tags[base]:
+    if version_at(parent) != base[1:] or version_commit(parent, base[1:]) != tags[base]:
         raise ValueError(f"Wrong predecessor tag target for {base}")
     commits = history(tags[base], parent)
     check_coverage(recorded[version], set(commits))
@@ -211,10 +212,20 @@ def verify_publication(target: str) -> str:
     return "tagged" if tag in tags else "new"
 
 
+def version_at(commit: str) -> str:
+    return parse_version(run("git", "show", f"{commit}:{BRAND}"))
+
+
 def version_commit(target: str, version: str) -> str:
-    """Find the main commit that introduced the version even if brand.py changed later."""
-    change = f'-SAPP_VERSION = "{version}"'
-    return run("git", "log", "-1", "--first-parent", "--format=%H", change, target, "--", str(BRAND))
+    """Find the latest forward transition, skipping restorations after an untagged failure."""
+    changes = run("git", "log", "--first-parent", "--format=%H %P", target, "--", str(BRAND))
+    for change in changes.splitlines():
+        commit, *parents = change.split()
+        if version_at(commit) != version:
+            continue
+        if not parents or version_key(version_at(parents[0])) < version_key(version):
+            return commit
+    raise ValueError(f"No forward release transition to {version} on main")
 
 
 def main() -> None:
@@ -228,6 +239,9 @@ def main() -> None:
     )
     mode.add_argument("--plan", metavar="X.Y.Z", help="List commits since the published base")
     mode.add_argument("--verify-publish", metavar="SHA", help="Check the tested main commit without writing")
+    parser.add_argument(
+        "--wait-for-docs", action="store_true", help="Require the deployed entry before publication"
+    )
     parser.add_argument("--target", help="Full origin/main SHA for --plan")
     parser.add_argument("--notes", type=Path, help="Validate proposed Markdown for --plan")
     parser.add_argument(
@@ -243,8 +257,15 @@ def main() -> None:
         or (args.drafts and not args.replay)
     ):
         parser.error("Use --target and optional --notes with --plan, and --drafts with --replay")
+    if args.wait_for_docs and not args.verify_publish:
+        parser.error("Use --wait-for-docs with --verify-publish")
     if args.verify_publish is not None:
-        print(verify_publication(args.verify_publish))
+        state = verify_publication(args.verify_publish)
+        if args.wait_for_docs and state != "published":
+            wait_for_docs(f"v{read_version(ROOT)}")
+            # The deployment can take minutes. Recheck the same SHA and remote state before writing.
+            state = verify_publication(args.verify_publish)
+        print(state)
         return
     releases, main_sha, _ = published(bool(args.plan))
     if args.plan:
