@@ -1808,6 +1808,7 @@ def summarize_matches(matches: Sequence[FaceMatch]) -> list[Identity]:
 # --------------------------------------------------------------------------------------
 
 _NATIVE_NAME_KEYS = ("matchedName", "faceName", "groupName", "licensePlateName", "plateName")
+_VEHICLE_NAME_KEYS = ("matchedName", "licensePlateName", "plateName")
 _NATIVE_META_KEYS = ("faceMeta", "personMeta", "vehicleMeta", "roiMeta", "thumbnailMeta")
 _VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
 _MAX_META_ENTRIES = 256
@@ -1820,6 +1821,14 @@ type _VehicleNameFilter = Callable[[str, str, str, dict[str, Any]], bool | None]
 def _meta_rois(item: dict[str, Any]) -> list[Any]:
     rois = item.get("roi")
     return rois if isinstance(rois, list) else [rois]
+
+
+def _vehicle_names(roi: dict[str, Any]) -> Iterable[str]:
+    for obj in (roi, roi.get("attributes")):
+        if isinstance(obj, dict):
+            for key in _VEHICLE_NAME_KEYS:
+                if isinstance(raw := obj.get(key), str):
+                    yield raw
 
 
 def _vehicle_roi_kind(source: str, roi: dict[str, Any]) -> str | None:
@@ -1886,7 +1895,7 @@ def extract_native_identities(
                                 )
                                 if (
                                     skip_vehicle_name is not None
-                                    and nk in ("matchedName", "plateName", "licensePlateName")
+                                    and nk in _VEHICLE_NAME_KEYS
                                     and (is_vehicle or _vehicle_roi_kind(key, roi) == "vehicle")
                                 ):
                                     omit = skip_vehicle_name(key, nk, val, roi)

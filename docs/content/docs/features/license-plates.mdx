@@ -62,13 +62,15 @@ Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECON
 Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all four conditions hold.
 
 - Keystone suppressed a local plate in this event and its text exactly matches the raw `matchedName`, `plateName` or `licensePlateName` on the vehicle or its attributes.
-- The named vehicle box contains the entire unrounded plate detection before Keystone pads the OCR crop. Only one tracker can own the plate. Keystone keeps the name if two vehicle boxes enclose the plate at the same time, even if one detector misses it. Shared detections still count when a different plate wins the frame vote or a second read also falls within the cooldown.
+- The named vehicle box contains the entire unrounded plate detection before Keystone pads the OCR crop. Only one tracker can own the plate at each relevant read and every time Protect supplies the name, including after Keystone stops scanning that vehicle.
 - Every pair of distinct vehicle positions for that tracker shows no movement. Keystone includes lower-confidence boxes at the same timestamp, unsampled frames and boxes with missing or string timestamps. Movement by another vehicle outside the plate has no effect.
 - No other read that passed the cooldown shares the plate text or tracker. Keystone checks both the original local reads and the results of the optional second reader. It keeps the Protect name even if the second reader corrects or rejects a conflicting local read.
 
+Keystone checks reads against the original parked position, including detections that lost a frame vote. If two vehicles enclose the plate at a relevant time, Keystone keeps the name even when one detector misses it. If Protect supplies the name without a timestamp, Keystone checks all times. An overlap at an unrelated time or position has no effect.
+
 Keystone keeps the name if one region has conflicting object types or tracker IDs, or if the vehicle has missing or invalid coordinates. A separate person, animal or package region can reuse the same ID without affecting the vehicle. Keystone also keeps names when it can't identify a vehicle's tracker or the event exceeds 256 entries per metadata source or 64 regions per entry. It allows up to 8,192 ownership checks and 8,192 position comparisons per event. If it can't finish either check for a plate, it keeps the name.
 
-Both local recognition and this optional check count a shift of **35 or more units** between vehicle box centers as movement on Protect's 0–1,000 coordinate scale. A smaller shift can still count as movement if the boxes' intersection over union falls below 0.80.
+Both local recognition and this optional check count a shift of **35 or more units** between vehicle box centers as movement on Protect's 0–1,000 coordinate scale. For smaller shifts, movement requires an intersection over union **below 80%**. Exactly 80% still counts as stationary.
 
 Protect-only names still appear when local recognition is disabled, the plate is unreadable or the position is uncertain. Different capitalization, punctuation and friendly names can also keep the vehicle in the caption. This setting applies with either value of `lpr.native_protect`.
 

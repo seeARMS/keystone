@@ -1611,8 +1611,9 @@ async def test_stationary_protect_ambiguous_trackers(
 
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("offset", [0, 30])
 async def test_stationary_protect_shared_read_loses_frame_vote(
-    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, reverse,
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, reverse, offset,
 ):
     body, parked = named_parked_vehicle
     first = body["vehicleMeta"][0]
@@ -1622,11 +1623,16 @@ async def test_stationary_protect_shared_read_loses_frame_vote(
     # The second crop overlaps the plate but doesn't fully contain it. Both detectors saw it.
     body["vehicleMeta"].append({"ts": ts, "roi": [
         {"trackerId": tid, "coord": first["roi"][0]["coord"]},
-        {"trackerId": other, "coord": [420, 250, 500, 600]},
+        {"trackerId": other, "coord": [420 + offset, 250, 500, 600]},
     ]})
-    initial = dataclasses.replace(parked, confidence=0.86)
+    # At opposite 30-unit offsets each read matches the parked reference, but not the other read.
+    dx = offset / 1000
+    initial = dataclasses.replace(
+        parked, confidence=0.86, box_norm=(0.4 - dx, 0.56, 0.6 - dx, 0.73), box_1000=(400 - offset, 560, 200, 170),
+    )
     shared = dataclasses.replace(
         parked, confidence=0.70, timestamp_ms=ts, vehicle_tracker_id=min(tid, other),
+        box_norm=(0.4 + dx, 0.56, 0.6 + dx, 0.73), box_1000=(400 + offset, 560, 200, 170),
         _other_trackers=frozenset({max(tid, other)}),
     )
     rival = dataclasses.replace(
@@ -1643,6 +1649,77 @@ async def test_stationary_protect_shared_read_loses_frame_vote(
     assert result["framesScanned"] == 2 and result["detections"] == 3
     assert set(received[0]["parts"]) == {"ram"}
     _assert_parked_identity(worker, vision, parked, True)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("second_wins", [False, True])
+@pytest.mark.parametrize("case", ["miss", "later_name", "other_position", "outside"])
+async def test_stationary_protect_vote_times(
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, second_wins, case,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    named = first["roi"][0]
+    ts = first["ts"]
+    second = {"ts": ts + 1000, "roi": [{"trackerId": parked.vehicle_tracker_id, "coord": named["coord"]}]}
+    body["vehicleMeta"].append(second)
+    # Only the second plate fits inside this other vehicle. Its detector misses the plate.
+    other = {"trackerId": 77, "coord": [420, 250, 500, 600]}
+    if case == "later_name":
+        body["vehicleMeta"].append({"ts": ts + 2000, "roi": [named.copy(), other]})
+        del named["matchedName"]
+    elif case == "other_position":
+        first["roi"].append(other)
+    else:
+        if case == "outside":
+            other["coord"] = [710, 250, 260, 600]
+        second["roi"].append(other)
+
+    def read(x, timestamp, score):
+        return dataclasses.replace(
+            parked, timestamp_ms=timestamp, det_score=score, confidence=0.86,
+            box_norm=(x / 1000, 0.653, (x + 84) / 1000, 0.719), box_1000=(x, 653, 84, 66),
+        )
+
+    anchor = read(408, ts, 0.99)
+    left = read(386, ts, 0.91 if second_wins else 0.99)
+    right = read(430, ts + 1000, 0.99 if second_wins else 0.91)
+    assert not lpr_mod._is_stationary_plate_box(left.box_norm, right.box_norm)
+    reads = iter([[left], [right], []])
+    worker, _, vision = _lpr_worker(tmp_path, [], native=native)
+    worker.lpr = _ready_recognizer()
+    monkeypatch.setattr(worker.lpr, "detect_plates_in_frame_sync", lambda *args, **kw: next(reads))
+    await _run_stationary_protect_event(worker, body, anchor, lpr_callback_server[0])
+    assert worker.recent_events[0]["plates"]["detections"] == 2
+    _assert_parked_identity(worker, vision, parked, case in {"miss", "later_name"})
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("case", ["late", "repeated", "unsampled", "untimed", "unrelated_time"])
+async def test_stationary_protect_name_after_lock(
+    tmp_path, lpr_callback_server, named_parked_vehicle, monkeypatch, native, case,
+):
+    body, parked = named_parked_vehicle
+    first = body["vehicleMeta"][0]
+    roi = first["roi"][0]
+    if case != "repeated":
+        del roi["matchedName"]
+    later = {**roi, "attributes": {"licensePlateName": parked.text}}
+    ts = first["ts"] + 1000
+    entry = {"roi": [later]}
+    if case != "untimed":
+        entry["ts"] = ts
+    other = {"trackerId": 77, "coord": [210, 250, 500, 600]}
+    body["vehicleMeta"].extend([entry, {"ts": ts + (1000 if case == "unrelated_time" else 0), "roi": [other]}])
+    worker, _, vision = _lpr_worker(tmp_path, [], native=native)
+    worker.config.lpr.max_frames = 1 if case == "unsampled" else 3
+    worker.lpr = _ready_recognizer()
+    reads = iter([[parked], []])
+    monkeypatch.setattr(worker.lpr, "detect_plates_in_frame_sync", lambda *args, **kw: next(reads))
+    await _run_stationary_protect_event(worker, body, parked, lpr_callback_server[0])
+    result = worker.recent_events[0]["plates"]
+    assert result["detections"] == 1 and result["framesScanned"] == (1 if case == "unsampled" else 2)
+    _assert_parked_identity(worker, vision, parked, case != "unrelated_time")
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -1690,15 +1767,20 @@ def test_stationary_protect_ownership_across_results(named_parked_vehicle, case)
     assert bool(extract_native_identities(body, skip_vehicle_name=skip)) is (case != "separate")
 
 
-@pytest.mark.parametrize("x,y,axis", [(170, 250, 0), (200, 250, 0), (100, 137, 1)])
-@pytest.mark.parametrize("distance", [34, 35, 36])
+@pytest.mark.parametrize("x,y,axis,width,cutoff", [
+    (170, 250, 0, 500, 35), (200, 250, 0, 500, 35), (100, 137, 1, 500, 35),
+    (200, 250, 0, 180, 20), (220, 250, 0, 180, 20),
+    (340, 250, 0, 270, 30), (350, 250, 0, 270, 30),
+])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_vehicle_motion_boundary(named_parked_vehicle, x, y, axis, distance, reverse, enabled):
+def test_vehicle_motion_boundary(named_parked_vehicle, x, y, axis, width, cutoff, offset, reverse, enabled):
     body, parked = named_parked_vehicle
     first = body["vehicleMeta"][0]
     tid = parked.vehicle_tracker_id
-    start = [x, y, 500, 600]
+    start = [x, y, width, 600]
+    distance = cutoff + offset
     end = start.copy()
     end[axis] += distance
     if reverse:
@@ -1713,7 +1795,8 @@ def test_vehicle_motion_boundary(named_parked_vehicle, x, y, axis, distance, rev
     seed = rec.analyze_frames_sync(frames[:1])
     cooldown.record_plates("gate", seed.plates)
     result = rec.analyze_frames_sync(frames, is_stationary=lambda p: cooldown.is_stationary("gate", p))
-    moving = distance >= 35
+    # A shift of width/9 leaves exactly 80% overlap. Unlike the center shift, that limit is strict.
+    moving = distance >= 35 or distance > cutoff
     assert result.frames_scanned == 1 + moving
     # Use only the initial plate read to exercise the unsampled box independently of the lock.
     seed.plates, seed.suppressed_plates = cooldown.filter_plates("gate", seed.plates)
@@ -1732,6 +1815,10 @@ def test_vehicle_motion_fractional_boundary():
         end = tuple(v + (dx if i % 2 == 0 else dy) for i, v in enumerate(start))
         assert lpr_mod.vehicle_boxes_show_motion(start, end) is moving
         assert lpr_mod.vehicle_boxes_show_motion(end, start) is moving
+    start = (0.2, 0.25, 0.38, 0.85)
+    for dx in (0.01999999999, 0.02, 0.02000000001):
+        end = (0.2 + dx, 0.25, 0.38 + dx, 0.85)
+        assert lpr_mod.vehicle_boxes_show_motion(start, end) is (dx > 0.02)
 
 
 @pytest.mark.parametrize(

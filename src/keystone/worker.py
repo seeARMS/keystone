@@ -89,6 +89,7 @@ from .face import (
     FaceRecognizer,
     Identity,
     _meta_rois,
+    _vehicle_names,
     _vehicle_roi_kind,
     _VehicleNameFilter,
     extract_native_identities,
@@ -1214,32 +1215,48 @@ def _contains_plate(bounds: _Box, plate_box: _Box) -> bool:
 class _VehicleEvidence:
     observations: list[PlateObservation]
     positions: dict[int, set[_Box]]
+    names: dict[tuple[str, int], dict[int | None, set[_Box]]]
     by_time: dict[int | None, set[tuple[int, _Box]]] = field(default_factory=dict)
     ownership_checks: int = MAX_PLATE_OWNERSHIP_CHECKS
     motion_pairs: int = _MAX_VEHICLE_MOTION_PAIRS
 
     def unique_owner(self, plate: PlateDetection) -> bool:
-        if len(self.observations) > self.ownership_checks:
+        tracker = plate.vehicle_tracker_id
+        if tracker is None or len(self.observations) > self.ownership_checks:
             return False
         self.ownership_checks -= len(self.observations)
-        owner = {plate.vehicle_tracker_id}
+        readings: dict[int | None, set[_Box]] = {}
+        owner = {tracker}
         for observation in self.observations:
-            if not observation.matches(plate):
+            if not observation.at_stationary_plate(plate):
                 continue
             if observation.trackers != owner:
                 return False
-            # An untimed region could coincide with any detection. Keep lower-confidence
-            # alternatives too, even when LPR only sampled one crop for that tracker.
-            ts = observation.timestamp_ms
-            groups = self.by_time.values() if ts is None else (
-                self.by_time.get(ts, ()), self.by_time.get(None, ()),
-            )
-            for group in groups:
-                if len(group) > self.ownership_checks:
+            readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)
+
+        named = self.names[plate.text, tracker]
+        if not readings or not named:
+            return False
+        # At a named time with no local read (e.g. after lock), any observed
+        # position could apply. At a known read time use that frame's positions.
+        positions = set().union(*readings.values())
+        for ts in named:
+            if ts is None or ts not in readings:
+                readings[ts] = positions
+        for ts, plate_boxes in readings.items():
+            # An untimed region could coincide with any read, and vice versa.
+            times = self.by_time if ts is None else (ts, None)
+            for time_ms in times:
+                group = self.by_time.get(time_ms, ())
+                cost = len(group) * len(plate_boxes)
+                if cost > self.ownership_checks:
                     return False
-                self.ownership_checks -= len(group)
+                self.ownership_checks -= cost
+                named_boxes = named.get(time_ms, ())
                 for tid, box in group:
-                    if tid != plate.vehicle_tracker_id and _contains_plate(box, observation.box_norm):
+                    if tid != tracker and any(_contains_plate(box, p) for p in plate_boxes):
+                        return False
+                    if tid == tracker and box in named_boxes and not all(_contains_plate(box, p) for p in plate_boxes):
                         return False
         return True
 
@@ -1255,13 +1272,13 @@ class _VehicleEvidence:
 
 
 def _vehicle_evidence(
-    body: dict[str, Any], trackers: set[int], result: PlateEventResult,
+    body: dict[str, Any], candidates: set[tuple[str, int]], result: PlateEventResult,
 ) -> _VehicleEvidence | None:
-    """Motion uses the whole track. Ownership uses all boxes at each plate observation."""
+    """Index the whole event before deciding whether to omit even the first occurrence of a name."""
     observations = result.ownership_observations()
     if observations is None:
         return None
-    evidence = _VehicleEvidence(observations, {tid: set() for tid in trackers})
+    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: {} for k in candidates})
     for source in _VEHICLE_META_SOURCES:
         if source not in body:
             continue
@@ -1296,6 +1313,9 @@ def _vehicle_evidence(
                         evidence.positions.pop(tid, None)
                     elif tid in evidence.positions:
                         evidence.positions[tid].add(box)
+                        for name in _vehicle_names(roi):
+                            if (named := evidence.names.get((name, tid))) is not None:
+                                named.setdefault(ts, set()).add(box)
     return evidence
 
 
@@ -1331,8 +1351,8 @@ def _protect_vehicle_name_filter(
 
     @cache
     def evidence() -> _VehicleEvidence | None:
-        trackers = {tid for by_tracker in candidates.values() for tid in by_tracker}
-        return _vehicle_evidence(body, trackers, result) if result is not None else None
+        targets = {(text, tid) for text, by_tracker in candidates.items() for tid in by_tracker}
+        return _vehicle_evidence(body, targets, result) if result is not None else None
 
     @cache
     def can_omit(raw: str, tracker: int) -> bool:
@@ -1351,22 +1371,19 @@ def _protect_vehicle_name_filter(
         log_roi = debug and logged < 16
         if not log_roi and not by_tracker:
             return None
-        raw_coord = roi.get("coord")
-        coord = _clip_meta_coord(raw_coord)
-        if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
-            coord = None
         tracker = None
         if by_tracker and _vehicle_roi_kind(source, roi) == "vehicle":
             ids = _roi_tracker_ids(roi)
             if len(ids) == 1:
                 (tracker,) = ids
         omit = None
-        if tracker is not None and (plates := by_tracker.get(tracker)):
-            omit = False
-            if coord is not None and coord == raw_coord:
-                bounds = _pad_xywh_1000(coord, margin=0)
-                omit = any(_contains_plate(bounds, p.box_norm) for p in plates) and can_omit(raw, tracker)
+        if tracker is not None and tracker in by_tracker:
+            omit = can_omit(raw, tracker)
         if log_roi:
+            raw_coord = roi.get("coord")
+            coord = _clip_meta_coord(raw_coord)
+            if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
+                coord = None
             if coord is None:
                 position = "invalid" if "coord" in roi else "missing"
             else:
