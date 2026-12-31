@@ -238,7 +238,11 @@ See [`notifier`](/docs/reference/configuration/core/#notifier) in the configurat
 
 Keystone sends one caption notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries and image-only events don't send notifications. Speech transcripts are optional and go only to MQTT.
 
-After processing succeeds, Keystone queues notifications in memory for separate delivery. If the next notification would exceed the queue’s count or byte limit, Keystone drops it in full and counts the drop. Each delivery has a 30-second timeout, including any webhook. A drop or timeout leaves the completed job and its Activity entry intact.
+After processing succeeds, Keystone queues notifications in memory. All cameras share the same queue, with limits of 32 notifications and 8 MiB of payloads. Both limits include waiting and in-flight notifications. They apply even if you use only webhooks with `mqtt_snapshot` and `mqtt_transcript` off.
+
+If the newest notification would exceed either limit, Keystone drops it in full. Check `worker.notificationsDropped` in `/api/status` for the number of notifications dropped this way.
+
+The 30-second timeout starts when delivery begins and includes any webhook request. On shutdown, Keystone cancels deliveries in progress and discards pending notifications. A drop or timeout leaves the completed job and its Activity entry intact.
 
 ### Payload [#payload]
 
@@ -336,6 +340,8 @@ notifier:
 | `keystone/events/<cameraId>/transcript` | JSON with `source`, `timestamp`, `cameraId`, `cameraName`, `eventId` and `transcript` |
 
 Subscribe to `keystone/events/+` for captions only across all cameras and `keystone/events/+/transcript` for speech. With `keystone/events/#`, your subscriber must handle binary JPEGs alongside JSON when snapshots are enabled.
+
+If vision is disabled or a camera or object type filter skips captioning, the caption's `description` can be empty. With `mqtt_snapshot` enabled, Keystone can still publish the JPEG. Anyone subscribed to the camera's snapshot topic, directly or through a wildcard, can receive that image.
 
 Keystone publishes the caption first, then the JPEG on the same connection. The JPEG has no event ID. A caption-triggered action can still see the previous image. By the time a transcript arrives, the camera may have sent a newer one. For the latest image, trigger on the image entity updating. If you need an image tied to a particular event, use the webhook's inline `thumbnail` when available.
 
