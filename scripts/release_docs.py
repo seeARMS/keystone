@@ -60,3 +60,10 @@ def wait_for_docs(tag: str) -> None:
         f"Could not verify {DOCS}#{tag} and its GitHub release link. "
         "Check the Docs deployment, then rerun Release on the original tested SHA."
     )
+
+
+if __name__ == "__main__":
+    try:
+        wait_for_docs(sys.argv[1])
+    except ValueError as exc:
+        sys.exit(f"error: {exc}")

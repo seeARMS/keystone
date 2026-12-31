@@ -56,7 +56,9 @@ The docs dev and build commands generate the SVGs locally. After building, run `
 
 ## Final read-only check
 
-On a clean, full checkout of the tested main commit, `python3 scripts/release_history.py --verify-publish SHA` checks the exact full SHA. Use the main commit produced by the squash merge, not the pre-merge PR head or the planning target. This command never writes to GitHub. The Release workflow adds `--wait-for-docs` before writing. For a new or partially tagged release it waits up to ten minutes for the live changelog header to contain both the exact version ID and its matching GitHub release link. The link destination need not exist yet. It then rechecks the same SHA and remote state, and verifies any newly pushed tag before publishing.
+On a clean, full checkout of the tested main commit, `python3 scripts/release_history.py --verify-publish SHA` checks the exact full SHA. Use the main commit produced by the squash merge, not the pre-merge PR head or the planning target. This command never fetches or writes. Refresh main separately without moving the tested checkout. The Release workflow fetches main before each check and passes its SHA with `--fetched-main`. If remote main moved during the refresh, the check stops.
+
+For an unpublished version, main must still carry that version and its latest forward transition must be the tested preparation. Later unrelated commits are fine. A revert withdraws the preparation, even if a replacement later reuses that version. The workflow checks before waiting for Docs, again before writing and after any tag push. It waits up to ten minutes for the exact version ID and matching GitHub release link in the live changelog header. The link destination need not exist yet.
 
 - `new` requires a published predecessor. The helper checks that the parent still carries the published version, its peeled tag marks the latest forward version change on main’s first-parent history and the changelog lists the published sequence in order. Every commit through the preparation commit’s parent must have one full SHA in the notes. The final commit itself must reproduce the release script’s edits plus optional docs artwork.
 - `tagged` means the tag already points at that same validated commit. Resume only from the original successful main CI run with separate authorization. A different SHA or incomplete release state needs investigation.
@@ -64,7 +66,7 @@ On a clean, full checkout of the tested main commit, `python3 scripts/release_hi
 
 ## Recover a failed release
 
-- If Docs was delayed, skipped or failed, inspect the deployment and confirm both links in the live entry. With authorization, rerun **the original Release run** on the same tested SHA. A later main push cannot substitute for the preparation commit.
+- After a docs delay or a race during refresh, confirm the preparation is still current. If Docs was delayed, skipped or failed, check the deployment and the live entry’s ID and backlink. With authorization, rerun **the original Release run** on the same tested SHA. A replacement needs its own successful main CI run. A later unrelated push cannot substitute for the preparation commit.
 - If the preparation itself failed verification, first check for tags, drafts and published releases. Stop on any partial publication. For an **untagged** invalid preparation, use a separately authorized, reviewed PR to revert the exact squash and restore the previous version. Check that only the preparation was undone. Replan from updated main, covering the entire range since the published tag, including intervening changes, the failed attempt and its revert. Prepare a fresh release PR. A later notes-only patch cannot repair the original squash.
 
 ## Publish only with explicit authorization for the version

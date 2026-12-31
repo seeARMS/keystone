@@ -43,20 +43,29 @@ jobs:
       - name: Validate the tested commit and publish missing steps
         shell: bash
         run: |
-          state=$(python3 scripts/release_history.py --verify-publish "$SHA" --wait-for-docs)
           TAG="v$(python3 scripts/release.py --current)"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
-          if [ "$state" = published ]; then
-            echo "$TAG is already released."
-            exit 0
-          fi
+          verify_candidate() {
+            # Refresh main without moving the tested checkout. Reject a race with ls-remote.
+            git fetch --no-tags origin refs/heads/main
+            local main
+            main=$(git rev-parse --verify FETCH_HEAD)
+            state=$(python3 scripts/release_history.py --verify-publish "$SHA" --fetched-main "$main")
+            if [ "$state" = published ]; then
+              echo "$TAG is already released."
+              exit 0
+            fi
+          }
 
+          verify_candidate
+          python3 scripts/release_docs.py "$TAG"
           python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
+          verify_candidate
           if [ "$state" = new ]; then
             git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
               tag -a "$TAG" -m "Keystone $TAG" "$SHA"
             git push origin "refs/tags/$TAG"
-            state=$(python3 scripts/release_history.py --verify-publish "$SHA")
+            verify_candidate
           fi
           test "$state" = tagged
           gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"

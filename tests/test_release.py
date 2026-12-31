@@ -522,6 +522,107 @@ def test_untagged_failure_revert_replan_and_retry(candidate, history, tree):
         history.verify_publication(retry)
 
 
+def test_only_current_preparation_can_claim_the_version(candidate, history, tree):
+    git, _, _ = candidate
+    original = git("rev-parse", "HEAD")
+    notes = release["release_notes"]("9.9.9", tree)
+    assert history.verify_publication(original) == "new"
+
+    git("revert", "--no-edit", original)
+    rollback = git("rev-parse", "HEAD")
+    git("switch", "-q", "--detach", original)
+    with pytest.raises(ValueError, match="no longer the current preparation"):
+        history.verify_publication(original)
+
+    git("switch", "-q", "main")
+    (tree / "camera").write_text("another change")
+    git("commit", "-qam", "Another change")
+    for sha in [original, rollback, git("rev-parse", "HEAD")]:
+        notes += f"\n- Updated the camera release. [`{sha[:7]}`]({release['COMMITS']}{sha})"
+    release["prepare"]("9.9.9", notes, root=tree)
+    git("commit", "-qam", "Replacement release")
+    replacement = git("rev-parse", "HEAD")
+    assert history.verify_publication(replacement) == "new"
+
+    git("switch", "-q", "--detach", original)
+    with pytest.raises(ValueError, match="no longer the current preparation"):
+        history.verify_publication(original)
+    git("switch", "-q", "main")
+    git("commit", "--allow-empty", "-qm", "Unrelated later push")
+    git("switch", "-q", "--detach", replacement)
+    with pytest.raises(ValueError, match="Main moved"):
+        history.verify_publication(replacement, fetched_main=replacement)
+    assert history.verify_publication(replacement, fetched_main=git("rev-parse", "main")) == "new"
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_release_workflow_refreshes_main_while_keeping_the_tested_checkout(
+    candidate, history, tree, tmp_path_factory, monkeypatch, withdraw
+):
+    """Run the publish step with a file-only origin that advances during the docs request."""
+    git, _, _ = candidate
+    target = git("rev-parse", "HEAD")
+    work = tmp_path_factory.mktemp("workflow")
+    runner = work / "runner"
+    git("clone", "-q", "--no-local", str(tree), str(runner))
+    git("-C", str(runner), "switch", "-q", "--detach", target)
+    (runner / ".git/info/exclude").write_text("/scripts/\n")
+    (runner / "scripts").mkdir()
+    for script in ("release.py", "release_history.py", "release_docs.py"):
+        shutil.copy(ROOT / "scripts" / script, runner / "scripts")
+
+    def command(name, body):
+        path = work / name
+        path.write_text("#!/bin/bash\nset -eu\n" + body)
+        path.chmod(0o700)
+
+    monkeypatch.setenv("REAL_GIT", shutil.which("git"))
+    monkeypatch.setenv("ORIGIN", str(tree))
+    monkeypatch.setenv("RUNNER_TEMP", str(work))
+    monkeypatch.setenv("GITHUB_ENV", str(work / "env"))
+    monkeypatch.setenv("SHA", target)
+    (work / "python3").symlink_to(sys.executable)
+    # Only the repository identity and HTTP services are simulated. Fetch and push use local Git.
+    command("git", """
+if [[ "$1" = remote && "$2" = get-url ]]; then
+    echo https://github.com/seeARMS/keystone.git
+else
+    exec "$REAL_GIT" "$@"
+fi
+""")
+    published = history.run("gh", "api")
+    command("gh", f"""
+if [[ "$1" = api ]]; then
+    echo '{published}'
+else
+    echo "$*" >> "$RUNNER_TEMP/writes"
+fi
+""")
+    change = 'revert --no-edit "$SHA"' if withdraw else 'commit --allow-empty -qm "Later push"'
+    command("curl", f"""
+git -C "$ORIGIN" {change} >/dev/null
+echo '<header><h2 id="v9.9.9"></h2><a href="{release["RELEASES"]}/tag/v9.9.9">Release</a></header>'
+""")
+    monkeypatch.setenv("PATH", str(work), prepend=":")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    steps = workflow["jobs"]["release"]["steps"]
+    publish = next(step["run"] for step in steps if "--verify-publish" in step.get("run", ""))
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", publish], cwd=runner, text=True, capture_output=True, timeout=30
+    )
+    assert git("rev-parse", "main") != target
+    assert git("-C", str(runner), "rev-parse", "HEAD") == target
+    if withdraw:
+        assert result.returncode and "no longer the current preparation" in result.stderr
+        assert not (work / "writes").exists()
+        assert not git("tag", "--list", "v9.9.9")
+        assert not git("-C", str(runner), "tag", "--list", "v9.9.9")
+    else:
+        assert result.returncode == 0, result.stderr
+        assert git("rev-parse", "v9.9.9^{commit}") == target
+        assert (work / "writes").read_text().startswith("release create v9.9.9 --verify-tag")
+
+
 def test_cannot_repair_an_unpublished_bump_in_a_later_commit(candidate, history):
     git, _, _ = candidate
     git("commit", "-qm", "Unrelated follow-up", "--allow-empty")

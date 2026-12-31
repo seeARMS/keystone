@@ -158,13 +158,15 @@ def plan(
         print(sha, subject)
 
 
-def verify_publication(target: str) -> str:
+def verify_publication(target: str, fetched_main: str | None = None) -> str:
     """Validate the exact CI checkout before any tag or release write."""
     if target != run("git", "rev-parse", "HEAD") or run("git", "status", "--porcelain"):
         raise ValueError("Check out the clean, tested main SHA")
     version = read_version(ROOT)
     tag = f"v{version}"
     releases, main, tags = published(planning=True, candidate=tag)
+    if fetched_main is not None and main != fetched_main:
+        raise ValueError("Main moved during the fetch. Recheck the original tested SHA.")
     if target not in run("git", "rev-list", "--first-parent", main).splitlines():
         raise ValueError("Expected the tested SHA on main’s first-parent history")
 
@@ -191,6 +193,9 @@ def verify_publication(target: str) -> str:
     parent = parents[0]
     if version_at(parent) != base[1:] or version_commit(parent, base[1:]) != tags[base]:
         raise ValueError(f"Wrong predecessor tag target for {base}")
+    # A revert can withdraw this preparation and another squash can reuse its version.
+    if version_at(main) != version or version_commit(main, version) != target:
+        raise ValueError(f"{target} is no longer the current preparation for {tag} on main")
     commits = history(tags[base], parent)
     check_coverage(recorded[version], set(commits))
 
@@ -239,6 +244,7 @@ def main() -> None:
     )
     mode.add_argument("--plan", metavar="X.Y.Z", help="List commits since the published base")
     mode.add_argument("--verify-publish", metavar="SHA", help="Check the tested main commit without writing")
+    parser.add_argument("--fetched-main", metavar="SHA", help="Require remote main to match this snapshot")
     parser.add_argument(
         "--wait-for-docs", action="store_true", help="Require the deployed entry before publication"
     )
@@ -257,14 +263,14 @@ def main() -> None:
         or (args.drafts and not args.replay)
     ):
         parser.error("Use --target and optional --notes with --plan, and --drafts with --replay")
-    if args.wait_for_docs and not args.verify_publish:
-        parser.error("Use --wait-for-docs with --verify-publish")
+    if (args.wait_for_docs or args.fetched_main is not None) and not args.verify_publish:
+        parser.error("Use --wait-for-docs and --fetched-main only with --verify-publish")
     if args.verify_publish is not None:
-        state = verify_publication(args.verify_publish)
+        state = verify_publication(args.verify_publish, args.fetched_main)
         if args.wait_for_docs and state != "published":
             wait_for_docs(f"v{read_version(ROOT)}")
             # The deployment can take minutes. Recheck the same SHA and remote state before writing.
-            state = verify_publication(args.verify_publish)
+            state = verify_publication(args.verify_publish, args.fetched_main)
         print(state)
         return
     releases, main_sha, _ = published(bool(args.plan))
