@@ -55,9 +55,19 @@ If the dashboard's **License plates** card shows **Off in Protect**, Protect has
 
 ## Parked cars and repeat reads [#stationary-cooldown]
 
-On the AI Key, exact and near-identical reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires.
+On the AI Key, exact and near-identical local reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires.
 
 Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds (default `3600`). Set it to `0` to disable suppression.
+
+Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all three conditions hold.
+
+- Keystone suppressed a local plate in this event and its text exactly matches the raw `matchedName`, `plateName` or `licensePlateName` on the vehicle or its attributes.
+- The named vehicle box contains the whole plate crop and the tracker IDs match.
+- No kept local read has the same text or tracker.
+
+Protect-only names still appear when local recognition is disabled, the plate is unreadable or the position is uncertain. Different capitalization, punctuation and friendly names can also keep the vehicle in the caption. This setting applies with either value of `lpr.native_protect`.
+
+To check the incoming metadata, set `KEYSTONE_LOG_LEVEL=DEBUG` and look for `Protect vehicle ROI`. Keystone logs up to 16 entries per event even with the option off. Each entry shows the metadata source, name key and box in thousandths of the frame (left, top, width, height), or `missing` or `invalid`. `local_suppressed=True` means the raw text matched a suppressed local read. `action=skip` means Keystone omitted that name. These lines omit names, plate text and identifiers.
 
 ## Plate formats and look-alike characters [#plate-formats]
 
@@ -120,6 +130,7 @@ Models can still misread a blurred or partly hidden plate the same way in every 
 | `min_plate_px` | `24` | Ignores plates whose short side is smaller, in source pixels. |
 | `max_frames` | `6` | Vehicle frames scanned per AI Key event. |
 | `stationary_cooldown_seconds` | `3600` | Suppresses same-position repeats per AI Key camera, near-identical reads included (`0` disables). |
+| `stationary_apply_to_protect` | `false` | Also skip a Protect vehicle name when the same AI Key event confirms the suppressed plate text, position and tracker. |
 | `plate_formats` | `[us]` | Formats used to fix look-alike characters: `us`, `de`. |
 | `reader` | `local` | `local` or `openai` (AI Key only; local OCR still runs). |
 | `openai_base_url` | `https://api.openai.com/v1` | OpenAI-compatible server for the OpenAI reader. |

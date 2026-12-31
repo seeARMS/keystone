@@ -500,6 +500,7 @@ class LprConfig:
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
+    stationary_apply_to_protect: bool = False  # Require a same-event stationary plate match
     # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
     plate_formats: list[str] = field(default_factory=lambda: ["us"])
     reader: str = "local"  # AI Key only
@@ -854,7 +855,7 @@ class Config:
         from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_formats
 
         lpr = self.lpr
-        for key in ("enabled", "native_protect", "auto_download"):
+        for key in ("enabled", "native_protect", "auto_download", "stationary_apply_to_protect"):
             if isinstance(getattr(lpr, key), str):
                 setattr(lpr, key, _as_bool(getattr(lpr, key)))
         lpr.detector = normalize_detector(lpr.detector)
@@ -1795,6 +1796,7 @@ def load_config(
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
+        ("LPR_STATIONARY_APPLY_TO_PROTECT", cfg.lpr, "stationary_apply_to_protect", _as_bool),
         ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
         ("LPR_READER", cfg.lpr, "reader", str),
         ("LPR_OPENAI_BASE_URL", cfg.lpr, "openai_base_url", str),

@@ -29,7 +29,7 @@ import time
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from itertools import batched
@@ -1820,6 +1820,7 @@ def extract_native_identities(
     payload: dict[str, Any],
     *,
     known_vehicles: dict[str, str] | None = None,
+    skip_vehicle_name: Callable[[str, str, str, dict[str, Any]], bool] | None = None,
 ) -> list[Identity]:
     """Carry through any identity names Protect attaches to recognizeKeyFrames metadata.
 
@@ -1850,6 +1851,13 @@ def extract_native_identities(
                                 is_vehicle = (
                                     key == "vehicleMeta" or "plate" in nk.lower() or obj == "vehicle"
                                 )
+                                if (
+                                    skip_vehicle_name is not None
+                                    and is_vehicle
+                                    and nk in ("matchedName", "plateName", "licensePlateName")
+                                    and skip_vehicle_name(key, nk, val, roi)
+                                ):
+                                    continue
                                 if is_vehicle and known_vehicles:
                                     mapped = known_vehicles.get(normalize_plate(name))
                                     if mapped:

@@ -1307,6 +1307,128 @@ async def test_recognize_keyframes_filters_stationary_plates(
         assert f"LPR suppressed stationary event={second_event} cam=gate plates=['ABC1234:0.93']" in caplog.messages
 
 
+@pytest.mark.parametrize(
+    "enabled, key, raw, changes, skip",
+    [
+        (False, "matchedName", "ABC1234", {}, False),
+        (True, "matchedName", "ABC1234", {}, True),
+        (True, "plateName", "ABC1234", {"trackerId": "12345"}, True),
+        (True, "licensePlateName", "ABC1234", {}, True),
+        (True, "groupName", "ABC1234", {}, False),
+        (True, "faceName", "ABC1234", {}, False),
+        (True, "matchedName", "abc-1234", {}, False),
+        (True, "matchedName", " ABC1234 ", {}, False),
+        (True, "matchedName", "Parked van", {}, False),
+        (True, "matchedName", "ABC1234", {"coord": None}, False),
+        (True, "matchedName", "ABC1234", {"coord": [200, 250, 500, math.nan]}, False),
+        (True, "matchedName", "ABC1234", {"coord": [200, 250, 500, 1000]}, False),
+        (True, "matchedName", "ABC1234", {"coord": [200, 250, 500, 400]}, False),
+        (True, "matchedName", "ABC1234", {"objectType": "person"}, False),
+        (True, "matchedName", "ABC1234", {"trackerID": 77}, False),
+        (True, "matchedName", "ABC1234", {"trackerId": 12346}, False),
+        (True, "matchedName", "ABC1234", {"trackerId": None}, False),
+        (True, "matchedName", "ABC1234", {"trackerId": True}, False),
+    ],
+)
+async def test_stationary_protect_name(
+    tmp_path, lpr_callback_server, caplog, enabled, key, raw, changes, skip,
+):
+    caplog.set_level(logging.DEBUG, logger="keystone.worker")
+    parked = _plate("ABC1234", 0.93, 12345)
+    worker, _, vision = _lpr_worker(tmp_path, [parked], native=False)
+    worker.config.vehicles[parked.text] = "Parked van"
+    worker.config.lpr.stationary_apply_to_protect = enabled
+    url, _ = lpr_callback_server
+    body = _vehicle_body()
+    rois = body["vehicleMeta"][0]["roi"]
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+        body["event"] = "repeat"
+        named = {**rois[0], **changes}
+        fields = named if key == "plateName" else named.setdefault("attributes", {})
+        fields[key] = raw
+        rois.append(named)
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", body, url, 0.0, 1e12))
+
+    recent = worker.recent_events[0]
+    assert recent["plates"]["plates"] == []
+    expected = {"name": worker.config.vehicles[parked.text], "kind": "vehicle", "source": "protect"}
+    assert recent["identities"] == ([] if skip else [expected])
+    assert bool(vision.calls[-1]["vehicles"]) is not skip
+    lines = [msg for msg in caplog.messages if msg.startswith("Protect vehicle ROI")]
+    if key in ("faceName", "groupName"):
+        assert not lines
+    else:
+        assert len(lines) == 1
+        assert f"local_suppressed={raw == parked.text}" in lines[0]
+
+
+@pytest.mark.parametrize("conflict", ["other_roi", "kept_read", "kept_tracker", "person"])
+async def test_stationary_protect_preserves_independent_evidence(tmp_path, lpr_callback_server, conflict):
+    parked = _plate("ABC1234", 0.93, 12345)
+    worker, recognizer, _ = _lpr_worker(tmp_path, [parked], native=False)
+    worker.config.lpr.stationary_apply_to_protect = True
+    url, _ = lpr_callback_server
+    body = _vehicle_body()
+    rois = body["vehicleMeta"][0]["roi"]
+    rois[0]["matchedName"] = parked.text
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+        assert worker.recent_events[0]["identities"][0]["source"] == "protect"
+        body["event"] = "repeat"
+        if conflict == "other_roi":
+            rois.append({**rois[0], "coord": [0, 0, 100, 100], "trackerId": 77})
+        elif conflict == "kept_tracker":
+            recognizer.plates.append(_plate("VIS789", 0.93, 12345))
+        elif conflict == "kept_read":
+            recognizer.plates.append(dataclasses.replace(
+                parked, vehicle_tracker_id=77, box_norm=(0.1, 0.1, 0.2, 0.2), box_1000=(100, 100, 100, 100),
+            ))
+        else:
+            body["personMeta"] = [{"ts": 1_001_000, "roi": {**rois[0], "objectType": "person"}}]
+        await worker._run_recognize_keyframes(_QueuedJob(2, 1, "recognizeKeyFrames", body, url, 0.0, 1e12))
+
+    identities = worker.recent_events[0]["identities"]
+    if conflict == "person":
+        assert identities == [{"name": "ABC1234", "source": "protect"}]
+    else:
+        assert identities[0] == {
+            "name": worker.config.vehicles[parked.text], "kind": "vehicle", "source": "protect",
+        }
+
+
+async def test_protect_vehicle_roi_debug_is_bounded_and_private(tmp_path, lpr_callback_server, caplog):
+    worker, _, _ = _lpr_worker(tmp_path, [], native=False)
+    worker.config.lpr.enabled = False
+    url, _ = lpr_callback_server
+    body = _vehicle_body()
+    secret = "PRIVATE\nINJECT"
+    body["event"] = "private-event"
+    body["camera"] = "private-camera"
+    rois = body["vehicleMeta"][0]["roi"]
+    rois[0].update(matchedName=secret, untrusted=secret)
+    rois.extend([{"plateName": secret}, {"licensePlateName": secret, "coord": [0, 0, 1, secret]}])
+    rois.extend([dict(rois[0], trackerId=secret) for _ in range(50)])
+    async with aiohttp.ClientSession() as session:
+        worker._session = session
+        for level in (logging.INFO, logging.DEBUG):
+            caplog.set_level(level, logger="keystone.worker")
+            await worker._run_recognize_keyframes(_QueuedJob(2, 0, "recognizeKeyFrames", body, url, 0.0, 1e12))
+            lines = [msg for msg in caplog.messages if msg.startswith("Protect vehicle ROI")]
+            if level == logging.INFO:
+                assert not lines
+    assert len(lines) == 16
+    assert "matchedName" in lines[0] and "200, 250, 500, 600" in lines[0]
+    assert "plateName" in lines[1] and "missing" in lines[1]
+    assert "licensePlateName" in lines[2] and "invalid" in lines[2]
+    for line in lines:
+        assert "vehicleMeta" in line and "local_suppressed=False" in line
+        assert "private" not in line.lower() and "INJECT" not in line
+        assert line.isprintable() and len(line) < 512
+
+
 async def test_stationary_cooldown_waits_for_eligible_delivered_upload(tmp_path: Path, lpr_callback_server):
     parked = _plate("ABC1234", 0.93, 12345)
     url, received = lpr_callback_server
@@ -1572,6 +1694,19 @@ def test_control_get_info_support_license_plate_recognition(tmp_path: Path):
     cfg.lpr.native_protect = False
     flags = _control(cfg, tmp_path).get_info()["featureFlags"]
     assert flags["supportLicensePlateRecognition"]["enabled"] is False
+
+
+def test_stationary_apply_to_protect_config(tmp_path, monkeypatch):
+    env = "KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT"
+    monkeypatch.delenv(env, raising=False)
+    assert LprConfig().stationary_apply_to_protect is False
+    path = tmp_path / "config.yaml"
+    for value, expected in (("true", True), ('"off"', False), ('"yes"', True)):
+        path.write_text(f"state_dir: {tmp_path}\nlpr:\n  stationary_apply_to_protect: {value}\n")
+        assert load_config(path).lpr.stationary_apply_to_protect is expected
+    for value, expected in (("0", False), ("ON", True)):
+        monkeypatch.setenv(env, value)
+        assert load_config(path).lpr.stationary_apply_to_protect is expected
 
 
 def test_lpr_config_defaults_validation_and_env(tmp_path: Path, monkeypatch):

@@ -189,6 +189,7 @@ Native UniFi Protect License Plate Recognition with a local YOLOX plate detector
 | `min_plate_px` | `24` | `KEYSTONE_LPR_MIN_PLATE_PX` | Ignore plates whose short side is smaller (source pixels). Range `8`–`512`. |
 | `max_frames` | `6` | `KEYSTONE_LPR_MAX_FRAMES` | Vehicle frames scanned per AI Key event. Range `1`–`32`. |
 | `stationary_cooldown_seconds` | `3600` | `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` | Suppress same-position repeats per AI Key camera, near-identical reads included. `0` disables. |
+| `stationary_apply_to_protect` | `false` | `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` | Skip a Protect vehicle name when a suppressed local plate in the same AI Key event matches its raw text, position and tracker. |
 | `plate_formats` | `[us]` | `KEYSTONE_LPR_PLATE_FORMATS` | Fix look-alikes (`0`/`O`, `1`/`I`, `8`/`B` ...) for these formats: `us`, `de`. A plate the OCR assigns to a country only uses that country's format. With no clear country, every listed format applies, but a fix then needs support from other reads or beam alternatives. |
 | `reader` | `local` | `KEYSTONE_LPR_READER` | `local` or `openai` (AI Key only; local OCR still runs) |
 | `openai_base_url` | `https://api.openai.com/v1` | `KEYSTONE_LPR_OPENAI_BASE_URL` | OpenAI-compatible server for the OpenAI reader |

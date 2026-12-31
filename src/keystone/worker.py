@@ -970,6 +970,12 @@ def _clip_meta_coord(coord: Any) -> list[float] | None:
     return [float(left), float(top), float(width), float(height)]
 
 
+def _meta_tracker_id(raw: Any) -> int | None:
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return _as_tracker_id(raw)
+
+
 def extract_meta_regions(
     meta: Any, *, malformed: Counter[str] | None = None
 ) -> list[tuple[int, int, list[float], str | None, float]]:
@@ -996,10 +1002,7 @@ def extract_meta_regions(
                 if malformed is not None:
                     malformed["roi"] += 1
                 continue
-            raw_tracker = roi.get("trackerId", roi.get("trackerID"))
-            tracker = _as_tracker_id(raw_tracker)
-            if isinstance(raw_tracker, str) and re.fullmatch(r"[0-9]{1,20}", raw_tracker):
-                tracker = int(raw_tracker)
+            tracker = _meta_tracker_id(roi.get("trackerId", roi.get("trackerID")))
             coord = _clip_meta_coord(roi.get("coord"))
             if tracker is None or coord is None:
                 if malformed is not None:
@@ -1180,6 +1183,75 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
 
 
 _VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+
+
+def _vehicle_roi_tracker(source: str, roi: dict[str, Any]) -> int | None:
+    """Require an unambiguous vehicle and tracker on the name-bearing ROI itself."""
+    attrs = roi.get("attributes")
+    nested = attrs.get("objectType") if isinstance(attrs, dict) else None
+    kinds = [kind for kind in (roi.get("objectType"), nested) if kind is not None]
+    if not kinds and source != "vehicleMeta":
+        return None
+    if any(not isinstance(kind, str) or kind.lower() != "vehicle" for kind in kinds):
+        return None
+    tracker = _meta_tracker_id(roi.get("trackerId", roi.get("trackerID")))
+    if "trackerID" in roi and _meta_tracker_id(roi["trackerID"]) != tracker:
+        return None
+    return tracker
+
+
+def _contains_plate(coord: list[float], plate: PlateDetection) -> bool:
+    left, top, width, height = coord
+    x, y, w, h = plate.box_1000
+    return (
+        w > 0 and h > 0
+        and left <= x and x + w <= left + width
+        and top <= y and y + h <= top + height
+    )
+
+
+def _protect_vehicle_name_filter(
+    result: PlateEventResult | None, *, enabled: bool
+) -> Callable[[str, str, str, dict[str, Any]], bool] | None:
+    """Check each raw name against this job's plate crops before display-name mapping."""
+    suppressed = result.suppressed_plates if result else []
+    debug = LOG.isEnabledFor(logging.DEBUG)
+    if not debug and not (enabled and suppressed):
+        return None
+    kept = result.plates if result else []
+    logged = 0
+
+    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool:
+        nonlocal logged
+        if source not in _VEHICLE_META_SOURCES:
+            return False
+        matches = [p for p in suppressed if p.text == raw]
+        log_roi = debug and logged < 16
+        if not log_roi and not (enabled and matches):
+            return False
+        raw_coord = roi.get("coord")
+        coord = _clip_meta_coord(raw_coord)
+        if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
+            coord = None
+        tracker = _vehicle_roi_tracker(source, roi) if enabled and matches else None
+        omit = (
+            coord is not None and tracker is not None
+            and any(p.vehicle_tracker_id == tracker and _contains_plate(coord, p) for p in matches)
+            and not any(p.text == raw or p.vehicle_tracker_id == tracker for p in kept)
+        )
+        if log_roi:
+            if coord is None:
+                position = "invalid" if "coord" in roi else "missing"
+            else:
+                position = ", ".join(f"{v:g}" for v in coord)
+            LOG.debug(
+                "Protect vehicle ROI source=%s key=%s coord=%s local_suppressed=%s action=%s",
+                source, key, position, bool(matches), "skip" if omit else "keep",
+            )
+            logged += 1
+        return omit
+
+    return skip
 
 
 def collect_vehicle_regions(
@@ -4567,7 +4639,13 @@ class WorkerService:
                 plate_result.frames_scanned,
                 lpr_total_ms,
             )
-        native_identities = extract_native_identities(body, known_vehicles=self.config.vehicles)
+        native_identities = extract_native_identities(
+            body,
+            known_vehicles=self.config.vehicles,
+            skip_vehicle_name=_protect_vehicle_name_filter(
+                plate_result, enabled=self.config.lpr.stationary_apply_to_protect
+            ),
+        )
         direct_identities = self._merge_identities(
             native_identities,
             face_result.identities if face_result else [],
