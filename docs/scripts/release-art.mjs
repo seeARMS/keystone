@@ -449,7 +449,24 @@ function local() {
     camera(262,107,.87)+spark(517,53,.92)+spark(550,35,.5);
 }
 
-const scenes = {passing, continuity, memory, visitor, languages, stream, priority, walk, nightScene, inside, networks, mac, setup, search, packageScene, local};
+function recognition() {
+  const cat = group(450,109,1,
+    path('M-71 88Q-65 24 0 16Q65 24 71 88Z',slate)+
+    path('M-62-8L-59-73L-22-45Q0-51 22-45L59-73L62-8Q72 49 0 53Q-72 49-62-8Z',slate)+
+    path('M-51-55L-32-39L-51-29ZM51-55L32-39L51-29Z',ice)+
+    path('M0-14Q-9 10-35 14Q-34 49 0 52Q34 49 35 14Q9 10 0-14Z',paper)+
+    oval(-29,-5,10,7,ice)+oval(29,-5,10,7,ice)+dot(-29,-5,4,night)+dot(29,-5,4,night)+
+    path('M-8 12H8L0 20Z',night)+line('M0 19Q-5 28-12 23M0 19Q5 28 12 23',night,2.5)+
+    line('M-28 18L-79 12M-28 24L-76 32M28 18L79 12M28 24L76 32',dim,2.5)+
+    line('M-47 50Q0 72 47 50',blue,9)+dot(0,68,10,ice));
+  return cloud(62,57,1.2)+cloud(641,71,1.4)+birds(555,43,.8)+
+    path('M0 109Q193 38 400 121T900 73V222H0Z',far)+
+    tree(160,205,1.4)+tree(743,186,1.12)+hedge(40,185,1.6,hill)+hedge(630,193,1.7,hill)+
+    cat+rect(0,187,900,35,hill)+rect(0,197,900,25,dots)+
+    oval(403,188,23,11,paper)+oval(497,188,23,11,paper)+track(354,21,192,151)+
+    dot(546,172,19,blue)+line('M537 172l6 6 12-13',paper,4);
+}
+const scenes = {recognition, passing, continuity, memory, visitor, languages, stream, priority, walk, nightScene, inside, networks, mac, setup, search, packageScene, local};
 function render(scene) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="222" viewBox="0 0 900 222" stroke-linecap="round" stroke-linejoin="round">
 ${palette}

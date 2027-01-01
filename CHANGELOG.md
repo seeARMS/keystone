@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.1.16
+
+2027-01-01 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.16)
+
+Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 9bd814e -->
+
+> **Before upgrading.** If your vision endpoint redirects, point `vision.base_url` directly at the API. AI Port camera URLs must start with `rtsp://` or `rtsps://` and contain no spaces. For Protect downloads larger than 256 MiB, raise `controller.media_max_bytes`.
+
+> **Certificate changes.** If Find Anything reports a mismatch, inspect it with `keystone trust-recover search`. Verify the full new SHA-256 fingerprint independently before replacing the pin, then restart Keystone.
+
+> **OpenVINO on Linux.** If `keystone doctor` reports a probe abort with a CPU hint, check `/sys/devices/system/cpu/online` inside the container. The native crash remains unresolved.
+
+> **Pet recognition.** Review matches privately with `animal_reid.shadow` set to `true`. Recognition and sharing start off. Field testing so far covers cats only.
+
+- **Get fewer false alerts** from swaying fixtures and spiderwebs after dark. <!-- refs: 8c4ecb7 acfc9b4 -->
+- **Keep cameras streaming** with automatic retries for missing audio, failed substreams and video that never starts. <!-- refs: 53c241e 62a494a eb6eb1e -->
+- **Choose what each camera processes** with separate lists for face enhancement and speech transcription. <!-- refs: 01c91d9 -->
+- **Send snapshots and transcripts over MQTT** if you opt in. Restrict access to trusted subscribers first. <!-- refs: 8eeec2e -->
+
+### Features
+
+- Build a local gallery of cats and dogs, review individual matches and optionally include accepted names in Protect AI summaries. [`5d154b1`](https://github.com/seeARMS/keystone/commit/5d154b12e4c09f8703c7ffbacd4d6fa9702c2f19)
+- Find Anything flags certificate mismatches, and `keystone trust-recover` can replace one verified file-backed pin for search, control or API access without resetting adoption. [`b8dd11f`](https://github.com/seeARMS/keystone/commit/b8dd11f8bbea3f6be4e04ab3603742144a5959d1)
+- Select cameras independently for face enhancement and speech transcription. [`01c91d9`](https://github.com/seeARMS/keystone/commit/01c91d97aa76c69e3eb737ec194c055aebbd21f3)
+- Enable JPEG snapshots and speech transcripts separately for MQTT subscribers. [`8eeec2e`](https://github.com/seeARMS/keystone/commit/8eeec2eac9292e432ecf9a01dd6d9b84cc0b08f8)
+- Enable `lpr.stationary_apply_to_protect` to omit a Protect vehicle name when the same event reliably ties its plate to a parked vehicle. [`3b87daa`](https://github.com/seeARMS/keystone/commit/3b87daa51f56492b41fc000ea4a85dab1bb3e829)
+- Set target and maximum bitrates for AI Port relays that use VA-API bitrate control. [`43035d3`](https://github.com/seeARMS/keystone/commit/43035d3d3d28fe45a13c3a020f0af60e7dddae50)
+- Choose the Home Assistant app’s log level from its Configuration tab. [`89b9a03`](https://github.com/seeARMS/keystone/commit/89b9a0327edfd68fa80ed62bcfe0583a8a2e439f)
+- Allow several exact dashboard origins with `web.external_origins` and return HTTP 400 for oversized image headers. [`0761b33`](https://github.com/seeARMS/keystone/commit/0761b3304f32a751f0839e83397ee731c9fe70fa)
+- Run Pascal and Volta GPUs with the optional legacy CUDA 12.8 installer or a locally built Docker image. [`ccecc4a`](https://github.com/seeARMS/keystone/commit/ccecc4a68861d47a615ee7a8095ea80f4aabdd13)
+- Load YOLOX and int8 CLIP directly with the standalone `keystone-perception[onnx]` package. [`6cef7f2`](https://github.com/seeARMS/keystone/commit/6cef7f2205ea6c82fa775e87a509b485a882ea9e)
+- Compare images, extract video frames and request structured vision responses from either Keystone HTTP server. [`8cb5796`](https://github.com/seeARMS/keystone/commit/8cb5796af5db12396e16985c8d0b248e3cbb6f2d)
+- Request up to four motion crops from a clip, including subjects the detector cannot classify. [`656d946`](https://github.com/seeARMS/keystone/commit/656d9466062b76e4c72cc9d0f191b29e9d2e99e3)
+- Crop a still around a supplied box and get the actual presentation time of extracted video frames. [`c34f26a`](https://github.com/seeARMS/keystone/commit/c34f26a884213c5d88b1130273af6dd758bd6a4d)
+- Detect hangs across OpenVINO GPU sessions and log caption timing and performance metrics. [`25eba89`](https://github.com/seeARMS/keystone/commit/25eba8911faff16d884e3dc02ddb6d1581cbe28f)
+- Show the input source and number of frames read when AI Port analysis stops unexpectedly. [`db66de5`](https://github.com/seeARMS/keystone/commit/db66de5473e64f250b407e16c625e262ab0fe13a)
+- Warn when Protect disables all smart detection types despite configured zone objects. [`5dd9fcc`](https://github.com/seeARMS/keystone/commit/5dd9fcc5df777af5fdc3efaceb12b2a8b6d5949a)
+- Distinguish a failed OpenVINO device probe from a successful probe that found no devices in `keystone doctor`. [`fc2d9c1`](https://github.com/seeARMS/keystone/commit/fc2d9c19c667e45a7d27355931d971540f6c5786)
+- After a Linux OpenVINO probe aborts with `SIGABRT`, flag a list of individual CPU IDs without ranges as a possible trigger. [`843daaf`](https://github.com/seeARMS/keystone/commit/843daaf8aa8c8cc72b536a73fa67edc74686e4bd)
+
+### Fixes
+
+- Keep stale automatic pet matches out of new Protect AI summaries. [`9bd814e`](https://github.com/seeARMS/keystone/commit/9bd814e078818de28ac664468eec419bafa45b25)
+- Reduce false person detections from moving background fixtures. [`8c4ecb7`](https://github.com/seeARMS/keystone/commit/8c4ecb7512e9b9931166b9faad7ad449ec3a35e5)
+- Reduce nighttime person and animal alerts caused by spiderwebs. [`acfc9b4`](https://github.com/seeARMS/keystone/commit/acfc9b48dc762ccfa76f61940db474beab66babf)
+- Ignore plate boxes inside the camera’s name and date overlay. [`c0fe750`](https://github.com/seeARMS/keystone/commit/c0fe750c66de04cef242c11a085414b5a417ec3f)
+- Retry audio even when the fallback video-only FLV stream stays healthy. [`53c241e`](https://github.com/seeARMS/keystone/commit/53c241ed4ba952ad7e065010d40173d0ff7de459)
+- Retry the ONVIF substream after falling back to the main camera stream. [`62a494a`](https://github.com/seeARMS/keystone/commit/62a494a14469ffc32f80fb541dc6ea12b4410adb)
+- Restart the relay when the first video keyframe never arrives. [`eb6eb1e`](https://github.com/seeARMS/keystone/commit/eb6eb1e9631c75ea0073827be4823265750fa82b)
+- Keep ONVIF metadata timestamps from skewing AI Port recordings by requesting only audio and video. [`5916950`](https://github.com/seeARMS/keystone/commit/5916950b01c5b787ebe44362a7c0092a1eed7f1e)
+- Release stalled AI Port writes when a client disconnects or a channel disappears. [`dbdb612`](https://github.com/seeARMS/keystone/commit/dbdb612d3a2231132c005ba7fbe15a4494b2e4ed)
+- Expire unanswered AI Port clock synchronization requests. [`c6cc3b7`](https://github.com/seeARMS/keystone/commit/c6cc3b7e6ba6a26b618e6f542b838326a18f7148)
+- Avoid misleading H.264 warnings for H.265 cameras using UiStreamControl. [`fc5e728`](https://github.com/seeARMS/keystone/commit/fc5e728ffc8b18c0bb8c9b0f1204fa6ddc7f28dd)
+- Send the AI Port fingerprint identifier so Protect displays its icon. [`e3b4c01`](https://github.com/seeARMS/keystone/commit/e3b4c013881b490b10a898a222dc66a5d2e7a85f)
+- Send discovery announcements from the configured discovery port when available and warn about old AI Port firmware. [`2d17304`](https://github.com/seeARMS/keystone/commit/2d17304b8a3afbe3bdffc696c4d8aaa842fbfdea)
+- Require a fresh Protect session after PostgreSQL restarts so search can reconnect. [`4058389`](https://github.com/seeARMS/keystone/commit/40583890a0214c44e898746b97288b09836a2264)
+- Attempt an empty transcript reply to Protect when the audio download fails. [`4f55711`](https://github.com/seeARMS/keystone/commit/4f557110e515a1a163052f26eff3ecc57b7a984e)
+- Refuse redirects for vision requests to keep data at the configured endpoint. [`6937800`](https://github.com/seeARMS/keystone/commit/69378004cefb3e386c6fb230b079d73b62db0a93)
+- Limit each Protect worker media download to 256 MiB by default, checking both declared and decoded size. [`65514ac`](https://github.com/seeARMS/keystone/commit/65514ac414aaa867e61da02802b503799b38a115)
+- Validate AI Port camera URLs and restrict the protocols FFmpeg can use for camera inputs. [`8d000bb`](https://github.com/seeARMS/keystone/commit/8d000bb0e20b2814e5f36d6283d6ac31c3cf189d)
+- Avoid reinstalling the CPU runtime and triggering dependency conflicts during GPU installation. [`069b8d4`](https://github.com/seeARMS/keystone/commit/069b8d4c5c7ded883f78bd17e1c81a9ceb275ccf)
+- Crop subjects at native resolution before shrinking the wide image. [`eda5569`](https://github.com/seeARMS/keystone/commit/eda5569a828115ea1c5b0db85c9506f03ff38cbf)
+- Preserve display orientation when reducing image size for inference. [`439008d`](https://github.com/seeARMS/keystone/commit/439008d0e677a826b2c4ff1e528cc1ca72291a27)
+- Retry the first frame without seeking on short clips and return HTTP 404 for missing media URLs. [`4cb302b`](https://github.com/seeARMS/keystone/commit/4cb302bb2e2801ec3fb81dc85c0fd89f468ade0e)
+- Keep stationary objects from displacing moving subjects in motion crops. [`08fc0bb`](https://github.com/seeARMS/keystone/commit/08fc0bb4edcad00c92621286d25d4b8c41f4a852)
+- Pair detector boxes with motion crops one to one so unclassified subjects keep their place. [`601ded2`](https://github.com/seeARMS/keystone/commit/601ded24787fdfc106b64efefe528b846d8f3948)
+- Stop and reap FFmpeg when frame extraction is cancelled. [`1feebd2`](https://github.com/seeARMS/keystone/commit/1feebd2ffd306962b85f7265dc75136740cc0101)
+
+### Maintenance
+
+- Decode motion thumbnails more efficiently for AI Port. [`f49257f`](https://github.com/seeARMS/keystone/commit/f49257f38736a1ec6a68dd31b000d13eade27a3f)
+- Extract nearby caption frames in one FFmpeg pass. [`c42ba49`](https://github.com/seeARMS/keystone/commit/c42ba491dc0fde4f3c500de7247e2aae1e2ae035)
+- Skip YOLOX box decoding for candidates below the confidence threshold. [`9083b73`](https://github.com/seeARMS/keystone/commit/9083b738ea1d8f2e9e6fd3aeef41f9771f9f2d17)
+- Find moving subjects with runs of adjacent pixels and NumPy mask filters. [`f5e0cfc`](https://github.com/seeARMS/keystone/commit/f5e0cfcbc3577804357138d1cfc9b64367b359d6)
+- Build the semantic search index one float32 batch at a time to reduce peak memory use. [`1b3a98a`](https://github.com/seeARMS/keystone/commit/1b3a98ace2f45f05962b9a534caa96d29be1f6b9)
+- Write YOLOX input directly into the padded BGR tensor. [`ef2b8d3`](https://github.com/seeARMS/keystone/commit/ef2b8d3b8c9bc69254c1db86cc3c23871efbb24f)
+- Avoid scanning the same partial JPEG repeatedly in AI Port video pipes. [`bc9d830`](https://github.com/seeARMS/keystone/commit/bc9d830bc10fadf788d69991af27295e4aab5e89)
+- Skip the unused MP4 trailer index when probing live camera clocks. [`5899251`](https://github.com/seeARMS/keystone/commit/58992517bf55cf916db9a1811b5a652fa99b6e99)
+- Reuse vector lengths when comparing multiple camera views. [`c4870bc`](https://github.com/seeARMS/keystone/commit/c4870bc7e1eb33e5cb2935358d9f48fa0a0d4b03)
+- Check both legacy CUDA Docker builds weekly and on demand. [`2c4b13e`](https://github.com/seeARMS/keystone/commit/2c4b13ef88ad637ef19c3f31f1152c0f291683f8)
+- Update the dashboard’s minimatch dependency to 11.0.31. [`ec710de`](https://github.com/seeARMS/keystone/commit/ec710defa07da1ab12d0a377906454c67e62f655)
+- Explain how to use the Intelligence toggle to pair cameras again after an AI Port reset. [`fdbed5e`](https://github.com/seeARMS/keystone/commit/fdbed5ea91f162c85bdd6f47610430c26a770a9a)
+- Explain why some events lack descriptions on consoles with a built-in AI Controller. [`9620a7f`](https://github.com/seeARMS/keystone/commit/9620a7fd1ccc882b1a3707f46dd16c205cc6c91a)
+- Document how Protect calculates AI Port camera pairing limits. [`41cc592`](https://github.com/seeARMS/keystone/commit/41cc592dba2b57e977432c2e35e20e29eea91334)
+- Show how to test SFace gallery matches against known and unfamiliar faces. [`c7be127`](https://github.com/seeARMS/keystone/commit/c7be1279e6b3e029ab3b1d29c6289e9a301f1717)
+- Explain how to restore missing camera detection types after accepting the Protect agreement. [`8f8f854`](https://github.com/seeARMS/keystone/commit/8f8f854bc93c65d9bd9ea515c27ec1b506b279a4)
+- Document the TCP 6666 requirement for AI Port snapshot uploads. [`35ba9c4`](https://github.com/seeARMS/keystone/commit/35ba9c4d10792e5b4df136af6847432ec51367f5)
+- Expand the release notes for Keystone 0.1.15. [`8e264f9`](https://github.com/seeARMS/keystone/commit/8e264f937b4ac2d1eca0bd196a4e12c2e3bbb288)
+- Add illustrated changelog entries and generate shorter GitHub release notes from the same source. [`1a785a8`](https://github.com/seeARMS/keystone/commit/1a785a81702169262828382d795a0690df509eb3)
+
 ## 0.1.15
 
 2026-12-16 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.15)

@@ -1,4 +1,5 @@
 {
+  "v0.1.16": ["recognition", "A cat in a blue collar peers over a fence inside a checked recognition frame."],
   "v0.1.15": ["passing", "A blue car passes a parked wagon. Only the moving car has tracking brackets."],
   "v0.1.14": ["continuity", "A swallow flies through a continuous strip of video as the frame size changes."],
   "v0.1.13": ["memory", "One solid memory module sits in front of the dotted outline of a second."],
