@@ -132,6 +132,38 @@ async def terminate_process(
             await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
+async def _finish_flv_process(proc: asyncio.subprocess.Process, stderr_task: asyncio.Task[None]) -> None:
+    """Drain both pipes while reaping FFmpeg, including when the reader was stopped."""
+    async def discard_stdout() -> None:
+        if proc.stdout is not None:
+            while await proc.stdout.read(65536):
+                pass
+
+    stdout_task = asyncio.create_task(discard_stdout())
+    try:
+        await terminate_process(proc)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                asyncio.gather(stdout_task, stderr_task, return_exceptions=True), timeout=2.0,
+            )
+    finally:
+        try:
+            for task in (stdout_task, stderr_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        finally:
+            # Process has no public close method for its pipe transport.
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+    # terminate_process reaps even when cancelled. Propagate that cancellation
+    # after closing the pipes so the relay cannot resume its reconnect loop.
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
+
+
 def _abort_writer(writer: asyncio.StreamWriter) -> None:
     if writer.transport is not None:
         with contextlib.suppress(Exception):
@@ -1109,6 +1141,11 @@ class FlvStreamRelay:
         self.last_wall_clock_ms = 0
         self.last_video_stream_clock_ms: int = 0
         self.last_video_wall_clock_ms: int = 0
+        self.video_dimensions: tuple[int, int] | None = None
+        self._video_timestamps: deque[int] = deque(maxlen=256)
+        self._last_video_timestamp_mono: float | None = None
+        self._video_gap_candidate_ms: float | None = None
+        self.media_generation = 0
         self.bytes_sent = 0
         self.restarts = 0
         self.last_error: str | None = None
@@ -1145,6 +1182,13 @@ class FlvStreamRelay:
         return self.include_audio and self._use_audio and (
             self._audio_wanted is None or bool(self._sinks) or self._audio_wanted()
         )
+
+    def enable_audio(self) -> None:
+        """Enable audio when a video-only local relay gains a Protect sink."""
+        if not self.include_audio:
+            self.include_audio = True
+            self._use_audio = True
+            self.refresh_audio()
 
     def refresh_audio(self) -> None:
         """Reconnect a video-only upstream when a consumer starts requiring audio."""
@@ -1226,6 +1270,12 @@ class FlvStreamRelay:
                 self._bootstrap_local(subscription)
 
     def _reset_local_media(self, *, audio_upgraded: bool = False) -> None:
+        self.media_generation += 1
+        self.last_video_stream_clock_ms = self.last_video_wall_clock_ms = 0
+        self.video_dimensions = None
+        self._video_timestamps.clear()
+        self._last_video_timestamp_mono = None
+        self._video_gap_candidate_ms = None
         for subscription in tuple(self._local_subscribers):
             subscription.close(source_ended=True, audio_upgraded=audio_upgraded)
         self._avc_sequence = self._aac_sequence = None
@@ -1276,6 +1326,10 @@ class FlvStreamRelay:
     @property
     def stream_established(self) -> bool:
         return self._stream_established
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped
 
     @property
     def consecutive_failures(self) -> int:
@@ -1516,6 +1570,58 @@ class FlvStreamRelay:
             return self.current_clocks()
         return self._clocks_since(self.last_video_wall_clock_ms, self.last_video_stream_clock_ms)
 
+    def fresh_video_clocks(self) -> tuple[int, int] | None:
+        """Project the last real picture's clock only while its monotonic anchor is fresh."""
+        anchor = self._last_video_timestamp_mono
+        if not self.stream_established or anchor is None or self.last_video_wall_clock_ms <= 0:
+            return None
+        stamps = self._video_timestamps
+        interval = (stamps[-1] - stamps[0]) / (len(stamps) - 1) / 1000 if len(stamps) > 1 else 0
+        if time.monotonic() - anchor > max(3.0, 3 * interval):
+            return None
+        return self.current_video_clocks()
+
+    @property
+    def observed_video_fps(self) -> float | None:
+        """Estimate the input rate from recent video timestamps."""
+        stamps = self._video_timestamps
+        if not self.stream_established or len(stamps) < 2 or stamps[-1] - stamps[0] < 1000:
+            return None
+        fps = (len(stamps) - 1) * 1000 / (stamps[-1] - stamps[0])
+        if self._last_video_timestamp_mono is None or time.monotonic() - self._last_video_timestamp_mono > max(3, 3 / fps):
+            return None
+        return fps
+
+    def _record_video_timestamp(self, ts_ms: int, now_mono: float) -> None:
+        stamps = self._video_timestamps
+        if stamps:
+            if ts_ms == stamps[-1]:
+                # A repeated PTS is neither a new media generation nor a fresh video
+                # clock anchor. Keep the previous anchor so an expired stream cannot
+                # regain freshness merely by resending the same timestamp.
+                return
+            elapsed_ms = (now_mono - self._last_video_timestamp_mono) * 1000
+            interval = (stamps[-1] - stamps[0]) / (len(stamps) - 1) if len(stamps) > 1 else 0
+            gap = ts_ms - stamps[-1]
+            if (elapsed_ms > max(3000, 3 * interval) or gap < 0 or gap > max(2000, elapsed_ms + 2000)):
+                previous = stamps[-1]
+                candidate = self._video_gap_candidate_ms
+                consistent = (
+                    elapsed_ms > 3000 and gap > 0 and candidate is not None
+                    and abs(elapsed_ms - candidate) <= max(250, elapsed_ms * .2)
+                    and abs(gap - elapsed_ms) <= max(500, elapsed_ms * .25)
+                )
+                self.media_generation += 1
+                stamps.clear()
+                self._video_gap_candidate_ms = elapsed_ms if gap > 0 and abs(gap - elapsed_ms) <= max(500, elapsed_ms * .25) else None
+                if consistent:
+                    stamps.append(previous)  # Two consistent intervals establish a slow source cadence.
+            else:
+                self._video_gap_candidate_ms = None
+        if not stamps or ts_ms > stamps[-1]:
+            stamps.append(ts_ms)
+            self._last_video_timestamp_mono = now_mono
+
     def _clocks_since(self, wall_ms: int, stream_ms: int) -> tuple[int, int]:
         now_wall = int(time.time() * 1000) + self._clock_offset_ms()
         if wall_ms > 0:
@@ -1543,6 +1649,7 @@ class FlvStreamRelay:
     async def stop(self) -> None:
         self._stopped = True
         self._stopping = True
+        self._stream_established = False
         self._sinks_closed = True
         self.running = False
         try:
@@ -2127,7 +2234,11 @@ class FlvStreamRelay:
                         avc_nal_length_size = (data[9] & 0x03) + 1
                     cached_avc_seq = normalize_avc_sequence_header(data)
                     sequence_dims = avc_sequence_dimensions(cached_avc_seq)
+                    self.video_dimensions = sequence_dims
                     if data != self._avc_sequence:
+                        self.media_generation += 1
+                        self._video_timestamps.clear()
+                        self._last_video_timestamp_mono = None
                         self._keyframe = None
                         self._keyframe_at = 0.0
                         gop_tags = []
@@ -2166,6 +2277,12 @@ class FlvStreamRelay:
                         LOG.debug("Stripped H.264 AUD/SEI for %s", self.device_id)
                         logged_nal_strip = True
 
+                picture = (
+                    tag_type == _FLV_VIDEO and data[1:2] == b"\x01"
+                    and _avc_packet_content(cached_avc_seq or b"", tag_hdr + body_and_prev)[0]
+                )
+                if picture:
+                    self._record_video_timestamp(ts_ms, now_mono)
                 is_keyframe = (
                     tag_type == _FLV_VIDEO
                     and data_size >= 2
@@ -2183,12 +2300,17 @@ class FlvStreamRelay:
                     self._use_audio = True
                     self._audio_upgrade_pending = True
                     break
-                if is_keyframe and sequence_dims is not None:
+                if picture and sequence_dims is not None:
                     # Protect initializes live view from the sequence header sent at connect and
                     # ignores later in-band SPS changes. Sources that ramp resolution at startup
                     # (e.g. Nest WebRTC through Scrypted, 640x360 -> 1920x1080) would otherwise
                     # leave live view failing until the next reconnect, while recording continues.
                     inband_dims = inband_sps_dimensions(data, nal_length_size=avc_nal_length_size)
+                    if inband_dims is not None and inband_dims != self.video_dimensions:
+                        self.video_dimensions = inband_dims
+                        self.media_generation += 1
+                        self._video_timestamps.clear()
+                        self._last_video_timestamp_mono = None
                     if inband_dims is not None and inband_dims != sequence_dims:
                         last = self._last_format_restart_mono
                         if last is None or now_mono - last >= _FORMAT_RESTART_MIN_INTERVAL_SECONDS:
@@ -2220,7 +2342,7 @@ class FlvStreamRelay:
                             self._consecutive_failures = 0
                     self.last_stream_clock_ms = ts_ms
                     self.last_wall_clock_ms = wall_ms
-                if tag_type == _FLV_VIDEO:
+                if picture and self._last_video_timestamp_mono == now_mono:
                     self.last_video_stream_clock_ms = ts_ms
                     self.last_video_wall_clock_ms = wall_ms
 
@@ -2293,16 +2415,11 @@ class FlvStreamRelay:
         finally:
             if self.motion_video is not None:
                 self.motion_video.reset(int(time.monotonic() * 1000))
-            await terminate_process(proc)
-            self._proc = None
-            if self._stopped:
-                stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await stderr_task
-            else:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(stderr_task, timeout=_STDERR_DRAIN_TIMEOUT)
-            await self._reset_all_sinks()
+            try:
+                await _finish_flv_process(proc, stderr_task)
+            finally:
+                self._proc = None
+                await self._reset_all_sinks()
 
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
         if proc.stderr is None:

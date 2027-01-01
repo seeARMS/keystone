@@ -1548,6 +1548,21 @@ class _CameraMotionInterval:
     published_smart: bool
 
 
+class _SmartDetectEpisode:
+    """Local identity shared by the edges of one detection event."""
+
+    def __init__(self) -> None:
+        self.fenced = False
+
+
+class _SmartDetectPayload(dict[str, Any]):
+    """A wire-compatible payload carrying its local event identity."""
+
+    def __init__(self, payload: dict[str, Any], episode: _SmartDetectEpisode) -> None:
+        super().__init__(payload)
+        self.episode = episode
+
+
 @dataclass
 class SmartDetectTracker:
     """Multi-object tracker emitting Protect 7.3.74 EventSmartDetect enter/moving/leave payloads."""
@@ -1590,6 +1605,9 @@ class SmartDetectTracker:
     _stationary_anchors: list[_StationaryAnchor] = field(default_factory=list)
     _event_open: bool = False
     _event_started_ms: int = 0
+    _event_episode: _SmartDetectEpisode = field(
+        default_factory=_SmartDetectEpisode, init=False, repr=False, compare=False,
+    )
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
     _held_until_ms: int | None = None  # event waiting for a departed object to return
     _last_moving_ms: int = 0
@@ -2938,6 +2956,7 @@ class SmartDetectTracker:
 
         if confirmed_active and not self._event_open:
             self._event_open = True
+            self._event_episode = _SmartDetectEpisode()
             enter = self._build_payload("enter", confirmed_active, wall_ms=wall_ms, stream_ms=stream_ms)
             interval = self._camera_interval
             if self.camera_motion is True and interval is not None:
@@ -3123,7 +3142,7 @@ class SmartDetectTracker:
                 attr_map[str(tr.tracker_id)] = person_entry
                 self._published_face_ids.add(face_id)
 
-        return {
+        return _SmartDetectPayload({
             "deviceID": self.device_id,
             "clockWall": wall_ms,
             "clockStream": stream_ms,
@@ -3138,7 +3157,7 @@ class SmartDetectTracker:
             "smartDetectSnapshots": snaps or None,
             "smartDetectSnapshotFullFoV": "",
             "trackerIDAttrMap": attr_map or None,
-        }
+        }, self._event_episode)
 
     def _continues(self, earlier: _Track, later: _Track) -> bool:
         """Whether ``later`` is plausibly ``earlier`` seen again after the tracker lost it."""
@@ -3232,6 +3251,14 @@ class SmartDetectTracker:
                 tr.best_stream_ms = stream_ms
                 tr.best_frame_bytes = b""
 
+    def discard_unpublished_event(self) -> None:
+        """Discard an enter prepared from a frame that expired before publication."""
+        self._event_open = False
+        self._held_until_ms = None
+        self._event_tracks.clear()
+        self._published_boxes.clear()
+        self._published_face_ids.clear()
+
     def _close_event(
         self, *, wall_ms: int, stream_ms: int, observed_durations: bool = False
     ) -> dict[str, Any]:
@@ -3318,7 +3345,7 @@ class SmartDetectTracker:
             attr_map[str(tr.tracker_id)] = entry
             self._add_face_entries(tr, entry, snaps, attr_map)
 
-        return {
+        return _SmartDetectPayload({
             "deviceID": self.device_id,
             "clockWall": wall_ms,
             "clockStream": stream_ms,
@@ -3335,7 +3362,7 @@ class SmartDetectTracker:
             "smartDetectSnapshotFullFoVWidth": full_fov_w,
             "smartDetectSnapshotFullFoVHeight": full_fov_h,
             "trackerIDAttrMap": attr_map or None,
-        }
+        }, self._event_episode)
 
     def _add_face_entries(
         self,

@@ -100,10 +100,21 @@ async def _run_relay(monkeypatch, sessions: list[bytes], *, settle: float = 0.2)
         started.append(index)
         stdout = asyncio.StreamReader()
         stdout.feed_data(sessions[min(index, len(sessions) - 1)])
-        # Leave stdout open on every session so reconnects happen only from _VideoFormatChange.
+        # A live process keeps stdout open until the relay terminates it.
         stderr = asyncio.StreamReader()
         stderr.feed_eof()
-        return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
+        proc = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=None)
+
+        def terminate():
+            proc.returncode = 0
+            stdout.feed_eof()
+
+        async def wait():
+            return proc.returncode
+
+        proc.terminate = proc.kill = terminate
+        proc.wait = wait
+        return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     server, port = await _ingest_server()
