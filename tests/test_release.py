@@ -58,6 +58,21 @@ def test_github_summaries_match_each_changelog_entry():
         previous = version
 
 
+def test_github_mentions_only_replace_credit_links(tree):
+    contributor = "[@helper](https://github.com/helper)"
+    notice = "> **Upgrade.** Contact [@maintainer](https://github.com/maintainer) before updating."
+    notes = NOTES.replace(" <!-- refs:", f" *With contributions from {contributor}* <!-- refs:").replace(
+        "\n\n### Fixes",
+        f"\n\n{notice}\n\n**Credits**\n\nThank you to {contributor} for contributing to this release.\n\n### Fixes",
+    )
+    release["prepare"]("9.9.9", notes, root=tree)
+
+    body = release["release_body"]("9.9.9", root=tree)
+    assert notice in body.splitlines()
+    assert "**Cameras recover faster.** *With contributions from @helper*" in body
+    assert "### Credits\n\nThank you to @helper for contributing to this release." in body
+
+
 @pytest.fixture
 def tree(tmp_path):
     """A copy of the files that prepare() edits."""

@@ -127,8 +127,12 @@ def release_body(version: str, root: Path = ROOT) -> str:
     """Use the same reader summary for local previews and the Release workflow."""
     notes, previous = _entry(version, root)
     intro = notes.partition("\n### ")[0].strip()
-    intro = PROFILE.sub(r"@\1", REFERENCE.sub("", intro))
-    title, _, body = intro.partition("\n")
+
+    def mentions(match: re.Match[str]) -> str:
+        return PROFILE.sub(r"@\1", match[0])
+
+    intro = BYLINE.sub(mentions, CREDITS.sub(mentions, intro))
+    title, _, body = REFERENCE.sub("", intro).partition("\n")
     title, separator, attribution = title.partition(" *With contributions from ")
     headline = f"**{title}**{separator}{attribution}"
     body = body.replace("**Credits**\n\nThank you to ", "### Credits\n\nThank you to ")
