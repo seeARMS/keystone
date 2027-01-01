@@ -251,7 +251,7 @@ Run the command locally as the service user with the same config, environment, w
    keystone trust-recover search -c config.yaml --previous "$OLD_SHA256" --verified "$VERIFIED_SHA256"
    ```
 
-   Keystone probes the peer again and rechecks the pin and configuration before replacing only `controller-search.sha256`. It leaves first-use PEM snapshots, other pins and adoption intact. Avoid simultaneous manual edits or service configuration changes. The command only sees its own environment and coordinates writes with Keystone on the same state directory.
+   Keystone probes the peer again and rechecks the pin and configuration before replacing only `controller-search.sha256`. It leaves first-use PEM snapshots, other pins and adoption intact. If another Keystone operation changes the selected pin during a probe, both `trust --pin` and `trust-recover` refuse the stale write. Inspect the pin again before retrying. Explicit daemon configuration still takes precedence. Avoid simultaneous manual edits or service configuration changes. The command only sees its own environment and coordinates writes with Keystone on the same state directory.
 4. Restart Keystone. Running connections keep the old pin until restart. Check that the device remains adopted and run a Find Anything query for a known recording to confirm results.
 
 This command requires an existing pin. It cannot approve changes from the dashboard or repair first-time setup.

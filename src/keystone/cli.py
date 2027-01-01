@@ -35,7 +35,6 @@ from .tls import (
     cert_fingerprint_sha256,
     fetch_peer_certificate_der,
     format_endpoint,
-    load_or_pin_fingerprint,
     normalize_fingerprint,
     pending_pin_replacement,
     pin_write_lock,
@@ -89,6 +88,14 @@ async def _run_daemon(config: Config) -> None:
             await runtime.stop()
 
 
+def _pin_revision(pin: Path) -> tuple[int, int, int] | None:
+    try:
+        info = pin.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
 def _cmd_trust(args: argparse.Namespace) -> int:
     cfg = _load_cli_config(args.config)
     channels = [
@@ -101,6 +108,8 @@ def _cmd_trust(args: argparse.Namespace) -> int:
     if cfg.controller.api_key or api_pin:
         channels.append(("api", PROTECT_API_PORT, api_pin))
     for channel, port, explicit in channels:
+        pin = cfg.state_dir / f"controller-{channel}.sha256"
+        revision = _pin_revision(pin) if args.pin else None
         der = fetch_peer_certificate_der(cfg.controller.host, port)
         fp = cert_fingerprint_sha256(der)
         print(f"{channel} ({cfg.controller.host}:{port}) SHA-256: {fp}")
@@ -113,15 +122,13 @@ def _cmd_trust(args: argparse.Namespace) -> int:
                 )
                 return 1
         if args.pin:
-            load_or_pin_fingerprint(
-                cfg.state_dir,
-                channel,
-                cfg.controller.host,
-                port,
-                configured_fingerprint=fp,
-                auto_pin=True,
-            )
-            print(f"  -> pinned to {cfg.state_dir}/controller-{channel}.sha256")
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            with pin_write_lock(cfg.state_dir):
+                if _pin_revision(pin) != revision:
+                    print(f"ERROR: {channel} pin changed during inspection. Retry.", file=sys.stderr)
+                    return 1
+                pin.write_text(fp + "\n", encoding="ascii")
+            print(f"  -> pinned to {pin}")
     return 0
 
 
@@ -155,8 +162,7 @@ def _trust_target(args: argparse.Namespace) -> _TrustTarget:
         return _TrustTarget(host, port, pin, source, normalize_fingerprint(configured))
     if _unresolved_state_dir(args.config).is_symlink() or pin.is_symlink() or not pin.is_file():
         raise ValueError(f"Recovery requires an existing regular pin and no symlinks: {pin}")
-    info = pin.stat()
-    revision = (info.st_dev, info.st_ino, info.st_ctime_ns)
+    revision = _pin_revision(pin)
     previous = normalize_fingerprint(pin.read_text(encoding="ascii"))
     return _TrustTarget(host, port, pin, str(pin), previous, revision)
 

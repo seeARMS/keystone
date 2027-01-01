@@ -717,6 +717,8 @@ class Config:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
             self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
+        if not isinstance(self.controller.host, str) or not self.controller.host.strip():
+            raise ValueError("controller.host must be a nonempty string")
         if not self.device.advertise_ip:
             self.device.advertise_ip = detect_local_ip(self.controller.host)
         if self.device.mac:

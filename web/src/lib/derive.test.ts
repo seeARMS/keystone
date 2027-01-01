@@ -651,6 +651,21 @@ describe("services", () => {
     expect(search.error).toContain("independently")
   })
 
+  it.each([
+    { failing: false, consecutiveFailures: 1 },
+    { failing: true, consecutiveFailures: 3 },
+  ])("keeps certificate guidance alongside $consecutiveFailures CLIP failures", (health) => {
+    const search = service("search", {
+      ...status,
+      search: { connected: false, lastError: "ClientOSError: Controller certificate pin mismatch: expected 123..., got 456..." },
+      inference: { "clip:vision": { ...health, lastError: "Model run failed" } },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Certificate mismatch" })
+    expect(search.error).toContain("keystone trust-recover search")
+    expect(search.noticeLabel).toContain("clip:vision")
+    expect(search.notice).toBe("Model run failed")
+  })
+
   it("keeps a search channel error over a database warning", () => {
     const search = service("search", {
       ...status,

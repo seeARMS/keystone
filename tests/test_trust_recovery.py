@@ -198,3 +198,47 @@ def test_first_use_still_requires_opt_in_when_auto_pin_disabled(tmp_path, monkey
     assert digest == NEW and pem.is_file()
     assert load_or_pin_fingerprint(*args, auto_pin=False) == (NEW, pem)
     assert calls == [7443]
+
+
+def test_legacy_probe_cannot_undo_recovery(recovery, monkeypatch, capsys):
+    cmd, pin, _ = recovery
+    old = hashlib.sha256(b"old").hexdigest()
+    pin.write_text(old + "\n")
+    legacy_probe = True
+
+    def fetch(host, port):
+        nonlocal legacy_probe
+        if port == 8443 and legacy_probe:
+            legacy_probe = False
+            # The old peer's response is still in flight when recovery completes.
+            assert main([*cmd, "search", "--previous", old, "--verified", NEW]) == 0
+            return b"old"
+        return b"new"
+
+    monkeypatch.setattr("keystone.cli.fetch_peer_certificate_der", fetch)
+    assert main(["trust", *cmd[1:], "--pin"]) == 1
+    assert "search pin changed" in capsys.readouterr().err
+    assert pin.read_text() == NEW + "\n"
+
+
+def test_configured_pin_still_overrides_stored_pin(recovery, tmp_path):
+    _, pin, _ = recovery
+    load_or_pin_fingerprint(tmp_path, "search", "192.0.2.10", 8443, configured_fingerprint=NEW)
+    assert pin.read_text() == NEW + "\n"
+
+
+@pytest.mark.parametrize("host", [False, 123, [], "   "])
+@pytest.mark.parametrize("advertise", [True, False])
+def test_invalid_host_fails_before_probe(recovery, tmp_path, capsys, host, advertise):
+    cmd, _, calls = recovery
+    config = tmp_path / "config.yaml"
+    data = yaml.safe_load(config.read_text())
+    data["controller"]["host"] = host
+    if not advertise:
+        del data["device"]
+    config.write_text(yaml.safe_dump(data))
+    before = snapshot(tmp_path)
+    assert main([*cmd, "search", *APPROVE]) == 1
+    assert "controller.host" in capsys.readouterr().err
+    assert not calls
+    assert snapshot(tmp_path) == before
