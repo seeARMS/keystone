@@ -28,6 +28,8 @@ LOG = logging.getLogger(__name__)
 
 RTSP_INPUT_OPTIONS = (
     "-protocol_whitelist", "rtsp,rtsps,rtp,rtcp,srtp,tcp,udp,tls",
+    # Metadata clocks can skew shared A/V timing before FFmpeg maps the output streams.
+    "-allowed_media_types", "video+audio",
     "-rtsp_transport", "tcp",
 )
 

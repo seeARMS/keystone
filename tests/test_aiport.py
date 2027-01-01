@@ -4559,6 +4559,7 @@ async def test_source_snapshot_decodes_4k_keyframe_from_shared_relay(tmp_path, m
             stderr.feed_eof()
             return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=0)
         assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+        assert "-allowed_media_types" not in args
         assert args[args.index("-i") + 1] == "pipe:0"
         return await launch(*args, **kwargs)
 
@@ -5624,6 +5625,7 @@ async def test_audio_vad_retries_immediately_on_planned_relay_audio_upgrade(tmp_
             "-f", "flv", "-analyzeduration", "500000", "-i", "pipe:0",
         )
         assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+        assert "-allowed_media_types" not in args
         launches += 1
         stdout = asyncio.StreamReader()
         stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False)
@@ -6544,6 +6546,10 @@ def _assert_rtsp_input(args, url):
     assert args.count("-i") == args.count("-protocol_whitelist") == args.count("-rtsp_transport") == 1
     assert args[i + 1] == url
     assert args.index("-protocol_whitelist") < i and args.index("-rtsp_transport") < i
+    assert args.count("-allowed_media_types") == 1
+    media = args.index("-allowed_media_types")
+    assert args.index("-protocol_whitelist") < media < args.index("-rtsp_transport")
+    assert args[media + 1] == "video+audio"
     assert args[args.index("-rtsp_transport") + 1] == "tcp"
     protocols = args[args.index("-protocol_whitelist") + 1].split(",")
     assert set(protocols) == {"rtsp", "rtsps", "rtp", "rtcp", "srtp", "tcp", "udp", "tls"}
@@ -6575,6 +6581,7 @@ def test_analyzer_flv_pipe_input_options(shared):
         ffmpeg_path="ffmpeg", stream_url="pipe:0", detect_fps=1, analyze_max_width=640, stdin_flv=shared,
     )
     assert "-protocol_whitelist" not in args and "-rtsp_transport" not in args
+    assert "-allowed_media_types" not in args
     assert args[args.index("-i") + 1] == "pipe:0"
 
 
