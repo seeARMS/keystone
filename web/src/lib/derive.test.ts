@@ -624,7 +624,7 @@ describe("services", () => {
   })
 
   it.each([
-    ["unreachable", "error", "Protect can't reach database"],
+    ["unreachable", "error", "Protect connection unconfirmed"],
     ["not_saving", "warn", "Not saving results"],
     ["query_failed", "warn", "Database check failed"],
   ] as const)("shows search database state %s even when the search channel is online", (state, tone, label) => {

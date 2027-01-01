@@ -44,7 +44,9 @@ The **Find Anything** card shows the search database state, the number of text a
 
 The **Find Anything** card shows **Waiting for Protect** while **Protect control** is disconnected and during the grace period for a new search database session. The three-minute grace period starts each time control connects or reconnects. If PostgreSQL restarts while control is connected, the timer starts over when Keystone first detects the restart.
 
-Once three minutes have elapsed, the next successful database check marks the database as `unreachable` if Keystone still hasn't seen a new Protect session. The card warns that search results may be unavailable. The warning clears automatically when Keystone sees a new session.
+Once three minutes have elapsed, the next successful database check marks the database as `unreachable` if Keystone still hasn't seen a new Protect session. The card shows **Protect connection unconfirmed** and warns that search results may be unavailable. The warning clears automatically when Keystone sees a new session.
+
+Keystone can miss a short session between checks. For example, Protect may connect, write to the database and disconnect before Keystone detects a PostgreSQL restart. If Find Anything returns no results, check [troubleshooting](/docs/troubleshooting/#find-anything-empty).
 
 <Callout title="Not seeing descriptions or transcripts?">
 

@@ -193,6 +193,49 @@ async def test_server_restart_requires_a_new_protect_session(monitor, caplog):
     assert db.status()["lastSessionSecondsAgo"] == 0
 
 
+async def test_short_protect_session_before_restart_detection(monitor, caplog):
+    db, clock, control, run = monitor
+    caplog.set_level(logging.INFO, logger="keystone.search_db")
+    control.connected_since = 5
+    clock.now = 30
+    run.return_value = (0, "1|100||server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+
+    # After a restart, Protect writes during a session from t=40 to t=50.
+    # The next healthy-interval poll sees the write count but no backend.
+    clock.now = 60
+    writes = 1
+    run.return_value = (0, f"0|{writes}||server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] is None
+    assert db.status()["lastWriteSecondsAgo"] is None
+
+    # Admin writes increase the database-wide counter without a Protect backend.
+    for poll_at in range(65, 240, 5):
+        clock.now = poll_at
+        writes += 1
+        run.return_value = (0, f"0|{writes}||server2", "")
+        await db.poll(control)
+        assert db.status()["state"] == "waiting"
+        assert db.status()["lastSessionSecondsAgo"] is None
+        assert db.status()["lastWriteSecondsAgo"] == 0
+
+    clock.now = 240
+    await db.poll(control)
+    assert_unreachable(db, caplog)
+    assert db.status()["lastSessionSecondsAgo"] is None
+    assert "A short session can go unnoticed between checks." in db.status()["message"]
+
+    clock.now = 245
+    run.return_value = (0, f"1|{writes}||server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
+    assert caplog.text.count("check recovered") == 1
+
+
 async def test_backend_counts_only_after_control_connects(monitor):
     db, clock, control, run = monitor
     run.return_value = (0, "1|200||server1", "")

@@ -16,8 +16,9 @@ from .postgres import build_psql_command, run_psql
 LOG = logging.getLogger(__name__)
 
 _POLL_SECONDS = 30
-# Protect's connection pool closes a connection after 10 idle seconds. Polling this often
-# until one is seen catches every connection, including one opened only to migrate.
+# Protect's connection pool closes a connection after 10 idle seconds. Polling more
+# often helps catch short sessions, but one can end between checks, especially before
+# the monitor detects a restart and switches back to the shorter interval.
 _CONFIRM_POLL_SECONDS = 5
 _CONNECT_GRACE_SECONDS = 180
 _WRITE_CONFIRM_SECONDS = 120
@@ -200,6 +201,7 @@ class SearchDbMonitor:
         return (
             f"{password}Keystone hasn't observed a new Protect session on the search database "
             "(TCP 5432) since the last control connection or PostgreSQL restart. "
+            "A short session can go unnoticed between checks. "
             "Find Anything results may be unavailable. Check firewall rules, "
             "UniFi intrusion prevention (signature 2010939), and whether Protect's source address "
             "is allowed in controller.trusted_peers or pg_hba.conf when the console routes "

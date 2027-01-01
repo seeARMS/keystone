@@ -185,7 +185,7 @@ Keystone logs the rejected address as:
 Rejected /api/adopt from unauthorized peer <IP>
 ```
 
-PostgreSQL needs the same address. Without it, adoption and captions work but Find Anything returns nothing. The dashboard's **Find Anything** card reports **Protect can't reach database** when Protect fails to connect.
+PostgreSQL needs the same address. If adoption and captions work but Find Anything returns nothing and the dashboard shows **Protect connection unconfirmed**, check whether PostgreSQL allows the console's address on Keystone's VLAN.
 
 After changing `controller.trusted_peers`, apply it to PostgreSQL:
 

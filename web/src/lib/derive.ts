@@ -977,7 +977,7 @@ export function deriveServices(
       break
     }
     case "unreachable":
-      dbLabel = "Protect can't reach database"
+      dbLabel = "Protect connection unconfirmed"
       dbIssue = { tone: "error", state: dbLabel }
       break
     case "not_saving":
