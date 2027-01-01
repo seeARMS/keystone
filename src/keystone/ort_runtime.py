@@ -149,8 +149,11 @@ def _openvino_cpu_topology_hint() -> str:
         return ""
     if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", online):
         return ""
+    if len(online) > 120:
+        prefix, separator, _ = online[:119].rpartition(",")
+        online = f"{prefix}{separator}…"
     return (
-        f". Check CPU topology ({_CPU_ONLINE}={online[:120]}). "
+        f". Check CPU topology ({_CPU_ONLINE}={online}). "
         "OpenVINO can abort when the online CPU list contains no ranges"
     )
 

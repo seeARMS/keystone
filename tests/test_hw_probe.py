@@ -301,6 +301,22 @@ def test_openvino_abort_cpu_topology_hint(linux_devices, monkeypatch, tmp_path, 
     assert "CPU topology" not in other.error
 
 
+@pytest.mark.parametrize(
+    ("start", "tail", "expected_tail"),
+    [(0, ",82", ",82"), (0, ",100", ",…"), (2, ",100", ",…")],
+    ids=["exact-fit", "partial-id", "ellipsis-at-limit"],
+)
+def test_cpu_topology_hint_preserves_whole_ids(tmp_path, monkeypatch, start, tail, expected_tail):
+    prefix = ",".join(map(str, range(start, start + 82, 2)))
+    path = tmp_path / "online"
+    path.write_text(prefix + tail)
+    monkeypatch.setattr(ort_runtime, "_CPU_ONLINE", path)
+
+    hint = ort_runtime._openvino_cpu_topology_hint()
+    assert f"({path}={prefix}{expected_tail})" in hint
+    assert len(prefix + expected_tail) <= 120
+
+
 def test_openvino_probe_isolates_native_crash_and_timeout(linux_devices, monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
 
