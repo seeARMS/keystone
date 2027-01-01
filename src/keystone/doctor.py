@@ -423,7 +423,7 @@ def _report_acceleration(cfg: Config) -> None:
         print(f"INFO  {vendor} device detected at {path} ({access}, GID {permissions.gid})")
     video = hardware["videoDecode"]
     if video["ready"]:
-        backend = "VA-API" if video["backend"] == "vaapi" else "VideoToolbox"
+        backend = hw_probe.VIDEO_DECODE_LABELS[video["backend"]]
         target = f" on {video['device']}" if video["device"] else ""
         print(f"INFO  Video decode: {backend} available{target}")
     else:

@@ -57,7 +57,7 @@ acceleration:
   enabled: true                  # Set false for CPU inference and software video decode
   provider: auto                  # auto | cpu | openvino | coreml | cuda | migraphx
   openvino_device: "AUTO:GPU,CPU" # GPU | NPU | CPU | AUTO:GPU,CPU | AUTO:NPU,GPU,CPU (Keystone drops CPU from AUTO lists)
-  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox (AI Port decode)
+  ffmpeg_hwaccel: auto            # none | auto | vaapi | videotoolbox | nvdec (AI Port decode)
 ```
 
 Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone's service environment to force CPU inference and software decoding and disable hardware transcoding. The default is `true`, which allows the configured providers to be used when available. To install the `acceleration.enabled` switch before the next versioned release is tagged, set `release=main` in the [Proxmox or Linux install command](/docs/install/proxmox-linux/).
@@ -68,7 +68,7 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 - An `AUTO` device runs models on the GPU or NPU that OpenVINO finds, and on ONNX Runtime's CPU provider when there is none or the GPU fails.
 - OpenVINO's CPU plugin can use several GB more memory. It runs models only with `openvino_device: CPU`, or when ONNX Runtime retries a model that failed to compile on an NPU.
 - Active providers show up on the status dashboard and in `/api/status`.
-- At AI Port startup, Keystone warns and uses software decode if an explicitly requested `vaapi` or `videotoolbox` backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
+- At AI Port startup, Keystone warns and uses software decoding if the requested `vaapi`, `videotoolbox` or [`nvdec`](/docs/hardware/nvidia/#nvdec) backend is unavailable. With `ffmpeg_hwaccel: auto`, startup fallback is silent.
 - `ffmpeg_hwaccel: auto` uses VA-API only when FFmpeg can initialize it and run `scale_vaapi` video processing. Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 can fail that check with the free `intel-media-va-driver`, which lacks video processing support, and then use software decode.
 - The AI Port analyzer tries VA-API decoding even when the camera's H.264 profile differs from the profiles the driver advertises. This lets compatible Baseline cameras use hardware decoding on Intel drivers that advertise Constrained Baseline.
 
@@ -144,7 +144,7 @@ Use native H.264 on the camera whenever it supports it. H.264 passes through wit
 | --- | --- |
 | `auto` (default) | Use VA-API for both decoding and encoding when `ffmpeg_hwaccel` is `auto` or `vaapi` and the configured render node is accessible. |
 | `none` | Disable the relay's automatic transcoding. |
-| `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none` or `videotoolbox`. |
+| `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none`, `videotoolbox` or `nvdec`. |
 
 The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
 

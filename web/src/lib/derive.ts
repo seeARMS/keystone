@@ -9,6 +9,7 @@ import type {
   KeystoneStatus,
   PairedCamera,
   PlateRead,
+  VideoDecodeBackend,
   VisionLocalStatus,
   WorkerStatus,
 } from "@/lib/types"
@@ -198,6 +199,12 @@ const COREML_UNITS: Record<string, string> = {
   CPUOnly: "CPU",
 }
 
+const DECODE_LABELS: Record<VideoDecodeBackend, string> = {
+  vaapi: "VA-API",
+  videotoolbox: "VideoToolbox",
+  nvdec: "NVDEC",
+}
+
 function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus) {
   const accelerators = accel.openvinoDevices?.filter(({ id }) => /^(?:GPU|NPU)(?:\.|$)/i.test(id)) ?? []
   const openvinoGpuCount = accelerators.filter(({ id }) => /^GPU(?:\.|$)/i.test(id)).length
@@ -214,8 +221,8 @@ function accelerationHardware(status: KeystoneStatus, accel: AccelerationStatus)
   }
   const video = accel.hardware?.videoDecode
   let videoDecode
-  if (video?.ready) {
-    const backend = video.backend === "vaapi" ? "VA-API" : "VideoToolbox"
+  if (video?.ready && video.backend !== "software") {
+    const backend = DECODE_LABELS[video.backend]
     const active = status.aiport?.pairedCameras?.filter((cam) => cam.hwaccelBackend === video.backend).length ?? 0
     videoDecode = active > 0 ? `${backend} · active on ${active} ${active === 1 ? "camera" : "cameras"}` : `${backend} · available`
   } else if (video) {
@@ -1386,11 +1393,8 @@ export function deriveCameras(status: KeystoneStatus): CameraView[] {
 }
 
 function decodeLabel(cam: PairedCamera): string | null {
-  if (cam.hwaccelBackend === "videotoolbox") return "VideoToolbox"
-  if (cam.hwaccelBackend === "vaapi" || (cam.hwaccelBackend === undefined && cam.vaapiActive)) {
-    return "VA-API"
-  }
-  return null
+  if (cam.hwaccelBackend === undefined && cam.vaapiActive) return DECODE_LABELS.vaapi
+  return cam.hwaccelBackend ? DECODE_LABELS[cam.hwaccelBackend] : null
 }
 
 export function cameraTotals(cameras: CameraView[]) {

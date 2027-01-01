@@ -183,6 +183,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     assert cfg.acceleration.openvino_gpu_large_allocations is True
     assert cfg.acceleration.ffmpeg_hwaccel == "auto"
     assert ort_runtime.normalize_ffmpeg_hwaccel("") == "auto"
+    assert ort_runtime.normalize_ffmpeg_hwaccel("NVDEC") == "nvdec"
     assert cfg.acceleration.ffmpeg_device == "/dev/dri/renderD128"
     assert cfg.acceleration.ffmpeg_transcode == "auto"
     assert cfg.acceleration.ffmpeg_transcode_rc_mode == "bitrate"
@@ -250,7 +251,7 @@ def test_acceleration_config_defaults_and_env(tmp_path: Path, monkeypatch: pytes
     [
         ("provider", "tensorrt"),
         ("openvino_precision", "BF16"),
-        ("ffmpeg_hwaccel", "nvdec"),
+        ("ffmpeg_hwaccel", "invalid"),
         ("ffmpeg_transcode", "qsv"),
         ("ffmpeg_transcode_rc_mode", "cbr"),
     ],

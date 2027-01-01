@@ -188,6 +188,24 @@ describe("acceleration", () => {
     })
   })
 
+  it("distinguishes NVDEC availability from active AI Port cameras", () => {
+    const acceleration = {
+      ffmpegHwaccel: "nvdec",
+      hardware: {
+        renderNodes: [],
+        gpuDeviceFiles: [],
+        videoDecode: { ready: true, backend: "nvdec" as const, device: null },
+      },
+    }
+    expect(detectAcceleration({ acceleration }).videoDecode).toBe("NVDEC · available")
+    expect(detectAcceleration({
+      acceleration,
+      aiport: { pairedCameras: [{ hwaccelBackend: "nvdec" }, { hwaccelBackend: null }] },
+    }).videoDecode).toBe("NVDEC · active on 1 camera")
+    acceleration.hardware.videoDecode.ready = false
+    expect(detectAcceleration({ acceleration }).videoDecode).toBe("Software")
+  })
+
   it("shows verified OpenVINO devices and does not infer acceleration from settings", () => {
     const activeProviders = { faceDetector: "OpenVINOExecutionProvider(GPU)" }
     const openvinoDevices = [{ id: "GPU.0", name: "Intel UHD Graphics 770" }]
@@ -846,7 +864,7 @@ describe("cameras", () => {
     expect(cameraTotals(cameras).streaming).toBe(1)
   })
 
-  it("labels VideoToolbox and VA-API with support for older status payloads", () => {
+  it("labels hardware decoders with support for older status payloads", () => {
     const cameras = deriveCameras({
       aiport: {
         enabled: true,
@@ -855,10 +873,11 @@ describe("cameras", () => {
           { deviceId: "b", hwaccelBackend: "vaapi" },
           { deviceId: "c", vaapiActive: true },
           { deviceId: "d", hwaccelBackend: null, vaapiActive: true },
+          { deviceId: "e", hwaccelBackend: "nvdec" },
         ],
       },
     })
-    expect(cameras.map((cam) => cam.hwaccelLabel)).toEqual(["VideoToolbox", "VA-API", "VA-API", null])
+    expect(cameras.map((cam) => cam.hwaccelLabel)).toEqual(["VideoToolbox", "VA-API", "VA-API", null, "NVDEC"])
   })
 
   const cams = deriveCameras(status)
