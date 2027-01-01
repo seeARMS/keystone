@@ -498,6 +498,7 @@ async def test_vision_client_frame_layouts(monkeypatch: pytest.MonkeyPatch):
         *,
         schema: Any = None,
         max_tokens: int | None = None,
+        endpoint: Any = None,
     ) -> str:
         captured.append(
             {
@@ -1328,7 +1329,7 @@ async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
     image.save(raw, format="JPEG")
     client = VisionClient(VisionConfig(frame_layout=layout, max_frames=limit))
 
-    async def answer(system, prompt, images, *, schema, max_tokens):
+    async def answer(system, prompt, images, *, schema, max_tokens, endpoint: Any = None):
         assert len(images) == expected
         assert "Zoom F1" in prompt and "repeats" in prompt
         assert ("Zoom F2" in prompt) is (limit > 1)
@@ -1352,7 +1353,7 @@ async def test_animal_zoom_layout(monkeypatch, layout, limit, expected):
 async def test_animal_zoom_uses_trusted_localized_fallback(monkeypatch):
     client = VisionClient(VisionConfig(language="  Japanese "))
 
-    async def answer(system, prompt, images, *, schema, max_tokens):
+    async def answer(system, prompt, images, *, schema, max_tokens, endpoint: Any = None):
         assert "description value in Japanese" in system
         assert "generic_description" not in schema["properties"]
         assert "lowercase English" in prompt
@@ -1383,7 +1384,7 @@ def test_malformed_localized_fallback_does_not_republish_a_species(generic, anim
 async def test_zoom_preserves_scene_context_and_normal_metadata(monkeypatch, focus):
     client = VisionClient(VisionConfig())
 
-    async def answer(system, prompt, images, *, schema, max_tokens):
+    async def answer(system, prompt, images, *, schema, max_tokens, endpoint: Any = None):
         assert len(images) == 2
         assert "F1 at t=0.0s" in prompt and "F2 at t=+1.5s" in prompt
         assert "Zoom F2" in prompt and "Count subjects in the wide views only" in prompt
@@ -1395,3 +1396,502 @@ async def test_zoom_preserves_scene_context_and_normal_metadata(monkeypatch, foc
     result = await client.describe([_jpeg((200, 100), (0, 0, 0))] * 2, focus_objects=focus,
                                    frame_offsets_s=[4.0, 5.5], detail_regions={1: (0.1, 0.1, 0.2, 0.2)})
     assert set(result.subjects) == set(focus)
+# ---------------------------------------------------------------------------
+# Split vision providers: a separate backend for on-demand AI Summaries
+# ---------------------------------------------------------------------------
+
+
+def _summary_config_yaml(tmp_path: Path, vision_lines: str) -> Path:
+    yml = tmp_path / "cfg.yaml"
+    yml.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 192.0.2.10\nvision:\n{vision_lines}",
+        encoding="utf-8",
+    )
+    return yml
+
+
+def test_vision_summary_defaults_to_main_provider():
+    vision = VisionConfig()
+    assert vision.summary_provider == ""
+    assert vision.summary_base_url == ""
+    assert vision.summary_model == ""
+    assert vision.summary_api_key == ""
+    assert vision.summary_extra_body == {}
+    assert not vision.summary_configured
+
+    caption = vision.endpoint(summary_only=False)
+    summary = vision.endpoint(summary_only=True)
+    assert (caption.provider, caption.base_url, caption.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert (summary.provider, summary.base_url, summary.model) == (
+        vision.provider,
+        vision.base_url,
+        vision.model,
+    )
+    assert not summary.summary
+    assert summary.extra_body == {}
+
+
+def test_vision_summary_partial_override_inherits_main_settings():
+    vision = VisionConfig(
+        provider="ollama",
+        base_url="http://127.0.0.1:11434",
+        model="qwen3.5:9b",
+        summary_model="gemma4:12b-mlx",
+    )
+    assert vision.summary_configured
+    summary = vision.endpoint(summary_only=True)
+    assert summary.provider == "ollama"
+    assert summary.base_url == "http://127.0.0.1:11434"
+    assert summary.model == "gemma4:12b-mlx"
+    assert summary.summary
+    caption = vision.endpoint(summary_only=False)
+    assert caption.model == "qwen3.5:9b"
+    assert not caption.summary
+
+
+def test_vision_summary_config_yaml_and_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434\n"
+        "  model: qwen3.5:9b\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_provider == "openai-compatible"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+    assert vision.summary_model == "muse-glimmer"
+    assert vision.endpoint(summary_only=True).model == "muse-glimmer"
+
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_PROVIDER", "ollama")
+    monkeypatch.setenv("KEYSTONE_VISION_SUMMARY_MODEL", "gemma4:12b-mlx")
+    vision = load_config(yml).vision
+    assert vision.summary_provider == "ollama"
+    assert vision.summary_model == "gemma4:12b-mlx"
+    assert vision.summary_base_url == "http://192.0.2.20:1234/v1"
+
+
+def test_vision_summary_extra_body_config(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: openai-compatible\n"
+        "  summary_extra_body:\n"
+        "    chat_template_kwargs: {enable_thinking: false}\n"
+        "    reasoning_effort: none\n",
+    )
+    vision = load_config(yml, use_env=False).vision
+    assert vision.summary_extra_body == {
+        "chat_template_kwargs": {"enable_thinking": False},
+        "reasoning_effort": "none",
+    }
+    assert vision.extra_body == {}
+    assert vision.summary_configured
+
+
+def test_vision_summary_extra_body_requires_mapping(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, '  summary_extra_body: "not-a-mapping"\n')
+    with pytest.raises(ValueError, match="summary_extra_body must be a mapping"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_requires_base_url_when_provider_differs(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n  summary_provider: openai-compatible\n  summary_model: muse-glimmer\n",
+    )
+    with pytest.raises(ValueError, match="summary_base_url is required"):
+        load_config(yml, use_env=False)
+
+    yml = _summary_config_yaml(
+        tmp_path,
+        "  provider: ollama\n"
+        "  summary_provider: openai-compatible\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: muse-glimmer\n",
+    )
+    assert load_config(yml, use_env=False).vision.summary_configured
+
+
+@pytest.mark.parametrize("provider", ["disabled", "openvino", "bogus"])
+def test_vision_summary_rejects_invalid_provider(tmp_path: Path, provider: str):
+    yml = _summary_config_yaml(
+        tmp_path,
+        f"  summary_provider: {provider}\n"
+        "  summary_base_url: http://192.0.2.20:1234/v1\n"
+        "  summary_model: some-model\n",
+    )
+    with pytest.raises(ValueError, match="summary_provider"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_provider_disabled(tmp_path: Path):
+    yml = _summary_config_yaml(tmp_path, "  provider: disabled\n  summary_model: gemma4:12b-mlx\n")
+    with pytest.raises(ValueError, match="have no effect when vision.provider is disabled"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_rejected_when_main_is_openvino_without_remote(tmp_path: Path):
+    yml = _summary_config_yaml(
+        tmp_path, "  provider: openvino\n  summary_model: qwen3-vl-4b\n"
+    )
+    with pytest.raises(ValueError, match="cannot override the built-in openvino"):
+        load_config(yml, use_env=False)
+
+
+def test_vision_summary_api_key_reference_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("KEYSTONE_TEST_MAIN_KEY", "test-main-key")
+    monkeypatch.setenv("KEYSTONE_TEST_SUMMARY_KEY", "test-summary-key")
+    vision = VisionConfig(
+        api_key="${KEYSTONE_TEST_MAIN_KEY}", summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}"
+    )
+    assert vision.resolved_summary_api_key() == "test-summary-key"
+    assert vision.resolved_api_key() == "test-main-key"
+
+    fallback = VisionConfig(api_key="${KEYSTONE_TEST_MAIN_KEY}")
+    assert fallback.resolved_summary_api_key() == "test-main-key"
+
+    monkeypatch.delenv("KEYSTONE_TEST_SUMMARY_KEY")
+    missing = VisionConfig(summary_api_key="${KEYSTONE_TEST_SUMMARY_KEY}")
+    with pytest.raises(ValueError, match="summary_api_key references unset"):
+        missing.resolved_summary_api_key()
+
+
+async def test_complete_reasoning_retry_tracks_backends_separately():
+    client = VisionClient(
+        VisionConfig(provider="openai-compatible", base_url="http://127.0.0.1:9")
+    )
+
+    def _send_factory(budgets: list[int]):
+        async def send(budget: int):
+            budgets.append(budget)
+            if len(budgets) == 1:
+                return {"text": "", "cut_off": "reasoning"}
+            return {"text": "done", "cut_off": None}
+
+        return send
+
+    def _decode(data):
+        return data["text"], data["cut_off"]
+
+    def _endpoint(model: str, base_url: str):
+        return VisionConfig(
+            provider="openai-compatible", base_url=base_url, model=model
+        ).endpoint(summary_only=False)
+
+    # Each model gets its own first attempt at the small budget plus one retry;
+    # a reasoning retry for one model must not poison the other model's budget.
+    budgets_a: list[int] = []
+    assert await client._complete(_send_factory(budgets_a), _decode, 10, _endpoint("model-a", "http://127.0.0.1:9")) == "done"
+    assert budgets_a == [10, 2048]
+    budgets_b: list[int] = []
+    assert await client._complete(_send_factory(budgets_b), _decode, 10, _endpoint("model-b", "http://127.0.0.1:9")) == "done"
+    assert budgets_b == [10, 2048]
+
+    # The same model ID on a different backend is a different backend: it
+    # must start at the small budget again, not inherit the learned budget.
+    budgets_c: list[int] = []
+    assert await client._complete(_send_factory(budgets_c), _decode, 10, _endpoint("shared-model", "http://192.0.2.20:1234/v1")) == "done"
+    assert budgets_c == [10, 2048]
+    budgets_d: list[int] = []
+    assert await client._complete(_send_factory(budgets_d), _decode, 10, _endpoint("shared-model", "http://192.0.2.30:1234/v1")) == "done"
+    assert budgets_d == [10, 2048]
+
+
+@contextlib.asynccontextmanager
+async def _paired_servers(route: str, base_path: str, reply: dict[str, Any]):
+    main_payloads: list[dict[str, Any]] = []
+    summary_payloads: list[dict[str, Any]] = []
+
+    def _handler(payloads: list[dict[str, Any]]):
+        async def handle(request: web.Request) -> web.Response:
+            payloads.append(await request.json())
+            return web.json_response(reply)
+
+        return handle
+
+    main_app = web.Application()
+    main_app.router.add_post(route, _handler(main_payloads))
+    summary_app = web.Application()
+    summary_app.router.add_post(route, _handler(summary_payloads))
+    async with TestServer(main_app) as main_server, TestServer(summary_app) as summary_server:
+        yield (
+            str(main_server.make_url(base_path)),
+            str(summary_server.make_url(base_path)),
+            main_payloads,
+            summary_payloads,
+        )
+
+
+async def test_describe_routes_summaries_to_summary_provider():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={"reasoning_effort": "none"},
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert "reasoning_effort" not in caption_request
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+
+
+async def test_describe_without_summary_config_uses_main_provider_for_summaries():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(provider="openai-compatible", base_url=main_url, model="main-model")
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert len(main_payloads) == 2
+    assert summary_payloads == []
+    assert all(request["model"] == "main-model" for request in main_payloads)
+
+
+async def test_describe_routes_ollama_summaries_to_summary_model_and_keeps_think_off():
+    reply = {
+        "message": {"content": '{"description": "Dog crosses the driveway."}'},
+        "done": True,
+        "done_reason": "stop",
+    }
+    async with _paired_servers("/api/chat", "", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="ollama",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="ollama",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    (caption_request,) = main_payloads
+    (summary_request,) = summary_payloads
+    assert caption_request["model"] == "main-model"
+    assert caption_request["think"] is False
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["think"] is False
+
+
+async def test_summary_extra_body_does_not_override_model_or_messages():
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    async with _paired_servers("/v1/chat/completions", "/v1", reply) as servers:
+        main_url, summary_url, main_payloads, summary_payloads = servers
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=main_url,
+                model="main-model",
+                summary_provider="openai-compatible",
+                summary_base_url=summary_url,
+                summary_model="summary-model",
+                summary_extra_body={
+                    "model": "wrong-model",
+                    "messages": [],
+                    "reasoning_effort": "none",
+                },
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert main_payloads == []
+    (summary_request,) = summary_payloads
+    assert summary_request["model"] == "summary-model"
+    assert summary_request["reasoning_effort"] == "none"
+    assert [message["role"] for message in summary_request["messages"]] == ["system", "user"]
+
+
+def test_vision_summary_api_key_inherited_for_same_provider_and_origin():
+    vision = VisionConfig(
+        provider="openai-compatible",
+        base_url="http://192.0.2.20:1234/v1",
+        model="main-model",
+        api_key="test-main-key",
+        summary_model="summary-model",
+    )
+    assert vision.resolved_summary_api_key() == "test-main-key"
+    assert vision.endpoint(summary_only=True).api_key == "test-main-key"
+
+    # Same origin with a different path prefix is still the same server.
+    same_origin = VisionConfig(
+        provider="openai-compatible",
+        base_url="http://192.0.2.20:1234/v1",
+        api_key="test-main-key",
+        summary_base_url="http://192.0.2.20:1234/custom/v1",
+        summary_model="summary-model",
+    )
+    assert same_origin.resolved_summary_api_key() == "test-main-key"
+
+
+def test_vision_summary_api_key_not_inherited_across_origins_or_providers():
+    other_origin = VisionConfig(
+        provider="openai-compatible",
+        base_url="http://192.0.2.20:1234/v1",
+        api_key="test-main-key",
+        summary_provider="openai-compatible",
+        summary_base_url="http://192.0.2.30:1234/v1",
+        summary_model="summary-model",
+    )
+    assert other_origin.resolved_summary_api_key() == ""
+    assert other_origin.endpoint(summary_only=True).api_key == ""
+
+    other_provider = VisionConfig(
+        provider="ollama",
+        base_url="http://192.0.2.20:11434",
+        api_key="test-main-key",
+        summary_provider="openai-compatible",
+        summary_base_url="http://192.0.2.20:11434/v1",
+        summary_model="summary-model",
+    )
+    assert other_provider.resolved_summary_api_key() == ""
+
+    # An explicitly set summary key still wins on a second server.
+    explicit = VisionConfig(
+        provider="openai-compatible",
+        base_url="http://192.0.2.20:1234/v1",
+        api_key="test-main-key",
+        summary_provider="openai-compatible",
+        summary_base_url="http://192.0.2.30:1234/v1",
+        summary_model="summary-model",
+        summary_api_key="test-summary-key",
+    )
+    assert explicit.resolved_summary_api_key() == "test-summary-key"
+    assert explicit.endpoint(summary_only=True).api_key == "test-summary-key"
+
+
+async def test_summary_on_second_origin_sends_no_inherited_api_key():
+    """A keyless second server receives no Authorization header at all."""
+    reply = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    main_headers: list[str | None] = []
+    summary_headers: list[str | None] = []
+
+    def _handler(headers: list[str | None]):
+        async def handle(request: web.Request) -> web.Response:
+            headers.append(request.headers.get("Authorization"))
+            await request.json()
+            return web.json_response(reply)
+
+        return handle
+
+    main_app = web.Application()
+    main_app.router.add_post("/v1/chat/completions", _handler(main_headers))
+    summary_app = web.Application()
+    summary_app.router.add_post("/v1/chat/completions", _handler(summary_headers))
+    async with TestServer(main_app) as main_server, TestServer(summary_app) as summary_server:
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=str(main_server.make_url("/v1")),
+                model="main-model",
+                api_key="test-main-key",
+                summary_provider="openai-compatible",
+                summary_base_url=str(summary_server.make_url("/v1")),
+                summary_model="summary-model",
+            )
+        )
+        try:
+            await client.describe([_jpeg((32, 32), (0, 0, 0))])
+            await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)
+        finally:
+            await client.close()
+
+    assert main_headers == ["Bearer test-main-key"]
+    assert summary_headers == [None]
+
+async def test_openai_fixes_do_not_leak_across_backends_sharing_a_model_id():
+    """A caption negotiating max_completion_tokens must not break a summary.
+
+    Two OpenAI-compatible servers share one model ID. The caption server
+    rejects max_tokens in favour of max_completion_tokens; the summary
+    server accepts only max_tokens. If the learned fix leaked across
+    backends, the summary would fail with HTTP 400.
+    """
+    answer = {"choices": [{"message": {"content": '{"description": "Dog crosses the driveway."}'}}]}
+    caption_payloads: list[dict[str, Any]] = []
+    summary_payloads: list[dict[str, Any]] = []
+    caption_attempts = {"n": 0}
+
+    async def caption_handler(request: web.Request) -> web.Response:
+        payload = await request.json()
+        caption_payloads.append(payload)
+        caption_attempts["n"] += 1
+        if "max_tokens" in payload:
+            return web.json_response(_MAX_TOKENS_REJECTED[1], status=_MAX_TOKENS_REJECTED[0])
+        return web.json_response(answer)
+
+    async def summary_handler(request: web.Request) -> web.Response:
+        payload = await request.json()
+        summary_payloads.append(payload)
+        if "max_completion_tokens" in payload:
+            return web.json_response(
+                {"error": {"message": "bad request", "type": "invalid_request_error", "param": "other"}},
+                status=400,
+            )
+        return web.json_response(answer)
+
+    caption_app = web.Application()
+    caption_app.router.add_post("/v1/chat/completions", caption_handler)
+    summary_app = web.Application()
+    summary_app.router.add_post("/v1/chat/completions", summary_handler)
+    async with TestServer(caption_app) as caption_server, TestServer(summary_app) as summary_server:
+        client = VisionClient(
+            VisionConfig(
+                provider="openai-compatible",
+                base_url=str(caption_server.make_url("/v1")),
+                model="shared-model",
+                summary_provider="openai-compatible",
+                summary_base_url=str(summary_server.make_url("/v1")),
+                summary_model="shared-model",
+            )
+        )
+        try:
+            assert (await client.describe([_jpeg((32, 32), (0, 0, 0))])).description == "Dog crosses the driveway."
+            assert (await client.describe([_jpeg((32, 32), (0, 0, 0))], summary_only=True)).description == "Dog crosses the driveway."
+        finally:
+            await client.close()
+
+    assert [sorted(set(p) & {"max_tokens", "max_completion_tokens"}) for p in caption_payloads] == [
+        ["max_tokens"],
+        ["max_completion_tokens"],
+    ]
+    (summary_request,) = summary_payloads
+    assert "max_tokens" in summary_request
+    assert "max_completion_tokens" not in summary_request
+    assert summary_request["response_format"] == {"type": "json_object"}

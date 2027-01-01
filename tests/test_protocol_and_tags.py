@@ -343,7 +343,7 @@ async def test_vision_describe_multiframe_prompt(monkeypatch):
 
     captured: dict[str, object] = {}
 
-    async def fake_ollama(self, system_prompt, user_prompt, b64_images, *, schema=None, max_tokens=None):
+    async def fake_ollama(self, system_prompt, user_prompt, b64_images, *, schema=None, max_tokens=None, endpoint=None):
         captured["system_prompt"] = system_prompt
         captured["user_prompt"] = user_prompt
         captured["num_images"] = len(b64_images)

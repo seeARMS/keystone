@@ -1,7 +1,14 @@
 """keystone-perception: stateless single-event visual perception for security cameras."""
 
 from .adapters import MultimodalEmbedder, ObjectDetector, TagVocabulary, VisionTransport
-from .config import CropConfig, DetectorConfig, EngineConfig, VisionConfig, WildlifeConfig
+from .config import (
+    CropConfig,
+    DetectorConfig,
+    EngineConfig,
+    VisionConfig,
+    VisionEndpoint,
+    WildlifeConfig,
+)
 from .motion_detector import MotionDiffDetector
 from .pipeline import PerceptionService, UnsupportedAdapterError, analyze_event, result_from_vision
 from .types import (
@@ -42,6 +49,7 @@ __all__ = [
     "UnsupportedAdapterError",
     "VehicleAssessment",
     "VisionConfig",
+    "VisionEndpoint",
     "VisionTransport",
     "WildlifeConfig",
     "analyze_event",
