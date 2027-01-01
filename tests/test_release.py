@@ -736,3 +736,50 @@ def test_missing_or_unavailable_deployment_times_out(deployment, monkeypatch, un
     with pytest.raises(ValueError, match="Docs deployment.*original tested SHA"):
         docs.wait_for_docs("v9.9.9")
     assert 0 < sum(pauses) < 600
+
+
+def test_planned_credits_follow_included_commits_and_refs(history, monkeypatch, tree, capsys):
+    import release_credits as credits
+
+    def user(login):
+        return {"login": login, "__typename": "User"}
+
+    def node(sha, authors, prs):
+        return {
+            "oid": sha,
+            "authors": {"totalCount": len(authors), "nodes": [{"user": a} for a in authors]},
+            "associatedPullRequests": {"totalCount": len(prs), "nodes": prs},
+        }
+
+    docs = "b" * 40
+    draft = NOTES + f"\n\n### Maintenance\n\n- Updated docs. [`bbbbbbb`]({release['COMMITS']}{docs})"
+    pr = {"number": 7, "merged": True, "mergeCommit": {"oid": SHA}, "author": user("Zed")}
+    records = [
+        node(SHA, [user("zed"), user("Amy"), user("seeARMS"), None], [
+            pr, {**pr, "merged": False, "author": user("Wrong")},
+            {**pr, "mergeCommit": {"oid": docs}, "author": user("Other")},
+        ]),
+        node(docs, [user("Bob"), user("codex"), user("claude"), user("app[bot]")], []),
+        node("c" * 40, [user("Omitted")], []),
+    ]
+    monkeypatch.setattr(history, "published", lambda planning: ({}, SHA, {}))
+    monkeypatch.setattr(history, "plan", lambda *args: draft)
+    monkeypatch.setattr(credits, "lookup", lambda ids: [n for n in records if n["oid"] in ids])
+    monkeypatch.setattr(sys, "argv", ["release_history.py", "--plan", "9.9.9", "--target", SHA, "--notes", "draft"])
+    history.main()
+    output = capsys.readouterr()
+    assert "unresolved co-author" in output.err
+    reviewed = output.out.strip()
+    assert credits.annotate(reviewed, reversed(records)) == reviewed
+    release["prepare"]("9.9.9", reviewed, root=tree)
+    body = release["release_body"]("9.9.9", root=tree)
+    assert body.startswith("**Cameras recover faster.** *With contributions from @Amy and @Zed*")
+    assert "### Credits\n\nThank you to @Amy, @Bob, and @Zed for contributing to this release." in body
+    assert body.count("@") == 5
+    assert credits.annotate(reviewed, [node(SHA, [], []), node(docs, [], [])]) == draft
+    with pytest.raises(ValueError, match="Missing attribution"):
+        credits.annotate(draft, records[:1])
+    with pytest.raises(ValueError, match="Invalid GitHub"):
+        credits.contributors(node(SHA, [user("unsafe](link)")], []))
+    with pytest.raises(ValueError, match="Incomplete authors"):
+        credits.contributors({**records[0], "authors": {"totalCount": 1, "nodes": []}})

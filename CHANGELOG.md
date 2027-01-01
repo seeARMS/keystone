@@ -4,7 +4,7 @@
 
 2027-01-01 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.16)
 
-Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 9bd814e -->
+Recognize your cats and dogs by name in Protect AI summaries *With contributions from [@Calimerorulez](https://github.com/Calimerorulez)* <!-- refs: 5d154b1 9bd814e -->
 
 > **Dashboard access.** Before allowing network access, restrict `web.allowed_clients` to trusted clients and set `KEYSTONE_EVENT_CLIP_TOKEN`. Keystone checks the connecting address. If you allowlist a reverse proxy, restrict browser access there too. Dashboard users can submit media and incur vision provider charges.
 
@@ -17,9 +17,13 @@ Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 
 > **Pet recognition.** Recognition and sharing start off. Restrict dashboard access, install the separate Pet Recognition Base model, set `animal_reid.shadow: true` and restart Keystone. Saved settings override YAML. For local review, confirm **Shadow mode** and **Publishing blocked** in **Animals → Animal Recognition Integration**. Field testing covers cats only.
 
 - **Get fewer false alerts** from swaying fixtures and spiderwebs after dark. <!-- refs: 8c4ecb7 acfc9b4 -->
-- **Keep cameras streaming** with automatic retries for missing audio, failed substreams and video that never starts. <!-- refs: 53c241e 62a494a eb6eb1e -->
+- **Keep cameras streaming** with automatic retries for missing audio, failed substreams and video that never starts. *With contributions from [@gezerui888](https://github.com/gezerui888) and [@hypernova256](https://github.com/hypernova256)* <!-- refs: 53c241e 62a494a eb6eb1e -->
 - **Choose what each camera processes** with separate lists for face enhancement and speech transcription. <!-- refs: 01c91d9 -->
 - **Send snapshots and transcripts over MQTT** if you opt in. Restrict access to trusted subscribers first. <!-- refs: 8eeec2e -->
+
+**Credits**
+
+Thank you to [@anujiuee](https://github.com/anujiuee), [@Calimerorulez](https://github.com/Calimerorulez), [@eddieramirez](https://github.com/eddieramirez), [@gezerui888](https://github.com/gezerui888), [@hypernova256](https://github.com/hypernova256), [@manconeg](https://github.com/manconeg), [@micahfocht](https://github.com/micahfocht), [@muhammadrauf786](https://github.com/muhammadrauf786), and [@ZaviiNet](https://github.com/ZaviiNet) for contributing to this release.
 
 ### Features
 
@@ -101,9 +105,13 @@ Better tracking for passing cars, fewer alerts for parked ones <!-- refs: 9b0683
 
 > **Clip access.** Dashboard users can now fetch recent clips. Restrict access with `web.allowed_clients` or require a separate `KEYSTONE_EVENT_CLIP_TOKEN`.
 
-- **Tune each camera’s sensitivity** to people, vehicles and animals. <!-- refs: 49c0336 -->
-- **AI Port reconnects** if the picture freezes but the sound keeps playing. <!-- refs: 844d847 -->
-- **Rotate the face scan** for cameras mounted sideways. <!-- refs: ea07125 -->
+- **Tune each camera’s sensitivity** to people, vehicles and animals. *With contributions from [@itsmepetrov](https://github.com/itsmepetrov)* <!-- refs: 49c0336 -->
+- **AI Port reconnects** if the picture freezes but the sound keeps playing. *With contributions from [@Lengtat](https://github.com/Lengtat)* <!-- refs: 844d847 -->
+- **Rotate the face scan** for cameras mounted sideways. *With contributions from [@itsmepetrov](https://github.com/itsmepetrov)* <!-- refs: ea07125 -->
+
+**Credits**
+
+Thank you to [@Calimerorulez](https://github.com/Calimerorulez), [@devinbaeten](https://github.com/devinbaeten), [@itsmepetrov](https://github.com/itsmepetrov), [@Lengtat](https://github.com/Lengtat), [@micahfocht](https://github.com/micahfocht), and [@TensorRaya](https://github.com/TensorRaya) for contributing to this release.
 
 ### Features
 
@@ -146,9 +154,13 @@ Keystone works with Protect 7.4.118 <!-- refs: 602d963 -->
 
 > **Upgrade.** On Protect 7.4.118 or later, older devices with a non-Ubiquiti MAC can go offline. Remove the offline devices in Protect, stop Keystone, clear or update any pinned `device.mac` or `aiport.mac`, then run `keystone reset-adoption --keep-tls-pins` against the active state directory. Restart and adopt again. The reset preserves your search index, face gallery and TLS pins. See the [migration steps, including Home Assistant](https://keystone.armstr.ng/docs/troubleshooting/#protect-7-4-118-mac). Earlier Protect versions need no reset.
 
-- **Live view reconnects** after a resolution change and keeps sound in sync with the picture. <!-- refs: 9e2ac0c d986191 -->
-- **See which camera sent an alert.** Webhooks can also include a preview and event time. <!-- refs: 4d531a7 c803d75 -->
+- **Live view reconnects** after a resolution change and keeps sound in sync with the picture. *With contributions from [@luferbu](https://github.com/luferbu)* <!-- refs: 9e2ac0c d986191 -->
+- **See which camera sent an alert.** Webhooks can also include a preview and event time. *With contributions from [@danTapps](https://github.com/danTapps)* <!-- refs: 4d531a7 c803d75 -->
 - **Fewer false animal alerts** from shadows, lens flare and spiderwebs. <!-- refs: 9a0a913 -->
+
+**Credits**
+
+Thank you to [@danTapps](https://github.com/danTapps), [@hypernova256](https://github.com/hypernova256), [@itsmepetrov](https://github.com/itsmepetrov), and [@luferbu](https://github.com/luferbu) for contributing to this release.
 
 ### Features
 
@@ -184,7 +196,11 @@ Lower memory use when Keystone starts on Intel <!-- refs: d251bcd 7e9b7a6 -->
 
 - **Detections stay closer to live video** because busy AI Ports skip old frames. <!-- refs: d83a321 -->
 - **Spot small animals** in wide shots with optional motion crops and clearer thumbnails. <!-- refs: 7028b42 8eaacb9 -->
-- **Search in Russian** for objects, dates and times, even offline. <!-- refs: a4215b0 -->
+- **Search in Russian** for objects, dates and times, even offline. *With contributions from [@itsmepetrov](https://github.com/itsmepetrov)* <!-- refs: a4215b0 -->
+
+**Credits**
+
+Thank you to [@itsmepetrov](https://github.com/itsmepetrov) for contributing to this release.
 
 ### Features
 
@@ -223,7 +239,11 @@ Protect can trigger a face alarm while the visitor is still there <!-- refs: 8e9
 > **Hosted transcription.** OpenAI shuts down `whisper-1` on February 26, 2027. Local Whisper is unaffected. Changing only the model to `gpt-transcribe` fails because Keystone still requests segment timestamps that the model doesn’t support. Set `stt.window_seconds: 5` to send speech in short windows and get approximate cue times. See the [speech setup guide](https://keystone.armstr.ng/docs/features/speech-and-audio/#stt-openai).
 
 - **AI Port reconnects more reliably** after a restart by closing old streams and spacing out retries. <!-- refs: 01eb98e 82cbc25 -->
-- **Use your camera’s own motion alarms** to mark when an AI Port event starts and stops. <!-- refs: cb2b4db -->
+- **Use your camera’s own motion alarms** to mark when an AI Port event starts and stops. *With contributions from [@itsmepetrov](https://github.com/itsmepetrov)* <!-- refs: cb2b4db -->
+
+**Credits**
+
+Thank you to [@itsmepetrov](https://github.com/itsmepetrov) and [@shiwng](https://github.com/shiwng) for contributing to this release.
 
 ### Features
 
@@ -247,13 +267,17 @@ Protect can trigger a face alarm while the visitor is still there <!-- refs: 8e9
 
 2026-12-08 · [GitHub release](https://github.com/seeARMS/keystone/releases/tag/v0.1.11)
 
-Search footage in Dutch, German or French <!-- refs: 4cdc344 390e3d9 1c6df0f -->
+Search footage in Dutch, German or French *With contributions from [@Calimerorulez](https://github.com/Calimerorulez), [@LowBoBYT](https://github.com/LowBoBYT), and [@pducharme](https://github.com/pducharme)* <!-- refs: 4cdc344 390e3d9 1c6df0f -->
 
 > **Upgrade.** ONVIF substream discovery opens a second camera connection. If video stutters or the camera allows only one connection, set `aiport.substream_discovery: false`.
 
-- **Use less bandwidth** when viewing the Protect camera grid on Medium or Low. <!-- refs: ff9a066 -->
-- **Run captions on compatible Intel hardware** without a separate vision server. <!-- refs: 76bb27b -->
+- **Use less bandwidth** when viewing the Protect camera grid on Medium or Low. *With contributions from [@davidyang](https://github.com/davidyang)* <!-- refs: ff9a066 -->
+- **Run captions on compatible Intel hardware** without a separate vision server. *With contributions from [@curtis8523](https://github.com/curtis8523)* <!-- refs: 76bb27b -->
 - **Get a warning** if Keystone stops analyzing a camera or Protect stops saving search results. <!-- refs: b118cc7 42f685b -->
+
+**Credits**
+
+Thank you to [@Calimerorulez](https://github.com/Calimerorulez), [@curtis8523](https://github.com/curtis8523), [@davidyang](https://github.com/davidyang), [@jonathanq](https://github.com/jonathanq), [@LowBoBYT](https://github.com/LowBoBYT), and [@pducharme](https://github.com/pducharme) for contributing to this release.
 
 ### Features
 
@@ -296,8 +320,12 @@ One camera connection for live video and analysis <!-- refs: 13085d5 -->
 > **Upgrade.** In Home Assistant, enable **Backfill older events** again if you previously enabled it in `/data/config.yaml`. The new switch overrides that file and defaults to off. On macOS, run `keystone macos setup` once after updating to reduce database permissions. If you switch search models, reindex existing events to keep them searchable.
 
 - **Choose which cameras and objects get captions**, such as people at the front door. <!-- refs: ab536d0 77d91e3 -->
-- **Check plate readings** with confidence scores and corrections for your region. <!-- refs: ec2509f 21e99f7 -->
-- **Convert H.265 video for Protect** on a supported GPU. <!-- refs: ea2a81e -->
+- **Check plate readings** with confidence scores and corrections for your region. *With contributions from [@LowBoBYT](https://github.com/LowBoBYT)* <!-- refs: ec2509f 21e99f7 -->
+- **Convert H.265 video for Protect** on a supported GPU. *With contributions from [@davidcoulson](https://github.com/davidcoulson)* <!-- refs: ea2a81e -->
+
+**Credits**
+
+Thank you to [@BrunoTCouto](https://github.com/BrunoTCouto), [@curtis8523](https://github.com/curtis8523), [@davidcoulson](https://github.com/davidcoulson), [@itsmepetrov](https://github.com/itsmepetrov), and [@LowBoBYT](https://github.com/LowBoBYT) for contributing to this release.
 
 ### Features
 
@@ -347,7 +375,11 @@ AI Summaries take priority over background captions <!-- refs: da98dc0 -->
 
 - **Fewer false alerts** when the camera switches to night vision or adjusts exposure. <!-- refs: 0c3f25a -->
 - **Find objects anywhere in an event**, even if they appeared outside the part used for the caption. <!-- refs: e22f87d -->
-- **Free up CPU time** by running object detection and part of speech recognition on NVIDIA graphics. <!-- refs: 5d11201 d8a687a 1e763e5 -->
+- **Free up CPU time** by running object detection and part of speech recognition on NVIDIA graphics. *With contributions from [@BrunoTCouto](https://github.com/BrunoTCouto) and [@micahfocht](https://github.com/micahfocht)* <!-- refs: 5d11201 d8a687a 1e763e5 -->
+
+**Credits**
+
+Thank you to [@BrunoTCouto](https://github.com/BrunoTCouto), [@itsmepetrov](https://github.com/itsmepetrov), [@micahfocht](https://github.com/micahfocht), [@rknightion](https://github.com/rknightion), [@RobertDWhite](https://github.com/RobertDWhite), and [@rwinikates](https://github.com/rwinikates) for contributing to this release.
 
 ### Features
 
@@ -390,8 +422,12 @@ AI Summaries take priority over background captions <!-- refs: da98dc0 -->
 
 One walk past the camera is less likely to split into several events <!-- refs: e3df7a1 -->
 
-- **Choose your language** for event descriptions and AI Summaries with `vision.language`. <!-- refs: e1f0fc4 4c78fb3 -->
-- **Review clearer thumbnails** and captions that include the start of the event. <!-- refs: 7830e84 c5bb86c -->
+- **Choose your language** for event descriptions and AI Summaries with `vision.language`. *With contributions from [@itsmepetrov](https://github.com/itsmepetrov)* <!-- refs: e1f0fc4 4c78fb3 -->
+- **Review clearer thumbnails** and captions that include the start of the event. *With contributions from [@dnwk](https://github.com/dnwk)* <!-- refs: 7830e84 c5bb86c -->
+
+**Credits**
+
+Thank you to [@bluzername](https://github.com/bluzername), [@dmkjr](https://github.com/dmkjr), [@dnwk](https://github.com/dnwk), and [@itsmepetrov](https://github.com/itsmepetrov) for contributing to this release.
 
 ### Features
 
@@ -417,6 +453,10 @@ Fewer night alerts for objects that stay put <!-- refs: 0e1d4f3 -->
 
 - **Older Intel systems can start on the CPU** if the graphics driver crashes during startup. <!-- refs: 6b08620 948d3c4 -->
 - **Fewer false speech alerts** when the camera picks up birdsong. <!-- refs: 8d816cb -->
+
+**Credits**
+
+Thank you to [@micahfocht](https://github.com/micahfocht) for contributing to this release.
 
 ### Features
 
@@ -444,8 +484,12 @@ Fewer night alerts for objects that stay put <!-- refs: 0e1d4f3 -->
 
 Open Keystone inside Home Assistant <!-- refs: d00c769 -->
 
-- **Check which models use your GPU** and see when one falls back to the CPU. <!-- refs: 1f47b1a 937d73e 2d5640b -->
-- **Adopt an AI Key or AI Port again** after removing it from Protect. <!-- refs: cd5dae8 -->
+- **Check which models use your GPU** and see when one falls back to the CPU. *With contributions from [@Doridian](https://github.com/Doridian)* <!-- refs: 1f47b1a 937d73e 2d5640b -->
+- **Adopt an AI Key or AI Port again** after removing it from Protect. *With contributions from [@lilianmoraru](https://github.com/lilianmoraru)* <!-- refs: cd5dae8 -->
+
+**Credits**
+
+Thank you to [@Doridian](https://github.com/Doridian), [@lilianmoraru](https://github.com/lilianmoraru), and [@rwinikates](https://github.com/rwinikates) for contributing to this release.
 
 ### Features
 
@@ -477,6 +521,10 @@ Protect can find Keystone across separate networks <!-- refs: 679c2e8 b0ba5a8 --
 - **Install Keystone as a Home Assistant app** and manage it from the app’s settings. <!-- refs: dcddc8e -->
 - **Run AI Port on its own** if you don’t need an AI Key. <!-- refs: e226217 -->
 - **Install on a NAS without a monitor**, including systems running TrueNAS SCALE. <!-- refs: 04dc59c -->
+
+**Credits**
+
+Thank you to [@dnwk](https://github.com/dnwk) and [@YellowSnowman23](https://github.com/YellowSnowman23) for contributing to this release.
 
 ### Features
 
@@ -549,8 +597,12 @@ Guided setup shows what’s enabled and what to do next <!-- refs: e880778 a84e7
 
 Start with search and smart detections before choosing a vision server <!-- refs: 5fc981f 693a406 -->
 
-- **Add smart detections** to UniFi cameras that lack them by pairing them with AI Port. <!-- refs: fa1f455 -->
+- **Add smart detections** to UniFi cameras that lack them by pairing them with AI Port. *With contributions from [@Doridian](https://github.com/Doridian)* <!-- refs: fa1f455 -->
 - **Docker Compose installs** need only two downloaded files. <!-- refs: 9b51bf1 -->
+
+**Credits**
+
+Thank you to [@Doridian](https://github.com/Doridian) for contributing to this release.
 
 ### Features
 

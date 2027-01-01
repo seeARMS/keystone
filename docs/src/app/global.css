@@ -112,6 +112,23 @@ html > body[data-scroll-locked] {
     text-wrap: balance;
   }
 
+  a.contributor {
+    @apply inline-flex max-w-full items-center gap-1 align-middle font-medium text-fd-foreground underline-offset-4;
+    overflow-wrap: anywhere;
+  }
+
+  a.contributor img {
+    @apply m-0 size-5 shrink-0 rounded-full;
+  }
+
+  em:has(.contributor) {
+    @apply text-sm font-normal text-fd-muted-foreground not-italic tracking-normal;
+  }
+
+  p[data-release] em:has(.contributor) {
+    @apply block mt-2;
+  }
+
   img.release-art {
     @apply block h-auto w-full rounded-xl object-cover;
     margin: 0 0 1.125rem;

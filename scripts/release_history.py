@@ -135,7 +135,7 @@ def replay(releases: dict[str, date], drafts: Path | None, omissions: Path) -> s
 
 def plan(
     releases: dict[str, date], main: str, version: str, target: str, notes: Path | None
-) -> None:
+) -> str | None:
     if run("git", "status", "--porcelain") or not (
         target == main == run("git", "rev-parse", "origin/main") == run("git", "rev-parse", "HEAD")
     ):
@@ -153,9 +153,12 @@ def plan(
     note_commits(recorded[current])
     commits = history(f"refs/tags/{base}", main)
     if notes:
-        check_coverage(notes.read_text(), set(commits))
+        draft = notes.read_text().strip()
+        check_coverage(draft, set(commits))
+        return draft
     for sha, subject in commits.items():
         print(sha, subject)
+    return None
 
 
 def verify_publication(target: str, fetched_main: str | None = None) -> str:
@@ -249,7 +252,7 @@ def main() -> None:
         "--wait-for-docs", action="store_true", help="Require the deployed entry before publication"
     )
     parser.add_argument("--target", help="Full origin/main SHA for --plan")
-    parser.add_argument("--notes", type=Path, help="Validate proposed Markdown for --plan")
+    parser.add_argument("--notes", type=Path, help="Validate and print attributed Markdown for --plan")
     parser.add_argument(
         "--drafts", type=Path, help="Read vX.Y.Z.md files instead of CHANGELOG.md for --replay"
     )
@@ -275,7 +278,11 @@ def main() -> None:
         return
     releases, main_sha, _ = published(bool(args.plan))
     if args.plan:
-        plan(releases, main_sha, args.plan, args.target, args.notes)
+        draft = plan(releases, main_sha, args.plan, args.target, args.notes)
+        if draft:
+            from release_credits import annotate, lookup
+
+            print(annotate(draft, lookup(note_commits(draft))))
     elif args.replay:
         print(replay(releases, args.drafts, args.omissions))
     else:

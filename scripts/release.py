@@ -91,6 +91,9 @@ def release_notes(version: str, root: Path = ROOT) -> str:
 
 
 REFERENCE = re.compile(r" <!-- refs: ([0-9a-f]{7,12}(?: [0-9a-f]{7,12})*) -->$", re.M)
+PROFILE = re.compile(r"\[@([a-zA-Z0-9-]+)\]\(https://github\.com/\1\)")
+BYLINE = re.compile(r" \*With contributions from [^*\n]+\*(?= <!-- refs: )")
+CREDITS = re.compile(r"\n\n\*\*Credits\*\*\n\nThank you to [^\n]+ for contributing to this release\.(?=\n?\Z)")
 
 
 def reader_groups(notes: str) -> list[list[str]]:
@@ -98,6 +101,7 @@ def reader_groups(notes: str) -> list[list[str]]:
     intro = notes.partition("\n### ")[0]
     if any(marker in intro for marker in (DOCS, "/commit/", f"{GITHUB}/compare/", "![", "<img")):
         raise ValueError("Keep generated links and artwork out of the reader summary.")
+    intro = BYLINE.sub("", CREDITS.sub("", intro))
     lines = [line for line in intro.splitlines() if line]
     if not lines or lines[0].startswith(("#", "-", ">")):
         raise ValueError("Start with a headline.")
@@ -123,11 +127,15 @@ def release_body(version: str, root: Path = ROOT) -> str:
     """Use the same reader summary for local previews and the Release workflow."""
     notes, previous = _entry(version, root)
     intro = notes.partition("\n### ")[0].strip()
-    title, _, body = REFERENCE.sub("", intro).partition("\n")
+    intro = PROFILE.sub(r"@\1", REFERENCE.sub("", intro))
+    title, _, body = intro.partition("\n")
+    title, separator, attribution = title.partition(" *With contributions from ")
+    headline = f"**{title}**{separator}{attribution}"
+    body = body.replace("**Credits**\n\nThank you to ", "### Credits\n\nThank you to ")
     footer = f"[Full changelog]({DOCS}#v{version})"
     if previous:
         footer += f" · [Compare changes]({GITHUB}/compare/v{previous}...v{version})"
-    return "\n\n".join(block for block in (f"**{title}**", body.strip(), footer) if block)
+    return "\n\n".join(block for block in (headline, body.strip(), footer) if block)
 
 
 def note_commits(notes: str) -> set[str]:

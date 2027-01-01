@@ -26,6 +26,12 @@ Better tracking for passing cars, fewer alerts for parked ones <!-- refs: 9b0683
 
 Follow with the full technical sections. Pass the entire entry body to `--notes FILE`, without the version, date, illustration or footer. The root `CHANGELOG.md` is the only source of release copy. The docs show highlights and notices above **All changes**. A headline alone also works for a small release.
 
+## Review generated credits
+
+For a new version, redirect the output of `python3 scripts/release_history.py --plan X.Y.Z --target SHA --notes FILE` into a **different** private Markdown file. Check the exit status first. This prints the complete attributed draft. Review the evidence on stderr, resolve flagged identities independently or leave them out, then use that reviewed draft for preview and preparation. Never infer handles from display names, email addresses or issue text. Re-run planning after changing the inventory or highlight references.
+
+Planning joins merged PRs by exact merge SHA and includes GitHub-linked authors and co-authors of included commits across every section. Check squash attribution against the original PR when needed. Verify each byline against the specific headline or highlight, especially for grouped changes. Keep only supported attributions. The linked names and Credits in the reviewed root entry are the shared source. Replay, docs and GitHub rendering never refresh identities. GitHub converts these links to mentions which may notify people. Historical GitHub bodies can differ from current summaries and must never be replaced by a regenerated summary.
+
 ## Check both directions
 
 - For a recorded version, run `python3 scripts/release.py --preview-body X.Y.Z` locally. It uses the same renderer as the workflow’s `--release-body`. Expect a self-contained bold headline, the visible notices and highlights, then the footer below. Keep illustrations and commit lists on the docs site. Never update published GitHub releases.
