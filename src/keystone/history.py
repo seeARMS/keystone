@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from keystone_perception.config import normalize_camera_id
+
 from .history_query import MINUTE_MS, RETENTION_MS, index_activity
 
 LOG = logging.getLogger(__name__)
@@ -27,11 +29,20 @@ _MAX_RETRIES = 100
 
 
 @dataclass(frozen=True)
+class EpisodeLinks:
+    ids: tuple[str, ...]
+    start_ms: int
+    end_ms: int
+    description: str  # Redacted sighting text, never the raw caption or identities.
+
+
+@dataclass(frozen=True)
 class _Write:
     time_ms: int
     activities: tuple[dict[str, Any], ...]
     emitted_by: str | None
     worker_event: bool
+    episodes: EpisodeLinks | None = None
 
 
 class HistoryStore:
@@ -51,6 +62,7 @@ class HistoryStore:
         self._writer.execute("PRAGMA journal_mode=WAL")
         self._writer.execute("PRAGMA synchronous=NORMAL")
         self._writer.executescript("""
+            PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS history_gap (
                 first_ms INTEGER PRIMARY KEY, last_ms INTEGER NOT NULL
             );
@@ -67,6 +79,17 @@ class HistoryStore:
             CREATE INDEX IF NOT EXISTS activity_time ON activity(timestamp, id);
             CREATE INDEX IF NOT EXISTS activity_category ON activity(timestamp, categories);
             CREATE INDEX IF NOT EXISTS worker_events ON activity(timestamp, id) WHERE worker_event=1;
+            CREATE TABLE IF NOT EXISTS episode_event (
+                episode_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                activity_id INTEGER NOT NULL REFERENCES activity(id) ON DELETE CASCADE,
+                camera_key TEXT NOT NULL,
+                start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL,
+                description TEXT NOT NULL,
+                PRIMARY KEY (episode_id, event_id)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS episode_activity ON episode_event(activity_id);
             CREATE TABLE IF NOT EXISTS camera_event_minute (
                 minute_ms INTEGER NOT NULL,
                 camera_id TEXT NOT NULL,
@@ -114,13 +137,14 @@ class HistoryStore:
         self._next_cleanup = now + 3600
 
     async def record_async(
-        self, *activities: dict[str, Any], emitted_by: str | None = None, worker_event: bool = False
+        self, *activities: dict[str, Any], emitted_by: str | None = None,
+        worker_event: bool = False, episodes: EpisodeLinks | None = None,
     ) -> None:
         # A graceful service restart cancels producer tasks. Finish any pending write before
         # letting cancellation propagate and the runtime close the database connection.
         write = asyncio.create_task(
             asyncio.to_thread(
-                self.record, *activities, emitted_by=emitted_by, worker_event=worker_event
+                self.record, *activities, emitted_by=emitted_by, worker_event=worker_event, episodes=episodes
             )
         )
         try:
@@ -134,9 +158,10 @@ class HistoryStore:
         *activities: dict[str, Any],
         emitted_by: str | None = None,
         worker_event: bool = False,
+        episodes: EpisodeLinks | None = None,
     ) -> None:
         """Commit an emission and its optional feed entries together."""
-        write = _Write(int(time.time() * 1000), activities, emitted_by, worker_event)
+        write = _Write(int(time.time() * 1000), activities, emitted_by, worker_event, episodes)
         with self._lock:
             # A bad older payload must never roll back or block a newer valid write.
             if not self._try_write(write):
@@ -218,7 +243,7 @@ class HistoryStore:
                 )
             for item in item_write.activities:
                 categories, search_text = index_activity(item)
-                self._writer.execute(
+                cursor = self._writer.execute(
                     """INSERT INTO activity
                        (timestamp, camera_id, kind, payload, worker_event, categories, search_text)
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -232,6 +257,16 @@ class HistoryStore:
                         search_text,
                     ),
                 )
+                if links := item_write.episodes:
+                    camera = normalize_camera_id(item["cameraId"])
+                    self._writer.executemany(
+                        """INSERT INTO episode_event
+                           (episode_id, event_id, activity_id, camera_key, start_ms, end_ms, description)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(episode_id, event_id) DO NOTHING""",
+                        [(ep, item["eventId"], cursor.lastrowid, camera, links.start_ms,
+                          links.end_ms, links.description) for ep in links.ids],
+                    )
                 # Preserve the dashboard's existing limit on retained thumbnail images.
                 self._writer.execute(
                     """UPDATE activity SET payload=json_remove(payload, '$.thumbnail')

@@ -123,7 +123,7 @@ function AccelerationPopover({ accel }: { accel: AccelView }) {
           ) : (
             <Cpu className="size-3.5" strokeWidth={1.75} />
           )}
-          {accel.label}
+          <span className="sr-only lg:not-sr-only">{accel.label}</span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" className="max-h-[var(--radix-popover-content-available-height)] w-80 overflow-y-auto p-0">
@@ -238,6 +238,7 @@ export interface NavSection {
   label: string
   tone?: "ok" | "info" | "warn" | "error" | "off"
   count?: number
+  current?: boolean
 }
 
 function useActiveSection(ids: string[]): string | null {
@@ -273,16 +274,19 @@ function useActiveSection(ids: string[]): string | null {
 }
 
 function SectionNav({ sections }: { sections: NavSection[] }) {
-  const active = useActiveSection(sections.map((s) => s.id))
+  const tab = sections.find((s) => s.current)
+  const visible = useActiveSection(tab ? [] : sections.map((s) => s.id))
+  const active = tab?.id ?? visible
   return (
-    <nav aria-label="Sections" className="ml-4 hidden h-full items-stretch md:flex">
+    <nav aria-label="Sections" className="flex h-full items-stretch lg:ml-4">
       {sections.map((s) => (
         <a
           key={s.id}
           href={`#${s.id}`}
           aria-current={active === s.id ? "location" : undefined}
           className={cn(
-            "relative flex items-center gap-1.5 px-3 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground",
+            s.id === "episodes" ? "flex" : "hidden md:flex",
+            "relative items-center gap-1.5 px-2 lg:px-3 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground",
             "after:absolute after:inset-x-3 after:bottom-[-1px] after:h-0.5 after:rounded-t after:bg-foreground after:opacity-0 after:transition-opacity",
             active === s.id && "text-foreground after:opacity-100",
           )}
@@ -330,7 +334,7 @@ export function SiteHeader({
           <KeystoneMark />
           <span className="text-[15px] font-semibold tracking-[-0.03em]">{appName}</span>
         </a>
-        <SoftBadge mono className="hidden sm:inline-flex">
+        <SoftBadge mono className="hidden lg:inline-flex">
           v{version}
         </SoftBadge>
         <SectionNav sections={sections} />
