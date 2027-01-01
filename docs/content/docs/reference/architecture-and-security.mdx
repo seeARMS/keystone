@@ -186,6 +186,8 @@ Controller control and media (`:7442`/`:7444`), search (`:7443`) and encrypted F
 keystone trust --pin --control-fingerprint <SHA-256>
 ```
 
+For an unexpected change, [inspect one connection with `keystone trust-recover`](/docs/reference/cli/#trust-recover). Verify the full new fingerprint independently before replacing a pin.
+
 ### Enrollment credentials [#enrollment-credentials]
 
 - Setting a custom `device.password` or `aiport.password` disables the factory `ubnt`/`ui` fallbacks.

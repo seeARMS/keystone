@@ -12,6 +12,7 @@ import os
 import shlex
 import signal
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -33,8 +34,11 @@ from .ort_runtime import GPU_WATCHDOG, exit_for_restart
 from .tls import (
     cert_fingerprint_sha256,
     fetch_peer_certificate_der,
+    format_endpoint,
     load_or_pin_fingerprint,
     normalize_fingerprint,
+    pending_pin_replacement,
+    pin_write_lock,
 )
 
 
@@ -119,6 +123,79 @@ def _cmd_trust(args: argparse.Namespace) -> int:
             )
             print(f"  -> pinned to {cfg.state_dir}/controller-{channel}.sha256")
     return 0
+
+
+@dataclass(frozen=True)
+class _TrustTarget:
+    host: str
+    port: int
+    pin: Path
+    source: str
+    previous: str
+    # Detect even a replacement that restored the original digest during the probes.
+    revision: tuple[int, int, int] | None = None
+
+
+def _trust_target(args: argparse.Namespace) -> _TrustTarget:
+    cfg = load_config(args.config)
+    ctrl = cfg.controller
+    port, variable = {
+        "control": (ctrl.control_port, "CONTROLLER_FINGERPRINT"),
+        "search": (ctrl.search_port, "CONTROLLER_SEARCH_FINGERPRINT"),
+        "api": (PROTECT_API_PORT, "CONTROLLER_API_FINGERPRINT"),
+    }[args.channel]
+    host = ctrl.host.strip("[]")
+    pin = cfg.state_dir / f"controller-{args.channel}.sha256"
+    key = f"{args.channel}_fingerprint"
+    configured = getattr(ctrl, key)
+    if not isinstance(configured, str):
+        raise ValueError(f"controller.{key} must be a SHA-256 string")
+    if configured:
+        source = env_var(variable) if os.environ.get(env_var(variable)) else f"controller.{key}"
+        return _TrustTarget(host, port, pin, source, normalize_fingerprint(configured))
+    if _unresolved_state_dir(args.config).is_symlink() or pin.is_symlink() or not pin.is_file():
+        raise ValueError(f"Recovery requires an existing regular pin and no symlinks: {pin}")
+    info = pin.stat()
+    revision = (info.st_dev, info.st_ino, info.st_ctime_ns)
+    previous = normalize_fingerprint(pin.read_text(encoding="ascii"))
+    return _TrustTarget(host, port, pin, str(pin), previous, revision)
+
+
+def _cmd_trust_recover(args: argparse.Namespace) -> int:
+    try:
+        target = _trust_target(args)
+        print(f"{args.channel} ({format_endpoint(target.host, target.port)})")
+        print(f"Pin source: {target.source}")
+        print(f"Previous SHA-256:  {target.previous}")
+        presented = cert_fingerprint_sha256(fetch_peer_certificate_der(target.host, target.port))
+        print(f"Presented SHA-256: {presented}")
+        if args.previous is None and args.verified is None:
+            print("Match." if target.previous == presented else "Mismatch. Verify independently before replacing.")
+            if target.revision is None:
+                print(f"Managed pin. Update {target.source} and restart Keystone after verification.")
+            return 0
+        if not args.previous or not args.verified:
+            raise ValueError("Supply both --previous and the independently verified --verified SHA-256")
+        if target.revision is None:
+            raise ValueError(f"Pin managed by {target.source}. Update it there and restart Keystone")
+        if normalize_fingerprint(args.previous) != target.previous:
+            raise ValueError("Previous fingerprint does not match the current pin")
+        verified = normalize_fingerprint(args.verified)
+        if verified != presented or verified == target.previous:
+            raise ValueError("Expected a different, independently verified fingerprint matching the peer")
+        if cert_fingerprint_sha256(fetch_peer_certificate_der(target.host, target.port)) != verified:
+            raise ValueError("Peer certificate changed during verification")
+        with pending_pin_replacement(target.pin, verified):
+            if _trust_target(args) != target:
+                raise ValueError("Configuration or pin changed during verification")
+        print(f"Updated {args.channel} only. Restart Keystone to use the new pin.")
+        return 0
+    except yaml.YAMLError:
+        print("trust-recover: Invalid YAML configuration", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"trust-recover: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -371,8 +448,9 @@ def reset_adoption_state(
         if path.is_file():
             removed.append(path)
     if not dry_run:
-        for path in removed:
-            path.unlink()
+        with pin_write_lock(resolved) if clear_tls_pins else contextlib.nullcontext():
+            for path in removed:
+                path.unlink()
         if target in ("all", "aiport") and aiport_dir.is_dir() and not aiport_dir.is_symlink():
             with contextlib.suppress(OSError):
                 aiport_dir.rmdir()
@@ -643,6 +721,12 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Start the local AI Key daemon")
     p_run.add_argument("-c", "--config", default=None, help="Path to YAML config file")
 
+    recovery = sub.add_parser("trust-recover", help="Inspect or replace one existing TLS pin", allow_abbrev=False)
+    recovery.add_argument("channel", choices=("search", "control", "api"))
+    recovery.add_argument("-c", "--config", help="Path to the daemon's YAML config file")
+    recovery.add_argument("--previous", help="Full SHA-256 of the pin you intend to replace")
+    recovery.add_argument("--verified", help="Full replacement SHA-256 verified through a separate trusted source")
+
     p_trust = sub.add_parser("trust", help="Inspect and optionally pin UniFi Protect TLS certs")
     p_trust.add_argument("-c", "--config", default=None, help="Path to YAML config file")
     p_trust.add_argument("--pin", action="store_true", help="Save fetched fingerprints to state_dir")
@@ -736,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_reset_adoption(args)
     if args.subcommand == "init":
         return _cmd_init(args)
+    if args.subcommand == "trust-recover":
+        return _cmd_trust_recover(args)
     if args.subcommand == "trust":
         return _cmd_trust(args)
     if args.subcommand == "announce":

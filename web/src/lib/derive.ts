@@ -1005,26 +1005,30 @@ export function deriveServices(
   } else if (emb.retroactiveProcessing) {
     sRows.push({ label: "Retroactive backfill", value: "Idle" })
   }
+  const pinMismatch = embOn && !srch.connected && srch.lastError?.includes("Controller certificate pin mismatch:")
   const channelState: Pick<ServiceView, "tone" | "state"> = srch.connected
     ? { tone: "ok", state: "Online" }
     : srch.lastError
       ? { tone: "error", state: "Error" }
       : { tone: "warn", state: "Waiting" }
   // A search channel error outranks a database warning.
-  const dbShown = dbIssue?.tone === "error" || channelState.tone !== "error" ? dbIssue : undefined
+  const dbShown = !pinMismatch && (dbIssue?.tone === "error" || channelState.tone !== "error") ? dbIssue : undefined
   const dbError = dbShown && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
     ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
+    ...(pinMismatch && { state: "Certificate mismatch" }),
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
     rows: embOn ? sRows : [],
     progress: embOn ? progress : undefined,
     disabledHint: embOn ? undefined : "embeddings.enabled: true",
-    error: dbError ?? errorText(srch.lastError),
+    error: pinMismatch
+      ? "Find Anything refused the search certificate. Run keystone trust-recover search with the service configuration and verify the fingerprint independently before replacing it."
+      : dbError ?? errorText(srch.lastError),
     errorLabel: dbError ? "Search database" : undefined,
     raw: { ...emb, search: srch, searchDb },
   }

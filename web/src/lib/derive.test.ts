@@ -639,6 +639,18 @@ describe("services", () => {
     expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
   })
 
+  it("directs a disconnected Find Anything pin mismatch to local inspection", () => {
+    const lastError = "ClientOSError: Controller certificate pin mismatch: expected 123..., got 456..."
+    const search = service("search", {
+      ...status,
+      search: { ...status.search, connected: false, lastError },
+      searchDb: { monitored: true, state: "query_failed", message: "Check the search database." },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Certificate mismatch" })
+    expect(search.error).toContain("keystone trust-recover search")
+    expect(search.error).toContain("independently")
+  })
+
   it("keeps a search channel error over a database warning", () => {
     const search = service("search", {
       ...status,
