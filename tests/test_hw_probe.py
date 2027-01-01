@@ -11,6 +11,8 @@ import site
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -447,6 +449,35 @@ def test_cpu_status_reads_cached_caption_probe_without_probing(linux_devices, mo
     assert "INFO  OpenVINO devices: skipped (provider=cpu)" in capsys.readouterr().out
     ort_runtime.probe_openvino_status.cache_clear()
     assert status() is False
+    assert len(calls) == 1
+
+
+def test_cpu_diagnostics_does_not_wait_for_caption_probe(linux_devices, monkeypatch):
+    cpu = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+    monkeypatch.setattr(acceleration, "available_providers", lambda: (CPU,))
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        started.set()
+        assert release.wait(timeout=10)
+        return subprocess.CompletedProcess(argv, -signal.SIGABRT, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probe = pool.submit(ort_runtime.probe_openvino_status)
+        try:
+            assert started.wait(timeout=5)
+            status = pool.submit(acceleration_diagnostics, cpu, "ffmpeg")
+            assert status.result(timeout=2)["openvinoProbeFailed"] is False
+        finally:
+            release.set()
+        assert probe.result(timeout=5).crashed
+
+    assert acceleration_diagnostics(cpu, "ffmpeg")["openvinoProbeFailed"] is True
     assert len(calls) == 1
 
 
