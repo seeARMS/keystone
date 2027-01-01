@@ -80,6 +80,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
     providers = available_providers()
     hints = []
     devices: tuple[tuple[str, str], ...] | None = None
+    openvino_probe_failed = False
     if not accel.enabled:
         backend, device = None, None
     else:
@@ -95,6 +96,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
         elif wants_openvino:
             probe = probe_openvino_status()
             devices = probe.devices
+            openvino_probe_failed = devices is None
             if probe.crashed:
                 hints.append(
                     f"{probe.error}. Falling back to CPU. On older Intel GPUs (Gen 9/9.5 such as UHD 630) "
@@ -163,6 +165,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
 
     return {
         "openvinoDevices": [{"id": device_id, "name": name} for device_id, name in devices or ()],
+        "openvinoProbeFailed": openvino_probe_failed,
         "hardware": {
             "renderNodes": [
                 {

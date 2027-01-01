@@ -18,7 +18,7 @@ import pytest
 
 from keystone import acceleration, doctor, hw_probe, ort_runtime
 from keystone.acceleration import acceleration_diagnostics
-from keystone.config import AccelerationConfig
+from keystone.config import AccelerationConfig, Config
 
 CPU = ort_runtime.CPU_EP
 MIGRAPHX = ort_runtime.MIGRAPHX_EP
@@ -499,6 +499,28 @@ def test_migraphx_diagnostics_filter_render_nodes_by_vendor(linux_devices, monke
     assert len(report["diagnostics"]) == 1
     assert str(amd) in report["diagnostics"][0]
     assert str(intel) not in report["diagnostics"][0]
+
+
+@pytest.mark.parametrize(
+    ("probe", "expected"),
+    [
+        (ort_runtime.OpenVinoProbeResult(None, "OpenVINO device probe crashed (SIGABRT)", crashed=True),
+         "WARN  OpenVINO devices: probe failed"),
+        (ort_runtime.OpenVinoProbeResult(()), "INFO  OpenVINO devices: none detected"),
+    ],
+    ids=["sigabrt", "empty"],
+)
+def test_doctor_openvino_device_report(linux_devices, monkeypatch, capsys, probe, expected):
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: [OPENVINO, CPU]))
+    monkeypatch.setattr(acceleration, "probe_openvino_status", lambda: probe)
+    cfg = Config(acceleration=AccelerationConfig(provider="auto", ffmpeg_hwaccel="none"))
+
+    doctor._report_acceleration(cfg)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if "OpenVINO devices:" in line] == [expected]
+    if probe.crashed:
+        assert any(line.startswith("WARN  OpenVINO device probe crashed (SIGABRT)") for line in lines)
 
 
 @pytest.mark.parametrize("explicit_vaapi", [True, False])

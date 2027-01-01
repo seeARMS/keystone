@@ -64,7 +64,9 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 
 ### Fallback to the CPU [#fallback]
 
-- If OpenVINO fails to initialize, Keystone logs a warning and falls back to CPU automatically.
+- If OpenVINO fails to initialize, Keystone logs a warning and runs ONNX models on the CPU.
+- If the OpenVINO device probe fails, `keystone doctor` prints `WARN  OpenVINO devices: probe failed`. A successful probe that finds no devices prints `INFO  OpenVINO devices: none detected`.
+- If the probe crashes or times out, Keystone skips the built-in OpenVINO caption model for that run. Even loading it on the CPU could crash Keystone.
 - An `AUTO` device runs models on the GPU or NPU that OpenVINO finds, and on ONNX Runtime's CPU provider when there is none or the GPU fails.
 - OpenVINO's CPU plugin can use several GB more memory. It runs models only with `openvino_device: CPU`, or when ONNX Runtime retries a model that failed to compile on an NPU.
 - Active providers show up on the status dashboard and in `/api/status`.

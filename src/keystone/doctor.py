@@ -433,6 +433,8 @@ def _report_acceleration(cfg: Config) -> None:
         print("INFO  OpenVINO devices: skipped (acceleration disabled)")
     elif cfg.acceleration.provider not in {"auto", "openvino"}:
         print(f"INFO  OpenVINO devices: skipped (provider={cfg.acceleration.provider})")
+    elif report["openvinoProbeFailed"]:
+        print("WARN  OpenVINO devices: probe failed")
     else:
         devices = ", ".join(f"{dev['id']} ({dev['name']})" for dev in report["openvinoDevices"])
         print(f"INFO  OpenVINO devices: {devices or 'none detected'}")
