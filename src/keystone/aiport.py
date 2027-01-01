@@ -77,6 +77,7 @@ from .aiport_flv import (
     FlvStreamRelay,
     LocalFlvSubscription,
     MotionVideoBuffer,
+    VaapiProbeCache,
     VaapiTranscode,
     redact_credentials,
     redact_stream_urls,
@@ -1090,6 +1091,7 @@ class AiPortService:
         self._protect_camera_names: dict[str, str] = {}
         self._protect_camera_display_names: dict[str, str] = {}
         self._protect_camera_ids_by_mac: dict[str, str] = {}
+        self._vaapi_probe_cache = VaapiProbeCache()
         self._state_epoch = 0
         self._adoption_generation = 0
         self._resetting = False
@@ -1156,7 +1158,19 @@ class AiPortService:
             cam_mac = raw_mac.strip() if isinstance(raw_mac, str) else ""
             if cam_id and cam_mac:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
+        previous = self._protect_camera_ids_by_mac
         self._protect_camera_ids_by_mac = ids_by_mac
+        if self._stopping or not self.config.cameras or previous == ids_by_mac:
+            return
+        for cam in self._cameras.values():
+            mac = normalize_camera_id(cam.device_id)
+            if (
+                previous.get(mac) != ids_by_mac.get(mac)
+                and not cam.ui_stream
+                and not cam.stopping_pipelines
+                and isinstance(cam.relay, FlvStreamRelay)
+            ):
+                cam.relay.set_force_h264_transcode(self._force_h264_transcode(cam))
 
     def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
         """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
@@ -2532,6 +2546,7 @@ class AiPortService:
             cam.relay.motion_video = cam.motion_video
             if isinstance(cam.relay, FlvStreamRelay):
                 cam.relay.local_only = cam.ui_stream
+                cam.relay.set_force_h264_transcode(self._force_h264_transcode(cam))
         cam.width = int(payload.get("width") or cam.width or 1920)
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
@@ -2598,6 +2613,16 @@ class AiPortService:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
         return target in {"ALL", cam.device_id}
 
+    def _force_h264_transcode(self, cam: PairedCameraState) -> bool:
+        return not cam.ui_stream and next(
+            (
+                entry.force_h264_transcode
+                for entry in self._camera_config_entries(cam.device_id)
+                if entry.force_h264_transcode is not None
+            ),
+            False,
+        )
+
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
@@ -2617,6 +2642,8 @@ class AiPortService:
             local_consumers_wanted=local_consumers_wanted,
             local_only=cam.ui_stream,
             vaapi_transcode=self._relay_vaapi_transcode(),
+            force_h264_transcode=self._force_h264_transcode(cam),
+            vaapi_probe_cache=self._vaapi_probe_cache,
         )
         for channel, (destination, stream_name) in cam.channels.items():
             if channel not in _SUBSTREAM_CHANNELS or not (cam.substream_ready and cam.substream_url):

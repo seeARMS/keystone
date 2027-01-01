@@ -193,9 +193,9 @@ acceleration:
   ffmpeg_hwaccel: auto              # none | auto | vaapi | videotoolbox (AI Port analyzer decode)
   # Unavailable vaapi/videotoolbox warns at AI Port startup. auto falls back silently.
   ffmpeg_device: /dev/dri/renderD128 # VA-API decoding and encoding
-  ffmpeg_transcode: auto            # auto | none | vaapi (AI Port H.265 relay)
+  ffmpeg_transcode: auto            # auto | none | vaapi (AI Port relay encoding)
   ffmpeg_transcode_rc_mode: bitrate  # bitrate | cqp
-  ffmpeg_transcode_qp: 26            # 1–51, used only with cqp
+  ffmpeg_transcode_qp: 26            # 1–51, used with cqp and automatic CQP retry
   # If the GPU context is lost (e.g. an Intel xe engine reset), every GPU model keeps failing until
   # Keystone restarts. With this on, Keystone exits (code 75) so systemd Restart=on-failure or the
   # Docker restart policy brings it back with a fresh GPU context.
@@ -227,6 +227,7 @@ acceleration:
 #                                     # (e.g. >= 0.35): very low values such as 0.25 can produce false boxes.
 #   "02:00:00:00:00:01":
 #     substream_discovery: false    # Skip ONVIF substream discovery for this camera
+#     force_h264_transcode: false   # Set true to start the ONVIF main relay with VA-API H.264 encoding
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.

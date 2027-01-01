@@ -88,7 +88,7 @@ Keystone's AI Port uses the `0xa5f5` profile, which Protect shows as `UP AI PORT
 
 | Function | What Keystone does |
 | --- | --- |
-| Video relay | Relays video to Protect's `ms` (`:7550`/`:7551`) using zero-video-transcode `extendedFlv`, with AVC sequence-header normalization and automatic silent-audio fallback. |
+| Video relay | Sends `extendedFlv` to Protect's `ms` (`:7550`/`:7551`) with AVC sequence-header normalization and automatic silent-audio fallback. Copies H.264 by default and supports [VA-API transcoding](/docs/hardware/intel/#va-api-transcoding). |
 | Detection | Runs motion-gated Apache-2.0 **YOLOX** ONNX detection. |
 | Zones | Evaluates Protect's configured polygon `zones` and `excludeZones`. |
 | Line crossing | Evaluates tripwires (`lines`): A2B, B2A or both, with per-object counts. |

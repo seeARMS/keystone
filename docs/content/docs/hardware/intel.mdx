@@ -136,17 +136,39 @@ acceleration:
 
 ## AI Port VA-API transcoding [#va-api-transcoding]
 
-Use native H.264 on the camera whenever it supports it. H.264 passes through without transcoding and avoids saturating a single iGPU's Quick Sync video engine when running several 2K or 4K cameras.
+Use native H.264 on the camera whenever it supports it. By default, the relay copies H.264 without transcoding. This saves GPU capacity when running several 2K or 4K cameras.
 
-`acceleration.ffmpeg_transcode` controls the H.264 encoder used when the AI Port relay cannot pass through a camera's video.
+`acceleration.ffmpeg_transcode` controls VA-API encoding for the AI Port relay. By default, the relay tries to copy the video first and switches to encoding if FFmpeg rejects the source codec for AVC.
 
 | Mode | Relay behavior |
 | --- | --- |
 | `auto` (default) | Use VA-API for both decoding and encoding when `ffmpeg_hwaccel` is `auto` or `vaapi` and the configured render node is accessible. |
-| `none` | Disable the relay's automatic transcoding. |
+| `none` | Disable relay transcoding. |
 | `vaapi` | Use VA-API encoding when the configured render node is accessible. The relay uses VA-API decoding with `ffmpeg_hwaccel: auto` or `vaapi`, and software decoding with `none` or `videotoolbox`. |
 
 The encoder uses `ffmpeg_device` (default `/dev/dri/renderD128`). In Docker, pass the render device through and give Keystone read and write access. The source resolution must fit the encoder's limits. For example, an Intel UHD P630 driver may cap the encode width at 4096 pixels.
+
+### Re-encode one camera's main stream [#force-h264-transcode]
+
+If new recordings from a paired ONVIF camera stall when seeking, you can try re-encoding its main stream from the start, even when the source is H.264. Set `force_h264_transcode` to `true` under the camera's paired MAC address. The default is `false`.
+
+You can also use the camera's Protect ID if you configure `controller.api_key` so Keystone can look up the ID for that MAC address. Without an API key, use the MAC address.
+
+```yaml title="config.yaml"
+cameras:
+  "02:00:00:00:00:01":
+    force_h264_transcode: true
+```
+
+The main relay shares the encoded video with local AI and every Protect channel using that source. Discovered substreams and native UniFi cameras keep their usual behavior. An explicit setting on the MAC takes precedence.
+
+Before starting a forced encode, Keystone tests the configured VA-API device and rate control by encoding one synthetic frame. It shares the result across cameras with the same settings and reuses it on reconnects. The test can add a few seconds at startup. It checks the encoder, while the camera's resolution and decoder support still affect the live stream.
+
+If Keystone learns the Protect ID during playback and the setting enables encoding, the relay keeps copying video during the test. It reconnects to switch to encoding only if the test succeeds. If the test fails, the current stream continues without a reconnect.
+
+If VA-API is unavailable, the test fails or FFmpeg reports an encoder initialization failure, Keystone warns and tries stream copy. Copy requires an AVC-compatible source. If FFmpeg also rejects copy, the relay stops. A temporary RTSP outage keeps the requested encoding mode for the next connection.
+
+Encoding adds GPU load, can increase bitrate and can reduce image quality. It cannot repair existing recordings or guarantee playback.
 
 ### Rate control [#rate-control]
 

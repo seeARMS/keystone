@@ -11,9 +11,10 @@ import re
 import ssl
 import struct
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from fractions import Fraction
 from itertools import islice
 from typing import BinaryIO
@@ -45,6 +46,9 @@ _TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s'\"]+", re.IGNORECASE)
 _HEX_ADDR_RE = re.compile(r"0x[0-9a-f]+", re.IGNORECASE)
 _OUTAGE_WARN_INTERVAL_SECONDS = 300.0
 _STDERR_DRAIN_TIMEOUT = 0.2
+_VAAPI_PROBE_TIMEOUT = 3.0
+_VAAPI_FAILURE_TTL = 30.0
+_VAAPI_SUCCESS_TTL = 300.0
 _SINK_CLOSE_TIMEOUT_SECONDS = 2.0
 _CLOCK_STARTUP_ERROR = re.compile(r"\b(?:prft|mp4)\b|unrecognized option|option .*not found", re.IGNORECASE)
 _LOCAL_QUEUE_BYTES = 8 * 1024 * 1024
@@ -104,6 +108,11 @@ _CQP_FALLBACK_ERROR_RE = re.compile(
 )
 _VIDEO_ENCODER_ERROR_RE = re.compile(
     r"^\[h264_vaapi\b|^\[vost#0:0(?:/|\s).*?Error (?:initializing output stream|while opening encoder)\b"
+)
+_FORCED_VIDEO_SETUP_ERROR_RE = re.compile(
+    r"^(?:\[[^\]]+\]\s*)?(?:Failed setup for format vaapi\b|Impossible to convert between the formats\b"
+    r"|Error initializing output stream 0:0\b)",
+    re.IGNORECASE,
 )
 _FFMPEG_SUMMARY_RE = re.compile(
     r"Nothing was written into output file|Conversion failed|Error closing (?:output )?file"
@@ -994,9 +1003,151 @@ class VaapiTranscode:
     bitrate_kbps: int = DEFAULT_TRANSCODE_BITRATE_KBPS
     maxrate_kbps: int = DEFAULT_TRANSCODE_MAXRATE_KBPS
 
+    def input_args(self) -> list[str]:
+        if self.hardware_decode:
+            return [
+                "-hwaccel", "vaapi", "-hwaccel_device", self.device,
+                "-hwaccel_output_format", "vaapi",
+            ]
+        return ["-vaapi_device", self.device]
+
+    def output_args(self) -> list[str]:
+        args = [] if self.hardware_decode else ["-vf", "format=nv12,hwupload"]
+        # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
+        args.extend(["-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0"])
+        if self.cqp is None:
+            args.extend([
+                "-b:v", _ffmpeg_bitrate(self.bitrate_kbps),
+                "-maxrate", _ffmpeg_bitrate(self.maxrate_kbps),
+            ])
+        else:
+            args.extend(["-rc_mode", "CQP", "-qp", str(self.cqp)])
+        return [*args, "-force_key_frames", "source"]
+
+    def cqp_retry(self) -> VaapiTranscode | None:
+        if self.cqp is None and self.fallback_cqp is not None:
+            return replace(self, cqp=self.fallback_cqp)
+        return None
+
 
 def _ffmpeg_bitrate(kbps: int) -> str:
     return f"{kbps // 1000}M" if kbps % 1000 == 0 else f"{kbps}k"
+
+
+class _RelayMode(Enum):
+    COPY_FIRST = auto()
+    PROBE = auto()
+    FORCED = auto()
+    REQUIRED = auto()  # Copy rejected the source codec.
+    COPY_ONLY = auto()  # The requested encoder failed or was unavailable.
+
+
+_ENCODING_MODES = (_RelayMode.FORCED, _RelayMode.REQUIRED)
+
+
+@dataclass
+class _FfmpegDiagnostics:
+    """Collect evidence per invocation, independently of the line chosen for display."""
+
+    first: str = ""
+    encoder_error: str = ""
+    cqp_needed: bool = False
+    avc_rejected: bool = False
+    audio_error: bool = False
+    display: str = ""
+    priority: int = -1
+
+    def add(self, text: str, *, forced: bool = False) -> None:
+        clipped = text[:240]
+        priority = 1
+        if _FLV_AVC_TAG_REJECTION in text:
+            self.avc_rejected = True
+            priority = 5
+        elif _CQP_FALLBACK_ERROR_RE.search(text):
+            self.cqp_needed = True
+            priority = 4
+        elif _AUDIO_OUTPUT_INIT_ERROR_RE.match(text):
+            self.audio_error = True
+            priority = 3
+        elif (
+            _VIDEO_ENCODER_ERROR_RE.match(text)
+            or text.startswith(("[AVHWDeviceContext @", "[hwupload @"))
+            or (forced and _FORCED_VIDEO_SETUP_ERROR_RE.match(text))
+        ):
+            self.encoder_error = self.encoder_error or clipped
+            priority = 2
+        elif _FFMPEG_SUMMARY_RE.search(text):
+            priority = 0
+        if priority and not self.first:
+            self.first = clipped
+        if priority > self.priority or priority == self.priority == 1:
+            self.display = clipped
+            self.priority = priority
+
+
+def _ffmpeg_args(ffmpeg_path: str, transcode: VaapiTranscode | None) -> list[str]:
+    # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
+    return [
+        ffmpeg_path, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-fflags", "+genpts" if transcode is not None else "+genpts+nobuffer",
+    ]
+
+
+async def _probe_vaapi_encoder(
+    ffmpeg_path: str, transcode: VaapiTranscode,
+) -> tuple[VaapiTranscode | None, str]:
+    """Encode a single software frame without contacting the camera or opening a Protect sink."""
+    proc = None
+    try:
+        async with asyncio.timeout(_VAAPI_PROBE_TIMEOUT):
+            while True:
+                upload = replace(transcode, hardware_decode=False)
+                proc = await asyncio.create_subprocess_exec(
+                    *_ffmpeg_args(ffmpeg_path, upload), *upload.input_args(),
+                    "-f", "lavfi", "-i", "color=c=black:s=128x128:r=25", "-map", "0:v:0",
+                    *upload.output_args(), "-frames:v", "1", "-an", "-f", "h264", "pipe:1",
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                encoded, stderr = await proc.communicate()
+                if proc.returncode == 0 and encoded:
+                    return transcode, ""
+                errors = _FfmpegDiagnostics()
+                for line in stderr.decode("utf-8", errors="replace").splitlines():
+                    if line.strip():
+                        errors.add(redact_stream_urls(line.strip()))
+                retry = transcode.cqp_retry() if errors.cqp_needed else None
+                if retry is None:
+                    return None, errors.first or errors.display or f"FFmpeg exited {proc.returncode} without video"
+                transcode = retry
+    except TimeoutError:
+        return None, "FFmpeg encoder probe timed out"
+    except OSError as exc:
+        return None, redact_stream_urls(str(exc))
+    finally:
+        await terminate_process(proc, timeout=0.25)
+
+
+class VaapiProbeCache:
+    """Share bounded encoder checks across a service's relays, including concurrent starts."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._results: OrderedDict[
+            tuple[str, VaapiTranscode], tuple[float, VaapiTranscode | None, str]
+        ] = OrderedDict()
+
+    async def check(self, ffmpeg_path: str, transcode: VaapiTranscode) -> tuple[VaapiTranscode | None, str]:
+        key = (ffmpeg_path, transcode)
+        async with self._lock:
+            cached = self._results.get(key)
+            if cached is not None and time.monotonic() < cached[0]:
+                return cached[1], cached[2]
+            selected, reason = await _probe_vaapi_encoder(ffmpeg_path, transcode)
+            ttl = _VAAPI_SUCCESS_TTL if selected is not None else _VAAPI_FAILURE_TTL
+            self._results[key] = (time.monotonic() + ttl, selected, reason)
+            if len(self._results) > 16:
+                self._results.popitem(last=False)
+            return selected, reason
 
 
 class FlvStreamRelay:
@@ -1032,15 +1183,22 @@ class FlvStreamRelay:
         local_consumers_wanted: Callable[[], bool] | None = None,
         local_only: bool = False,
         vaapi_transcode: VaapiTranscode | None = None,
+        force_h264_transcode: bool = False,
+        vaapi_probe_cache: VaapiProbeCache | None = None,
         max_consecutive_failures: int = 0,
         on_unavailable: Callable[[], None] | None = None,
     ) -> None:
         self.ffmpeg_path = ffmpeg_path
-        self._vaapi_transcode = vaapi_transcode
-        self.transcoding = False
-        self._transcode_verified = False  # True once a re-encoded stream has reached Protect
-        self._cqp_fallback_needed = False
         self.device_id = device_id
+        self._vaapi_transcode = vaapi_transcode
+        self._vaapi_probe_cache = vaapi_probe_cache or VaapiProbeCache()
+        self._late_probe: asyncio.Task[None] | None = None
+        self._mode = self._initial_mode(force_h264_transcode)
+        # The requested mode can change while FFmpeg is starting or flushing a final frame.
+        self._stream_mode: _RelayMode | None = None
+        self._restart_requested = False
+        self._transcode_verified = False
+        self._diagnostics = _FfmpegDiagnostics()
         self.rtsp_url = rtsp_url
         self.destination = destination
         self.stream_name = stream_name
@@ -1122,6 +1280,79 @@ class FlvStreamRelay:
     @property
     def active_channels(self) -> list[str]:
         return list(self._sinks.keys())
+
+    @property
+    def transcoding(self) -> bool:
+        if self._mode is _RelayMode.PROBE:
+            return self._late_probe is None  # A late probe runs alongside the current copy.
+        return self._mode in _ENCODING_MODES
+
+    def _initial_mode(self, force: bool) -> _RelayMode:
+        if not force:
+            return _RelayMode.COPY_FIRST
+        if self._vaapi_transcode is not None:
+            return _RelayMode.PROBE
+        LOG.warning(
+            "Camera %s requested force_h264_transcode but VA-API is unavailable. "
+            "Check acceleration.enabled, acceleration.ffmpeg_transcode, acceleration.ffmpeg_hwaccel "
+            "and access to acceleration.ffmpeg_device. Using stream copy.",
+            self.device_id,
+        )
+        return _RelayMode.COPY_ONLY
+
+    def set_force_h264_transcode(self, force: bool) -> None:
+        """Apply a late Protect ID on the existing fan-out, preserving all channel registrations."""
+        if self._stopped or self._sinks_closed or self.unavailable or self._mode is _RelayMode.REQUIRED:
+            return
+        if force == (self._mode is not _RelayMode.COPY_FIRST):
+            return
+        was_transcoding = self.transcoding
+        self._mode = self._initial_mode(force)
+        if (
+            self._mode is _RelayMode.PROBE
+            and self._stream_mode in (_RelayMode.COPY_FIRST, _RelayMode.COPY_ONLY)
+            and not self._restart_requested
+        ):
+            if self._late_probe is None:
+                self._late_probe = asyncio.create_task(self._probe_while_copying(), name=f"keystone-vaapi-{self.device_id}")
+        elif was_transcoding != self.transcoding:
+            self._request_restart()
+
+    async def _probe_while_copying(self) -> None:
+        try:
+            await self._prepare_forced_transcode()
+            if self._mode is _RelayMode.FORCED and self._stream_mode is not None:
+                self._request_restart()
+        finally:
+            self._late_probe = None
+
+    def _request_restart(self) -> None:
+        self._transcode_verified = False
+        if self._restart_requested:
+            return
+        self._restart_requested = True
+        if self._proc is not None and self._proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                self._proc.terminate()
+
+    def _fall_back_to_copy(self, reason: str) -> None:
+        LOG.warning(
+            "FLV relay for %s failed to start VA-API with force_h264_transcode (%s). "
+            "Falling back to stream copy.",
+            self.device_id, redact_stream_urls(reason, stream_url=self.rtsp_url),
+        )
+        self._mode = _RelayMode.COPY_ONLY
+
+    async def _prepare_forced_transcode(self) -> None:
+        assert self._vaapi_transcode is not None
+        selected, reason = await self._vaapi_probe_cache.check(self.ffmpeg_path, self._vaapi_transcode)
+        if self._mode is not _RelayMode.PROBE or self._restart_requested or self._sinks_closed or self.unavailable:
+            return
+        if selected is None:
+            self._fall_back_to_copy(reason)
+        else:
+            self._vaapi_transcode = selected
+            self._mode = _RelayMode.FORCED
 
     @property
     def _requires_protect_avc(self) -> bool:
@@ -1550,6 +1781,9 @@ class FlvStreamRelay:
             task = self._task
             if task is not None:
                 task.cancel()
+            late_probe = self._late_probe
+            if late_probe is not None:
+                late_probe.cancel()
             proc = self._proc
             if proc is not None and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
@@ -1560,6 +1794,9 @@ class FlvStreamRelay:
                     await join_cancelled_task(task)
                     if self._task is task:
                         self._task = None
+                if late_probe is not None:
+                    await join_cancelled_task(late_probe)
+                    self._late_probe = None
                 await terminate_process(proc)
                 self._proc = None
 
@@ -1576,10 +1813,18 @@ class FlvStreamRelay:
         last_warn_mono = 0.0
         last_warn_key = ""
         while not self._stopped:
+            self._restart_requested = False
             if not self._sinks and not self.has_local_consumers:
                 self.running = False
                 await asyncio.sleep(0.2)
                 continue
+            if self._mode is _RelayMode.PROBE:
+                if self._late_probe is not None:
+                    await asyncio.shield(self._late_probe)
+                else:
+                    await self._prepare_forced_transcode()
+                if self._restart_requested:
+                    continue
             if (
                 self.include_audio
                 and not self._use_audio
@@ -1593,14 +1838,18 @@ class FlvStreamRelay:
                     self.stream_name or ",".join(self._sinks),
                 )
             just_fell_back_to_video = False
+            self._stream_mode = self._mode
+            # Required HEVC conversion retains proof of a working encoder across outages.
+            if self._stream_mode is _RelayMode.FORCED:
+                self._transcode_verified = False
             self._stream_established = False
             self._last_stderr = ""
-            self._cqp_fallback_needed = False
+            self._diagnostics = _FfmpegDiagnostics()
             self._clock_startup_failed = False
             delay = 1.0
             try:
                 await self._stream_once()
-                if self._audio_upgrade_pending:
+                if self._audio_upgrade_pending or self._restart_requested:
                     delay = 0.0
                 else:
                     backoff = 1.0
@@ -1649,22 +1898,29 @@ class FlvStreamRelay:
             except Exception as exc:
                 if self._stopped:
                     break
+                if self._restart_requested:
+                    continue
                 transcode = self._vaapi_transcode
-                if (
-                    self.transcoding
-                    and not self._transcode_verified
-                    and self._cqp_fallback_needed
-                    and transcode is not None
-                    and transcode.cqp is None
-                    and transcode.fallback_cqp is not None
-                ):
-                    self._vaapi_transcode = replace(transcode, cqp=transcode.fallback_cqp)
+                errors = self._diagnostics
+                starting_encoder = self._stream_mode in _ENCODING_MODES and not self._transcode_verified
+                retry = transcode.cqp_retry() if starting_encoder and errors.cqp_needed and transcode else None
+                if retry is not None:
+                    self._vaapi_transcode = retry
                     LOG.info(
                         "FLV relay for %s: VA-API bitrate rate control is unsupported on %s, "
                         "retrying with CQP (qp=%d)",
-                        self.device_id, transcode.device, transcode.fallback_cqp,
+                        self.device_id, retry.device, retry.cqp,
                     )
                     continue  # Retry immediately without outage backoff.
+                detail = f"{type(exc).__name__}: {exc}"
+                if self._last_stderr:
+                    detail = f"{detail} (ffmpeg: {self._last_stderr})"
+                self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
+                if self._stream_mode is _RelayMode.FORCED and starting_encoder and (
+                    errors.encoder_error or errors.cqp_needed or errors.avc_rejected
+                ):
+                    self._fall_back_to_copy(errors.encoder_error or errors.first)
+                    continue
                 if self._stream_established:
                     # Streaming succeeded before this drop; start reconnect backoff fresh.
                     backoff = 1.0
@@ -1672,11 +1928,7 @@ class FlvStreamRelay:
                     last_warn_key = ""
                 delay = backoff
                 backoff = min(15.0, backoff * 2)
-                detail = f"{type(exc).__name__}: {exc}"
-                if self._last_stderr:
-                    detail = f"{detail} (ffmpeg: {self._last_stderr})"
-                self.last_error = redact_stream_urls(detail, stream_url=self.rtsp_url)
-                vaapi_failed = self.transcoding and not self._transcode_verified
+                vaapi_failed = self._stream_mode is _RelayMode.REQUIRED and starting_encoder
                 if vaapi_failed:
                     # The VA-API encode has never worked here; give up as for a plain H.265
                     # rejection so analysis falls back to direct RTSP.
@@ -1755,6 +2007,7 @@ class FlvStreamRelay:
                     )
             finally:
                 self.running = False
+                self._stream_mode = None
                 self._stream_established = False
                 self._stream_has_audio = False
                 audio_upgraded = self._audio_upgrade_pending
@@ -1884,47 +2137,16 @@ class FlvStreamRelay:
 
     async def _stream_once(self) -> None:
         transcode = self._vaapi_transcode if self.transcoding else None
-        args = [
-            self.ffmpeg_path,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            # +nobuffer breaks VA-API filtergraph reinit (-38 ENOSYS) on HEVC transcode.
-            "+genpts" if transcode is not None else "+genpts+nobuffer",
+        args = _ffmpeg_args(self.ffmpeg_path, transcode)
+        args.extend([
             *RTSP_INPUT_OPTIONS,
-            "-probesize",
-            "1000000",
-            "-analyzeduration",
-            "2000000",
-        ]
+            "-probesize", "1000000",
+            "-analyzeduration", "2000000",
+        ])
         if transcode is not None:
-            if transcode.hardware_decode:
-                args.extend([
-                    "-hwaccel", "vaapi", "-hwaccel_device", transcode.device,
-                    "-hwaccel_output_format", "vaapi",
-                ])
-            else:
-                args.extend(["-vaapi_device", transcode.device])
+            args.extend(transcode.input_args())
         args.extend(["-i", self.rtsp_url, "-map", "0:v:0"])
-        if transcode is not None:
-            if not transcode.hardware_decode:
-                args.extend(["-vf", "format=nv12,hwupload"])
-            # Keep the camera's keyframes so GOPs line up; no B-frames for Protect's FLV ingest.
-            args.extend([
-                "-c:v", "h264_vaapi", "-profile:v", "high", "-bf", "0",
-            ])
-            if transcode.cqp is None:
-                args.extend([
-                    "-b:v", _ffmpeg_bitrate(transcode.bitrate_kbps),
-                    "-maxrate", _ffmpeg_bitrate(transcode.maxrate_kbps),
-                ])
-            else:
-                args.extend(["-rc_mode", "CQP", "-qp", str(transcode.cqp)])
-            args.extend(["-force_key_frames", "source"])
-        else:
-            args.extend(["-c:v", "copy"])
+        args.extend(transcode.output_args() if transcode is not None else ["-c:v", "copy"])
         args.extend([
             # Protect's relay needs legacy AVC tags even when FFmpeg can mux other codecs.
             "-tag:v",
@@ -1974,7 +2196,10 @@ class FlvStreamRelay:
             if (
                 not self._stream_established
                 and not self.avc_incompatible
-                and not self._cqp_fallback_needed
+                and not self._restart_requested
+                and not self._diagnostics.cqp_needed
+                and not self._diagnostics.encoder_error
+                and not self._diagnostics.avc_rejected
                 and self._clock_startup_failed
             ):
                 self._clock_retry_at = time.monotonic() + self._clock_backoff
@@ -2016,7 +2241,7 @@ class FlvStreamRelay:
         try:
             # Demand may have changed while subprocess creation was in flight.
             self.refresh_audio()
-            if self._audio_upgrade_pending:
+            if self._audio_upgrade_pending or self._restart_requested:
                 return
             # Read 9-byte FLV header + 4-byte PreviousTagSize0; set Protect extendedFormat bit (0x02)
             # Base startup handling on the launched command even if demand has since changed.
@@ -2037,11 +2262,16 @@ class FlvStreamRelay:
             except asyncio.IncompleteReadError as exc:
                 # FFmpeg can close stdout before its startup error arrives on stderr.
                 await asyncio.wait({stderr_task}, timeout=_STDERR_DRAIN_TIMEOUT)
-                if self._audio_upgrade_pending:
+                if self._diagnostics.avc_rejected and self._late_probe is not None:
+                    # A rejected copy cannot decide availability until the pending encoder check finishes.
+                    await asyncio.shield(self._late_probe)
+                if self._audio_upgrade_pending or self._restart_requested:
                     return
-                if _FLV_AVC_TAG_REJECTION in self._last_stderr:
-                    if self._vaapi_transcode is not None and not self.transcoding:
-                        self.transcoding = True
+                if self._diagnostics.avc_rejected:
+                    if self._stream_mode is _RelayMode.FORCED:
+                        raise
+                    if self._vaapi_transcode is not None and self._mode is _RelayMode.COPY_FIRST:
+                        self._mode = _RelayMode.REQUIRED
                         LOG.info(
                             "FLV relay for %s: source is not H.264, re-encoding with VA-API (%s)",
                             self.device_id, self._vaapi_transcode.device,
@@ -2049,7 +2279,7 @@ class FlvStreamRelay:
                         raise _TranscodeSwitch from exc
                     self.avc_incompatible = True
                     raise RuntimeError("FFmpeg rejected the camera codec for AVC FLV") from exc
-                if self._stream_has_audio and _AUDIO_OUTPUT_INIT_ERROR_RE.match(self._last_stderr):
+                if self._stream_has_audio and self._diagnostics.audio_error:
                     raise _AudioHeaderError(
                         "FFmpeg could not initialize audio before writing the FLV header"
                     ) from exc
@@ -2089,7 +2319,7 @@ class FlvStreamRelay:
                         raise TimeoutError(keyframe_error) from exc
                     raise
 
-            while not (self._stopped or self._audio_upgrade_pending) and (
+            while not (self._stopped or self._audio_upgrade_pending or self._restart_requested) and (
                 self._sinks or self.has_local_consumers
             ):
                 tag_hdr = await read_tag_part(11)
@@ -2209,7 +2439,7 @@ class FlvStreamRelay:
                 if tag_type in (_FLV_VIDEO, _FLV_AUDIO):
                     if not self._stream_established and cached_avc_seq is not None and is_keyframe:
                         self._stream_established = True
-                        self._transcode_verified |= self.transcoding
+                        self._transcode_verified = self._stream_mode in _ENCODING_MODES
                         if self._consecutive_failures > 0:
                             LOG.info(
                                 "FLV relay for %s (%s) recovered after %d failed attempt(s)",
@@ -2307,7 +2537,6 @@ class FlvStreamRelay:
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
         if proc.stderr is None:
             return
-        last_priority = -1
         while True:
             line = await proc.stderr.readline()
             if not line:
@@ -2321,21 +2550,6 @@ class FlvStreamRelay:
             if self._camera_clock is not None and _CLOCK_STARTUP_ERROR.search(text):
                 self._clock_startup_failed = True
 
-            priority = 1  # Ordinary stderr, updated until a specific error is found.
-            if _FLV_AVC_TAG_REJECTION in text:
-                priority = 5
-            elif _CQP_FALLBACK_ERROR_RE.search(text):
-                self._cqp_fallback_needed = True
-                priority = 4
-            elif _AUDIO_OUTPUT_INIT_ERROR_RE.match(text):
-                priority = 3
-            elif _VIDEO_ENCODER_ERROR_RE.match(text):
-                priority = 2
-            elif _FFMPEG_SUMMARY_RE.search(text):
-                priority = 0
-
-            clipped = text[:240]
-            if priority > last_priority or priority == last_priority == 1:
-                self._last_stderr = clipped
-                last_priority = priority
-            LOG.debug("ffmpeg[%s]: %s", self.device_id, clipped)
+            self._diagnostics.add(text, forced=self._stream_mode is _RelayMode.FORCED)
+            self._last_stderr = self._diagnostics.display
+            LOG.debug("ffmpeg[%s]: %.240s", self.device_id, text)

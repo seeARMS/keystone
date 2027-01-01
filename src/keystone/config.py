@@ -313,6 +313,14 @@ def _parse_camera_confidence_threshold(
     return _parse_camera_float(raw, field_name=field_name, lo=0.05, hi=0.99)
 
 
+def _parse_camera_bool(raw: Any, *, field_name: str) -> bool | None:
+    if raw is None or isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().lower() in _BOOL_STRINGS:
+        return _as_bool(raw)
+    raise ValueError(f"{field_name} must be a boolean")
+
+
 @dataclass
 class CameraContextConfig:
     name: str = ""
@@ -320,6 +328,7 @@ class CameraContextConfig:
     face_scan_rotations: list[int] = field(default_factory=list)
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
+    force_h264_transcode: bool | None = None
 
 
 def lookup_camera_config(
@@ -794,10 +803,12 @@ class Config:
                 entry.confidence_threshold,
                 field_name=f"cameras.{key}.confidence_threshold",
             )
-            if isinstance(entry.substream_discovery, str) and entry.substream_discovery.strip().lower() in _BOOL_STRINGS:
-                entry.substream_discovery = _as_bool(entry.substream_discovery)
-            if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
-                raise ValueError(f"cameras.{key}.substream_discovery must be a boolean")
+            entry.substream_discovery = _parse_camera_bool(
+                entry.substream_discovery, field_name=f"cameras.{key}.substream_discovery"
+            )
+            entry.force_h264_transcode = _parse_camera_bool(
+                entry.force_h264_transcode, field_name=f"cameras.{key}.force_h264_transcode"
+            )
 
     def validate_web(self) -> None:
         """Validate the public dashboard origins and normalize allowed clients."""
@@ -1448,6 +1459,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
+                force_h264_transcode=entry.get("force_h264_transcode"),
             )
     return parsed
 
