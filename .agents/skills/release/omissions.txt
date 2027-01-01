@@ -23,3 +23,4 @@ f02bea4e54f913a2a84488350c5dca4afd33abc1 v0.1.12 Version, installer pins or rele
 55bb6fb52b8ea5f7d608832955dfaff7d3bc6eb4 v0.1.13 Version, installer pins or release notes only.
 1e7dfdd155f4f959447b659fe739777e9c88e2e7 v0.1.14 Version, installer pins or release notes only.
 77aa0e24b6909844ce8717140ebddfc526193de6 v0.1.15 Version, installer pins or release notes only.
+447bbc79a562eb730934dd44045490fc93975f4f v0.1.16 Version, installer pins, release notes and changelog illustration only.
