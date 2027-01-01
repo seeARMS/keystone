@@ -154,7 +154,9 @@ def _openvino_cpu_topology_hint() -> str:
         online = f"{prefix}{separator}…"
     return (
         f". Check CPU topology ({_CPU_ONLINE}={online}). "
-        "OpenVINO can abort when the online CPU list contains no ranges"
+        "OpenVINO can abort when the online CPU list contains no ranges. "
+        "For containers with at least two CPUs already allocated, test a contiguous range "
+        "of online CPUs with the same CPU count. Check cpu.max separately"
     )
 
 

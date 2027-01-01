@@ -295,10 +295,15 @@ def test_openvino_abort_cpu_topology_hint(linux_devices, monkeypatch, tmp_path, 
     assert result.crashed and result.devices is None
     assert "SIGABRT" in result.error and "allocator error" in result.error
     assert ("CPU topology" in result.error) is expected
+    assert ("Check cpu.max separately" in result.error) is expected
     if expected:
         assert f"{path}={online}" in result.error
+        assert "at least two CPUs already allocated" in result.error
+        assert "contiguous range of online CPUs" in result.error
+        assert "same CPU count" in result.error
     other = ort_runtime._classify_openvino_probe_failure(-signal.SIGSEGV, "")
     assert "CPU topology" not in other.error
+    assert "cpu.max" not in other.error
 
 
 @pytest.mark.parametrize(

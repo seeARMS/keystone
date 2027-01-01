@@ -76,9 +76,17 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 
 ### OpenVINO probe aborts in a Linux container
 
-If `keystone doctor` reports `SIGABRT` and a CPU topology hint, check `cat /sys/devices/system/cpu/online` inside the container. OpenVINO 2026.5.1 can abort during device discovery when this file lists only individual CPU IDs (for example, `2,5`) instead of a range such as `2-3`. The hint identifies a possible trigger. Other failures can also cause `SIGABRT`.
+If `keystone doctor` reports `SIGABRT` and a CPU topology hint, OpenVINO 2026.5.1 may have aborted during device discovery because Linux reported only individual CPU IDs. Use a disposable guest with the same runtime for the comparison. Check these files inside the guest before and after changing CPU placement.
 
-For a comparison, use a disposable guest with the same runtime and a contiguous range of at least two online CPUs. Verify the range inside that guest before running `keystone doctor`. Changing process affinity alone may leave the online list unchanged. A listed GPU still needs a successful model run to confirm inference works.
+- `/sys/devices/system/cpu/online` shows the online CPU list that OpenVINO sees. Changing process affinity alone may leave it unchanged.
+- `/sys/fs/cgroup/cpuset.cpus.effective` shows which CPUs the cgroup can use. A raw LXC cpuset override can expose more than two CPUs even when Proxmox shows `cores: 2`. Verify the actual CPU count.
+- `/sys/fs/cgroup/cpu.max` controls CPU time separately. A first field of `max` means no local quota. Parent limits can still apply.
+
+If the container already has at least two CPUs, record the original settings and test a contiguous range of online CPUs with the same CPU count and quota. Verify the range in both CPU lists, rerun `keystone doctor`, then restore the original settings. Skip this comparison for a single-CPU allocation.
+
+In an isolated two-CPU test, discovery and a small CPU model both ran successfully with both lists showing `12-13`, with and without a CPU quota. Discovery aborted when `online` showed `12,13` or `12,16`. A listed GPU still needs a successful model run on that GPU to confirm inference works.
+
+If the process dies later during model loading, check `/sys/fs/cgroup/memory.events` separately. An increase in `oom_kill` during loading points to an out-of-memory kill. Check the memory limits and peak use for your workload.
 
 ### OpenVINO cache and defaults [#openvino-cache]
 
