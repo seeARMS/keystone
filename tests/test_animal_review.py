@@ -53,7 +53,7 @@ async def test_dashboard_roundtrip(shadow, monkeypatch):
         ).status == 403
 
         async def change(action, status=200, **kwargs):
-            res = await client.post(url, headers=headers, json=dict(action=action, **kwargs))
+            res = await client.post(url + "?review=all", headers=headers, json=dict(action=action, **kwargs))
             assert res.status == status
             return await res.json()
 
@@ -292,3 +292,98 @@ def test_metadata_only_history_and_storage_error(shadow, monkeypatch):
     shadow._process({"eventId": "new"}, buf.getvalue(), (0, 0, 0.5, 0.5))
     assert json.loads(log.read_text().splitlines()[-1])["identity"] == "unknown"
     assert len(AnimalShadow(shadow.config).store.snapshot()["detections"]) == 1
+
+
+@pytest.mark.parametrize("size", [100, 1000, 10000])
+async def test_review_pages_and_history_totals(shadow, size):
+    store = shadow.store
+    # Tied timestamps, two trackers per event, including mixed review outcomes.
+    reviews = [None, "one", "foreign", "two", "one", "foreign", "invalid", "unsure", "one", "one"]
+
+    def rows():
+        for i in range(size):
+            k = i % 10
+            prediction = dict(
+                eventId=str(i // 2), trackerID=i % 2, cameraId="cam",
+                identity="unknown" if k in (0, 4, 5) else "one",
+                inferenceMs=[10, 20, None, "invalid", True][k % 5],
+                score=0.76, minSimilarity=0.7,
+            )
+            yield str(i), json.dumps(prediction), reviews[k]
+
+    with store.transaction() as db:
+        db.executemany("INSERT INTO animals VALUES(?,?,'cat')", [("one", "One"), ("two", "Two")])
+        db.executemany("INSERT INTO detections(id,created,prediction,review) VALUES(?,2000000000,?,?)", rows())
+
+    url = "/api/animals"
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        async def get(**params):
+            res = await client.get(url, params=params)
+            assert res.status == 200
+            return await res.json()
+
+        state = await get()
+        assert "detections" not in state and "page" not in state
+        n = size // 10
+        summary = state["summary"]
+        assert summary == dict(
+            registered=2, photos=0, total=size, events=5*n, assigned=7*n, confirmed=3*n, averageMs=15,
+            reviewed=dict(
+                all=dict(count=9*n, events=5*n), correct=dict(count=3*n, events=2*n),
+                wrong=dict(count=n, events=n), accepted=dict(count=n, events=n),
+                missed=dict(count=n, events=n), rejected=dict(count=n, events=n),
+            ),
+        )
+        for status, animal, indices in [
+            ("pending", "", {0}), ("foreign", "", {2, 5}), ("unknown", "", {0, 4, 5}),
+            ("correct", "", {1, 5, 8, 9}), ("wrong", "", {2, 3, 4}),
+            ("wrong", "two", {3}), ("unknown", "one", {4}),
+        ]:
+            filtered = await get(review=status, animal=animal)
+            assert filtered["summary"] == summary
+            assert filtered["page"]["total"] == len({k // 2 for k in indices}) * n
+            assert {int(d["id"]) % 10 for d in filtered["detections"] if d["matches"]} == indices
+
+        first = await get(review="all")
+        assert len(first["detections"]) == 50
+        anchor = first["page"]["anchor"]
+        record(store, "incoming")
+        refreshed = await get(review="all", anchor=anchor)
+        assert refreshed["page"]["newer"]
+        assert refreshed["summary"]["total"] == size + 1
+        assert refreshed["detections"] == first["detections"]
+        second = await get(review="all", anchor=anchor, before=first["page"]["nextCursor"])
+        assert [int(d["id"]) for d in first["detections"] + second["detections"]] == list(
+            range(size - 1, size - 101, -1)
+        )
+        assert (await get(review="all"))["page"]["total"] == 5*n + 1
+
+        # Only one tracker matches, but the bulk update must still guard both.
+        params = dict(review="wrong", animal="two", anchor=anchor)
+        page = await get(**params)
+        event = page["detections"][0]["eventId"]
+        group = [d for d in page["detections"] if d["eventId"] == event]
+        assert len(group) == 2 and sum(d["matches"] for d in group) == 1
+        assert all(d["minSimilarity"] == 0.7 and d["score"] == 0.76 for d in group)
+        bulk = dict(action="reviewEvent", id=event, review="one", replace=True,
+                    expected={d["id"]: d["review"] for d in group})
+        headers = {"X-Keystone-Review": "1"}
+        result = await client.post(url, params=params, headers=headers, json=bulk)
+        assert (await result.json())["summary"]["confirmed"] == 3*n + 2
+        assert (await client.post(url, params=params, headers=headers, json=bulk)).status == 400
+        individual = dict(action="review", id=group[0]["id"], review="two")
+        result = await client.post(url, params=params, headers=headers, json=individual)
+        assert (await result.json())["summary"]["confirmed"] == 3*n + 1
+
+
+async def test_invalid_page_cannot_apply_a_change(shadow):
+    app = create_status_app(dict, list, animal_shadow=shadow)
+    async with TestClient(TestServer(app)) as client:
+        for query in ("review=bad", "review=all&anchor=-1", "review=all&anchor=5&before=bad"):
+            res = await client.post(
+                "/api/animals?" + query, headers={"X-Keystone-Review": "1"},
+                json=dict(action="create", name="Cat", species="cat"),
+            )
+            assert res.status == 400
+        assert not shadow.store.snapshot()["animals"]
