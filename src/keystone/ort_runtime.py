@@ -230,6 +230,14 @@ def probe_openvino_status() -> OpenVinoProbeResult:
         return _probe_openvino_status_cached()
 
 
+def cached_openvino_status() -> OpenVinoProbeResult | None:
+    """Read an existing probe result without starting device enumeration."""
+    with _OPENVINO_PROBE_LOCK:
+        if not _probe_openvino_status_cached.cache_info().currsize:
+            return None
+        return _probe_openvino_status_cached()
+
+
 def _clear_openvino_probe_cache() -> None:
     with _OPENVINO_PROBE_LOCK:
         _probe_openvino_status_cached.cache_clear()

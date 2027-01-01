@@ -18,7 +18,8 @@ import pytest
 
 from keystone import acceleration, doctor, hw_probe, ort_runtime
 from keystone.acceleration import acceleration_diagnostics
-from keystone.config import AccelerationConfig, Config
+from keystone.config import AccelerationConfig, Config, VisionConfig
+from keystone.vlm_openvino import OpenVinoCaptioner
 
 CPU = ort_runtime.CPU_EP
 MIGRAPHX = ort_runtime.MIGRAPHX_EP
@@ -267,6 +268,10 @@ def test_openvino_probe_names_and_optional_runtime(linux_devices, monkeypatch):
         assert ort_runtime.probe_openvino_devices() == (
             ("CPU", "Intel CPU"), ("GPU.0", "Intel UHD Graphics 770"), ("NPU", "NPU"),
         )
+    cpu = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none")
+    report = acceleration_diagnostics(cpu, "ffmpeg")
+    assert report["openvinoProbeFailed"] is False
+    assert report["openvinoDevices"] == []
     assert len(calls) == 1
 
     ort_runtime.probe_openvino_devices.cache_clear()
@@ -415,6 +420,34 @@ def test_diagnostics_skips_openvino_probe_when_unused(linux_devices, monkeypatch
     )
     report = acceleration_diagnostics(config, "ffmpeg")
     assert report["openvinoDevices"] == []
+
+
+def test_cpu_status_reads_cached_caption_probe_without_probing(linux_devices, monkeypatch, capsys):
+    cfg = Config(acceleration=AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none"))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, -signal.SIGABRT, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def status():
+        return acceleration_diagnostics(cfg.acceleration, "ffmpeg")["openvinoProbeFailed"]
+
+    assert status() is False
+    assert not calls
+    cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="qwen3-vl-4b"), cfg.acceleration)
+    cap.pipeline_factory = lambda *args: pytest.fail("must not load after a probe crash")
+    cap._load_sync()
+    assert cap.state == "failed" and "SIGABRT" in cap.last_error
+    assert status() is True
+    doctor._report_acceleration(cfg)
+    assert "INFO  OpenVINO devices: skipped (provider=cpu)" in capsys.readouterr().out
+    ort_runtime.probe_openvino_status.cache_clear()
+    assert status() is False
+    assert len(calls) == 1
 
 
 def test_diagnostics_reports_openvino_probe_crash(linux_devices, monkeypatch):
