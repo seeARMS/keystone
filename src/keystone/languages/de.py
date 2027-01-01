@@ -48,6 +48,16 @@ _OBJECTS = {
     "truck": "lkw laster lastwagen",
     "trucks": "lkws lastern",
     "buses": "busse bussen",
+    "station wagon": "kombi",
+    "camper van": "wohnmobil",
+    "caravan": "wohnwagen",
+    "trailer": "anhänger",
+    "tractor": "traktor trecker",
+    "garbage truck": "müllwagen müllauto müllabfuhr",
+    "ambulance": "krankenwagen rettungswagen",
+    "fire truck": "feuerwehrauto feuerwehrfahrzeug",
+    "police car": "polizeiauto streifenwagen",
+    "cargo bike": "lastenrad lastenfahrrad",
     "bicycle": "fahrrad velo",
     "bicycles": "fahrräder fahrrädern velos",
     "cyclist": "radfahrer radfahrerin fahrradfahrer fahrradfahrerin radler radlerin",
@@ -70,6 +80,9 @@ _OBJECTS = {
     "hedgehog": "igel",
     "squirrel": "eichhörnchen",
     "wild boar": "wildschwein wildschweine",
+    "marten": "marder",
+    "raccoon": "waschbär",
+    "raccoons": "waschbären",
     "package": "paket päckchen",
     "packages": "pakete paketen",
     "backpack": "rucksack",
@@ -78,12 +91,15 @@ _OBJECTS = {
         "paketbote paketboten paketbotin postbote postboten postbotin zusteller zustellerin "
         "paketzusteller kurier kurierfahrer lieferant briefträger briefträgerin"
     ),
+    "worker": "handwerker handwerkerin",
+    "chimney sweep": "schornsteinfeger schornsteinfegerin",
     "jacket": "jacke",
     "jackets": "jacken",
     "coat": "mantel",
     "rain jacket": "regenjacke",
     "hoodie": "kapuzenpulli kapuzenpullover hoodie",
     "sweater": "pullover pulli",
+    "hood": "kapuze",
     "hat": "hut",
     "cap": "kappe cap basecap schirmmütze",
     "beanie": "mütze wollmütze",
@@ -100,6 +116,19 @@ _OBJECTS = {
     "box": "karton kiste schachtel",
     "boxes": "kartons kisten",
     "umbrella": "regenschirm schirm",
+    "school bag": "schulranzen schultasche",
+    "shopping bag": "einkaufstasche einkaufstüte",
+    "shopping bags": "einkaufstaschen einkaufstüten",
+    "stroller": "kinderwagen",
+    "flashlight": "taschenlampe",
+    "ladder": "leiter",
+    "roof box": "dachbox",
+    "wheelbarrow": "schubkarre",
+    "lawn mower": "rasenmäher",
+    "robot lawn mower": "mähroboter rasenroboter",
+    "snow shovel": "schneeschaufel schneeschieber",
+    "snowman": "schneemann",
+    "trampoline": "trampolin",
     "driveway": "einfahrt auffahrt hofeinfahrt",
     "door": "tür",
     "front door": "haustür eingangstür",
@@ -107,14 +136,18 @@ _OBJECTS = {
     "garage door": "garagentor",
     "garden": "garten gartens",
     "yard": "hof",
+    "lawn": "rasen",
+    "patio": "terrasse",
+    "balcony": "balkon",
+    "garden shed": "gartenhaus gerätehaus geräteschuppen",
     "street": "straße",
     "sidewalk": "gehweg bürgersteig",
     "house": "haus hause hauses",
     "mailbox": "briefkasten",
     "fence": "zaun",
     "doorbell": "klingel",
-    "trash can": "mülltonne",
-    "trash cans": "mülltonnen",
+    "trash can": "mülltonne tonne",
+    "trash cans": "mülltonnen tonnen",
 }
 _COLOR_FORMS = {
     "red": _inflected("rot"),
@@ -163,12 +196,19 @@ _ACTIVITIES = {
     "delivered": "geliefert",
     "picking up": "abholt",
     "ringing the doorbell": "klingelt klingeln klingelte",
+    "climbing": "klettert klettern kletterte kletterten kletternd",
+    "opening": "öffnet öffnen öffnete öffneten",
+    "closing": "schließt schließen",
+    "mowing": "mäht mähen mähte mähten",
+    "getting out": "aussteigt aussteigen ausstieg ausstiegen",
+    "getting in": "einsteigt einsteigen einstieg einstiegen",
 }
 _ADJECTIVES = {
     "big": _inflected("groß"),
     "small": _inflected("klein"),
     "old": _inflected("alt"),
 }
+_COUNTS = {"two": "zwei", "three": "drei"}
 _FUNCTION_WORDS = {
     "with": "mit",
     "without": "ohne",
@@ -203,7 +243,15 @@ _FUNCTION_WORDS = {
     "and": "und",
     "or": "oder",
 }
-_GROUPS = {**_OBJECTS, **_COLOR_FORMS, **_ACTIVITIES, **_ADJECTIVES, **_FUNCTION_WORDS}
+_GROUPS = {
+    **_OBJECTS,
+    **_COLOR_FORMS,
+    **_ACTIVITIES,
+    **_ADJECTIVES,
+    **_COUNTS,
+    **_FUNCTION_WORDS,
+}
+_STEP_VERBS = ("steigt", "steigen", "stieg", "stiegen")
 _PHRASES = {
     **{
         f"{verb} {vehicle}": _RIDING
@@ -248,6 +296,32 @@ _PHRASES = {
     "nähert sich": "approaching",
     "kommt näher": "approaching",
     "liefert ab": "dropping off",
+    **{f"{verb} aus": "getting out" for verb in _STEP_VERBS},
+    **{f"{verb} ein": "getting in" for verb in _STEP_VERBS},
+    **{
+        f"{verb} aus {article}": f"getting out of {english}"
+        for verb in (*_STEP_VERBS, *_ACTIVITIES["getting out"].split())
+        for article, english in (("dem", "the"), ("der", "the"), ("einem", "a"), ("einer", "a"))
+    },
+    **{
+        f"{verb} {into}": f"getting into {english}"
+        for verb in (*_STEP_VERBS, *_ACTIVITIES["getting in"].split())
+        for into, english in (
+            ("ins", "the"),
+            ("in das", "the"),
+            ("in den", "the"),
+            ("in die", "the"),
+            ("in ein", "a"),
+            ("in einen", "a"),
+            ("in eine", "a"),
+        )
+    },
+    "kurze hose": "shorts",
+    "kurzer hose": "shorts",
+    "kurzen hosen": "shorts",
+    # "Bart" alone is also a first name.
+    "mit bart": "with a beard",
+    "mit vollbart": "with a beard",
     "an der": "at the",
     "an dem": "at the",
     "an den": "at the",
@@ -280,7 +354,7 @@ _VISUAL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 # German nouns that are also English words, kept as typed after an English determiner.
-_ENGLISH_NOUNS = frozenset("kind hut hose tier dame helm roller transporter mantel".split())
+_ENGLISH_NOUNS = frozenset("kind hut hose tier dame helm roller transporter mantel tonne".split())
 # These read as English unless a German word follows: "die Frau", "rote Jacke".
 _NEEDS_GERMAN_FOLLOWER = frozenset({"die", "den", "des", "im", "rote", "gross", "alter"})
 _ADJECTIVE_FORMS = frozenset({"gross", "alter"})
@@ -290,7 +364,9 @@ _SHARED_WORDS = frozenset(
         *(form for form, english in _VISUAL.items() if form == english),
         *_ENGLISH_NOUNS,
         *_NEEDS_GERMAN_FOLLOWER,
-        *"auto am rot golden alt pullover bulli".split(),
+        *"auto am rot golden alt pullover bulli kombi".split(),
+        # Also French or Dutch.
+        *"terrasse balkon tonnen".split(),
     }
 )
 _COMMAND = re.compile(
@@ -319,9 +395,15 @@ _SEPARABLE = re.compile(
     rf"\s+(?P<object>[^,.;!?]{{1,60}}?)\s+ab(?!{_VISUAL_TOKEN_CHARS})",
     re.IGNORECASE,
 )
+# The particle repeats the preposition: "steigt ins Auto ein", "steigt aus dem Auto aus".
+_STEP_PARTICLE = re.compile(
+    rf"(?<!{_VISUAL_TOKEN_CHARS})(?P<step>(?:{'|'.join(_STEP_VERBS)})\s+(?:aus|ins?)\s+[^,.;!?]{{1,60}}?)"
+    r"\s+(?:aus|ein)(?=\s*(?:[,.;!?]|$)|\s+(?:und|oder)\b)",
+    re.IGNORECASE,
+)
 _CLAUSE_VERBS = "|".join(
     sorted(
-        _forms(" ".join((*_ACTIVITIES.values(), _CYCLING_FORMS))),
+        _forms(" ".join((*_ACTIVITIES.values(), _CYCLING_FORMS, *_STEP_VERBS))),
         key=len,
         reverse=True,
     )
@@ -385,6 +467,7 @@ def translate_visual(query: str) -> str:
         return " ".join((*negation, action, *words))
 
     query = _SEPARABLE.sub(separable, query)
+    query = _STEP_PARTICLE.sub(r"\g<step>", query)
     query = _RELATIVE.sub(_reorder_relative, query)
 
     def replace(match: re.Match[str]) -> str:
@@ -963,6 +1046,7 @@ _NEXT_VISUAL_WORD = re.compile(rf"\s+(\w+(?:['’\-]\w+)*)(?!{_VISUAL_TOKEN_CHAR
 _ENGLISH_DETERMINER = r"(?:a|an|the|this|that|my|his|her|their|our|your)"
 _AFTER_ENGLISH_DETERMINER = re.compile(rf"\b{_ENGLISH_DETERMINER}\s+$", re.IGNORECASE)
 _AFTER_ENGLISH_I = re.compile(r"\bi\s+$", re.IGNORECASE)
+_AFTER_NUMBER = re.compile(r"\d\s+$")
 _GERMAN_NEGATION = re.compile(rf"\b{_alternatives(_NEGATION_WORDS)}\b", re.IGNORECASE)
 _FUNCTION_FORMS = frozenset(_forms(" ".join(_FUNCTION_WORDS.values())))
 _NAME_JOINERS = frozenset({"van", "de", "der", "den", "het", "ten", "of", "the", "and"})
@@ -976,6 +1060,9 @@ def _preserve_homograph(match: re.Match[str]) -> bool:
     if phrase in _ENGLISH_NOUNS and _AFTER_ENGLISH_DETERMINER.search(left):
         return True
     if phrase == "am" and _AFTER_ENGLISH_I.search(left):
+        return True
+    if phrase in {"tonne", "tonnen"} and _AFTER_NUMBER.search(left):
+        # A weight, as in "a 3 tonne truck", not a trash can.
         return True
     if phrase.rsplit(" ", 1)[-1] in _NEEDS_GERMAN_FOLLOWER:
         following = _NEXT_VISUAL_WORD.match(match.string, match.end())
