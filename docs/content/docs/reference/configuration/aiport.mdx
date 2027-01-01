@@ -58,6 +58,12 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `onvif_motion_sources.<mac>.username` | empty | — | Login for that service. With a configured source, Keystone uses these credentials instead of the paired stream login. |
 | `onvif_motion_sources.<mac>.password_env` | empty | — | Name of the environment variable that holds the password. Requires `username`. If the variable is unset, that camera reports `credential-unavailable` and keeps frame motion. |
 | `onvif_motion_sources.<mac>.source_token` | empty | — | On a multi-input encoder, the source token for the paired input, such as `VideoSource_1` |
+| `onvif_motion_sources.<mac>.use_for_substream_discovery` | `false` | Set to `true` to use this camera's Events origin and ONVIF login for Medium and Low live view. Omit it to keep the usual port probes and paired stream login. |
+
+The opt-in requires effective `substream_discovery` for the paired camera. Motion events can stay off. The Events host must match the paired RTSP host. Keystone contacts the Device service on that origin and accepts only same-origin Media1 or Media2 endpoints. Each service negotiates HTTP Digest or WS-Security independently.
+
+Keystone checks the advertised primary against the paired stream and requires a distinct secondary on the same RTSP origin with the same video source token. If verification or authentication fails, Medium and Low stay on the primary. If the secondary drops, both return to the primary while Keystone retries. Recording and analysis keep their existing sources.
+
 
 ```yaml title="config.yaml"
 aiport:
@@ -68,6 +74,7 @@ aiport:
       # username: motion-reader
       # password_env: CAMERA_ONVIF_PASSWORD
       # source_token: VideoSource_1
+      # use_for_substream_discovery: true
 ```
 
 See [Camera motion events](/docs/features/third-party-cameras/#camera-motion-events) and [Nest](/docs/features/third-party-cameras/#nest).

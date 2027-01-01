@@ -2806,14 +2806,33 @@ class AiPortService:
         self, cam: PairedCameraState, stream_url: str
     ) -> bool:
         try:
-            sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            source = self.config.aiport.onvif_motion_sources.get(normalize_camera_id(cam.device_id))
+            if source is None or not source.use_for_substream_discovery:
+                sub = await discover_onvif_substream(stream_url, main_width=cam.width)
+            else:
+                password = os.environ.get(source.password_env) if source.password_env else ""
+                if password is None:
+                    LOG.warning("ONVIF substream credentials unavailable for %s", cam.device_id)
+                    return False
+                sub = await discover_onvif_substream(
+                    stream_url,
+                    main_width=cam.width,
+                    source_url=source.events_url,
+                    onvif_username=source.username,
+                    onvif_password=password,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            LOG.debug("ONVIF substream discovery failed for %s: %s", cam.device_id, exc)
+            LOG.debug(
+                "ONVIF substream discovery failed for %s (%s)", cam.device_id, type(exc).__name__
+            )
             return False
 
         if sub is None:
+            LOG.debug(
+                "ONVIF substream discovery found no usable stream; keeping video2/video3 on main"
+            )
             return False
 
         # Probe the substream relay for a valid H.264 sequence header + keyframe before
@@ -2858,14 +2877,20 @@ class AiPortService:
                         return False
 
                     if not ready or probe_relay.avc_incompatible or probe_relay.unavailable:
+                        reason = (
+                            "incompatible codec"
+                            if probe_relay.avc_incompatible
+                            else "relay unavailable"
+                            if probe_relay.unavailable
+                            else "readiness timeout"
+                        )
                         LOG.warning(
-                            "AI Port ONVIF substream for %s (%dx%d, profile=%s) failed readiness probe (%s); "
+                            "AI Port ONVIF substream for %s (%dx%d) failed readiness probe (%s); "
                             "keeping video2/video3 on main relay",
                             cam.device_id,
                             sub.width,
                             sub.height,
-                            sub.profile_token,
-                            probe_relay.last_error or "timeout",
+                            reason,
                         )
                         await self._stop_substream_relay(cam)
                         self._clear_substream_state(cam)

@@ -550,9 +550,13 @@ class OnvifMotionSource:
     username: str = ""
     password_env: str = ""
     source_token: str = ""
+    use_for_substream_discovery: bool = False
 
     def __post_init__(self) -> None:
         from .onvif_events import onvif_endpoint_url
+
+        if not isinstance(self.use_for_substream_discovery, bool):
+            raise ValueError("use_for_substream_discovery must be a boolean")
 
         if not all(isinstance(v, str) for v in (
             self.events_url, self.username, self.password_env, self.source_token
