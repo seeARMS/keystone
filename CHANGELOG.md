@@ -6,7 +6,7 @@
 
 Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 9bd814e -->
 
-> **Dashboard access.** Before allowing network access, restrict `web.allowed_clients` to trusted clients and set `KEYSTONE_EVENT_CLIP_TOKEN`. Dashboard users can submit media and incur charges through your vision provider.
+> **Dashboard access.** Before allowing network access, restrict `web.allowed_clients` to trusted clients and set `KEYSTONE_EVENT_CLIP_TOKEN`. Keystone checks the connecting address. If you allowlist a reverse proxy, restrict browser access there too. Dashboard users can submit media and incur vision provider charges.
 
 > **Before upgrading.** If your vision endpoint redirects, point `vision.base_url` directly at the API. AI Port camera URLs must start with `rtsp://` or `rtsps://` and contain no spaces. For Protect downloads larger than 256 MiB, raise `controller.media_max_bytes`.
 
@@ -14,7 +14,7 @@ Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 
 
 > **OpenVINO on Linux.** If `keystone doctor` reports a probe abort with a CPU hint, check `/sys/devices/system/cpu/online` inside the container. The native crash remains unresolved.
 
-> **Pet recognition.** Install the separate Pet Recognition Base model and restrict dashboard access. Recognition and sharing start off. Saved settings override YAML. For local review, confirm **Shadow mode** and **Publishing blocked** in **Animals → Animal Recognition Integration**. Field testing covers cats only.
+> **Pet recognition.** Recognition and sharing start off. Restrict dashboard access, install the separate Pet Recognition Base model, set `animal_reid.shadow: true` and restart Keystone. Saved settings override YAML. For local review, confirm **Shadow mode** and **Publishing blocked** in **Animals → Animal Recognition Integration**. Field testing covers cats only.
 
 - **Get fewer false alerts** from swaying fixtures and spiderwebs after dark. <!-- refs: 8c4ecb7 acfc9b4 -->
 - **Keep cameras streaming** with automatic retries for missing audio, failed substreams and video that never starts. <!-- refs: 53c241e 62a494a eb6eb1e -->
