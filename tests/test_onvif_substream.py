@@ -1320,7 +1320,13 @@ async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Pat
 
 
 @pytest.mark.parametrize("late", [False, True])
-async def test_exact_timing_refresh_preserves_channels(tmp_path, monkeypatch, late):
+@pytest.mark.parametrize(("setting", "exact", "utc"), [
+    ("exact_frame_matching: auto", True, False),
+    ("camera_clock: utc", False, True),
+    ("camera_clock: off", False, False),
+    ("camera_clock: utc, exact_frame_matching: auto", True, True),
+])
+async def test_exact_timing_refresh_preserves_channels(tmp_path, monkeypatch, late, setting, exact, utc):
     monkeypatch.setattr(AiPortService, "_analyze_camera_loop", lambda self, cam: asyncio.sleep(0))
     monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
     path = tmp_path / "config.yaml"
@@ -1328,9 +1334,10 @@ async def test_exact_timing_refresh_preserves_channels(tmp_path, monkeypatch, la
         f"state_dir: {tmp_path / 'state'}\n"
         "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
         "aiport: {enabled: true, camera_motion_events: off, substream_discovery: false}\n"
-        "cameras:\n  cam_id:\n    exact_frame_matching: auto\n    face_confirms_person: true\n"
+        f"cameras: {{cam_id: {{{setting}, face_confirms_person: true}}}}\n"
     )
     svc = AiPortService(load_config(path, use_env=False), expected_fingerprint="0" * 64, detector=_DummyDetector())
+    svc.config.aiport.camera_clock = "ALL"
     mapping = [{"id": "cam_id", "mac": "00:00:5e:00:53:01", "name": "Camera"}]
     try:
         if not late:
@@ -1346,7 +1353,9 @@ async def test_exact_timing_refresh_preserves_channels(tmp_path, monkeypatch, la
             assert "video1" in cam.relay.active_channels
         assert cam.tracker.face_confirms_person
         for relay in (cam.relay, svc._create_substream_relay(cam, cam.stream_url)):
-            assert relay.exact_frame_matching
+            assert relay.exact_frame_matching is exact
+            assert relay.utc is utc
+        assert bool(cam.relay._camera_clock_enabled) == (setting != "camera_clock: off")
         current = cam.relay
         svc._update_camera_names(mapping)
         assert cam.relay is current

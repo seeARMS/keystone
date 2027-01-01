@@ -7632,6 +7632,36 @@ async def test_flv_sink_backoff_and_close_sinks_keep_motion_video_until_stop(mon
         assert replay.source_ended is True
 
 
+@pytest.mark.parametrize("override", [None, "off", "false", '"false"', "adaptive", "UTC"])
+def test_per_camera_clock(tmp_path, override):
+    setting = f"camera_clock: {override}" if override else ""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        'cameras:\n  "00:00:5e:00:53:01": {name: Entry}\n'
+        f"  cam_id: {{{setting}}}\n  default: {{name: Hall}}\n"
+    )
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
+    svc.config.cameras = load_config(path, use_env=False).cameras
+    svc._protect_camera_ids_by_mac[cam.device_id] = "cam_id"
+    assert svc._create_camera_relay(cam).utc is (override == "UTC")
+    assert svc._create_substream_relay(cam, cam.stream_url).utc is (override == "UTC")
+    for target in ("", "ALL", cam.device_id, "OTHER", "UTC"):
+        svc.config.aiport.camera_clock = target
+        inherited = target in ("ALL", cam.device_id)
+        assert (svc._clock_mode(cam.device_id) != "off") == (override in ("adaptive", "UTC") if override else inherited)
+        assert svc._clock_mode("default") == ("adaptive" if target == "ALL" else "off")
+    svc.config.cameras["00:00:5e:00:53:01"].camera_clock = "off"
+    assert svc._clock_mode(cam.device_id) == "off"
+
+
+@pytest.mark.parametrize("bad", ["on", "bogus", "true", "1", "relative"])
+def test_invalid_camera_clock(tmp_path, bad):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"cameras:\n  cam_id:\n    camera_clock: {bad}\n")
+    with pytest.raises(ValueError, match=r"cameras\.cam_id\.camera_clock"):
+        load_config(path, use_env=False)
+
+
 async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     tmp_path: Path, monkeypatch
 ):
@@ -7686,6 +7716,10 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
         "UiStreamControl", {**pair, "deviceID": "AABBCCDDEE00", "ip": "2001:db8::1"}
     )
     assert svc._cameras["AABBCCDDEE00"].stream_url == "rtsp://[2001:db8::1]:7447/streamtoken"
+
+    svc.config.cameras["AABBCCDDEEFF"] = CameraContextConfig(camera_clock="utc")
+    await svc._dispatch_rpc("UiStreamControl", pair)
+    assert svc._cameras["AABBCCDDEEFF"].stream_url.endswith("/streamtoken?disableVideoAsRtcp=true")
 
     # Unpairing stops it like an ONVIF camera
     reply = await svc._dispatch_rpc(
@@ -9608,3 +9642,46 @@ async def test_exact_transcode_pcm_gap_and_silence_transition(tmp_path, monkeypa
         sample -= count
     else:
         pytest.fail("Missing alarm sample")
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("step", [2000, -2000])
+async def test_utc_motion_edge_follows_picture_after_wall_step(tmp_path, monkeypatch, exact, step):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc.config.cameras[cam.device_id] = CameraContextConfig(
+        camera_clock="utc", exact_frame_matching="auto" if exact else "off",
+    )
+    clock = aiport.CameraClock(utc=True, exact_frame_matching=exact)
+    clock.origin_ms, clock.mono_origin_ms = 1_100_000, 100_000
+    clock.using_utc = clock._origin_locked = True
+    clock.packet_ready.set()
+    monkeypatch.setattr(aiport, "CameraClock", lambda **kwargs: clock)
+    now = 100
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1000 + now))
+    cam.motion_edges.append((True, 101_500))
+    seen = []
+    apply_edges = svc._apply_motion_edges
+
+    async def observe(camera, **kwargs):
+        result = await apply_edges(camera, **kwargs)
+        seen.append((kwargs["frame_mono_ms"], camera.tracker.camera_motion))
+        return result
+
+    async def read(_size):
+        nonlocal now
+        if now == 103:
+            svc._cameras.clear()
+            return b""
+        clock.frame_times.put_nowait((now - 100) * 1000)
+        if now == 101:
+            svc._clock_offset_ms += step
+        now += 1
+        return _make_jpeg()
+
+    monkeypatch.setattr(svc, "_apply_motion_edges", observe)
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert seen[:3] == [(100000, None), (101000, None), (102000, True)]

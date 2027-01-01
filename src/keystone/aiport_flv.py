@@ -1086,7 +1086,7 @@ class FlvStreamRelay:
         client_ssl_context: ssl.SSLContext | None = None,
         expected_fingerprint: str | None = None,
         clock_offset_ms: Callable[[], int] | None = None,
-        camera_clock: bool = False,
+        camera_clock: bool | str = False,
         exact_frame_matching: bool = False,
         local_consumers_wanted: Callable[[], bool] | None = None,
         local_only: bool = False,
@@ -1136,6 +1136,7 @@ class FlvStreamRelay:
         self._probe_waiters = 0
         self.max_consecutive_failures = max(0, int(max_consecutive_failures))
         self._on_unavailable = on_unavailable
+        self.utc = camera_clock == "utc"
         self._camera_clock_enabled = camera_clock
         self.exact_frame_matching = exact_frame_matching
         self._camera_clock: CameraClock | None = None
@@ -2027,7 +2028,7 @@ class FlvStreamRelay:
             await self._stream_flv(args)
             return
 
-        camera_clock = CameraClock(exact_frame_matching=self.exact_frame_matching)
+        camera_clock = CameraClock(exact_frame_matching=self.exact_frame_matching, utc=self.utc)
         read_fd, write_fd = os.pipe()
         probe_read = os.fdopen(read_fd, "rb", buffering=0)
         probe_write = os.fdopen(write_fd, "wb", buffering=0)
@@ -2096,7 +2097,7 @@ class FlvStreamRelay:
             self._maybe_start_sink_connect(sink)
 
         clock = None
-        if self.exact_frame_matching:
+        if self.exact_frame_matching or (self._camera_clock and self._camera_clock.utc):
             clock = self._camera_clock or CameraClock(exact_frame_matching=True)
             args.insert(1, "-copyts")
             clock.configure_timing(args, direct=True)
@@ -2322,6 +2323,7 @@ class FlvStreamRelay:
                     if pcm is not None:
                         await audio_clock.map_pcm(pcm)
                 composition = int.from_bytes(data[2:5], "big", signed=True) if clock and tag_type == _FLV_VIDEO else 0
+                published_early = False
                 if clock is not None and clock.flv_offset_ms is None:
                     if tag_type == _FLV_AUDIO:
                         self._publish_local(tag_type, std_wire, ts_ms, audio_clock=audio_clock)
@@ -2332,7 +2334,19 @@ class FlvStreamRelay:
                         if parameters and self.motion_video and self.motion_video.enabled and self._avc_sequence:
                             self.motion_video.append(self._avc_sequence, raw_wire, False, ts_ms, int(now_mono * 1000))
                         continue
-                    await clock.align_flv(ts_ms + composition)
+                    published_early = clock.utc and is_keyframe
+                    if not published_early:
+                        await clock.align_flv(ts_ms + composition)
+                if is_keyframe:
+                    self._keyframe = (ts_ms, raw_wire)
+                    self._keyframe_at = now_mono
+                    self._media_changed.set()
+                    if published_early:
+                        # Bootstrap local decoders while recording waits for UTC.
+                        self._gop = [self._keyframe]
+                        self._gop_anchors.clear()
+                        self._publish_local(tag_type, std_wire, ts_ms)
+                        await clock.align_flv(ts_ms + composition)
                 if (self.motion_video is not None and self.motion_video.enabled and self._avc_sequence
                         and tag_type == _FLV_VIDEO and data[1:2] == b"\x01"):
                     packet_mono = clock.mono_origin_ms + ts_ms if clock else int(now_mono * 1000)
@@ -2361,17 +2375,14 @@ class FlvStreamRelay:
                 local_gop_tags, local_gop_bytes = _update_gop_cache(
                     local_gop_tags, local_gop_bytes, ts_ms, raw_wire, is_keyframe=is_keyframe
                 )
-                if is_keyframe:
-                    self._keyframe = local_gop_tags[0]
-                    self._keyframe_at = now_mono
-                    self._media_changed.set()
                 if is_keyframe or not local_gop_tags:
                     self._gop_anchors.clear()
                 self._gop = local_gop_tags
                 if tag_type == _FLV_VIDEO:
                     if local_gop_tags:
                         self._gop_anchors.append((ts_ms, wall_ms))
-                    self._publish_local(tag_type, std_wire, ts_ms, wall_ms=wall_ms)
+                    if not published_early:
+                        self._publish_local(tag_type, std_wire, ts_ms, wall_ms=wall_ms)
                 elif tag_type == _FLV_AUDIO:
                     self._publish_local(tag_type, std_wire, ts_ms, audio_clock=audio_clock)
 
@@ -2465,7 +2476,7 @@ class FlvStreamRelay:
                         pcm.get_nowait()
                     pcm.put_nowait((0, 0, 0))
                 continue
-            if self.exact_frame_matching and self._camera_clock is not None and line.startswith((b"#tb 0:", b"0,")):
+            if (self.exact_frame_matching or self.utc) and self._camera_clock is not None and line.startswith((b"#tb 0:", b"0,")):
                 self._camera_clock.read_packet(line, self._clock_offset_ms())
                 continue
             text = redact_stream_urls(

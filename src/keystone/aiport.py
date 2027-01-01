@@ -15,6 +15,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import ssl
 import sys
 import time
@@ -338,6 +339,7 @@ class PairedCameraState:
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
     exact_frame_matching: bool | None = None
+    clock_mode: str | None = None
     pairing: dict[str, Any] = field(default_factory=dict, repr=False)
     timing_task: asyncio.Task | None = None
 
@@ -1196,7 +1198,7 @@ class AiPortService:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
         for cam in self._cameras.values():
-            if (cam.pairing and cam.exact_frame_matching != self._configured_exact_matching(cam)
+            if (cam.pairing and self._timing_changed(cam)
                     and (cam.timing_task is None or cam.timing_task.done())):
                 cam.timing_task = asyncio.create_task(self._refresh_timing(cam))
             if cam.tracker is not None:
@@ -1231,7 +1233,7 @@ class AiPortService:
         try:
             async with self._cameras_lock:
                 if (self._camera_active(cam) and not self._stopping
-                        and cam.exact_frame_matching != self._configured_exact_matching(cam)):
+                        and self._timing_changed(cam)):
                     await self._handle_onvif_stream_control(cam.pairing, onvif=not cam.ui_stream)
         except Exception:
             LOG.exception("Could not refresh per-camera timing for %s", cam.device_id)
@@ -2553,6 +2555,11 @@ class AiPortService:
             LOG.warning("AI Port rejected an invalid RTSP or RTSPS stream URL")
             return {"status": "error", "description": "invalid RTSP or RTSPS streamUrl"}
         stream_url, ui_source = resolved
+        if ui_source and self._clock_mode(dev_id) == "utc":
+            url = urlsplit(stream_url)
+            if "disableVideoAsRtcp" not in parse_qs(url.query, keep_blank_values=True):
+                query = (url.query + "&" if url.query else "") + "disableVideoAsRtcp=true"
+                stream_url = url._replace(query=query).geturl()
         if not stream_url:
             return {"status": "error", "description": "missing streamUrl"}
 
@@ -2563,7 +2570,7 @@ class AiPortService:
             self._cameras[dev_id] = cam
         elif (
             cam.stream_url != stream_url
-            or (cam.exact_frame_matching is not None and cam.exact_frame_matching != self._configured_exact_matching(cam))
+            or (cam.exact_frame_matching is not None and self._timing_changed(cam))
             or cam.audio != audio
             or getattr(cam.relay, "avc_incompatible", False)
         ):
@@ -2582,6 +2589,7 @@ class AiPortService:
 
         cam.pairing = dict(payload)
         cam.exact_frame_matching = self._configured_exact_matching(cam)
+        cam.clock_mode = self._clock_mode(dev_id)
         cam.ui_stream = not onvif
         cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
@@ -2662,9 +2670,20 @@ class AiPortService:
             cam.substream_skip_logged = True
         return override
 
-    def _uses_camera_clock(self, cam: PairedCameraState) -> bool:
+    def _timing_changed(self, cam: PairedCameraState) -> bool:
+        return (cam.exact_frame_matching != self._configured_exact_matching(cam)
+                or cam.clock_mode != self._clock_mode(cam.device_id))
+
+    def _clock_mode(self, device_id: str) -> str:
+        for entry in self._camera_config_entries(device_id):
+            if entry.camera_clock is not None:
+                return entry.camera_clock
         target = str(self.config.aiport.camera_clock or "").strip().upper()
-        return target in {"ALL", cam.device_id}
+        return "adaptive" if target in {"ALL", device_id} else "off"
+
+    def _uses_camera_clock(self, cam: PairedCameraState) -> bool | str:
+        mode = cam.clock_mode or self._clock_mode(cam.device_id)
+        return mode if mode == "utc" else mode == "adaptive"
 
     def _exact_frame_matching(self, cam: PairedCameraState) -> bool:
         if isinstance(cam.relay, FlvStreamRelay):
@@ -2731,7 +2750,7 @@ class AiPortService:
             expected_fingerprint=self.expected_fingerprint,
             exact_frame_matching=self._exact_frame_matching(cam),
             clock_offset_ms=lambda: self._clock_offset_ms,
-            camera_clock=False,
+            camera_clock="utc" if self._uses_camera_clock(cam) == "utc" else False,
             max_consecutive_failures=3,
             on_unavailable=on_unavailable,
         )
@@ -3977,10 +3996,18 @@ class AiPortService:
             got_audio = False
             exact = self._exact_frame_matching(cam)
             timing_reader = None
+            probe_send = probe_writer = probe_task = None
             try:
-                audio_clock = CameraClock(exact_frame_matching=True) if exact and local is None else None
+                audio_clock = CameraClock(
+                    exact_frame_matching=True, utc=self._uses_camera_clock(cam) == "utc",
+                ) if exact and local is None else None
                 probe_args = []
                 if audio_clock:
+                    if audio_clock.utc:
+                        sock, probe_send = socket.socketpair()
+                        stream, probe_writer = await asyncio.open_connection(sock=sock)
+                        probe_task = asyncio.create_task(audio_clock.read_probe(stream, cam.device_id))
+                        probe_args = audio_clock.probe_output_args(probe_send.fileno())
                     audio_clock.configure_timing(probe_args, direct=True, offset_ms=self._clock_offset_ms)
                     probe_args.extend([
                         "-copyts", "-af", f"aresample={SAMPLE_RATE}",
@@ -4014,7 +4041,10 @@ class AiPortService:
                     stdin=asyncio.subprocess.PIPE if local is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE if audio_clock else asyncio.subprocess.DEVNULL,
+                    **({"pass_fds": (probe_send.fileno(),)} if probe_send else {}),
                 )
+                if probe_send:
+                    probe_send.close()
                 if exact:
                     spans = deque()
                     packet_end = batch_end = 0
@@ -4191,9 +4221,17 @@ class AiPortService:
                 with contextlib.suppress(Exception):
                     await self._flush_audio_leave(cam)
                 tracker.exact_clocks = None
+                if probe_send:
+                    probe_send.close()
+                if probe_writer:
+                    probe_writer.close()
+                if probe_task:
+                    probe_task.cancel()
                 if timing_reader is not None:
                     timing_reader.cancel()
                     await join_cancelled_task(timing_reader)
+                if probe_task:
+                    await join_cancelled_task(probe_task)
 
             if not self._audio_vad_wanted(cam):
                 break
@@ -4867,7 +4905,8 @@ class AiPortService:
                     stdin_flv=local is not None,
                 )
                 if exact or probe:
-                    camera_clock = CameraClock()
+                    utc = use_camera_clock == "utc" and decoder_input is None
+                    camera_clock = CameraClock(utc=True) if utc else CameraClock()
                     camera_clock.exact_frame_matching = exact
                     if local is not None or not probe:
                         # The FPS filter starts at the first input PTS, including a mid-stream
@@ -5016,7 +5055,7 @@ class AiPortService:
                                 )
                             else:
                                 wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, read_mono_ms)
-                            if not exact:
+                            if not exact and (not media_clock.using_utc or camera_clock.picture_ms is None):
                                 stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
                             elif (stream_ms := camera_clock.picture_ms) is None:
                                 raise ValueError("Missing FFmpeg picture timestamp")
@@ -5077,7 +5116,7 @@ class AiPortService:
                             stream_ms -= behind_ms
                         clock_epoch = frame_epoch(clock_epoch, read_wall_ms - read_mono_ms)
                         frame_mono_ms = read_mono_ms + wall_ms - read_wall_ms
-                        if exact and media_clock.mono_origin_ms is not None:
+                        if media_clock and (exact or media_clock.using_utc) and media_clock.mono_origin_ms is not None:
                             frame_mono_ms = media_clock.mono_origin_ms + stream_ms
                         if replay is not None:
                             if video.epoch is not replay.epoch:

@@ -97,6 +97,36 @@ async def test_exact_relay_retains_parameters_and_uses_presentation_origin(ffmpe
         await relay.stop()
 
 
+@pytest.mark.parametrize("exact", [False, True])
+async def test_utc_ready_before_recording_wait_and_stable_fallback(monkeypatch, ffmpeg_launches, exact):
+    relay = make_relay(camera_clock="utc", exact_frame_matching=exact, include_audio=False)
+    video = relay.subscribe_local()
+    now = 1_700_000_000_000
+    monkeypatch.setattr("time.time_ns", lambda: now * 1_000_000)
+    probe = asyncio.create_task(relay.wait_until_ready(timeout=0.3))
+    try:
+        async with asyncio.timeout(2):
+            proc = await ffmpeg_launches.get()
+            proc.stderr.feed_data(b"#tb 0: 1/1000\n0, 0, 0, 40, 1, 0x00\n")
+            proc.stdout.feed_data(_FLV_HEADER)
+            proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            proc.tag(_VIDEO, _KEYFRAME, 0)
+            assert await probe
+            assert await video.read() is not None
+            clock = relay._camera_clock
+            assert not clock.flv_ready.is_set()
+            now += 500
+            await clock.flv_ready.wait()
+            assert not clock.using_utc
+            assert relay.last_video_wall_clock_ms == now - 500
+            assert video._queue.empty()  # The first keyframe was delivered exactly once.
+            proc.tag(_VIDEO, _KEYFRAME, 2000)
+            assert await video.read() is not None
+            assert relay.last_video_wall_clock_ms == now - 500 + 2000
+    finally:
+        await relay.stop()
+
+
 async def test_video_clocks_fall_back_to_legacy_clock(monkeypatch):
     monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: 100.0))
     relay = make_relay(clock_offset_ms=lambda: 125)

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import struct
 import time
+import zlib
 from collections import deque
 from fractions import Fraction
 
@@ -16,6 +17,9 @@ CALIBRATION_WINDOW_MS = 180_000
 ORIGIN_SLEW_PER_MS = 0.001
 MIN_CALIBRATION_SAMPLES = 3
 VIDEO_TIMESCALE = 90_000
+UTC_STARTUP_LIMIT_S = 15.0
+UTC_REFERENCE_WAIT_S = 0.5
+UTC_MAX_LEAD_US = 250_000
 MAX_PENDING_FRAMES = 64
 CLOCK_STEP_TOLERANCE_MS = 1000
 
@@ -34,12 +38,21 @@ def frame_clock_changed(
 class CameraClock:
     """Estimate a monotonic-clock origin from a stream-copy output."""
 
-    def __init__(self, *, exact_frame_matching: bool = False) -> None:
+    def __init__(self, *, exact_frame_matching: bool = False, utc: bool = False) -> None:
         self.exact_frame_matching = exact_frame_matching
         self.origin_ms = self.mono_origin_ms = self.flv_offset_ms = None  # type: int | None
         self.packet_ready, self.flv_ready = asyncio.Event(), asyncio.Event()
         self._offset_ms: int | None = None
         self._time_base = None
+        self.utc = utc
+        self._utc_samples: list[tuple[int, bytes | None, int, int]] = []
+        self._utc_box: tuple[int, int] | None = None
+        self._reference_us: int | None = None
+        if utc:
+            self._utc_deadline = time.monotonic() + UTC_STARTUP_LIMIT_S
+        self.using_utc = False
+        self._origin_locked = False
+        self._receipt_origin_ms = None
         self.frame_times: asyncio.Queue[int] = asyncio.Queue(maxsize=MAX_PENDING_FRAMES)
         self._next_frame_index = 1
         self._discard_before = 1
@@ -61,28 +74,49 @@ class CameraClock:
         self.resets = 0
 
     def read_packet(self, line: bytes, offset_ms: int = 0) -> None:
-        if self.packet_ready.is_set():
+        if self._origin_locked or (self.packet_ready.is_set() and (not self.utc or self.failed)):
             return
         try:
             if line.startswith(b"#tb 0:"):
                 self._time_base = Fraction(line.split()[-1].decode())
             elif self._time_base and line.startswith(b"0,"):
-                _, _, pts, _, _, _ = line.split(b",", 5)
+                _, _, pts, _, _, metadata = line.split(b",", 5)
                 ticks = int(pts)
                 if ticks == -(1 << 63):  # AV_NOPTS_VALUE
                     return
+                if self.utc and self.origin_ms is not None:
+                    return self._read_reference(metadata, ticks, offset_ms)
                 self._first_pts = (ticks * self._time_base * 1000 + Fraction(1, 2)) // 1
                 self.origin_ms = time.time_ns() // 1_000_000 + offset_ms - self._first_pts
                 self.mono_origin_ms = time.monotonic_ns() // 1_000_000 - self._first_pts
+                if self.utc:
+                    self._receipt_origin_ms = self.origin_ms
+                    self._utc_deadline = min(self._utc_deadline, time.monotonic() + UTC_REFERENCE_WAIT_S)
+                    return self._read_reference(metadata, ticks, offset_ms)
                 self.packet_ready.set()
         except (ValueError, ZeroDivisionError):
             # Drain stderr even if the first packet has no usable timestamp.
             self.failed = True
+            if self.using_utc:
+                self.using_utc = False
+                self.origin_ms = self._receipt_origin_ms
             self.packet_ready.set()
 
     async def wait_origin(self, timeout: float = 0.5) -> None:
-        async with asyncio.timeout(timeout):
-            await self.packet_ready.wait()
+        if self._origin_locked:
+            return
+        try:
+            if self.utc:
+                timeout = min(timeout, UTC_REFERENCE_WAIT_S, max(0.0, self._utc_deadline - time.monotonic()))
+            async with asyncio.timeout(timeout):
+                await self.packet_ready.wait()
+        except TimeoutError:
+            if self.origin_ms is None:
+                raise
+            self.packet_ready.set()
+        if not self._origin_locked and self.using_utc:
+            self.mono_origin_ms += self.origin_ms - self._receipt_origin_ms
+        self._origin_locked = True
 
     async def align_flv(self, pts: int) -> None:
         await self.wait_origin()
@@ -98,24 +132,28 @@ class CameraClock:
 
     def configure_timing(self, args: list[str], *, direct: bool, offset_ms: int = 0) -> None:
         """Keep the existing probe and sampler on the original presentation timeline."""
-        if not self.exact_frame_matching:
+        if not (self.exact_frame_matching or self.utc):
             return
         sampler = "-stats_mux_pre_fmt" in args
-        if sampler:
+        if self.exact_frame_matching and sampler:
             args[args.index("-stats_mux_pre_fmt") + 1] = "keystone_frame {n} {ptsi} {tbi}"
         if "-write_prft" in args:
+            if self.utc:
+                # Filter before MP4 can synthesize a local timestamp for packets without PRFT.
+                start = args.index("-movflags")
+                args[start:start] = ["-bsf:v", "side_data=select=prft"]
             args[args.index("-avoid_negative_ts") + 1] = "disabled"
         if direct:
             output = args.index("-an") if sampler and "-an" in args else len(args)
             self._offset_ms = offset_ms
             args[output:output] = [
-                "-map", "0:v:0", "-c:v", "copy", "-frames:v", "1",
+                "-map", "0:v:0", "-c:v", "copy", "-frames:v", str(MAX_PENDING_FRAMES if self.utc else 1),
                 "-avoid_negative_ts", "disabled", "-flush_packets", "1", "-f", "framecrc", "pipe:2",
             ]
 
     @property
     def calibrated(self) -> bool:
-        return not self.failed and self.samples >= MIN_CALIBRATION_SAMPLES
+        return not self.failed and (self.using_utc or self.samples >= MIN_CALIBRATION_SAMPLES)
 
     @staticmethod
     def ffmpeg_args(args: list[str], probe_fd: int) -> list[str]:
@@ -143,16 +181,65 @@ class CameraClock:
         args[-1:-1] = ["-stats_mux_pre", "pipe:2", "-stats_mux_pre_fmt", "keystone_frame {pts} {tb}"]
         return args
 
+    def _read_reference(self, metadata: bytes, ticks: int, offset_ms: int) -> None:
+        if time.monotonic() > self._utc_deadline:
+            self.packet_ready.set()
+            return
+        if len(self._utc_samples) < MAX_PENDING_FRAMES and b"Producer Reference Time" in metadata:
+            fields = [field.strip() for field in metadata.split(b",")]
+            try:
+                crc = int(fields[fields.index(b"Producer Reference Time") + 2], 16)
+                sr = fields[fields.index(b"RTCP Sender Report") + 2] if b"RTCP Sender Report" in fields else None
+            except (IndexError, ValueError):
+                return
+            pts = ticks * self._time_base * VIDEO_TIMESCALE
+            received_us = time.time_ns() // 1000 + offset_ms * 1000
+            self._utc_samples.append(((pts + Fraction(1, 2)) // 1, sr, crc, received_us))
+            self._calibrate_utc()
+
+    def _calibrate_utc(self) -> None:
+        if self._utc_box is None or len(self._utc_samples) < 2 or self.failed or time.monotonic() > self._utc_deadline:
+            return
+        ticks, wall = self._utc_box
+        (first, report, checksum, _), (second, next_report, next_checksum, _) = self._utc_samples[:2]
+        if ticks != first:
+            return
+        # A duplicated sender report describes the second picture.
+        samples = self._utc_samples
+        if report is not None and report == next_report and checksum == next_checksum:
+            ticks = second
+            samples = samples[1:]
+        if self._reference_us is None:
+            # Recover the unrounded reference only once, regardless of pipe order.
+            matches = [us for us in range(wall * 1000, wall * 1000 + 1000)
+                       if zlib.adler32(struct.pack("=qi4x", us, 24), 0) == checksum]
+            if len(matches) != 1:
+                return
+            self._reference_us = matches[0]
+        # Test the candidate against every packet received before the first
+        # consumer commits the mapping. Compare before millisecond rounding.
+        reference = self._reference_us
+        origin = ((reference * 9 + 50) // 100 - ticks + 45) // 90
+        self.using_utc = abs(origin - self._receipt_origin_ms) < 86_400_000 and all(
+            (reference - received - UTC_MAX_LEAD_US) * VIDEO_TIMESCALE + (pts - ticks) * 1_000_000 <= 0
+            for pts, _, _, received in samples
+        )
+        self.origin_ms = origin if self.using_utc else self._receipt_origin_ms
+        self.packet_ready.set()
+
     def observe(self, payload: bytes, arrival_mono_ms: int) -> None:
-        if self.failed:
+        if self.failed or self.using_utc:
             return
         version_flags, _track, ntp, pts = struct.unpack(">IIQQ", payload)
         if version_flags >> 24 != 1:
             return
         reference_ms = (ntp * 1000 >> 32) - NTP_UNIX_SECONDS * 1000
-        # This experiment targets relative clocks. The muxer can synthesize
-        # an absolute reference from its local clock when RTCP is missing.
+        # Only trust absolute references verified against the input packet.
         if not 0 < reference_ms < 10 * 365 * 86_400_000:
+            if self.utc and self._utc_box is None and not self.packet_ready.is_set():
+                wall = ((ntp * 1000 + (1 << 31)) >> 32) - NTP_UNIX_SECONDS * 1000
+                self._utc_box = pts, wall
+                self._calibrate_utc()
             return
         pts_ms = pts * 1000 // VIDEO_TIMESCALE
         at_zero = reference_ms - pts_ms
@@ -245,7 +332,7 @@ class CameraClock:
         finally:
             LOG.info(
                 "AI Port camera clock probe cam=%s samples=%d originMonoMs=%s valid=%s",
-                device_id, self.samples, self.origin_mono_ms, not self.failed and self.samples > 0,
+                device_id, self.samples, self.origin_mono_ms, self.calibrated,
             )
 
     def _prune_discarded(self) -> None:
@@ -332,12 +419,16 @@ class CameraClock:
                         source.failed = True
                     else:
                         source.picture_ms = pts_ms
-                        if self._offset_ms is not None and not self.packet_ready.is_set():
+                        if pts_source is not None and self.utc:
+                            await self.flv_ready.wait()
+                        elif self._offset_ms is not None and not self._origin_locked:
                             await self.wait_origin()
-                        if source.exact_frame_matching and self.origin_ms is not None:
+                        if (self.using_utc or source.exact_frame_matching) and self.origin_ms is not None:
                             # Once an input is anchored, later probe samples must not
                             # move detection independently of recording and audio.
-                            return self.wall_ms(pts_ms), None
+                            return self.wall_ms(pts_ms), self.epoch if self.using_utc else None
+                        if self.utc:
+                            pts_ms -= self.flv_offset_ms or 0
                         calibration = None if self.failed else self._calibration_for_pts(pts_ms)
                         if calibration is not None:
                             pts_origin_ms, epoch = calibration
@@ -369,6 +460,8 @@ class CameraClock:
         return wall_ms, self._output_epoch
 
     def _calibration_for_pts(self, pts_ms: int) -> tuple[int, object] | None:
+        if self.using_utc:
+            return None
         if pts_ms >= self.calibration_pts_ms:
             if self.calibrated:
                 assert self.origin_mono_ms is not None and self.reference_at_zero_ms is not None

@@ -228,6 +228,7 @@ acceleration:
 #                                     # types use aiport.confidence_threshold). Default null. Keep conservative
 #                                     # (e.g. >= 0.35): very low values such as 0.25 can produce false boxes.
 #   "02:00:00:00:00:01":
+#     camera_clock: utc            # Experimental. Omit to inherit aiport.camera_clock, or choose "off", adaptive or utc.
 #     exact_frame_matching: "auto" # Use picture timestamps for this camera. Default is "off".
 #     substream_discovery: false    # Skip ONVIF substream discovery for this camera
 

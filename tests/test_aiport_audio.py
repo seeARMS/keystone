@@ -539,8 +539,19 @@ elif "packet-gap" in url:
         print(f"keystone_frame {n} {pts} 1/16000 {j-i}", file=sys.stderr, flush=True)
     write(25473 / 16000, 0.6)
 elif "speech-eof" in url:
-    if "framecrc" in sys.argv:
+    if "-write_prft" in sys.argv:
+        import os, zlib
+        fd = int(sys.argv[sys.argv.index("mp4") + 1].split(":")[1])
+        print("#tb 0: 1/1000", file=sys.stderr)
+        for ms in (45000, 45040):
+            wall = 1700000000000 + ms
+            ntp = ((wall + 2208988800000) << 32) // 1000
+            os.write(fd, struct.pack(">I4sIIQQ", 32, b"prft", 1 << 24, 1, ntp, ms * 90))
+            crc = zlib.adler32(struct.pack("=qi4x", wall * 1000, 24), 0)
+            print(f"0, {ms}, {ms}, 40, 1, 0, Producer Reference Time, 16, {crc:#x}", file=sys.stderr)
+    elif "framecrc" in sys.argv:
         print("#tb 0: 1/1000", "0, 45000, 45000, 1, 1, 0x00", sep="\\n", file=sys.stderr)
+    if "framecrc" in sys.argv:
         for i in range(0, int(1.6 * 16000), 4096):
             print(f"keystone_frame {i // 4096} {720000 + i} 1/16000 {min(4096, 25600 - i)}", file=sys.stderr, flush=True)
     write(0.3, 0.0); write(1.2, 0.6); write(0.1, 0.0)
@@ -765,12 +776,15 @@ async def test_change_audio_events_settings_starts_and_stops_vad(tmp_path: Path)
 
 
 @pytest.mark.parametrize("mode", ["off", "auto"])
-@pytest.mark.parametrize("calibrate", [False, True])
-async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path, mode, calibrate):
+@pytest.mark.parametrize("calibrate", [False, True, "utc"])
+async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path, mode, calibrate, monkeypatch):
     vad = _FakeVad()
     svc = _service(tmp_path, fake_vad=vad)
     svc.config.cameras[CAM] = CameraContextConfig(exact_frame_matching=mode)
     svc.config.aiport.camera_clock = "ALL" if calibrate else ""
+    if calibrate == "utc":
+        monkeypatch.setattr("time.time_ns", lambda: 1_700_000_046_000_000_000)
+        svc.config.cameras[CAM].camera_clock = "utc"
     sent = _capture(svc)
     cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
     svc._cameras[CAM] = cam
@@ -785,6 +799,8 @@ async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path, mo
     if mode == "auto":
         assert 45_000 <= events[0]["clockStream"] <= events[1]["clockStream"] <= 46_600
         assert len({e["clockWall"] - e["clockStream"] for e in events[:2]}) == 1
+        if calibrate == "utc":
+            assert events[0]["clockWall"] - events[0]["clockStream"] == 1_700_000_000_000
     assert vad.prepared >= 1
     await svc._stop_camera_pipelines(cam)
     assert cam.audio_vad_task is None

@@ -313,6 +313,14 @@ aiport:
 
 To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
 
+To override the global setting for one camera, set `camera_clock` under its paired MAC address or Protect ID. A MAC setting takes priority. Looking up a Protect ID requires `controller.api_key`. If the ID arrives after pairing and changes the timing settings, Keystone restarts that camera's readers together and restores its active channels.
+
+- `"off"` or `false` disables camera clock calibration, even under `ALL`.
+- `adaptive` uses relative calibration when available.
+- `utc` tries to map video timestamps to the camera's UTC clock. Use it with cameras that keep accurate time and send absolute RTCP sender reports. Each input calibrates independently.
+
+In `utc` mode, local decoding can start on the first keyframe while recording waits up to 500 ms for a reference. Keystone rejects UTC if any usable startup sample would put a picture more than 250 ms ahead of receipt. On fallback, recording keeps its first-packet origin. Detections can use relative calibration when available. With `exact_frame_matching: auto`, detections on the same input follow the recording clock even on fallback. Keystone retries UTC on reconnect.
+
 Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame. During catch-up it skips intermediate frames that lack a calibrated timestamp. The newest frame can fall back to the default timing.
 
 If you ran the development experiment with `KEYSTONE_EXPERIMENT_CAMERA_CLOCK`, switch to `KEYSTONE_AIPORT_CAMERA_CLOCK`.
