@@ -259,6 +259,7 @@ class PairedCameraState:
     height: int = 1080
     fps: int = 25
     audio: bool = True
+    aac_passthrough: str = "off"
     destination: str = ""
     stream_name: str = ""
     relay_channel: str = "video1"
@@ -1193,6 +1194,18 @@ class AiPortService:
         for cam in self._cameras.values():
             if cam.tracker is not None:
                 cam.tracker.face_confirms_person = self._camera_face_confirms_person(cam.device_id)
+            mode = self._camera_aac_passthrough(cam.device_id)
+            if mode != cam.aac_passthrough:
+                cam.aac_passthrough = mode
+                for relay in (cam.relay, cam.substream_relay):
+                    if isinstance(relay, FlvStreamRelay):
+                        relay.set_aac_passthrough(mode)
+
+    def _camera_aac_passthrough(self, device_id: str) -> str:
+        for entry in self._camera_config_entries(device_id):
+            if entry.aac_passthrough is not None:
+                return entry.aac_passthrough
+        return "off"
 
     def _camera_config_entries(self, device_id: str) -> list[CameraContextConfig]:
         """Return matching camera entries in precedence order: paired MAC, then Protect ID."""
@@ -2539,6 +2552,7 @@ class AiPortService:
             return {"status": "error", "description": "missing streamUrl"}
 
         audio = bool(payload.get("audio", True))
+        aac_passthrough = self._camera_aac_passthrough(dev_id)
         cam = self._cameras.get(dev_id)
         if cam is None:
             cam = PairedCameraState(device_id=dev_id, stream_url=stream_url)
@@ -2546,6 +2560,7 @@ class AiPortService:
         elif (
             cam.stream_url != stream_url
             or cam.audio != audio
+            or cam.aac_passthrough != aac_passthrough
             or getattr(cam.relay, "avc_incompatible", False)
         ):
             await self._stop_camera_pipelines(cam)
@@ -2584,6 +2599,7 @@ class AiPortService:
         cam.height = int(payload.get("height") or cam.height or 1080)
         cam.fps = int(payload.get("fps") or cam.fps or 25)
         cam.audio = audio
+        cam.aac_passthrough = aac_passthrough
 
         if cam.relay is None:
             cam.relay = self._create_camera_relay(cam)
@@ -2656,6 +2672,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=cam.stream_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_wanted=lambda: self._audio_vad_wanted(cam),
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
@@ -2692,6 +2709,7 @@ class AiPortService:
             device_id=cam.device_id,
             rtsp_url=rtsp_url,
             include_audio=cam.audio,
+            aac_passthrough=cam.aac_passthrough,
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
@@ -3965,6 +3983,8 @@ class AiPortService:
 
                 while self._audio_vad_wanted(cam):
                     timeout = AUDIO_VAD_READ_TIMEOUT if got_audio else AUDIO_VAD_FIRST_READ_TIMEOUT
+                    if not got_audio and relay is not None:
+                        timeout = relay.first_pcm_timeout(timeout)
                     try:
                         chunk = await asyncio.wait_for(
                             proc.stdout.readexactly(AUDIO_VAD_BATCH_BYTES), timeout=timeout

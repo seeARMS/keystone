@@ -126,7 +126,7 @@ How it works:
 - Both models are pinned and SHA-256 verified, and download on first use.
 - A per-camera tracker handles overlapping alarms, so several alarms can be active at once.
 - Cameras that list an audio track but send no audio back off quietly (30 s, then 60 s).
-- If the audio header doesn't arrive within `aiport.flv_audio_header_timeout` (default 15 s) at startup, the relay continues with video only and retries audio on later reconnects.
+- The relay waits up to `aiport.flv_audio_header_timeout` (default 15 s) per attempt. With `aac_passthrough: auto`, a copy timeout starts a separate transcoding attempt. If that fails too, the relay continues with video only and retries audio on reconnect.
 
 ### Tuning [#smart-audio-tuning]
 
@@ -157,7 +157,7 @@ aiport:
   audio_alarms_cooldown_ms: 5000    # Per-alarm cooldown after an event closes
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
-  flv_audio_header_timeout: 15      # Initial audio header wait (2–120 s) before video-only fallback (retried on reconnect)
+  flv_audio_header_timeout: 15      # Seconds per attempt (2–120). Auto tries copy, then transcode before video-only fallback.
 ```
 
 The values above are the defaults. [`aiport`](/docs/reference/configuration/aiport/#aiport) in the configuration reference lists every AI Port setting.

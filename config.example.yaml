@@ -87,7 +87,7 @@ aiport:
   audio_alarms_cooldown_ms: 5000    # Per-alarm cooldown after an event closes
   audio_alarms_max_event_seconds: 90
   audio_alarms_min_dbfs: -42.0      # Noise-floor gate (dBFS; -90 disables) skipping silent YAMNet windows
-  flv_audio_header_timeout: 15      # Initial FLV audio header wait (s) before video-only fallback (retried on reconnect)
+  flv_audio_header_timeout: 15      # Seconds per attempt (2–120). Auto tries copy, then transcode before video-only fallback.
   substream_discovery: true         # Query ONVIF GetProfiles so Protect video2/video3 use the camera's H.264 substream
   transcode_bitrate_kbps: 8000      # VA-API relay target in kbps (bitrate mode only)
   transcode_maxrate_kbps: 12000     # Maximum in kbps, at least the target
@@ -229,6 +229,7 @@ acceleration:
 #                                     # (e.g. >= 0.35): very low values such as 0.25 can produce false boxes.
 #   "02:00:00:00:00:01":
 #     substream_discovery: false    # Skip ONVIF substream discovery for this camera
+#     aac_passthrough: auto         # Copy compatible mono AAC-LC, or fall back to transcoding
 
 # Optional known vehicle license-plate mapping (normalized uppercase plate -> friendly description).
 # Protect LPR forwards raw plate strings without console vehicle names; mapped plates appear naturally in captions.
