@@ -8,6 +8,7 @@ import re
 import urllib.parse
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -89,8 +90,23 @@ def test_url_helpers_enforce_tls_ports_params_and_credential_boundaries():
     assert _same_stream_target("rtsp://192.0.2.10/cam", "rtsp://192.0.2.10:554/cam")
 
 
-@pytest.mark.parametrize("media_target", ["/onvif/media", "/onvif/media?q=a/b", "/onvif/media?q=a%2Fb"])
-async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite(media_target: str):
+@pytest.mark.parametrize(
+    ("host", "media_target"),
+    [
+        ("127.0.0.1", "/onvif/media"),
+        ("127.0.0.1", "/onvif/media?q=a/b"),
+        ("127.0.0.1", "/onvif/media?q=a%2Fb"),
+        ("cámara.example", "/onvif/media?q=a%2Fb"),
+    ],
+)
+async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite(
+    host: str, media_target: str
+):
+    class LoopbackResolver(aiohttp.ThreadedResolver):
+        async def resolve(self, host, port=0, family=0):
+            assert host == "xn--cmara-xqa.example"
+            return await super().resolve("127.0.0.1", port, family)
+
     realm = "cam-realm"
     nonce = "deadbeef1234"
     expected_user = "camuser"
@@ -173,16 +189,19 @@ async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite(media_t
     port = site._server.sockets[0].getsockname()[1]
 
     try:
-        sub = await discover_onvif_substream(
-            f"rtsp://{expected_user}:s3cr3t%21@127.0.0.1:554/media/video1",
-            main_width=3840,
-            ports=(port,),
-        )
+        connector = aiohttp.TCPConnector(resolver=LoopbackResolver())
+        async with aiohttp.ClientSession(connector=connector) as session:
+            sub = await discover_onvif_substream(
+                f"rtsp://{expected_user}:s3cr3t%21@{host}:554/media/video1",
+                main_width=3840,
+                ports=(port,),
+                session=session,
+            )
         assert seen_targets == [media_target] * 4
         assert sub is not None
         assert sub.profile_token == "media_profile2"
         assert (sub.width, sub.height, sub.fps, sub.bitrate_kbps) == (1280, 720, 10, 1024)
-        assert sub.url == f"rtsp://{expected_user}:s3cr3t%21@127.0.0.1:554/media/video2"
+        assert sub.url == f"rtsp://{expected_user}:s3cr3t%21@{host}:554/media/video2"
         # Reused nonce must increment nc monotonically.
         assert seen_ncs == ["00000001", "00000002"]
     finally:
@@ -268,7 +287,8 @@ async def test_discover_onvif_substream_wsse_fallback_and_no_basic_leak():
         await runner.cleanup()
 
 
-async def test_discover_onvif_substream_media2_and_port_fallback():
+@pytest.mark.parametrize("relative_media1", [False, True])
+async def test_discover_onvif_substream_media2_and_port_fallback(relative_media1: bool):
     """Non-ONVIF HTML/404/redirect on first port continues to second port; Media2 GetServices works."""
     redirect_followed = False
 
@@ -283,9 +303,15 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
     async def handle_device_m2(request: web.Request) -> web.Response:
         body = await request.text()
         if "GetServices" in body:
+            media1 = (
+                "<Service><Namespace>http://www.onvif.org/ver10/media/wsdl</Namespace>"
+                "<XAddr>onvif/media</XAddr></Service>"
+                if relative_media1
+                else ""
+            )
             xml = (
                 '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-                "<s:Body><GetServicesResponse><Service>"
+                f"<s:Body><GetServicesResponse>{media1}<Service>"
                 "<Namespace>http://www.onvif.org/ver20/media/wsdl</Namespace>"
                 f"<XAddr>http://127.0.0.1:{request.url.port}/onvif/media2_service</XAddr>"
                 "</Service></GetServicesResponse></s:Body></s:Envelope>"

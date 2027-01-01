@@ -375,6 +375,8 @@ def _normalize_endpoint_url(
 
     host = f"[{camera_host}]" if ":" in camera_host else camera_host
     path = parsed.path or "/onvif/media"
+    if not path.startswith("/"):
+        return None
     query = f"?{parsed.query}" if parsed.query else ""
     return f"{scheme}://{host}:{port}{path}{query}"
 
@@ -827,6 +829,11 @@ async def discover_onvif_substream(
         return None
 
     host = parsed.hostname
+    if not host.isascii():
+        # Normalize only the camera host so Media query escapes survive URL construction.
+        host = URL.build(host=host).raw_host
+        if not host:
+            return None
     host_fmt = f"[{host}]" if ":" in host else host
     username = urllib.parse.unquote(parsed.username or "")
     password = urllib.parse.unquote(parsed.password or "")
