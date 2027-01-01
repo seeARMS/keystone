@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from xml.sax.saxutils import escape as _xml_escape
 
 import aiohttp
+from yarl import URL
 
 _SOAP_ENV_NS = "http://www.w3.org/2003/05/soap-envelope"
 _TDS_NS = "http://www.onvif.org/ver10/device/wsdl"
@@ -469,9 +470,11 @@ async def _post_soap(
     payload = _soap_envelope(body, header=header)
     headers = {"Content-Type": "application/soap+xml; charset=utf-8"}
     req_timeout = aiohttp.ClientTimeout(total=timeout)
+    # Preserve escapes such as %2F in the query so Digest signs the exact request target.
+    endpoint = URL(url, encoded=url.isascii() and url.isprintable() and " " not in url)
 
     async with session.post(
-        url, data=payload, headers=headers, timeout=req_timeout, allow_redirects=False
+        endpoint, data=payload, headers=headers, timeout=req_timeout, allow_redirects=False
     ) as resp:
         text = await _read_capped_text(resp)
         if text is None:
@@ -480,12 +483,10 @@ async def _post_soap(
             return resp.status, text
         www_auth_headers = resp.headers.getall("WWW-Authenticate", [])
 
-    parsed = urllib.parse.urlparse(url)
-    req_uri = parsed.path + (f"?{parsed.query}" if parsed.query else "")
     auth_hdr = _build_digest_auth(
         www_auth_headers,
         method="POST",
-        uri=req_uri,
+        uri=endpoint.raw_path_qs,
         username=username,
         password=password,
         nonce_counts=nonce_counts,
@@ -493,7 +494,11 @@ async def _post_soap(
     if auth_hdr:
         retry_headers = {**headers, "Authorization": auth_hdr}
         async with session.post(
-            url, data=payload, headers=retry_headers, timeout=req_timeout, allow_redirects=False
+            endpoint,
+            data=payload,
+            headers=retry_headers,
+            timeout=req_timeout,
+            allow_redirects=False,
         ) as resp:
             retry_text = await _read_capped_text(resp)
             if retry_text is None:
