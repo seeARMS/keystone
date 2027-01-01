@@ -109,6 +109,7 @@ def cuda_available() -> bool:
     return _provider_available(CUDA_EP)
 
 
+_CPU_ONLINE = Path("/sys/devices/system/cpu/online")
 _OPENVINO_PROBE_TIMEOUT_S = 10
 _OPENVINO_PROBE_LOCK = threading.Lock()
 _OPENVINO_PROBE_SCRIPT = (
@@ -140,12 +141,28 @@ def _signal_name(sig_num: int) -> str:
         return f"signal {sig_num}"
 
 
+def _openvino_cpu_topology_hint() -> str:
+    # OpenVINO 2026.5.1 can abort when Linux lists only individual CPU IDs (#557).
+    try:
+        online = _CPU_ONLINE.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return ""
+    if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", online):
+        return ""
+    return (
+        f". Check CPU topology ({_CPU_ONLINE}={online[:120]}). "
+        "OpenVINO can abort when the online CPU list contains no ranges"
+    )
+
+
 def _classify_openvino_probe_failure(returncode: int, stderr: str) -> OpenVinoProbeResult:
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
     tail = lines[-1][:200] if lines else ""
     suffix = f": {tail}" if tail else ""
     if returncode < 0 or returncode > 128:
         sig_num = -returncode if returncode < 0 else returncode - 128
+        if sys.platform == "linux" and sig_num == signal.SIGABRT:
+            suffix += _openvino_cpu_topology_hint()
         return OpenVinoProbeResult(
             None,
             error=f"OpenVINO device probe crashed ({_signal_name(sig_num)}){suffix}",

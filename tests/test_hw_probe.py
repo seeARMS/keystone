@@ -282,6 +282,25 @@ def test_openvino_probe_names_and_optional_runtime(linux_devices, monkeypatch):
     assert ort_runtime.probe_openvino_status() == ort_runtime.OpenVinoProbeResult(None)
 
 
+@pytest.mark.parametrize(
+    ("online", "expected"),
+    [("2,5", True), ("2", True), ("2-5", False), ("2-3,5", False), ("invalid", False), (None, False)],
+)
+def test_openvino_abort_cpu_topology_hint(linux_devices, monkeypatch, tmp_path, online, expected):
+    path = tmp_path / "online"
+    if online is not None:
+        path.write_text(online + "\n")
+    monkeypatch.setattr(ort_runtime, "_CPU_ONLINE", path)
+    result = ort_runtime._classify_openvino_probe_failure(-signal.SIGABRT, "allocator error")
+    assert result.crashed and result.devices is None
+    assert "SIGABRT" in result.error and "allocator error" in result.error
+    assert ("CPU topology" in result.error) is expected
+    if expected:
+        assert f"{path}={online}" in result.error
+    other = ort_runtime._classify_openvino_probe_failure(-signal.SIGSEGV, "")
+    assert "CPU topology" not in other.error
+
+
 def test_openvino_probe_isolates_native_crash_and_timeout(linux_devices, monkeypatch):
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
 

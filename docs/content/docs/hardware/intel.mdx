@@ -74,6 +74,12 @@ Set `acceleration.enabled: false` or `KEYSTONE_ACCEL_ENABLED=false` in Keystone'
 - `ffmpeg_hwaccel: auto` uses VA-API only when FFmpeg can initialize it and run `scale_vaapi` video processing. Intel Gen 9 and Gen 9.5 GPUs such as the UHD 630 can fail that check with the free `intel-media-va-driver`, which lacks video processing support, and then use software decode.
 - The AI Port analyzer tries VA-API decoding even when the camera's H.264 profile differs from the profiles the driver advertises. This lets compatible Baseline cameras use hardware decoding on Intel drivers that advertise Constrained Baseline.
 
+### OpenVINO probe aborts in a Linux container
+
+If `keystone doctor` reports `SIGABRT` and a CPU topology hint, check `cat /sys/devices/system/cpu/online` inside the container. OpenVINO 2026.5.1 can abort during device discovery when this file lists only individual CPU IDs (for example, `2,5`) instead of a range such as `2-3`. The hint identifies a possible trigger. Other failures can also cause `SIGABRT`.
+
+For a comparison, use a disposable guest with the same runtime and a contiguous range of at least two online CPUs. Verify the range inside that guest before running `keystone doctor`. Changing process affinity alone may leave the online list unchanged. A listed GPU still needs a successful model run to confirm inference works.
+
 ### OpenVINO cache and defaults [#openvino-cache]
 
 - Compiled OpenVINO blobs are cached in `<state_dir>/ov_cache` across restarts (`acceleration.openvino_cache_dir`).
