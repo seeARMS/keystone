@@ -1,5 +1,4 @@
 import type { ComponentProps } from 'react';
-import { ReleaseAnchor } from '@/components/release-anchor';
 import art from '@/lib/release-art.json';
 import { source } from '@/lib/source';
 import {
@@ -93,7 +92,6 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
         </>
       )}
       <DocsBody className={changelog ? 'changelog' : undefined}>
-        {changelog && <ReleaseAnchor />}
         <MDX
           components={getMDXComponents({
             a: Link,

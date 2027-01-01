@@ -20,6 +20,9 @@ for (const name of await readdir(docs, { recursive: true })) {
   const document = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   assert.equal((document.match(/ role="tabpanel"/g) ?? []).length,
     (document.match(/ role="tab"/g) ?? []).length, `${path}: missing tab panel in static HTML`);
+  if (path === '/docs/changelog/') {
+    assert.doesNotMatch(document, /<details\b/i, 'Changelog changes must always be visible');
+  }
   if (path === '/docs/install/docker/') {
     assert.ok(document.includes('docker-compose.cuda.yml'), 'Docker: missing NVIDIA tab instructions');
   }

@@ -160,41 +160,19 @@ html > body[data-scroll-locked] {
     @apply font-semibold text-fd-foreground;
   }
 
-  summary {
-    @apply flex min-h-11 w-fit cursor-pointer list-none items-center gap-2 rounded-sm text-sm font-medium text-fd-foreground;
+  .changes-label {
+    @apply mt-6 mb-0 flex items-center gap-2 border-t pt-4 text-sm font-medium text-fd-foreground;
   }
 
-  summary::-webkit-details-marker {
-    display: none;
-  }
-
-  summary::before {
-    content: '';
-    @apply ms-0.5 me-1 size-2 -rotate-45 border-e-2 border-b-2 border-fd-primary;
-  }
-
-  details[open] summary::before {
-    @apply rotate-45;
-  }
-
-  summary span {
+  .changes-label span {
     @apply font-normal text-fd-muted-foreground;
-  }
-
-  summary:hover {
-    text-decoration: underline;
-    text-underline-offset: 0.25rem;
-  }
-
-  summary:focus-visible {
-    @apply outline-2 outline-offset-2 outline-fd-ring;
   }
 
   h3 {
     @apply mt-5 mb-2 text-base font-semibold;
   }
 
-  details ul {
+  .release-changes ul {
     @apply my-2 text-[0.925rem] leading-relaxed;
   }
 

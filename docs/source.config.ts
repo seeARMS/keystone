@@ -62,17 +62,17 @@ function release([heading, metadata, takeaway, ...body]: Element[]) {
   const count = changes.reduce((n, node) =>
     n + node.children.filter((child) => child.type === 'element' && child.tagName === 'li').length, 0);
   const total = `${count} ${count === 1 ? 'commit' : 'commits'}`;
-  const summary = element('summary', [
+  const label = element('p', [
     { type: 'text', value: 'All changes' },
     element('span', [{ type: 'text', value: total }]),
-  ], { ariaLabel: `All changes for ${tag}, ${total}` });
+  ], { className: ['changes-label'] });
 
   takeaway.properties['data-release'] = tag;
   return element('section', [
     element('header', [heading, element('time', [{ type: 'text', value: date }], { dateTime }), link]),
     takeaway,
     ...body.slice(0, split),
-    element('details', [summary, ...changes]),
+    element('div', [label, ...changes], { className: ['release-changes'] }),
   ], { ariaLabelledBy: [tag] });
 }
 

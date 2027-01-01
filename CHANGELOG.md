@@ -6,13 +6,15 @@
 
 Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 9bd814e -->
 
+> **Dashboard access.** Before allowing network access, restrict `web.allowed_clients` to trusted clients and set `KEYSTONE_EVENT_CLIP_TOKEN`. Dashboard users can submit media and incur charges through your vision provider.
+
 > **Before upgrading.** If your vision endpoint redirects, point `vision.base_url` directly at the API. AI Port camera URLs must start with `rtsp://` or `rtsps://` and contain no spaces. For Protect downloads larger than 256 MiB, raise `controller.media_max_bytes`.
 
-> **Certificate changes.** If Find Anything reports a mismatch, inspect it with `keystone trust-recover search`. Verify the full new SHA-256 fingerprint independently before replacing the pin, then restart Keystone.
+> **Certificate changes.** If Find Anything reports a mismatch, run `keystone trust-recover search` as the service user with the same config, environment and state directory. Verify the full new SHA-256 fingerprint independently before replacing the pin, then restart Keystone.
 
 > **OpenVINO on Linux.** If `keystone doctor` reports a probe abort with a CPU hint, check `/sys/devices/system/cpu/online` inside the container. The native crash remains unresolved.
 
-> **Pet recognition.** Review matches privately with `animal_reid.shadow` set to `true`. Recognition and sharing start off. Field testing so far covers cats only.
+> **Pet recognition.** Install the separate Pet Recognition Base model and restrict dashboard access. Recognition and sharing start off. Saved settings override YAML. For local review, confirm **Shadow mode** and **Publishing blocked** in **Animals → Animal Recognition Integration**. Field testing covers cats only.
 
 - **Get fewer false alerts** from swaying fixtures and spiderwebs after dark. <!-- refs: 8c4ecb7 acfc9b4 -->
 - **Keep cameras streaming** with automatic retries for missing audio, failed substreams and video that never starts. <!-- refs: 53c241e 62a494a eb6eb1e -->
@@ -55,7 +57,7 @@ Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 
 - Avoid misleading H.264 warnings for H.265 cameras using UiStreamControl. [`fc5e728`](https://github.com/seeARMS/keystone/commit/fc5e728ffc8b18c0bb8c9b0f1204fa6ddc7f28dd)
 - Send the AI Port fingerprint identifier so Protect displays its icon. [`e3b4c01`](https://github.com/seeARMS/keystone/commit/e3b4c013881b490b10a898a222dc66a5d2e7a85f)
 - Send discovery announcements from the configured discovery port when available and warn about old AI Port firmware. [`2d17304`](https://github.com/seeARMS/keystone/commit/2d17304b8a3afbe3bdffc696c4d8aaa842fbfdea)
-- Require a fresh Protect session after PostgreSQL restarts so search can reconnect. [`4058389`](https://github.com/seeARMS/keystone/commit/40583890a0214c44e898746b97288b09836a2264)
+- Warn if Protect fails to reconnect to the search database after PostgreSQL restarts. [`4058389`](https://github.com/seeARMS/keystone/commit/40583890a0214c44e898746b97288b09836a2264)
 - Attempt an empty transcript reply to Protect when the audio download fails. [`4f55711`](https://github.com/seeARMS/keystone/commit/4f557110e515a1a163052f26eff3ecc57b7a984e)
 - Refuse redirects for vision requests to keep data at the configured endpoint. [`6937800`](https://github.com/seeARMS/keystone/commit/69378004cefb3e386c6fb230b079d73b62db0a93)
 - Limit each Protect worker media download to 256 MiB by default, checking both declared and decoded size. [`65514ac`](https://github.com/seeARMS/keystone/commit/65514ac414aaa867e61da02802b503799b38a115)
@@ -70,7 +72,7 @@ Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 
 
 ### Maintenance
 
-- Decode motion thumbnails more efficiently for AI Port. [`f49257f`](https://github.com/seeARMS/keystone/commit/f49257f38736a1ec6a68dd31b000d13eade27a3f)
+- Opt into faster AI Port motion thumbnail decoding with `aiport.motion_jpeg_draft`, off by default. [`f49257f`](https://github.com/seeARMS/keystone/commit/f49257f38736a1ec6a68dd31b000d13eade27a3f)
 - Extract nearby caption frames in one FFmpeg pass. [`c42ba49`](https://github.com/seeARMS/keystone/commit/c42ba491dc0fde4f3c500de7247e2aae1e2ae035)
 - Skip YOLOX box decoding for candidates below the confidence threshold. [`9083b73`](https://github.com/seeARMS/keystone/commit/9083b738ea1d8f2e9e6fd3aeef41f9771f9f2d17)
 - Find moving subjects with runs of adjacent pixels and NumPy mask filters. [`f5e0cfc`](https://github.com/seeARMS/keystone/commit/f5e0cfcbc3577804357138d1cfc9b64367b359d6)
@@ -89,6 +91,7 @@ Recognize your cats and dogs by name in Protect AI summaries <!-- refs: 5d154b1 
 - Document the TCP 6666 requirement for AI Port snapshot uploads. [`35ba9c4`](https://github.com/seeARMS/keystone/commit/35ba9c4d10792e5b4df136af6847432ec51367f5)
 - Expand the release notes for Keystone 0.1.15. [`8e264f9`](https://github.com/seeARMS/keystone/commit/8e264f937b4ac2d1eca0bd196a4e12c2e3bbb288)
 - Add illustrated changelog entries and generate shorter GitHub release notes from the same source. [`1a785a8`](https://github.com/seeARMS/keystone/commit/1a785a81702169262828382d795a0690df509eb3)
+- Show every release’s full change list and commit count without requiring a click. [`b479416`](https://github.com/seeARMS/keystone/commit/b47941609b6505b30b1181895d12eb92177b89a9)
 
 ## 0.1.15
 
