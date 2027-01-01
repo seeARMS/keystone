@@ -161,6 +161,10 @@ function EventDetail({ item }: { item: FeedItem }) {
           <Rows
             rows={[
               ["Total time", num(item.elapsedMs) > 0 ? fmtLatency(item.elapsedMs) : null],
+              [
+                "Caption model",
+                item.answeredBy ? `${item.answeredBy.model} (${item.answeredBy.role})` : null,
+              ],
               ["Objects indexed", num(item.indexedObjects) > 0 ? num(item.indexedObjects) : null],
               ["Speech segments", num(item.sttSegments) > 0 ? num(item.sttSegments) : null],
               ["Audio length", num(item.audioSeconds) > 0 ? `${num(item.audioSeconds).toFixed(1)}s` : null],

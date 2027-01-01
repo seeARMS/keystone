@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 DEFAULT_VISION_MODEL = "qwen3.5:9b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -30,6 +30,8 @@ def camera_allowed(allowed_cameras: Sequence[str], camera_id: str | None) -> boo
 @dataclass
 class VisionConfig:
     """Vision-language model settings. Hosts may subclass it to add their own fields."""
+
+    section: ClassVar[str] = "vision"  # The config section error messages point to
 
     # "ollama", "openai", "openai-compatible", "anthropic", "gemini", "workers-ai",
     # a host-provided local provider, "disabled"
@@ -74,11 +76,11 @@ class VisionConfig:
             return key
         ref = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", key)
         if not ref:
-            raise ValueError("vision.api_key requires a reference in the form ${VAR}")
+            raise ValueError(f"{self.section}.api_key requires a reference in the form ${{VAR}}")
         name = ref.group(1)
         value = os.environ.get(name, "")
         if not value.strip():
-            raise ValueError(f"vision.api_key references unset or empty environment variable {name}")
+            raise ValueError(f"{self.section}.api_key references unset or empty environment variable {name}")
         return value
 
 

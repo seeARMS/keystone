@@ -122,6 +122,7 @@ from .stt import (
     extract_audio,
 )
 from .tls import PinnedTCPConnector
+from .vision_failover import FailoverVisionClient
 from .vlm import VisionClient
 
 if TYPE_CHECKING:
@@ -1889,7 +1890,7 @@ class WorkerService:
         self,
         config: Config,
         store: DeviceStateStore,
-        vision: VisionClient,
+        vision: VisionClient | FailoverVisionClient,
         embedder: Embedder,
         vocab: RamTagVocabulary,
         notifier: EventNotifier,
@@ -3395,6 +3396,12 @@ class WorkerService:
         if allowed_types and set(allowed_types).isdisjoint(detected_types):
             return "object_type"
         return None
+
+    def _caption_window(self, job: _QueuedJob) -> dict[str, Any]:
+        """describe() options that let a fallback backend answer before Protect stops waiting."""
+        if not isinstance(self.vision, FailoverVisionClient):
+            return {}
+        return {"deadline": job.deadline, "late": job.operation in _EVENT_CAPTIONS and self._retain_event_captions}
 
     def _record_caption_skip(self, job: _QueuedJob, reason: str, detected_types: Sequence[str]) -> None:
         job.caption_skipped = True
@@ -5127,6 +5134,7 @@ class WorkerService:
                         vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
                         **({"detail_regions": regions, "single_animal": single_animal} if regions else {}),
+                        **self._caption_window(job),
                     ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
@@ -5573,6 +5581,8 @@ class WorkerService:
             "protectCallbackDelivered": delivered,
             "elapsedMs": total_ms,
         }
+        if vlm_result.answered_by:
+            event_record["answeredBy"] = vlm_result.answered_by
         if wildlife_species:
             event_record["wildlife"] = [{"species": w.species, "isPredator": w.is_predator}
                                        for w in wildlife_species.values()]
@@ -5762,6 +5772,7 @@ class WorkerService:
                         people=people_labels,
                         vehicles=vehicle_labels,
                         focus_objects=trigger_objects,
+                        **self._caption_window(job),
                     ),
                 )
                 vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
@@ -5894,6 +5905,8 @@ class WorkerService:
             "faces": face_result.to_dict() if face_result else None,
             "elapsedMs": elapsed_ms,
         }
+        if vlm_result.answered_by:
+            activity["answeredBy"] = vlm_result.answered_by
         if skip_reason is not None:
             activity["captionSkipped"] = skip_reason
         await self._await_frame_write(job)
@@ -6220,6 +6233,7 @@ class WorkerService:
                 hint=hint,
                 people=people_labels,
                 vehicles=vehicle_labels,
+                **self._caption_window(job),
             )
             vlm_result = self._sanitize_vlm_names(vlm_result, {i.name for i in identities})
         job.set_phase("callback")
@@ -6258,6 +6272,7 @@ class WorkerService:
                 "identities": [i.to_dict() for i in identities],
                 "faces": face_result.to_dict() if face_result else None,
                 "elapsedMs": elapsed_ms,
+                **({"answeredBy": vlm_result.answered_by} if vlm_result.answered_by else {}),
             },
             thumb_jpeg=self._pick_activity_thumb(
                 face_result,

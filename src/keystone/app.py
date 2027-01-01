@@ -46,6 +46,7 @@ from .tls import (
     format_endpoint,
     load_or_pin_fingerprint,
 )
+from .vision_failover import FailoverVisionClient, create_vision_client
 from .vlm import VisionClient
 from .web_ui import create_status_app
 from .worker import ACTIVITY_MAX_ITEMS, WorkerService
@@ -61,7 +62,7 @@ class KeystoneRuntime:
         config: Config,
         *,
         embedder: Embedder | None = None,
-        vision: VisionClient | None = None,
+        vision: VisionClient | FailoverVisionClient | None = None,
         stt: Transcriber | None = None,
         lpr: LicensePlateRecognizer | None = None,
     ) -> None:
@@ -75,10 +76,10 @@ class KeystoneRuntime:
         self.event_clips = EventClips(token, self.config.ffmpeg_path) if self.config.web.enabled else None
         self.frame_cache = EventFrameCache() if self.config.web.enabled else None
         self.vocab = RamTagVocabulary()
-        self.vision: VisionClient | None = (
+        self.vision: VisionClient | FailoverVisionClient | None = (
             vision
             if vision is not None
-            else (VisionClient(self.config.vision, acceleration=self.config.acceleration) if ai_key else None)
+            else (create_vision_client(self.config.vision, acceleration=self.config.acceleration) if ai_key else None)
         )
         accel = self.config.acceleration
         # Before any model loads: may put every model on the CPU after repeated GPU losses.
@@ -164,7 +165,9 @@ class KeystoneRuntime:
     def get_status(self) -> dict[str, Any]:
         ai_key = self.config.device.enabled
         console_info = (self.store.state.get("console_info") or {}) if self.store else {}
-        vision_local = getattr(self.vision, "local", None) if ai_key else None
+        failover = self.vision if ai_key and isinstance(self.vision, FailoverVisionClient) else None
+        primary_vision = failover.primary.client if failover else self.vision
+        vision_local = getattr(primary_vision, "local", None) if ai_key else None
         emb_enabled = ai_key and self.config.embeddings.enabled and self.embedder is not None
         protect_ai = self.control.protect_ai_settings if self.control else {}
         inference = inference_health()
@@ -217,6 +220,7 @@ class KeystoneRuntime:
                 "ready": ai_key and getattr(self.vision, "ready", False),
                 "lastError": getattr(self.vision, "last_error", None) if ai_key else None,
                 **({"local": vision_local.status()} if vision_local is not None else {}),
+                **({"failover": failover.status()} if failover else {}),
                 **(
                     {"protectAiSummary": protect_ai["aiSummary"]}
                     if ai_key and "aiSummary" in protect_ai

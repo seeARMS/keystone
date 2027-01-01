@@ -367,6 +367,8 @@ def _has_identifier(text: str) -> bool:
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.IGNORECASE | re.DOTALL)
+# JSON, whole or cut off, as opposed to a plain-text caption that happens to have a bracket.
+_JSON_ATTEMPT_RE = re.compile(r"""^\{|^\[\s*["{]|\{\s*(?:["'}]|\Z)|```""")
 
 
 @dataclass
@@ -385,6 +387,8 @@ class VisionResult:
     headline: str | None = None
     scene_empty: bool | None = None
     evidence_frame: int | None = None  # 1-based, or 0 for no moving subject
+    # Set by hosts with several backends: the role, provider and model that answered.
+    answered_by: dict[str, str] | None = None
 
     def redacted(self) -> VisionResult:
         """This result without phone numbers or plate-like strings in its text."""
@@ -406,7 +410,9 @@ class VisionResult:
             description = captions[int(absent)] if captions else ""
         else:
             description = " and ".join(subjects).capitalize() + " in view." if subjects else "No animal visible."
-        return VisionResult(description=description, subjects=subjects, animals=[], tags=subjects)
+        return VisionResult(
+            description=description, subjects=subjects, animals=[], tags=subjects, answered_by=self.answered_by
+        )
 
 
 def _clean_prompt_labels(labels: list[str] | None) -> list[str]:
@@ -463,6 +469,29 @@ def build_focus_line(focus_objects: list[str] | None, *, grounded: bool = False)
             "and any person handling it."
         )
     return ""
+
+
+class VisionError(RuntimeError):
+    """A failed vision request. ``summary`` is Keystone's own wording and safe to show.
+
+    ``detail`` is the backend's: it can quote the request, so it only belongs in ``str(error)``.
+    """
+
+    def __init__(self, summary: str, detail: str = "") -> None:
+        super().__init__(f"{summary}: {detail}" if detail else summary)
+        self.summary = summary
+
+
+class VisionHTTPError(VisionError):
+    """The vision backend answered with an HTTP error status."""
+
+    def __init__(self, summary: str, status: int, detail: str = "") -> None:
+        super().__init__(summary, detail)
+        self.status = status
+
+
+class VisionAnswerError(VisionError, ValueError):
+    """The vision backend's answer has no usable caption."""
 
 
 def _strip_think_and_fences(text: str) -> str:
@@ -536,14 +565,17 @@ def _without_types(words: list[str]) -> list[str]:
     return [word for word in words if word not in VEHICLE_TYPE_WORDS]
 
 
-def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -> VisionResult:
+def parse_vision_output(
+    raw_text: str, *, description_is_english: bool = True, strict: bool = False
+) -> VisionResult:
     """Parse structured JSON from VLM output, tolerating fenced JSON or plain text.
 
-    Vehicle makes are checked against the description only when it is English.
+    Vehicle makes are checked against the description only when it is English. ``strict`` refuses
+    broken JSON and JSON without a text description or tags, instead of making a caption of it.
     """
     raw = (raw_text or "").strip()
     if not raw:
-        raise ValueError("Vision model returned empty output")
+        raise VisionAnswerError("Vision model returned empty output")
 
     cleaned = _FENCE_RE.sub("", raw).strip()
     try:
@@ -556,7 +588,7 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
     else:
         cleaned = _strip_think_and_fences(raw)
         if not cleaned:
-            raise ValueError("Vision model returned empty output")
+            raise VisionAnswerError("Vision model returned empty output")
 
         candidate = cleaned
         if not candidate.startswith("{"):
@@ -568,24 +600,30 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
         try:
             parsed = json.loads(candidate)
         except ValueError:
+            if strict and _JSON_ATTEMPT_RE.search(cleaned):
+                raise VisionAnswerError("Vision model returned broken JSON") from None
             # Graceful plain-text fallback
             summary = " ".join(cleaned.split())[:240]
             return VisionResult(description=summary)
 
         if not isinstance(parsed, dict):
+            if strict and not (isinstance(parsed, str) and parsed.strip()):
+                raise VisionAnswerError("Vision model returned JSON without a description")
             summary = " ".join(cleaned.split())[:240]
             return VisionResult(description=summary)
 
-    desc = str(parsed.get("description") or "").strip()
-    desc = " ".join(desc.split())[:300]
-    raw_tags = parsed.get("tags") or []
+    raw_desc = parsed.get("description")
+    if strict and not isinstance(raw_desc, str):
+        raw_desc = None
+    desc = " ".join(str(raw_desc or "").split())[:300]
+    raw_tags = parsed.get("tags")
     # "lowercase" is the schema's own placeholder value (the prompt's example literally shows
     # `"tags":["lowercase"]`), never a real descriptive tag. A model that echoes the schema back
     # instead of filling it in must not have that placeholder saved as a tag, nor used below as
     # the caption when description is also empty.
     tags = [
         str(t).strip().lower()
-        for t in raw_tags
+        for t in (raw_tags if isinstance(raw_tags, list) else ())
         if isinstance(t, str) and t.strip() and t.strip().lower() != "lowercase"
     ]
     raw_attrs = parsed.get("attributes")
@@ -638,6 +676,8 @@ def parse_vision_output(raw_text: str, *, description_is_english: bool = True) -
     if desc and description_is_english:
         tags, attrs = _ground_vehicle_makes(desc, tags, attrs, subjects)
     if not desc:
+        if strict and not tags:
+            raise VisionAnswerError("Vision model returned JSON without a description")
         desc = ", ".join(tags[:6]) if tags else "Motion detected in camera view."
     evidence = parsed.get("animal_evidence")
     raw_features = parsed.get("visible_features")
@@ -717,7 +757,7 @@ def _openai_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     """
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError("OpenAI-compatible provider returned no choices")
+        raise VisionError("OpenAI-compatible provider returned no choices")
     choice = choices[0]
     message = choice.get("message") or {}
     content = message.get("content")
@@ -809,7 +849,7 @@ def _gemini_answer(data: dict[str, Any]) -> tuple[str, str | None]:
     candidates = data.get("candidates") or []
     if not candidates:
         reason = (data.get("promptFeedback") or {}).get("blockReason")
-        raise RuntimeError(f"Gemini returned no candidates{f' ({reason})' if reason else ''}")
+        raise VisionError("Gemini returned no candidates", str(reason or ""))
     candidate = candidates[0]
     parts = [p for p in (candidate.get("content") or {}).get("parts") or [] if isinstance(p, dict)]
     text = "".join(str(part.get("text") or "") for part in parts if not part.get("thought"))
@@ -861,6 +901,8 @@ TRANSIENT_HTTP_STATUSES = frozenset({429, 503})
 _HTTP_RETRY_ATTEMPTS = 2
 _HTTP_RETRY_BASE_S = 0.4
 _HTTP_RETRY_MAX_AFTER_S = 3.0
+_PROBE_TIMEOUT_S = 10.0
+_FAILOVER_CONNECT_TIMEOUT_S = 3.0
 
 
 def _retry_delay_s(
@@ -926,10 +968,21 @@ async def post_with_retry(
         await asyncio.sleep(delay)
 
 
+def _lists_model(data: Any, model: str) -> bool:
+    """Whether an Ollama or OpenAI-style model list has ``model``."""
+    if isinstance(data, dict):
+        data = data.get("models") or data.get("data")
+    items = [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+    names = {str(item.get(key)) for item in items for key in ("id", "name", "model")}
+    return not names.isdisjoint({model, f"{model}:latest", f"models/{model}"})
+
+
 class VisionClient:
     """Async VLM client: Ollama, OpenAI-compatible and Anthropic APIs, or a host transport.
 
     ``transport`` serves every other provider name, such as a built-in local model.
+    ``failover`` says another backend can answer instead: an unreachable server then fails after a
+    short connect timeout, and an answer without a usable caption raises.
     """
 
     def __init__(
@@ -938,8 +991,10 @@ class VisionClient:
         *,
         transport: VisionTransport | None = None,
         user_agent: str = ENGINE_VERSION,
+        failover: bool = False,
     ) -> None:
         self.config = config
+        self.failover = failover
         self.local = transport
         self.user_agent = user_agent
         self.auth_error: str | None = None
@@ -960,7 +1015,10 @@ class VisionClient:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            timeout = aiohttp.ClientTimeout(total=self.config.timeout_seconds)
+            timeout = aiohttp.ClientTimeout(
+                total=self.config.timeout_seconds,
+                sock_connect=_FAILOVER_CONNECT_TIMEOUT_S if self.failover else None,
+            )
             self._session = aiohttp.ClientSession(
                 timeout=timeout,
                 headers={"User-Agent": self.user_agent},
@@ -1194,7 +1252,7 @@ class VisionClient:
 
         raw_text = await self._generate(system_prompt, user_prompt, prepared, schema, max_tokens)
         result = parse_vision_output(
-            raw_text, description_is_english=not language
+            raw_text, description_is_english=not language, strict=self.failover
         )
         return _bound_frame_refs(result, n_frames)
 
@@ -1207,7 +1265,9 @@ class VisionClient:
             return False
         if provider == "workers-ai" and self.config.base_url.rstrip("/") == DEFAULT_OLLAMA_URL:
             return False
-        return bool(self.config.base_url) and provider in _API_KEY_PROVIDERS | {"ollama"}
+        if not self.config.base_url and provider != "gemini":  # the only one with a default URL
+            return False
+        return provider in _API_KEY_PROVIDERS | {"ollama"}
 
     async def generate_json(
         self, prompt: str, images: list[bytes], *, system_prompt: str,
@@ -1268,8 +1328,7 @@ class VisionClient:
         max_tokens: int | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        url = f"{base}/chat" if base.endswith("/api") else f"{base}/api/chat"
+        url = f"{self._api_root('/api')}/chat"
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": [
@@ -1318,9 +1377,7 @@ class VisionClient:
                 "json_schema": {"name": request.schema_name if request else "keystone_caption", "schema": schema},
             }
 
-        headers: dict[str, str] = {}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        headers = self._auth_headers()
         payload: dict[str, Any] = {
             "temperature": 0,
             "response_format": response_format,
@@ -1375,29 +1432,90 @@ class VisionClient:
             text, cut_off = decode(await send(max_tokens))
             self._reasoning_model = self.config.model
         if cut_off == "reasoning":
-            raise RuntimeError(
+            raise VisionError(
                 f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget on "
-                "reasoning before finishing its answer; raise vision.reasoning_max_tokens, "
+                f"reasoning before finishing its answer; raise {self.config.section}.reasoning_max_tokens, "
                 "turn reasoning off for the model, or use a non-reasoning model"
             )
         if cut_off:
-            raise RuntimeError(
+            raise VisionError(
                 f"Vision model {self.config.model} spent its max_tokens={max_tokens} budget "
-                "before finishing its answer; raise vision.max_tokens"
+                f"before finishing its answer; raise {self.config.section}.max_tokens"
             )
         return text
 
+    def _auth_headers(self) -> dict[str, str]:
+        provider = self.config.provider.lower()
+        if provider == "anthropic":
+            return {"x-api-key": self._api_key, "anthropic-version": "2023-06-01"}
+        if provider == "gemini":
+            return {"x-goog-api-key": self._api_key}
+        return {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
+
+    def _api_root(self, prefix: str) -> str:
+        """vision.base_url ending in ``prefix`` exactly once."""
+        return f"{self.config.base_url.rstrip('/').removesuffix(prefix)}{prefix}"
+
+    def _model_urls(self) -> list[str]:
+        """Where the backend lists its models or describes this one; empty when it offers neither."""
+        provider = self.config.provider.lower()
+        model = quote(self.config.model, safe="")
+        if provider == "ollama":
+            return [f"{self._api_root('/api')}/tags"]
+        if provider == "anthropic":
+            return [f"{self._api_root('/v1')}/models/{model}"]
+        if provider == "gemini":
+            return [f"{self._provider_base_url(GEMINI_BASE_URL)}/models/{model}"]
+        if provider == "workers-ai":
+            return []
+        chat_urls = [self._openai_last_url] if self._openai_last_url else _openai_chat_urls(self.config.base_url)
+        parts = [urlsplit(url) for url in chat_urls if url]
+        return [p._replace(path=p.path.removesuffix("/chat/completions") + "/models").geturl() for p in parts]
+
+    async def probe(self) -> bool | None:
+        """Whether the backend lists the model, without running it. None when it can't tell.
+
+        Raises when it is unreachable or refuses. A built-in model that isn't loaded is loaded.
+        """
+        if self.local is not None:
+            await self.prepare()
+            if not self.ready:
+                raise RuntimeError(self.last_error or "the local model is not ready")
+            return True
+        # These look up one model, whose own name is in this field. It can differ from an alias.
+        name_field = {"anthropic": "id", "gemini": "name"}.get(self.config.provider.lower())
+        session = await self._get_session()
+        for url in self._model_urls():
+            async with session.get(
+                url, headers=self._auth_headers(), allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=_PROBE_TIMEOUT_S),
+            ) as resp:
+                self._check_status("Model check", resp.status)
+                if resp.status in {404, 405, 501}:
+                    if name_field:
+                        return False
+                    continue
+                if resp.status != 200:
+                    raise VisionHTTPError(f"Model check HTTP {resp.status}", resp.status)
+                data = await resp.json(content_type=None)
+                if name_field is None:
+                    return _lists_model(data, self.config.model)
+                name = data.get(name_field) if isinstance(data, dict) else None
+                return True if isinstance(name, str) and name.strip() else None
+        return None
+
     def _check_status(self, label: str, status: int) -> None:
         if 300 <= status < 400:
-            raise RuntimeError(
+            raise VisionHTTPError(
                 f"{label} HTTP {status}: redirect refused. "
-                "Set vision.base_url to the API base URL that serves requests directly."
+                f"Set {self.config.section}.base_url to the API base URL that serves requests directly.",
+                status,
             )
         if status in {401, 403}:
             # Some providers echo the rejected credential in the response body.
-            hint = "check backend permissions" if label == "Ollama" else "check vision.api_key and backend permissions"
-            self.auth_error = f"{label} HTTP {status}: {hint}"
-            raise RuntimeError(self.auth_error)
+            key = "" if label == "Ollama" else f"{self.config.section}.api_key and "
+            self.auth_error = f"{label} HTTP {status}: check {key}backend permissions"
+            raise VisionHTTPError(self.auth_error, status)
         if status == 200:
             self.auth_error = None
 
@@ -1417,7 +1535,7 @@ class VisionClient:
             self._check_status(label, resp.status)
             if resp.status != 200:
                 body = (await resp.text())[:300]
-                raise RuntimeError(f"{label} HTTP {resp.status}: {body}")
+                raise VisionHTTPError(f"{label} HTTP {resp.status}", resp.status, body)
             return await resp.json()
 
     async def _post_openai(
@@ -1455,7 +1573,7 @@ class VisionClient:
                         body = first_404
                 fix = _openai_fix(body, payload) if resp.status in {400, 422} else None
                 if fix is None:
-                    raise RuntimeError(f"OpenAI-compatible HTTP {resp.status}: {body[:300]}")
+                    raise VisionHTTPError(f"OpenAI-compatible HTTP {resp.status}", resp.status, body[:300])
 
                 log_text, apply_fix = _OPENAI_FIXES[fix]
                 apply_fix(payload)
@@ -1468,7 +1586,7 @@ class VisionClient:
         if base in {"", DEFAULT_OLLAMA_URL}:
             if default is None:
                 raise ValueError(
-                    f"vision.base_url must be set for provider {self.config.provider!r}"
+                    f"{self.config.section}.base_url must be set for provider {self.config.provider!r}"
                 )
             return default
         return base
@@ -1502,7 +1620,7 @@ class VisionClient:
             }],
             "generationConfig": generation,
         }
-        headers = {"x-goog-api-key": self._api_key}
+        headers = self._auth_headers()
 
         async def send(budget: int) -> dict[str, Any]:
             generation["maxOutputTokens"] = budget
@@ -1547,7 +1665,7 @@ class VisionClient:
             )
         if gemma:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
+        headers = self._auth_headers()
 
         async def send(budget: int) -> dict[str, Any]:
             payload["max_tokens"] = budget
@@ -1566,8 +1684,7 @@ class VisionClient:
         max_tokens: int | None = None,
         request: _JsonRequest | None = None,
     ) -> str:
-        base = self.config.base_url.rstrip("/")
-        url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
+        url = f"{self._api_root('/v1')}/messages"
         content: list[dict[str, Any]] = []
         for b64 in b64_images:
             content.append(
@@ -1577,10 +1694,7 @@ class VisionClient:
                 }
             )
         content.append({"type": "text", "text": user_prompt})
-        headers = {
-            "x-api-key": self._api_key,
-            "anthropic-version": "2023-06-01",
-        }
+        headers = self._auth_headers()
         payload = {
             "model": self.config.model,
             "system": system_prompt,

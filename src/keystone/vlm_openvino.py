@@ -111,6 +111,7 @@ def ensure_openvino_model(
     model_dir: Path,
     *,
     auto_download: bool = True,
+    section: str = "vision",
     downloader: Downloader | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
@@ -142,7 +143,7 @@ def ensure_openvino_model(
             continue
         if not auto_download:
             raise RuntimeError(
-                f"{key}: {rel} is missing or changed in {folder} and vision.auto_download is off"
+                f"{key}: {rel} is missing or changed in {folder} and {section}.auto_download is off"
             )
         url = _HF_URL.format(repo=spec["repo"], revision=spec["revision"], path=rel)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,6 +248,7 @@ class OpenVinoCaptioner:
         self.requested_device = "CPU" if cpu else (vision.device or accel.openvino_device or "AUTO:GPU,CPU").strip()
         self.cache_dir = str(Path(accel.openvino_cache_dir) / "genai") if accel.openvino_cache_dir else ""
         self.auto_download = bool(vision.auto_download)
+        self.section = vision.section
         self.state = "idle"  # idle | downloading | loading | ready | failed
         self.device: str | None = None
         self.fallback_reason: str | None = None
@@ -261,21 +263,22 @@ class OpenVinoCaptioner:
         self._failed_devices: dict[str, str] = {}  # devices that failed real captions, skipped on reload
         self._failures_in_a_row = 0
         self._running: threading.Event | None = None  # the cancel flag of the caption on the thread
+        self.leaving: asyncio.Future[str] | None = None  # done once the last cancelled run is off the thread
         self._stuck = False  # a cancelled run never returned: the one worker thread is gone
         self._stuck_lock = threading.Lock()  # the run finishing and the hang check never both win
         self._waiting: set[asyncio.Future[str]] = set()  # captions submitted to the thread, not yet done
         self._closing = threading.Event()
         self._publish_lock = threading.Lock()  # close() and a finishing load never both win
-        self._prepare_lock = asyncio.Lock()
+        self._load: asyncio.Future[None] | None = None  # shared, so a cancelled caller never queues a second load
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="keystone-vlm")
 
     # -- loading -------------------------------------------------------------------------------
     async def prepare(self) -> None:
-        async with self._prepare_lock:
-            if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
-                return
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(self._executor, self._load_sync)
+        if self.state == "ready" or self._stuck:  # a reload would queue behind the stuck thread
+            return
+        if self._load is None or self._load.done():
+            self._load = asyncio.get_running_loop().run_in_executor(self._executor, self._load_sync)
+        await asyncio.shield(self._load)
 
     def _check_closing(self) -> None:
         if self._closing.is_set():
@@ -293,7 +296,7 @@ class OpenVinoCaptioner:
             return path
         self.state = "downloading"
         return ensure_openvino_model(
-            self.model, self.model_dir, auto_download=self.auto_download,
+            self.model, self.model_dir, auto_download=self.auto_download, section=self.section,
             downloader=self.downloader, on_progress=self._progress,
         )
 
@@ -330,7 +333,7 @@ class OpenVinoCaptioner:
             # Both checks come before the download, so a setup that can't run the model fetches nothing.
             if self.pipeline_factory is None and importlib.util.find_spec("openvino_genai") is None:
                 raise RuntimeError(
-                    "vision.provider openvino needs the openvino-genai package: use an -intel image, "
+                    f"{self.section}.provider openvino needs the openvino-genai package: use an -intel image, "
                     "the Home Assistant app on amd64, or KEYSTONE_ACCEL=intel for a native install"
                 )
             candidates, reason = device_candidates(self.requested_device)
@@ -398,9 +401,8 @@ class OpenVinoCaptioner:
             raise RuntimeError(f"Local vision model not ready: {self.last_error or self.state}")
         cancel = threading.Event()
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(
-            self._executor, self._generate_sync, system, user, images, schema, max_tokens, cancel
-        )
+        run = self._executor.submit(self._generate_sync, system, user, images, schema, max_tokens, cancel)
+        future = asyncio.wrap_future(run)
         self._waiting.add(future)
         try:
             return await future
@@ -409,12 +411,14 @@ class OpenVinoCaptioner:
             if self._stuck and not (task and task.cancelling()):  # _check_stuck dropped this queued caption
                 raise RuntimeError(f"Local vision model not ready: {self.last_error}") from None
             cancel.set()  # the streamer stops at the next token, freeing the GPU for whoever needs it
-            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel)
+            self.leaving = leaving = asyncio.wrap_future(run)
+            leaving.add_done_callback(lambda f: f.cancelled() or f.exception())  # nobody needs its error
+            loop.call_later(_HANG_GRACE_S, self._check_stuck, cancel, leaving)
             raise
         finally:
             self._waiting.discard(future)
 
-    def _check_stuck(self, cancel: threading.Event) -> None:
+    def _check_stuck(self, cancel: threading.Event, leaving: asyncio.Future[str]) -> None:
         """Runs on the event loop ``_HANG_GRACE_S`` after a cancel: is that run still on the thread?
 
         A pipeline waiting on a GPU fence that never signals produces no token, so the streamer never
@@ -430,6 +434,7 @@ class OpenVinoCaptioner:
             "cancelled: the OpenVINO pipeline is stuck (GPU driver hang?). Restart Keystone to recover."
         )
         LOG.error("Local vision model %s: %s", self.model, self.last_error)
+        leaving.cancel()  # nobody should wait for it any longer
         for waiting in list(self._waiting):  # captions queued behind the stuck run fail now, not at their budget
             waiting.cancel()
         from .ort_runtime import GPU_WATCHDOG

@@ -10,15 +10,17 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 from urllib.parse import parse_qs, urlsplit
 
+import aiohttp
 import pytest
 from PIL import Image
 
-from keystone.config import Config
+from keystone.config import Config, VisionConfig
 from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
 from keystone.notifier import EventNotifier
 from keystone.ram_tags import RamTagVocabulary
+from keystone.vision_failover import FailoverVisionClient
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
 from keystone.worker import (
@@ -1577,6 +1579,40 @@ def on_demand_request(event="manual"):
             "payload": {"cameraId": "cam", "eventId": event, "videoUrl": "/export"},
         },
     }
+
+
+@pytest.mark.parametrize("kind", ["video", "image", "summary"])
+async def test_activity_records_the_vision_backend_that_answered(worker, kind):
+    def client(model, describe):
+        return SimpleNamespace(
+            config=VisionConfig(model=model), local=None, describe=describe,
+            begin_shutdown=Mock(), close=AsyncMock(),
+        )
+
+    worker.vision = FailoverVisionClient(
+        client("remote", AsyncMock(side_effect=aiohttp.ClientConnectionError("down"))),
+        client("backup", AsyncMock(return_value=VisionResult(description="Motion in the yard."))),
+    )
+    request = on_demand_request() if kind == "summary" else caption_request("evt", kind)
+    try:
+        await execute(worker, request["command"], request["payload"])
+    finally:
+        await worker.vision.close()
+
+    assert worker.recent_activity[0]["answeredBy"] == {"role": "fallback", "provider": "ollama", "model": "backup"}
+
+
+@pytest.mark.parametrize(("operation", "retain", "late"), [
+    ("recognizeKeyFrames", True, True), ("describeImage", True, True),
+    ("recognizeKeyFrames", False, False), ("on_demand", True, False),
+])
+def test_only_event_captions_kept_for_history_may_be_late(worker, operation, retain, late):
+    worker.config.vision.process_past_deadline = retain
+    job = SimpleNamespace(deadline=5.0, operation=operation)
+    assert worker._caption_window(job) == {}
+    backend = SimpleNamespace(config=VisionConfig(model="m"), local=None)
+    worker.vision = FailoverVisionClient(backend, backend)
+    assert worker._caption_window(job) == {"deadline": 5.0, "late": late}
 
 
 async def test_vision_allowed_cameras_summary_denial_leaves_caption_health_alone(worker):
