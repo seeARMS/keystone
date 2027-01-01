@@ -45,6 +45,79 @@ Protect enforces a hard **15-second** timeout on manual **AI Summary** requests 
 
 See [On-demand AI Summary time limit](/docs/features/event-descriptions/#ai-summary-time-limit).
 
+## Retroactive Processing "Start" does nothing or stops at once [#retroactive-start]
+
+Protect answers **Start** under the AI Key's **Retroactive Processing** with `204` even when it starts nothing, so the button shows no error. Check these causes in order:
+
+1. **Backfill is off in Keystone:** `embeddings.retroactiveProcessing` in `/api/status` must be `true` before you go on. If it is `false` or missing, [turn on embeddings and backfill](/docs/features/find-anything/#backfill) and restart Keystone. An earlier **Start** with backfill off can also leave the AI Key at `cancelled`, which is the next cause.
+2. **An AI processor in Protect isn't `not_started`:** Protect checks every row in its `aiprocessors` table. If any row has another state, including `completed` or `cancelled`, Protect logs `Retroactive processing already started.` in `/srv/unifi-protect/logs/errors.log` and never contacts Keystone. `/proxy/protect/api/bootstrap` lists only adopted devices, so it can hide the row that blocks you.
+
+To see every row, [enable SSH on the console](https://help.ui.com/hc/en-us/articles/204909374) and run:
+
+```bash
+psql -U postgres -p 5433 -d unifi-protect -c "SELECT id, name, \"isAdopted\", \"isBuiltIn\", \"retroactiveProcessing\"->>'state' AS state FROM aiprocessors;"
+```
+
+**If any row is `running` or `paused`, stop here.** A backfill is in progress. Let it finish or cancel it in Protect, then list the rows again. If every row is `not_started`, this isn't the cause, so change nothing.
+
+Otherwise, note the `id` of each row whose state is `completed` or `cancelled`, and clear those rows only:
+
+### Leftover AI Key
+
+Both `isAdopted` and `isBuiltIn` are `f`. This is common after [`reset-adoption`](/docs/after-adoption/#resetting-adoption). First make sure it's the old key: open `/proxy/protect/api/aiprocessors/<old-id>` while signed in to Protect as a local admin, and check that its `mac` is not the one your current AI Key shows in **UniFi Devices**. If you can't tell them apart, or your current AI Key isn't adopted, don't delete anything.
+
+Then send `DELETE /proxy/protect/api/aiprocessors/<old-id>` from the same session with its `X-CSRF-Token` header. This needs no SQL writes and no restart.
+
+### Built-in AI Controller or your current AI Key
+
+The Built-in AI Controller has `isBuiltIn` set to `t`, on consoles such as the UNVR G2. Don't delete these rows. Reset their state instead. Replace the two example IDs with the ones you noted, and list only those:
+
+```bash
+psql -U postgres -p 5433 -d unifi-protect -v ON_ERROR_STOP=1 <<'SQL'
+DO $$
+DECLARE
+  stuck text[] := ARRAY['<first-id>', '<second-id>'];
+  backup text := 'aiprocessors_bak_' || to_char(clock_timestamp(), 'YYYYMMDD_HH24MISS');
+  changed integer;
+BEGIN
+  LOCK TABLE aiprocessors IN SHARE ROW EXCLUSIVE MODE;
+  IF EXISTS (
+    SELECT FROM aiprocessors
+    WHERE coalesce("retroactiveProcessing"->>'state', '') NOT IN ('not_started', 'completed', 'cancelled')
+  ) THEN
+    RAISE EXCEPTION 'A row is running, paused or in an unknown state. Nothing was changed.';
+  END IF;
+  EXECUTE format('CREATE TABLE %I AS SELECT * FROM aiprocessors', backup);
+  UPDATE aiprocessors
+  SET "retroactiveProcessing" = jsonb_set("retroactiveProcessing", '{state}', '"not_started"')
+  WHERE id::text = ANY (stuck)
+    AND ("isAdopted" OR "isBuiltIn")
+    AND "retroactiveProcessing"->>'state' IN ('completed', 'cancelled');
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> cardinality(stuck) THEN
+    RAISE EXCEPTION 'Only % of % IDs are stuck rows. Nothing was changed.', changed, cardinality(stuck);
+  END IF;
+  RAISE NOTICE 'Reset % row(s). Backup table: %', changed, backup;
+END
+$$;
+SELECT id, name, "retroactiveProcessing"->>'state' AS state FROM aiprocessors;
+SQL
+```
+
+The backup and the reset happen together or not at all, and each run makes a new backup table. If you see `ERROR`, nothing changed, so don't restart Protect.
+
+Continue only if you see the `Reset` notice and every row is `not_started`. Protect keeps these rows in memory, so restart it, which briefly interrupts recording:
+
+```bash
+systemctl restart unifi-protect
+```
+
+Once **Start** works, remove the backup with `DROP TABLE`, using the name from the notice.
+
+A finished run can leave every row at `completed`, so you may need to repeat this before another backfill. These steps come from user reports on Protect 7.4.118 and 7.4.119 ([issue #449](https://github.com/seeARMS/keystone/issues/449)), and later versions may behave differently.
+
+A large negative **Estimated Time** in Protect is cosmetic. Use `worker.retroactiveImagesIndexed` in `/api/status` to follow progress.
+
 ## Keystone does not appear in UniFi Devices [#not-discovered]
 
 Protect discovers an unadopted AI Key exclusively via **UDP port `10001`**.
