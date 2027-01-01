@@ -26,6 +26,18 @@ from keystone.onvif_substream import (
 )
 
 
+def _stream_uri_response(uri: str, *, media2: bool = False) -> str:
+    version = "ver20" if media2 else "ver10"
+    media = f"http://www.onvif.org/{version}/media/wsdl"
+    value = f"<Uri>{uri}</Uri>" if media2 else f"<MediaUri><tt:Uri>{uri}</tt:Uri></MediaUri>"
+    return (
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:tt="http://www.onvif.org/ver10/schema">'
+        f'<s:Body><GetStreamUriResponse xmlns="{media}">{value}</GetStreamUriResponse>'
+        "</s:Body></s:Envelope>"
+    )
+
+
 class _DummyDetector:
     provider = "CPUExecutionProvider"
 
@@ -151,12 +163,7 @@ async def test_discover_onvif_substream_http_digest_nc_and_xaddr_rewrite():
             )
             return web.Response(text=xml, content_type="application/soap+xml")
         if "media_profile2" in body:
-            xml = (
-                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-                "<s:Body><GetStreamUriResponse><MediaUri>"
-                "<Uri>rtsp://198.51.100.99/media/video2</Uri>"
-                "</MediaUri></GetStreamUriResponse></s:Body></s:Envelope>"
-            )
+            xml = _stream_uri_response("rtsp://198.51.100.99/media/video2")
             return web.Response(text=xml, content_type="application/soap+xml")
         return web.Response(status=400)
 
@@ -232,12 +239,7 @@ async def test_discover_onvif_substream_wsse_fallback_and_no_basic_leak():
                 "</GetProfilesResponse></s:Body></s:Envelope>"
             )
             return web.Response(text=xml, content_type="application/soap+xml")
-        xml = (
-            '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-            "<s:Body><GetStreamUriResponse><MediaUri>"
-            "<Uri>rtsp://127.0.0.1/h264Preview_01_sub</Uri>"
-            "</MediaUri></GetStreamUriResponse></s:Body></s:Envelope>"
-        )
+        xml = _stream_uri_response("rtsp://127.0.0.1/h264Preview_01_sub")
         return web.Response(text=xml, content_type="application/soap+xml")
 
     app = web.Application()
@@ -311,12 +313,7 @@ async def test_discover_onvif_substream_media2_and_port_fallback():
             )
             return web.Response(text=xml, content_type="application/soap+xml")
         if "GetStreamUri" in body and "<Protocol>RTSP</Protocol>" in body and "m2_sub" in body:
-            xml = (
-                '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-                "<s:Body><GetStreamUriResponse>"
-                "<Uri>rtsp://127.0.0.1/stream_sub</Uri>"
-                "</GetStreamUriResponse></s:Body></s:Envelope>"
-            )
+            xml = _stream_uri_response("rtsp://127.0.0.1/stream_sub", media2=True)
             return web.Response(text=xml, content_type="application/soap+xml")
         return web.Response(status=400)
 
@@ -393,10 +390,7 @@ async def test_discover_onvif_substream_multisource_matches_only_paired_camera()
             return web.Response(text=xml, content_type="application/soap+xml")
         for tok, uri in uris.items():
             if f">{tok}<" in body:
-                xml = (
-                    '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-                    f"<s:Body><GetStreamUriResponse><MediaUri><Uri>{uri}</Uri></MediaUri></GetStreamUriResponse></s:Body></s:Envelope>"
-                )
+                xml = _stream_uri_response(uri)
                 return web.Response(text=xml, content_type="application/soap+xml")
         return web.Response(status=400)
 
@@ -506,12 +500,7 @@ async def test_discover_onvif_substream_reads_multi_chunk_soap_response():
             await resp.write(xml[mid:].encode())
             await resp.write_eof()
             return resp
-        xml = (
-            '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
-            "<s:Body><GetStreamUriResponse><MediaUri>"
-            "<Uri>rtsp://127.0.0.1/sub</Uri>"
-            "</MediaUri></GetStreamUriResponse></s:Body></s:Envelope>"
-        )
+        xml = _stream_uri_response("rtsp://127.0.0.1/sub")
         return web.Response(text=xml, content_type="application/soap+xml")
 
     app = web.Application()

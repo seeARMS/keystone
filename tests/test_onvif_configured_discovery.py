@@ -6,6 +6,7 @@ import logging
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
 from urllib.request import parse_http_list, parse_keqv_list
+from xml.sax.saxutils import escape
 
 import pytest
 import yaml
@@ -21,6 +22,9 @@ _MAIN = "rtsp://paired:paired-test-password@127.0.0.1:554/main?channel=1"
 _SUB = "rtsp://127.0.0.1:554/sub?channel=1"
 _OTHER = "rtsp://127.0.0.1:554/other?channel=2"
 _MEDIA = "http://www.onvif.org/ver10/media/wsdl"
+_MEDIA2 = "http://www.onvif.org/ver20/media/wsdl"
+_SCHEMA = "http://www.onvif.org/ver10/schema"
+_SOAP = "http://www.w3.org/2003/05/soap-envelope"
 _MAC = "020000000001"
 
 
@@ -52,11 +56,61 @@ def _valid_digest(header, target):
     return values.get("response") == expected
 
 
+def _envelope(ns, payload, *, header="", extra_body=False):
+    body = f"<s:Body>{payload}</s:Body>"
+    return (
+        f'<s:Envelope xmlns:s="{_SOAP}" xmlns:m="{ns}" xmlns:tt="{_SCHEMA}">'
+        f"{header}{body}{body if extra_body else ''}</s:Envelope>"
+    )
+
+
+def _stream_response(ns, uri, variant):
+    tag = "tt:Uri" if ns == _MEDIA else "m:Uri"
+    value = f"<{tag}>{escape(uri)}</{tag}>"
+    if variant == "duplicate":
+        value += value
+    elif variant == "conflicting":
+        value += f"<{tag}>{_OTHER}</{tag}>"
+    elif variant == "blank":
+        value = f"<{tag}> </{tag}>"
+    elif variant == "missing":
+        value = ""
+    elif variant == "nested":
+        value = value.replace("</", "<tt:Extra/></")
+    elif variant == "wrong_uri_namespace":
+        value = f"<Uri>{escape(uri)}</Uri>"
+    if ns == _MEDIA:
+        value = f"<m:MediaUri>{value}<tt:Timeout>PT60S</tt:Timeout></m:MediaUri>"
+    if variant == "wrong_wrapper":
+        value = f"<tt:Extension>{value}</tt:Extension>"
+    response = f"<m:GetStreamUriResponse>{value}</m:GetStreamUriResponse>"
+    if variant == "wrong_operation":
+        response = response.replace("GetStreamUriResponse", "GetSnapshotUriResponse")
+    if variant == "two_responses":
+        response += response
+    header = ""
+    if variant == "header":
+        unrelated = _OTHER if uri == _MAIN else _MAIN
+        header = f"<s:Header><tt:Unrelated><tt:Uri>{unrelated}</tt:Uri></tt:Unrelated></s:Header>"
+    return _envelope(
+        "urn:unexpected" if variant == "wrong_namespace" else ns,
+        response,
+        header=header,
+        extra_body=variant == "extra_body",
+    )
+
+
 @asynccontextmanager
 async def _bridge(
     *,
     profiles=None,
     auth="wsse",
+    media_auth=None,
+    version=1,
+    variant=None,
+    fetched=None,
+    unexpected_wsse=None,
+    try_media1_first=False,
     capabilities=False,
     xaddr="media_service",
     redirect=None,
@@ -66,6 +120,7 @@ async def _bridge(
     """Serve synthetic ONVIF profiles on an ephemeral loopback port."""
     if profiles is None:
         profiles = [("main", "input-1", _MAIN), ("sub", "input-1", _SUB)]
+    ns = _MEDIA if version == 1 else _MEDIA2
     requests = []
 
     async def handler(request):
@@ -93,9 +148,18 @@ async def _bridge(
                 "<Day>15</Day></Date><Time><Hour>12</Hour><Minute>30</Minute>"
                 "<Second>0</Second></Time></UTCDateTime>"
             )
-        if auth == "wsse" and not _valid_wsse(body):
+        mode = auth if operation in ("GetServices", "GetCapabilities") else media_auth or auth
+        if request.path == "/onvif/first":
+            if not _valid_wsse(body):
+                return web.Response(status=401)
+            return web.Response(text=_envelope(_MEDIA, "<m:GetProfilesResponse/>"))
+        if mode == "digest" and "UsernameToken" in body:
+            if unexpected_wsse is not None:
+                unexpected_wsse.append(operation)
+            return web.Response(status=400)
+        if mode == "wsse" and not _valid_wsse(body):
             return web.Response(status=401)
-        if auth == "digest" and not _valid_digest(
+        if mode == "digest" and not _valid_digest(
             request.headers.get("Authorization", ""), request.path_qs
         ):
             return web.Response(
@@ -108,8 +172,13 @@ async def _bridge(
         if operation == "GetServices":
             if capabilities:
                 return web.Response(status=400)
+            first = (
+                f"<Service><Namespace>{_MEDIA}</Namespace><XAddr>first</XAddr></Service>"
+                if try_media1_first
+                else ""
+            )
             return web.Response(
-                text=f"<Services><Service><Namespace>{_MEDIA}</Namespace>"
+                text=f"<Services>{first}<Service><Namespace>{ns}</Namespace>"
                 f"<XAddr>{media}</XAddr></Service></Services>"
             )
         if operation == "GetCapabilities":
@@ -121,26 +190,32 @@ async def _bridge(
             for token, source, _ in profiles:
                 config_token = (config_tokens or {}).get(token)
                 config_attr = f' token="{config_token}"' if config_token else ""
-                source_xml = (
-                    ""
-                    if source is None
-                    else (
-                        f"<VideoSourceConfiguration{config_attr}>"
-                        + "".join(
-                            f"<SourceToken>{part}</SourceToken>" for part in source.split(",")
-                        )
-                        + "</VideoSourceConfiguration>"
+                modern = version == 2 and variant != "legacy"
+                source_tag = "m:VideoSource" if modern else "tt:VideoSourceConfiguration"
+                encoder_tag = "m:VideoEncoder" if modern else "tt:VideoEncoderConfiguration"
+                source_xml = ""
+                if source is not None:
+                    tokens = "".join(
+                        f"<tt:SourceToken>{part}</tt:SourceToken>" for part in source.split(",")
                     )
-                )
+                    source_xml = f"<{source_tag}{config_attr}>{tokens}</{source_tag}>"
+                if variant == "mixed_source":
+                    source_xml += "<tt:VideoSourceConfiguration><tt:SourceToken>B</tt:SourceToken></tt:VideoSourceConfiguration>"
+                if variant == "double_source":
+                    source_xml += source_xml
                 width, height = (2560, 1440) if token.startswith("main") else (640, 480)
-                entries.append(
-                    f'<Profiles token="{token}">{source_xml}<VideoEncoderConfiguration>'
-                    f"<Encoding>H264</Encoding><Resolution><Width>{width}</Width>"
-                    f"<Height>{height}</Height></Resolution><RateControl>"
-                    f"<FrameRateLimit>25</FrameRateLimit></RateControl>"
-                    "</VideoEncoderConfiguration></Profiles>"
+                configs = (
+                    f"{source_xml}<{encoder_tag}>"
+                    f"<tt:Encoding>H264</tt:Encoding><tt:Resolution><tt:Width>{width}</tt:Width>"
+                    f"<tt:Height>{height}</tt:Height></tt:Resolution><tt:RateControl>"
+                    f"<tt:FrameRateLimit>25</tt:FrameRateLimit></tt:RateControl>"
+                    f"</{encoder_tag}>"
                 )
-            return web.Response(text="<Response>" + "".join(entries) + "</Response>")
+                if modern:
+                    configs = f"<m:Configurations>{configs}</m:Configurations>"
+                entries.append(f'<m:Profiles token="{token}">{configs}</m:Profiles>')
+            payload = "<m:GetProfilesResponse>" + "".join(entries) + "</m:GetProfilesResponse>"
+            return web.Response(text=_envelope(ns, payload))
         if operation == "GetStreamUri":
             token = ET.fromstring(body).find(".//{*}ProfileToken")
             uri = next(
@@ -148,7 +223,12 @@ async def _bridge(
             )
             if uri is None:
                 return web.Response(status=404)
-            return web.Response(text="<Uri>" + uri.replace("&", "&amp;") + "</Uri>")
+            if fetched is not None:
+                fetched.append(token.text)
+            fault = variant if token.text == "main" else None
+            if variant == "secondary_duplicate" and token.text == "sub":
+                fault = "duplicate"
+            return web.Response(text=_stream_response(ns, uri, fault))
         return web.Response(status=400)
 
     app = web.Application()
@@ -407,7 +487,8 @@ def test_opt_in_requires_boolean(value):
         )
 
 
-async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
+@asynccontextmanager
+async def _relay(tmp_path, monkeypatch, origin):
     monkeypatch.setenv("TEST_BRIDGE_PASSWORD", _PASSWORD)
     monkeypatch.setattr(AiPortService, "_ensure_analyzer", lambda *_: None)
     monkeypatch.setattr(AiPortService, "_relay_vaapi_transcode", lambda *_: None)
@@ -421,30 +502,38 @@ async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
 
     monkeypatch.setattr(FlvStreamRelay, "wait_until_ready", ready)
     monkeypatch.setattr(FlvStreamRelay, "wait_until_established", ready)
-    async with _bridge(xaddr="absolute") as (origin, _, requests):
-        cfg = _config(tmp_path, origin, opt_in=True)
-        svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=object())
-        try:
-            await svc._handle_onvif_stream_control(
-                {"deviceID": _MAC, "streamUrl": _MAIN, "width": 2560}
-            )
-            cam = svc._cameras[_MAC]
-            if cam.substream_task:
-                await cam.substream_task
-            await svc._handle_change_video_settings(
-                {
-                    "deviceID": _MAC,
-                    "video": {
-                        channel: {
-                            "avSerializer": {
-                                "destinations": ["tcp://127.0.0.1:7550"],
-                                "parameters": {"streamName": channel},
-                            }
+    cfg = _config(tmp_path, origin, opt_in=True)
+    svc = AiPortService(cfg, expected_fingerprint="0" * 64, detector=object())
+    try:
+        await svc._handle_onvif_stream_control(
+            {"deviceID": _MAC, "streamUrl": _MAIN, "width": 2560}
+        )
+        cam = svc._cameras[_MAC]
+        if cam.substream_task:
+            await cam.substream_task
+        await svc._handle_change_video_settings(
+            {
+                "deviceID": _MAC,
+                "video": {
+                    channel: {
+                        "avSerializer": {
+                            "destinations": ["tcp://127.0.0.1:7550"],
+                            "parameters": {"streamName": channel},
                         }
-                        for channel in ("video1", "video2", "video3")
-                    },
-                }
-            )
+                    }
+                    for channel in ("video1", "video2", "video3")
+                },
+            }
+        )
+        yield svc, cam
+    finally:
+        await svc.stop()
+
+
+async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
+    fetched = []
+    async with _bridge(xaddr="absolute", fetched=fetched) as (origin, _, requests):
+        async with _relay(tmp_path, monkeypatch, origin) as (svc, cam):
             main = cam.relay
             sub = cam.substream_relay
             assert main is not None and sub is not None
@@ -467,9 +556,19 @@ async def test_bridge_handoff_fallback_and_recovery(tmp_path, monkeypatch):
             assert svc._local_flv_relay(cam) is main and cam.stream_url == _MAIN
             assert set(main.active_channels) == {"video1"}
             assert set(cam.substream_relay.active_channels) == {"video2", "video3"}
-            assert sum(op == "GetProfiles" for _, op in requests) == 2
-        finally:
-            await svc.stop()
+            # Initial discovery and recovery each negotiate Media independently.
+            assert sum(op == "GetProfiles" for _, op in requests) == 4
+            assert fetched == ["main", "sub", "main", "sub"]
+
+
+async def _discover(origin, *, invalid=False):
+    return await discover_onvif_substream(
+        _MAIN,
+        main_width=2560,
+        source_url=origin,
+        onvif_username=_USER,
+        onvif_password="invalid" if invalid else _PASSWORD,
+    )
 
 
 async def test_source_configuration_token_cannot_identify_different_inputs():
@@ -652,3 +751,119 @@ async def test_readiness_failure_does_not_log_remote_details(tmp_path, monkeypat
                 assert sensitive not in caplog.text
         finally:
             await svc.stop()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("mismatch", [True, False])
+async def test_header_cannot_select_relay(version, mismatch, tmp_path, monkeypatch):
+    # The unrelated header names A while both response bodies describe B.
+    profiles = [("main", "B", _OTHER), ("sub", "B", _OTHER + "-sub")] if mismatch else None
+    fetched = []
+    async with _bridge(profiles=profiles, version=version, variant="header", fetched=fetched) as (
+        origin,
+        _,
+        _,
+    ):
+        async with _relay(tmp_path, monkeypatch, origin) as (_, cam):
+            assert fetched == ["main", "sub"]
+            assert cam.relay.rtsp_url == _MAIN
+            sub = cam.substream_relay
+            if mismatch:
+                assert sub is None, (sub.rtsp_url, set(sub.active_channels))
+                assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+            else:
+                assert sub is not None and sub.rtsp_url == _MAIN.replace("/main?", "/sub?")
+                assert set(sub.active_channels) == {"video2", "video3"}
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "missing",
+        "duplicate",
+        "conflicting",
+        "wrong_namespace",
+        "wrong_uri_namespace",
+        "wrong_wrapper",
+        "extra_body",
+        "secondary_duplicate",
+        "two_responses",
+        "wrong_operation",
+        "blank",
+        "nested",
+        "double_source",
+        "mixed_source",
+    ],
+)
+async def test_malformed_response_keeps_main(version, variant, tmp_path, monkeypatch):
+    async with _bridge(version=version, variant=variant) as (origin, _, _):
+        async with _relay(tmp_path, monkeypatch, origin) as (_, cam):
+            assert cam.substream_relay is None
+            assert set(cam.relay.active_channels) == {"video1", "video2", "video3"}
+
+
+@pytest.mark.parametrize(("version", "variant"), [(1, None), (2, None), (2, "legacy")])
+@pytest.mark.parametrize("auth", ["wsse", "digest"])
+@pytest.mark.parametrize("media_auth", ["wsse", "digest"])
+async def test_service_auth_and_both_uris(version, variant, auth, media_auth):
+    fetched, unexpected = [], []
+    async with _bridge(
+        version=version,
+        variant=variant,
+        auth=auth,
+        media_auth=media_auth,
+        fetched=fetched,
+        unexpected_wsse=unexpected,
+    ) as (origin, _, requests):
+        result = await _discover(origin)
+    assert not unexpected
+    assert result is not None and result.url == _MAIN.replace("/main?", "/sub?")
+    assert fetched == ["main", "sub"]
+    assert sum(op == "GetProfiles" for _, op in requests) == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(("mode", "limit"), [("wsse", 2), ("digest", 3)])
+async def test_invalid_media_credentials_are_bounded(version, mode, limit):
+    async with _bridge(version=version, auth="open", media_auth=mode) as (origin, _, requests):
+        assert await _discover(origin, invalid=True) is None
+    assert sum(op == "GetProfiles" for _, op in requests) == limit
+    assert all(op != "GetStreamUri" for _, op in requests)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    ("token", "source", "uri"),
+    [
+        ("sub", None, _SUB),
+        ("sub", "", _SUB),
+        ("sub", "A,A", _SUB),
+        ("sub", "A,B", _SUB),
+        ("sub", "B", _SUB),
+        ("main", "A", _SUB),
+        ("", "A", _SUB),
+        ("sub", "A", "rtsp://192.0.2.1/sub"),
+        ("sub", "A", _MAIN),
+    ],
+)
+async def test_strict_profile_identity(version, token, source, uri):
+    profiles = [("main", "A", _MAIN), (token, source, uri)]
+    async with _bridge(version=version, profiles=profiles) as (origin, _, _):
+        assert await _discover(origin) is None
+
+
+async def test_media2_does_not_inherit_media1_wsse():
+    unexpected, fetched = [], []
+    async with _bridge(
+        auth="digest",
+        version=2,
+        try_media1_first=True,
+        unexpected_wsse=unexpected,
+        fetched=fetched,
+    ) as (origin, _, requests):
+        result = await _discover(origin)
+    assert requests.count(("/onvif/first", "GetProfiles")) == 2
+    assert not unexpected
+    assert result is not None and result.url == _MAIN.replace("/main?", "/sub?")
+    assert fetched == ["main", "sub"]

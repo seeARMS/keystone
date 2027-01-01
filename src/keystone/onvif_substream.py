@@ -95,7 +95,7 @@ def _wsse_header(username: str, password: str, created: str) -> str:
     ).decode("ascii")
     nonce_b64 = base64.b64encode(nonce).decode("ascii")
     return (
-        '<s:Header><wsse:Security '
+        "<s:Header><wsse:Security "
         'xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" '
         'xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-utility-1.0.xsd">'
         f"<wsse:UsernameToken><wsse:Username>{_xml_escape(username)}</wsse:Username>"
@@ -233,23 +233,66 @@ def _parse_system_utc(xml_text: str) -> str | None:
     return None
 
 
-def _parse_profiles(xml_text: str, *, strict_source: bool = False) -> list[OnvifProfile]:
+def _media_response(xml_text: str, media_ns: str, operation: str) -> ET.Element | None:
+    """Only a single response in the SOAP body can identify a stream."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return []
+        return None
+    soap = f"{{{_SOAP_ENV_NS}}}"
+    if root.tag != soap + "Envelope":
+        return None
+    tags = [child.tag for child in root]
+    if tags not in ([soap + "Body"], [soap + "Header", soap + "Body"]):
+        return None
+    body = root[-1]
+    if len(body) != 1 or body[0].tag != f"{{{media_ns}}}{operation}":
+        return None
+    return body[0]
+
+
+def _strict_source(profile: ET.Element, media_ns: str) -> ET.Element | None:
+    sources = [
+        el
+        for el in profile.iter()
+        if _local_name(el.tag) in ("VideoSourceConfiguration", "VideoSource")
+    ]
+    if len(sources) != 1:
+        return None
+    source = sources[0]
+    if source is profile.find(f"{{{_TT_NS}}}VideoSourceConfiguration"):
+        return source
+    if media_ns == _TR2_NS:
+        configs = profile.findall(f"{{{_TR2_NS}}}Configurations")
+        if len(configs) == 1 and source is configs[0].find(f"{{{_TR2_NS}}}VideoSource"):
+            return source
+    return None
+
+
+def _parse_profiles(xml_text: str, *, strict_media_ns: str | None = None) -> list[OnvifProfile]:
+    if strict_media_ns:
+        root = _media_response(xml_text, strict_media_ns, "GetProfilesResponse")
+        if root is None:
+            return []
+        entries = list(root)
+        if any(el.tag != f"{{{strict_media_ns}}}Profiles" for el in entries):
+            return []
+    else:
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            return []
+        entries = [el for el in root.iter() if _local_name(el.tag) == "Profiles"]
 
     profiles: list[OnvifProfile] = []
     source_configs: dict[str, str] = {}
-    for el in root.iter():
-        if _local_name(el.tag) != "Profiles":
-            continue
+    for el in entries:
         token = el.attrib.get("token", "").strip()
         if not token:
-            if strict_source:
+            if strict_media_ns:
                 return []
             continue
-        if strict_source and any(profile.token == token for profile in profiles):
+        if strict_media_ns and any(profile.token == token for profile in profiles):
             return []
 
         vec = next(
@@ -261,46 +304,47 @@ def _parse_profiles(xml_text: str, *, strict_source: bool = False) -> list[Onvif
             None,
         )
         if vec is None:
-            if strict_source:
+            if strict_media_ns:
                 return []
             continue
 
         source_token = ""
-        vsc = next(
-            (
-                sub
-                for sub in el.iter()
-                if _local_name(sub.tag) in ("VideoSourceConfiguration", "VideoSource")
-            ),
-            None,
-        )
-        if strict_source:
-            sources = [
-                sub for sub in el.iter() if _local_name(sub.tag) == "VideoSourceConfiguration"
-            ]
-            if len(sources) != 1:
+        if strict_media_ns:
+            vsc = _strict_source(el, strict_media_ns)
+            if vsc is None:
                 return []
-            tokens = [
-                (item.text or "").strip()
-                for item in sources[0].iter()
-                if _local_name(item.tag) == "SourceToken"
-            ]
-            if len(tokens) != 1 or not tokens[0]:
+            tokens = [item for item in vsc.iter() if _local_name(item.tag) == "SourceToken"]
+            if (
+                len(tokens) != 1
+                or len(tokens[0])
+                or tokens[0] is not vsc.find(f"{{{_TT_NS}}}SourceToken")
+            ):
                 return []
-            source_token = tokens[0]
-            config_token = sources[0].attrib.get("token", "").strip()
+            source_token = (tokens[0].text or "").strip()
+            if not source_token:
+                return []
+            config_token = vsc.attrib.get("token", "").strip()
             if (
                 config_token
                 and source_configs.setdefault(config_token, source_token) != source_token
             ):
                 return []
-        elif vsc is not None:
-            for item in vsc.iter():
-                if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
-                    source_token = item.text.strip()
-                    break
-            if not source_token:
-                source_token = vsc.attrib.get("token", "").strip()
+        else:
+            vsc = next(
+                (
+                    sub
+                    for sub in el.iter()
+                    if _local_name(sub.tag) in ("VideoSourceConfiguration", "VideoSource")
+                ),
+                None,
+            )
+            if vsc is not None:
+                for item in vsc.iter():
+                    if _local_name(item.tag) == "SourceToken" and item.text and item.text.strip():
+                        source_token = item.text.strip()
+                        break
+                if not source_token:
+                    source_token = vsc.attrib.get("token", "").strip()
 
         encoding = ""
         width = height = fps = bitrate = 0
@@ -332,7 +376,7 @@ def _parse_profiles(xml_text: str, *, strict_source: bool = False) -> list[Onvif
                 except ValueError:
                     pass
 
-        if strict_source and not (encoding and width > 0 and height > 0):
+        if strict_media_ns and not (encoding and width > 0 and height > 0):
             return []
         if encoding and width > 0 and height > 0:
             profiles.append(
@@ -349,15 +393,26 @@ def _parse_profiles(xml_text: str, *, strict_source: bool = False) -> list[Onvif
     return profiles
 
 
-def _parse_stream_uri(xml_text: str) -> str | None:
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
+def _parse_stream_uri(xml_text: str, media_ns: str) -> str | None:
+    response = _media_response(xml_text, media_ns, "GetStreamUriResponse")
+    if response is None or len(response) != 1:
         return None
-    for el in root.iter():
-        if _local_name(el.tag) == "Uri" and el.text:
-            return el.text.strip()
-    return None
+    if media_ns == _TRT_NS:
+        if response[0].tag != f"{{{_TRT_NS}}}MediaUri":
+            return None
+        expected = response[0].find(f"{{{_TT_NS}}}Uri")
+    elif media_ns == _TR2_NS:
+        expected = response.find(f"{{{_TR2_NS}}}Uri")
+    else:
+        return None
+    if expected is None or len(expected) or not expected.text:
+        return None
+    # A second URI, even in an extension or another namespace, is ambiguous.
+    if any(el is not expected and _local_name(el.tag) == "Uri" for el in response.iter()):
+        return None
+    if any(c.isspace() or ord(c) < 32 for c in expected.text):
+        return None
+    return expected.text
 
 
 def select_substream_profiles(
@@ -575,22 +630,18 @@ async def _authenticated_soap(
     timeout: float,
     nonce_counts: dict[str, int],
     wsse_created: str | None,
-    initial_response: tuple[int, str] | None = None,
 ) -> tuple[int, str, str | None]:
     # Try HTTP Digest without WSSE first (some cameras reject WSSE with 400).
     if wsse_created is None:
-        if initial_response is None:
-            status, text = await _post_soap(
-                session,
-                url,
-                body,
-                username=username,
-                password=password,
-                timeout=timeout,
-                nonce_counts=nonce_counts,
-            )
-        else:
-            status, text = initial_response
+        status, text = await _post_soap(
+            session,
+            url,
+            body,
+            username=username,
+            password=password,
+            timeout=timeout,
+            nonce_counts=nonce_counts,
+        )
         if status == 200 or not username or status not in (400, 401, 403, 500):
             return status, text, None
         # Fall back to WSSE PasswordDigest using camera UTC when valid, else host UTC.
@@ -609,9 +660,7 @@ async def _authenticated_soap(
                 cam_utc = _parse_system_utc(dt_xml)
         except (OSError, aiohttp.ClientError, TimeoutError):
             cam_utc = None
-        wsse_created = cam_utc or datetime.datetime.now(datetime.UTC).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        wsse_created = cam_utc or datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     status, text = await _post_soap(
         session,
@@ -682,7 +731,7 @@ async def _fetch_profile_uri(
     if status != 200:
         uri_cache[profile_token] = None
         return None, wsse_created
-    raw_uri = _parse_stream_uri(uri_xml)
+    raw_uri = _parse_stream_uri(uri_xml, media_ns)
     sub_url = (
         _build_rtsp_url(
             raw_uri,
@@ -786,7 +835,7 @@ async def _discover_on_port(
     # Fallback to GetCapabilities for devices that don't implement GetServices.
     if media_v1_url is None and media_v2_url is None:
         try:
-            cap_status, cap_xml, wsse_created = await device_soap(
+            cap_status, cap_xml, _ = await device_soap(
                 f'<GetCapabilities xmlns="{_TDS_NS}"><Category>Media</Category></GetCapabilities>',
                 wsse_created if status == 200 else None,
             )
@@ -807,15 +856,17 @@ async def _discover_on_port(
         elif status not in (200, 400, 401) and cap_status not in (200, 400, 401):
             # Neither GetServices nor GetCapabilities spoke ONVIF on this port.
             return False, None
-        if cap_status != 200:
-            wsse_created = None
 
     media_attempts: list[tuple[str, str, str]] = []
     if media_v1_url is not None:
         media_attempts.append((media_v1_url, _TRT_NS, f'<GetProfiles xmlns="{_TRT_NS}"/>'))
     elif media_v2_url is None:
         media_attempts.append(
-            (f"{scheme}://{host_fmt}:{port}/onvif/media", _TRT_NS, f'<GetProfiles xmlns="{_TRT_NS}"/>')
+            (
+                f"{scheme}://{host_fmt}:{port}/onvif/media",
+                _TRT_NS,
+                f'<GetProfiles xmlns="{_TRT_NS}"/>',
+            )
         )
     if media_v2_url is not None:
         media_attempts.append(
@@ -842,12 +893,13 @@ async def _discover_on_port(
                 password=password,
                 timeout=timeout,
                 nonce_counts=nonce_counts,
-                wsse_created=wsse_created,
+                # Each Media endpoint must get its own chance to challenge for Digest.
+                wsse_created=None,
             )
         except (OSError, aiohttp.ClientError, TimeoutError):
             continue
         if p_status == 200:
-            found = _parse_profiles(p_xml, strict_source=strict_origin)
+            found = _parse_profiles(p_xml, strict_media_ns=ns if strict_origin else None)
             if found:
                 profiles = found
                 media_url = endpoint
@@ -918,9 +970,8 @@ async def _discover_on_port(
         multiple_sources = len(distinct_sources) > 1 or bool(
             distinct_sources and any(not p.source_token for p in profiles)
         )
-        if strict_origin or multiple_sources:
+        if multiple_sources:
             matched_sources: set[str] = set()
-            main_matched = False
             for profile in profiles:
                 prof_url, wsse_created = await _fetch_profile_uri(
                     session,
@@ -935,22 +986,15 @@ async def _discover_on_port(
                     nonce_counts=nonce_counts,
                     wsse_created=wsse_created,
                     uri_cache=uri_cache,
-                    ignore_advertised_credentials=strict_origin,
                 )
                 if prof_url and _same_stream_target(prof_url, stream_url):
-                    main_matched = True
-                    if not multiple_sources:
-                        break
                     if not profile.source_token:
                         return True, None
                     matched_sources.add(profile.source_token)
-            if not main_matched:
+            if len(matched_sources) != 1:
                 return True, None
-            if multiple_sources:
-                if len(matched_sources) != 1:
-                    return True, None
-                target_source = next(iter(matched_sources))
-                profiles = [p for p in profiles if p.source_token == target_source]
+            target_source = next(iter(matched_sources))
+            profiles = [p for p in profiles if p.source_token == target_source]
 
     candidates = select_substream_profiles(profiles, main_width=main_width)
     for profile in candidates:
