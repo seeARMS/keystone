@@ -40,6 +40,7 @@ export interface ServiceView {
   port?: string
   tone: Tone
   state: string
+  failureUnconfirmed?: boolean
   headline?: string
   headlineSub?: string
   headlineMono?: boolean
@@ -1020,6 +1021,7 @@ export function deriveServices(
     port: ":7443",
     ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
     ...(pinMismatch && { state: "Certificate mismatch" }),
+    failureUnconfirmed: dbState === "unreachable" && channelState.tone !== "error",
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
@@ -1245,7 +1247,7 @@ export function applyModelHealth(
   return {
     ...svc,
     ...(failing.length
-      ? { tone: "error" as const, state: "Failing" }
+      ? { tone: "error" as const, state: "Failing", failureUnconfirmed: false }
       : svc.tone === "error"
         ? {}
         : { tone: "warn" as const, state: "Degraded" }),
@@ -1282,9 +1284,10 @@ export function overviewSummary(status: KeystoneStatus): { subtitle: string; ado
 
 export function overallHealth(services: ServiceView[]): HealthView {
   const active = services.filter((s) => s.tone !== "off")
-  const failing = active.filter((s) => s.tone === "error")
+  const errors = active.filter((s) => s.tone === "error")
+  const failing = errors.filter((s) => !s.failureUnconfirmed)
   const warning = active.filter((s) => s.tone === "warn")
-  const attention = [...failing, ...warning]
+  const attention = [...errors, ...warning]
   const detail = `${active.length - attention.length} of ${active.length} services healthy`
   if (failing.length) {
     return {
@@ -1294,10 +1297,10 @@ export function overallHealth(services: ServiceView[]): HealthView {
       attention,
     }
   }
-  if (warning.length) {
+  if (attention.length) {
     return {
-      tone: "warn",
-      title: warning.length === 1 ? `${warning[0].title} needs attention` : `${warning.length} services need attention`,
+      tone: errors.length ? "error" : "warn",
+      title: attention.length === 1 ? `${attention[0].title} needs attention` : `${attention.length} services need attention`,
       detail,
       attention,
     }

@@ -639,6 +639,28 @@ describe("services", () => {
     expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
   })
 
+  it("keeps the unconfirmed session urgent without claiming a failure", () => {
+    const input: KeystoneStatus = { ...status, searchDb: { state: "unreachable" } }
+    const services = deriveServices(input, [], [])
+    expect(overallHealth(services)).toMatchObject({
+      tone: "error", title: "Find Anything needs attention", detail: "7 of 8 services healthy",
+    })
+
+    const broken = { ...input, control: { ...status.control, connected: false, lastError: "TLS handshake failed" } }
+    const health = overallHealth(deriveServices(broken, [], []))
+    expect(health.title).toBe("Protect control is failing")
+    expect(health.attention.map((s) => s.id)).toEqual(["control", "search"])
+  })
+
+  it.each([
+    { search: { connected: false, lastError: "Search channel failed." } },
+    { search: { connected: false, lastError: "Controller certificate pin mismatch: expected 123..." } },
+    { inference: { "clip:vision": { failing: true, consecutiveFailures: 3 } } },
+  ])("reports an independent Find Anything fault alongside an unconfirmed session (%#)", (fault) => {
+    const services = deriveServices({ ...status, ...fault, searchDb: { state: "unreachable" } }, [], [])
+    expect(overallHealth(services)).toMatchObject({ tone: "error", title: "Find Anything is failing" })
+  })
+
   it("directs a disconnected Find Anything pin mismatch to local inspection", () => {
     const lastError = "ClientOSError: Controller certificate pin mismatch: expected 123..., got 456..."
     const search = service("search", {
