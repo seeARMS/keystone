@@ -213,9 +213,11 @@ keystone doctor -c config.yaml --check-aiport-ip 192.0.2.51
 
 [Doctor](/docs/reference/cli/#check-aiport-ip) checks the primary AI Port's advertised IP and TCP `443` binding even when it is stopped. A successful check means the current user could bind and release that address on TCP `443`. It leaves the port free and makes no changes. Verify that Protect can reach the IP over the LAN. Loopback addresses are only useful for local tests.
 
-In the extra instance’s own config, enable only the AI Port and give it a separate state directory. Keep the primary instance’s state directory and identity intact.
+Create a separate `config-aiport-2.yaml` for the extra instance. Replace `192.0.2.10` with the primary instance’s `controller.host`. Give the extra AI Port its own state directory to keep the primary identity intact.
 
-```yaml title="config.yaml"
+```yaml title="config-aiport-2.yaml"
+controller:
+  host: 192.0.2.10
 state_dir: ./state-aiport-2
 device:
   enabled: false

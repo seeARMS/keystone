@@ -342,6 +342,20 @@ def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> bool
     return bound
 
 
+def _aiport_bind_addresses(host: str, port: int) -> set[str]:
+    try:
+        return {str(ipaddress.ip_address(host))}
+    except ValueError:
+        pass
+
+    # Like asyncio's TCP server, resolve hostnames and platform-specific IPv4 shorthand.
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    except (OSError, ValueError):
+        return set()
+    return {info[4][0] for info in infos}
+
+
 def _check_aiport_ip(cfg: Config, ip: str) -> int:
     try:
         address = ipaddress.IPv4Address(ip)
@@ -356,9 +370,22 @@ def _check_aiport_ip(cfg: Config, ip: str) -> int:
         if cfg.effective_aiport_advertise_ip == ip:
             print(f"FAIL  The primary AI Port already advertises {ip}", file=sys.stderr)
             return 1
+        port = cfg.aiport.mgmt_port
+        if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port):
+            port = int(port)
+        if type(port) is not int or not 0 <= port <= 65535:
+            print("FAIL  aiport.mgmt_port must be an integer from 0 to 65535", file=sys.stderr)
+            return 1
+        if not isinstance(cfg.aiport.bind_host or cfg.device.bind_host, str):
+            print("FAIL  The primary AI Port bind host must be a string", file=sys.stderr)
+            return 1
         bind_host = cfg.effective_aiport_bind_host or "0.0.0.0"
-        if cfg.aiport.mgmt_port == 443 and bind_host in ("0.0.0.0", "::", ip):
-            print(f"FAIL  The primary AI Port is configured to bind TCP 443 on {bind_host}", file=sys.stderr)
+        addresses = _aiport_bind_addresses(bind_host, port)
+        if not addresses:
+            print("FAIL  Cannot resolve the primary AI Port bind host", file=sys.stderr)
+            return 1
+        if port == 443 and addresses.intersection({"0.0.0.0", "::", ip}):
+            print(f"FAIL  The primary AI Port bind on {bind_host} conflicts with {ip}:443", file=sys.stderr)
             return 1
 
     if not _listener(f"Extra AI Port TCP at {ip}", ip, 443, socket.SOCK_STREAM):
