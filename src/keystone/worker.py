@@ -2018,6 +2018,10 @@ class WorkerService:
         cam = self._lookup_camera_config(camera_id)
         return tuple(cam.face_scan_rotations) if cam and cam.face_scan_rotations else ()
 
+    def _camera_face_scan_person_regions(self, camera_id: str) -> bool:
+        cam = self._lookup_camera_config(camera_id)
+        return cam is None or cam.face_scan_person_regions is not False
+
     def _camera_label(self, camera_id: str) -> str:
         cam = self._lookup_camera_config(camera_id)
         if cam and cam.name:
@@ -2746,7 +2750,10 @@ class WorkerService:
         if not self.faces_active or not frame_cache or not event_may_contain_people(body):
             return None
         assert self.faces is not None
-        boxes = collect_person_boxes(body, clip_start, clip_end)
+        camera_id = str(body.get("camera") or "")
+        boxes = []
+        if self._camera_face_scan_person_regions(camera_id):
+            boxes = collect_person_boxes(body, clip_start, clip_end)
         ordered: list[int] = []
         for ts in [*priority_ts, *sorted(frame_cache)]:
             if ts in frame_cache and ts not in ordered:
@@ -2757,7 +2764,7 @@ class WorkerService:
         ]
         try:
             return await self.faces.analyze_frames(
-                frames, rotations=self._camera_face_scan_rotations(str(body.get("camera") or ""))
+                frames, rotations=self._camera_face_scan_rotations(camera_id)
             )
         except Exception as exc:
             self.faces.last_error = str(exc)

@@ -1224,6 +1224,12 @@ class AiPortService:
                 return entry.face_confirms_person
         return False
 
+    def _camera_face_scan_person_regions(self, device_id: str) -> bool:
+        for entry in self._camera_config_entries(device_id):
+            if entry.face_scan_person_regions is not None:
+                return entry.face_scan_person_regions
+        return True
+
     def _camera_confidence_threshold(self, device_id: str) -> float | dict[str, float] | None:
         for entry in self._camera_config_entries(device_id):
             if entry.confidence_threshold is not None:
@@ -4209,6 +4215,8 @@ class AiPortService:
                 return None  # every visible person already has a sharp frontal face this event
         cam.last_face_scan = now_mono
         cam.last_face_scan_frame = cam.frames_analyzed
+        if not self._camera_face_scan_person_regions(cam.device_id):
+            regions = []  # people still trigger the scan, but only the full frame is searched
         rotations = self._camera_face_scan_rotations(cam.device_id)
         try:
             faces = await asyncio.to_thread(
