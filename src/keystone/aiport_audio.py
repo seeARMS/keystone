@@ -781,6 +781,7 @@ class AudioEventTracker:
         self.event_id = 0
         self.events_started = 0
         self._last_emit_mono = 0
+        self.exact_clocks: tuple[int, tuple[int, int, int]] | None = None
         self._last_payload_wall = 0
         self._last_payload_stream = 0
         self._last_payload_mono = 0
@@ -818,7 +819,7 @@ class AudioEventTracker:
         emit_wall = max(0, int(wall_ms) - backdate_ms)
         emit_stream = max(0, int(stream_ms) - backdate_ms)
         emit_mono = max(0, int(mono_ms) - backdate_ms)
-        if clamp_monotonic and self._has_emitted_in_session:
+        if clamp_monotonic and self._has_emitted_in_session and self.exact_clocks is None:
             emit_wall = max(self._last_payload_wall, emit_wall)
             emit_stream = max(self._last_payload_stream, emit_stream)
             emit_mono = max(self._last_payload_mono, emit_mono)
@@ -957,7 +958,7 @@ class AudioEventTracker:
             stream_ms,
             mono_ms,
             peak_rms,
-            backdate_ms=0 if was_active else back_ms,
+            backdate_ms=0 if was_active or self.exact_clocks is not None else back_ms,
         )
 
     def _apply_updates(

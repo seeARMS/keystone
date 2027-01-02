@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import shlex
 import shutil
@@ -27,7 +28,7 @@ from aiohttp.test_utils import make_mocked_request
 from PIL import Image
 from yarl import URL
 
-from keystone import aiport, aiport_flv, hw_probe
+from keystone import aiport, aiport_camera_clock, aiport_flv, hw_probe
 from keystone.aiport import AiPortService, PairedCameraState
 from keystone.aiport_basic_motion import BasicMotionPolicy
 from keystone.aiport_detector import (
@@ -47,7 +48,7 @@ from keystone.aiport_flv import (
     parse_flv_destination,
     redact_credentials,
 )
-from keystone.config import Config, OnvifMotionSource, load_config
+from keystone.config import CameraContextConfig, Config, OnvifMotionSource, load_config
 from keystone.discovery import build_discovery_response, parse_discovery_query
 from keystone.lpr import PlateDetection
 from keystone.tls import (
@@ -4786,10 +4787,59 @@ async def test_analyzer_closes_quiet_reentry_hold_without_inference(
     assert not cam.tracker.active
 
 
+@pytest.mark.parametrize("mode", ["auto", "off", '"off"', "AUTO"])
+def test_exact_frame_matching_per_camera(tmp_path, mode):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path}\ndevice:\n  advertise_ip: 127.0.0.1\ncameras:\n"
+        f'  "00:00:5e:00:53:01":\n    exact_frame_matching: {mode}\n'
+        "  cam_id:\n    exact_frame_matching: auto\n"
+        "  default:\n    name: Hall\n"
+    )
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
+    svc.config.cameras = load_config(path, use_env=False).cameras
+    svc._protect_camera_ids_by_mac[cam.device_id] = "cam_id"
+    expected = mode.lower() == "auto"
+    for key in ("default", "unlisted"):
+        assert not svc._exact_frame_matching(PairedCameraState(device_id=key, stream_url=""))
+    cam.relay = svc._create_camera_relay(cam)
+    assert cam.relay.exact_frame_matching is expected
+    svc.config.cameras["00:00:5e:00:53:01"].exact_frame_matching = None
+    assert svc._exact_frame_matching(cam) is expected
+    assert svc._create_substream_relay(cam, cam.stream_url).exact_frame_matching is expected
+    cam.relay = None
+    assert svc._exact_frame_matching(cam)
+
+
+@pytest.mark.parametrize("bad", ["on", "bogus", "true", "1"])
+def test_invalid_exact_frame_matching(tmp_path, bad):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"cameras:\n  cam_id:\n    exact_frame_matching: {bad}\n")
+    with pytest.raises(ValueError, match=r"cameras\.cam_id\.exact_frame_matching"):
+        load_config(path, use_env=False)
+
+
+def _sample_times(*pts, direct=False):
+    stream = asyncio.StreamReader()
+    if direct:
+        stream.feed_data(b"#tb 0: 1/90000\n0, 0, 0, 1, 1, 0x00\n")
+    for index, ms in enumerate(pts):
+        stream.feed_data(f"keystone_frame {index} {ms} 1/1000\n".encode())
+    stream.feed_eof()
+    return stream
+
+
+@pytest.mark.parametrize("mode,calibrate", [("off", False), ("auto", False), ("auto", True)])
 @pytest.mark.parametrize("with_relay", [False, True])
 @pytest.mark.parametrize("input_stall_s", [0, 15])
-async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s):
+async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeypatch, with_relay, input_stall_s, mode, calibrate):
     svc, cam = _analyzer_camera(tmp_path)
+    exact = mode == "auto"
+    svc.config.cameras[cam.device_id] = CameraContextConfig(exact_frame_matching=mode)
+    svc.config.aiport.camera_clock = "ALL" if calibrate else ""
+    monkeypatch.setattr(aiport_camera_clock, "time", SimpleNamespace(
+        time_ns=lambda: 100_000_000_000, monotonic_ns=lambda: 100_000_000_000,
+    ))
     cam.tracker.stationary_timeout_ms = 120_000
     svc._started_at = 90.0
     svc._clock_offset_ms = 250
@@ -4830,9 +4880,10 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
         return [Detection("person", 0.95, (100, 200, 200, 600), (0.1, 0.2, 0.3, 0.8))]
 
     monkeypatch.setattr(svc.detector, "detect", detect)
+    stderr = _sample_times(0, *([20_000 + input_stall_s * 1000] * burst_frames), direct=True) if exact else None
     proc = SimpleNamespace(
         stdout=SimpleNamespace(read=next_frame),
-        stderr=None,
+        stderr=stderr,
         returncode=0,
         wait=AsyncMock(return_value=0),
     )
@@ -4850,6 +4901,13 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     assert event["edgeType"] == "enter"
     assert now == 120.0 + input_stall_s + 20 * burst_frames
     assert event["clockWall"] == 120_250 + input_stall_s * 1000
+    args = asyncio.create_subprocess_exec.await_args.args
+    assert ("framecrc" in args) is exact
+    assert ("-write_prft" in args) is calibrate
+    if exact:
+        assert event["clockStream"] == 20_000 + input_stall_s * 1000
+        assert all(call.kwargs["wall_ms"] == event["clockWall"] for call in update.call_args_list)
+        return
     assert event["clockStream"] == (40_000 if with_relay else 30_000) + input_stall_s * 1000
     if input_stall_s:
         old, corrected = [call.kwargs["clock_epoch"] for call in update.call_args_list[:2]]
@@ -4863,13 +4921,17 @@ async def test_analyzer_stamps_detection_before_slow_inference(tmp_path, monkeyp
     ("frames", None), ("frames", 100_000), ("onvif_live", None), ("onvif_replay", None),
     ("frames_after_pause", None), ("frames_after_pause", 100_000), ("frames_after_pause", 121_000),
 ])
+@pytest.mark.parametrize("mode,calibrate", [("off", False), ("auto", False), ("auto", True)])
 async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
-    tmp_path, monkeypatch, source, last_tracked_wall_ms
+    tmp_path, monkeypatch, source, last_tracked_wall_ms, mode, calibrate
 ):
     """Frames that queued during slow inference used to carry the time they were read."""
     onvif = source.startswith("onvif_")
     anchored = source == "frames_after_pause"
     svc, cam = _analyzer_camera(tmp_path, camera_motion_events="auto" if onvif else "off")
+    exact = mode == "auto"
+    svc.config.cameras[cam.device_id] = CameraContextConfig(exact_frame_matching=mode)
+    svc.config.aiport.camera_clock = "ALL" if calibrate else ""
     svc.config.acceleration.ffmpeg_hwaccel = "none"
     svc.config.aiport.snapshot_max_width = 0
     cam.tracker.stationary_timeout_ms = 120_000
@@ -4893,6 +4955,9 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
         for ts_ms in (48_000, 49_000, 50_000)
     ]
     relay.last_stream_clock_ms, relay.last_wall_clock_ms = 50_000, 100_250
+    if exact:
+        relay._camera_clock = aiport.CameraClock(exact_frame_matching=True)
+        relay._camera_clock.origin_ms, relay._camera_clock.mono_origin_ms = 50_250, 50_000
     if anchored:
         relay._gop_anchors.extend((ts, ts + 50_250) for ts, _ in relay._gop)
         relay.last_video_stream_clock_ms, relay.last_video_wall_clock_ms = 50_000, 100_250
@@ -4927,7 +4992,7 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
                 # we're about to analyze still comes from the pre-pause GOP.
                 relay.last_video_stream_clock_ms, relay.last_video_wall_clock_ms = 65_000, 120_250
                 relay.last_stream_clock_ms, relay.last_wall_clock_ms = 65_400, 120_250
-                assert svc._camera_clocks(cam, now) == (120_250, 65_000)
+                assert svc._camera_clocks(cam, now) == (120_250, 70_000 if exact else 65_000)
             else:
                 relay.last_stream_clock_ms, relay.last_wall_clock_ms = 70_400, 120_250
             for ts_ms in range(50_500, 65_001 if anchored else 70_001, 500):
@@ -4947,7 +5012,8 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
         assert args[args.index("-i") + 1] == "pipe:0"
         stdin = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), is_closing=lambda: False, transport=None)
         return SimpleNamespace(
-            stdin=stdin, stdout=SimpleNamespace(read=next_frame), stderr=None,
+            stdin=stdin, stdout=SimpleNamespace(read=next_frame),
+            stderr=_sample_times(48_000, 49_000) if exact else None,
             returncode=0, wait=AsyncMock(return_value=0),
         )
 
@@ -4957,7 +5023,7 @@ async def test_relay_fed_analyzer_stamps_queued_frames_at_their_recording_time(
 
     fn, event = send.await_args_list[0].args
     assert (fn, event["edgeType"]) == ("EventSmartDetect", "enter")
-    if replaying:
+    if exact or replaying:
         # The last picture before the sample midpoint (49.5 s) had PTS 49 s.
         assert (event["clockWall"], event["clockStream"]) == (99_250, 49_000)
     elif anchored:
@@ -5304,7 +5370,7 @@ async def test_live_analyzer_skips_to_newest_when_camera_clock_stops_working(clo
     stream = asyncio.StreamReader()
     dropped = Mock()
     pts_clock = SimpleNamespace(calibrated=False, failed=False)
-    media_clock = SimpleNamespace(calibrated=True)
+    media_clock = SimpleNamespace(calibrated=True, origin_ms=None)
     local = SimpleNamespace(camera_clock=media_clock, overflowed=False, frame_timing=lambda *_: None)
     reader = aiport._AnalyzerFrameReader(
         stream, lambda _: (0, 0, 0), dropped, local=local, camera_clock=pts_clock, detect_fps=2,
@@ -7566,6 +7632,36 @@ async def test_flv_sink_backoff_and_close_sinks_keep_motion_video_until_stop(mon
         assert replay.source_ended is True
 
 
+@pytest.mark.parametrize("override", [None, "off", "false", '"false"', "adaptive", "UTC"])
+def test_per_camera_clock(tmp_path, override):
+    setting = f"camera_clock: {override}" if override else ""
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        'cameras:\n  "00:00:5e:00:53:01": {name: Entry}\n'
+        f"  cam_id: {{{setting}}}\n  default: {{name: Hall}}\n"
+    )
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301")
+    svc.config.cameras = load_config(path, use_env=False).cameras
+    svc._protect_camera_ids_by_mac[cam.device_id] = "cam_id"
+    assert svc._create_camera_relay(cam).utc is (override == "UTC")
+    assert svc._create_substream_relay(cam, cam.stream_url).utc is (override == "UTC")
+    for target in ("", "ALL", cam.device_id, "OTHER", "UTC"):
+        svc.config.aiport.camera_clock = target
+        inherited = target in ("ALL", cam.device_id)
+        assert (svc._clock_mode(cam.device_id) != "off") == (override in ("adaptive", "UTC") if override else inherited)
+        assert svc._clock_mode("default") == ("adaptive" if target == "ALL" else "off")
+    svc.config.cameras["00:00:5e:00:53:01"].camera_clock = "off"
+    assert svc._clock_mode(cam.device_id) == "off"
+
+
+@pytest.mark.parametrize("bad", ["on", "bogus", "true", "1", "relative"])
+def test_invalid_camera_clock(tmp_path, bad):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"cameras:\n  cam_id:\n    camera_clock: {bad}\n")
+    with pytest.raises(ValueError, match=r"cameras\.cam_id\.camera_clock"):
+        load_config(path, use_env=False)
+
+
 async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
     tmp_path: Path, monkeypatch
 ):
@@ -7620,6 +7716,10 @@ async def test_ui_stream_control_pairs_unifi_camera_from_protect_restream(
         "UiStreamControl", {**pair, "deviceID": "AABBCCDDEE00", "ip": "2001:db8::1"}
     )
     assert svc._cameras["AABBCCDDEE00"].stream_url == "rtsp://[2001:db8::1]:7447/streamtoken"
+
+    svc.config.cameras["AABBCCDDEEFF"] = CameraContextConfig(camera_clock="utc")
+    await svc._dispatch_rpc("UiStreamControl", pair)
+    assert svc._cameras["AABBCCDDEEFF"].stream_url.endswith("/streamtoken?disableVideoAsRtcp=true")
 
     # Unpairing stops it like an ONVIF camera
     reply = await svc._dispatch_rpc(
@@ -9378,3 +9478,210 @@ def test_aiport_smart_detect_settings_silent_when_zones_have_no_object_types(
         )
     assert cam.enabled_types == set()
     assert not [rec for rec in caplog.records if rec.levelname == "WARNING"]
+
+
+async def _encode_timing_clip(clip, video, audio, *options):
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", video, "-f", "lavfi", "-i", audio,
+        "-c:v", "libx264", *options, clip, stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    if b"Unknown encoder" in err:
+        pytest.skip("requires FFmpeg test encoders")
+    assert proc.returncode == 0, err
+
+
+async def _run_timing_clip(monkeypatch, clip, capture, *, camera_clock=False):
+    """Check the real RTSP input options before substituting a generated file."""
+    launch = asyncio.create_subprocess_exec
+
+    async def file_input(*args, **kwargs):
+        _assert_rtsp_input(args, "rtsp://camera.invalid/live")
+        assert args.index("-copyts") < args.index("-i")
+        if "-c:a" in args and args[args.index("-c:a") + 1] == "aac":
+            assert args[args.index("-b:a") + 1] == "64k"
+        return await launch(*args[:args.index("-fflags")], "-i", clip, *args[args.index("-i") + 2:], **kwargs)
+
+    relay = aiport_flv.FlvStreamRelay(
+        ffmpeg_path="ffmpeg", device_id="TEST", rtsp_url="rtsp://camera.invalid/live",
+        camera_clock=camera_clock, exact_frame_matching=True, local_consumers_wanted=lambda: True,
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", file_input)
+    monkeypatch.setattr(relay, "_publish_local", capture)
+    with pytest.raises(asyncio.IncompleteReadError):
+        await asyncio.wait_for(relay._stream_once(), 10)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+@pytest.mark.parametrize("rate", [16000, 44100, 48000])
+async def test_exact_audio_preserves_packet_times(tmp_path, monkeypatch, rate):
+    launch = asyncio.create_subprocess_exec
+    clip = str(tmp_path / "audio.mp4")
+    await _encode_timing_clip(
+        clip, "color=s=64x64:r=15:d=1", f"sine=sample_rate={rate}:duration=1",
+        "-output_ts_offset", "45", "-bf", "0", "-c:a", "aac",
+    )
+    probe = await launch(
+        "ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=pts",
+        "-of", "csv=p=0", clip, stdout=asyncio.subprocess.PIPE,
+    )
+    pts, _ = await probe.communicate()
+    ticks = pts.splitlines()
+    # Resampling preserves the start time but changes the number of AAC packets.
+    start = round(int(ticks[0]) * 48000 / rate)
+    expected = [start + i * 1024 for i in range(math.ceil(len(ticks) * 48000 / rate))]
+
+    def capture(kind, wire, ts, *, audio_clock=None, **kwargs):
+        if audio_clock:
+            assert audio_clock.rate == 48000
+            assert ts == (audio_clock.last_dts + 24) // 48
+            observed.append(audio_clock.last_dts)
+
+    observed = []
+    await _run_timing_clip(monkeypatch, clip, capture)
+    assert observed == expected
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="requires FFmpeg")
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("rate", ["5", "15", "15000/1001", "30", "30000/1001", "60", "variable"])
+@pytest.mark.parametrize("b_frames", [0, 2])
+async def test_relay_keeps_source_picture_times(tmp_path, monkeypatch, rate, enabled, b_frames):
+    """Check real FLV timestamps against independent source PTS, including AAC priming."""
+    launch = asyncio.create_subprocess_exec
+    clip = str(tmp_path / "source.mp4")
+    fps = "30" if rate == "variable" else rate
+    # Distinct gray levels let us identify the picture even after B-frame reordering.
+    shades = rate == "15" and b_frames
+    source = "nullsrc=s=96x64:r=15:d=1,geq=lum=16+14*N:cb=128:cr=128" if shades else f"testsrc2=s=96x64:r={fps}:d=1"
+    cadence = ["-vf", r"select=lt(n\,15)+gte(n\,15)*not(mod(n\,2))", "-fps_mode", "vfr"]
+    await _encode_timing_clip(
+        clip, source, "sine=sample_rate=48000:duration=1", *(cadence if rate == "variable" else []),
+        "-x264-params", "b-adapt=0:scenecut=0", "-bf", str(b_frames), "-video_track_timescale", "90000", "-c:a", "aac",
+    )
+    probe = await launch(
+        "ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "frame=pts",
+        "-of", "json", clip, stdout=asyncio.subprocess.PIPE,
+    )
+    frames, _ = await probe.communicate()
+    expected = [(frame["pts"] + 45) // 90 for frame in json.loads(frames)["frames"]]
+    assert expected[0] == 0
+
+    arrival_ms = 1_700_000_000_500
+    monkeypatch.setattr("time.time_ns", lambda: arrival_ms * 1_000_000)
+    observed, video = [], []
+
+    def capture(kind, wire, ts, *, wall_ms=None, audio_clock=None):
+        if kind == 8 and wire[12] == 1:
+            assert audio_clock is not None and audio_clock.last_dts is not None
+        if shades and kind == 9 and wire[12] != 2:
+            video.append(build_flv_tag(kind, wire[11:-4], ts + 37_123, extended=False))
+        if kind == 9 and wire[12] == 1:
+            composition = int.from_bytes(wire[13:16], "big", signed=True)
+            observed.append(wall_ms + composition - arrival_ms)
+
+    await _run_timing_clip(monkeypatch, clip, capture, camera_clock=enabled)
+    assert sorted(observed) == expected
+    if shades:
+        assert observed != expected  # Packet order differs from presentation order.
+        data = b"FLV\x01\x01\0\0\0\x09\0\0\0\0" + b"".join(video)
+        for shared in (True, False):
+            await _check_sampled_pictures(launch, data, shared)
+
+
+async def _check_sampled_pictures(launch, data, shared):
+    args = aiport.build_analyzer_ffmpeg_args(
+        ffmpeg_path="ffmpeg", stream_url="pipe:0", stdin_flv=shared, detect_fps=3, analyze_max_width=64,
+    )
+    timestamps = aiport.CameraClock(exact_frame_matching=True)
+    args = timestamps.frame_stats_args([args[0], "-copyts", *args[1:]])
+    timestamps.configure_timing(args, direct=False)
+    decoder = await launch(
+        *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    jpeg, stats = await decoder.communicate(data)
+    assert decoder.returncode == 0, stats
+    stream = asyncio.StreamReader()
+    stream.feed_data(stats)
+    stream.feed_eof()
+    await timestamps.read_stderr(stream)
+    tags = _standard_flv_tags(data)
+    pts = sorted(t + int.from_bytes(body[2:5], "big", signed=True) for k, t, body in tags if body[1] == 1)
+    frames = list(aiport.iter_jpeg_frames(bytearray(jpeg)))
+    assert len(frames) >= 3
+    for frame in frames:
+        shade = Image.open(BytesIO(frame)).getpixel((32, 32))[0]
+        assert timestamps.frame_times.get_nowait() == pts[round(shade * 219 / (255 * 14))]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires FFmpeg")
+@pytest.mark.parametrize("rate", [16000, 44100, 48000])
+async def test_exact_transcode_pcm_gap_and_silence_transition(tmp_path, monkeypatch, rate):
+    clip = str(tmp_path / "source.nut")
+    await _encode_timing_clip(
+        clip, "color=s=64x64:r=10:d=4", f"aevalsrc=if(lt(t\\,0.975)\\,0\\,0.2*sin(2*PI*440*t)):s={rate}:d=2",
+        "-af", f"asetnsamples=n={rate // 100}:p=0,asetpts=PTS+gte(N\\,{rate * 97 // 100})*2/TB",
+        "-output_ts_offset", "45", "-bf", "0", "-c:a", "pcm_s16le",
+    )
+    spans, video = [], []
+
+    def capture(kind, wire, ts, *, audio_clock=None, **kwargs):
+        if audio_clock:
+            spans.extend(audio_clock.spans)
+        if kind == 9:
+            video.append(ts)
+
+    await _run_timing_clip(monkeypatch, clip, capture)
+    assert max(video) >= 48_800
+    sample = 48000 * 975 // 1000 - 1
+    for pts, count, hz in spans:
+        assert hz == 48000
+        if sample < count:
+            assert round((pts + sample) * 1000 / hz) == 47_975
+            break
+        sample -= count
+    else:
+        pytest.fail("Missing alarm sample")
+
+
+@pytest.mark.parametrize("exact", [False, True])
+@pytest.mark.parametrize("step", [2000, -2000])
+async def test_utc_motion_edge_follows_picture_after_wall_step(tmp_path, monkeypatch, exact, step):
+    svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
+    svc.config.cameras[cam.device_id] = CameraContextConfig(
+        camera_clock="utc", exact_frame_matching="auto" if exact else "off",
+    )
+    clock = aiport.CameraClock(utc=True, exact_frame_matching=exact)
+    clock.origin_ms, clock.mono_origin_ms = 1_100_000, 100_000
+    clock.using_utc = clock._origin_locked = True
+    clock.packet_ready.set()
+    monkeypatch.setattr(aiport, "CameraClock", lambda **kwargs: clock)
+    now = 100
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1000 + now))
+    cam.motion_edges.append((True, 101_500))
+    seen = []
+    apply_edges = svc._apply_motion_edges
+
+    async def observe(camera, **kwargs):
+        result = await apply_edges(camera, **kwargs)
+        seen.append((kwargs["frame_mono_ms"], camera.tracker.camera_motion))
+        return result
+
+    async def read(_size):
+        nonlocal now
+        if now == 103:
+            svc._cameras.clear()
+            return b""
+        clock.frame_times.put_nowait((now - 100) * 1000)
+        if now == 101:
+            svc._clock_offset_ms += step
+        now += 1
+        return _make_jpeg()
+
+    monkeypatch.setattr(svc, "_apply_motion_edges", observe)
+    monkeypatch.setattr(svc.detector, "detect", AsyncMock(return_value=[]))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    assert seen[:3] == [(100000, None), (101000, None), (102000, True)]

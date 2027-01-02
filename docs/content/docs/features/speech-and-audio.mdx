@@ -140,7 +140,7 @@ aiport:
   audio_vad_auto_download: true     # Fetch the pinned, SHA-256-verified model on first use
   audio_vad_threads: 1              # One shared ONNX session for all cameras
   audio_vad_threshold: 0.55         # Speech probability needed to start (and keep, minus 0.15) an event
-  audio_vad_min_speech_ms: 600      # Sustained speech before "enter" (start time is backdated by this)
+  audio_vad_min_speech_ms: 600      # Sustained speech before "enter". Exact matching uses the confirmation sample without backdating.
   audio_vad_hangover_ms: 2000       # Silence that ends a speech event
   audio_vad_max_event_seconds: 90   # Split very long conversations into separate events
   audio_vad_min_dbfs: -45.0         # Noise-floor gate (dBFS; -90 disables) skipping quiet mic hiss

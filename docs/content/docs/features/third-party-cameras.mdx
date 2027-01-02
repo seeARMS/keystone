@@ -290,6 +290,16 @@ See the [example configuration](https://github.com/seeARMS/keystone/blob/main/co
 
 When inference can't keep up with live video, Keystone skips superseded frames and analyzes the newest available frame. It backdates detections to account for decoder lag, using video timestamps from the relay or estimating lag from frame arrivals on direct RTSP streams, such as H.265 without VA-API re-encoding. If a decoder still falls far behind, Keystone logs a warning and restarts it to catch up with live video.
 
+Set `exact_frame_matching` to `"auto"` under a camera's MAC address or Protect ID to use the presentation timestamp of each analyzed picture. Omitting the setting or choosing `"off"` keeps the timing behavior described above. An explicit MAC setting takes precedence over the Protect ID.
+
+```yaml
+cameras:
+  "02:00:00:00:00:01":
+    exact_frame_matching: "auto"
+```
+
+With exact matching, audio analysis retains gaps within encoded packets. The first video packet establishes the default wall-clock origin for each input. Recording, local video, audio and replay share that input's timeline. An independent RTSP reader establishes its own timeline. The separate `aiport.camera_clock` setting still controls relative camera clock calibration. If the decoder loses the association between pictures and timestamps, Keystone restarts the reader.
+
 The dashboard's **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. [Hardware acceleration](/docs/hardware/intel/) can help the host keep up. Home Assistant's `lite` profile uses `yolox_tiny` at 640 pixels wide and disables the separate 1920-pixel snapshot output. Elsewhere, set the same in `config.yaml`:
 
 ```yaml title="config.yaml"
@@ -302,6 +312,14 @@ aiport:
 ### Camera clock (experimental) [#camera-clock]
 
 To try camera-based timestamps for AI Port detections, set `aiport.camera_clock: ALL` in `config.yaml` or set `KEYSTONE_AIPORT_CAMERA_CLOCK=ALL`. Quote a single camera device ID in YAML to limit the experiment to that camera. Leave the setting empty to use the default timing above. Compatible RTSP streams supply relative timestamps, and Keystone falls back to the default timing when it cannot calibrate.
+
+To override the global setting for one camera, set `camera_clock` under its paired MAC address or Protect ID. A MAC setting takes priority. Looking up a Protect ID requires `controller.api_key`. If the ID arrives after pairing and changes the timing settings, Keystone restarts that camera's readers together and restores its active channels.
+
+- `"off"` or `false` disables camera clock calibration, even under `ALL`.
+- `adaptive` uses relative calibration when available.
+- `utc` tries to map video timestamps to the camera's UTC clock. Use it with cameras that keep accurate time and send absolute RTCP sender reports. Each input calibrates independently.
+
+In `utc` mode, local decoding can start on the first keyframe while recording waits up to 500 ms for a reference. Keystone rejects UTC if any usable startup sample would put a picture more than 250 ms ahead of receipt. On fallback, recording keeps its first-packet origin. Detections can use relative calibration when available. With `exact_frame_matching: auto`, detections on the same input follow the recording clock even on fallback. Keystone retries UTC on reconnect.
 
 Once the camera clock calibrates, Keystone processes short bursts in order. It buffers up to two seconds of sampled frames, with a limit of 32 frames per camera. If a burst exceeds that limit or the oldest queued frame has waited two seconds, Keystone skips to the newest frame. During catch-up it skips intermediate frames that lack a calibrated timestamp. The newest frame can fall back to the default timing.
 
