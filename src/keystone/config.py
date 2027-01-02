@@ -330,6 +330,7 @@ class CameraContextConfig:
     substream_discovery: bool | None = None
     face_scan_interval_until_face: float | None = None
     face_confirms_person: bool | None = None
+    face_scan_person_regions: bool | None = None
 
 
 def lookup_camera_config(
@@ -811,6 +812,10 @@ class Config:
             entry.face_confirms_person = _parse_camera_bool(
                 entry.face_confirms_person,
                 field_name=f"cameras.{key}.face_confirms_person",
+            )
+            entry.face_scan_person_regions = _parse_camera_bool(
+                entry.face_scan_person_regions,
+                field_name=f"cameras.{key}.face_scan_person_regions",
             )
             entry.confidence_threshold = _parse_camera_confidence_threshold(
                 entry.confidence_threshold,
@@ -1470,6 +1475,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_rotations=entry.get("face_scan_rotations", []),
                 face_scan_interval_until_face=entry.get("face_scan_interval_until_face"),
                 face_confirms_person=entry.get("face_confirms_person"),
+                face_scan_person_regions=entry.get("face_scan_person_regions"),
                 confidence_threshold=entry.get("confidence_threshold"),
                 substream_discovery=entry.get("substream_discovery"),
             )

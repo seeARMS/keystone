@@ -847,6 +847,43 @@ async def test_aiport_face_scan_rotations_per_camera_and_default_off(tmp_path):
     assert rec.calls == [(1, ()), (1, (90,)), (1, (60, 90))]
 
 
+async def test_aiport_face_scan_person_regions_per_camera_and_default_on(tmp_path):
+    frame = _jpeg()
+    face = _face((300, 100, 350, 150), _unit(61), image=frame)
+    rec = _FakeFaceRecognizer([face])
+    svc = _aiport(tmp_path, recognizer=rec)
+    svc.config.cameras["02:11:22:33:44:AA"] = CameraContextConfig(face_scan_person_regions=False)
+    svc.config.cameras["02:11:22:33:44:BB"] = CameraContextConfig(face_scan_person_regions=True)
+    for protect_id in ("6b039e9301c6cf03e415a5bb", "6b039e9301c6cf03e415a5dd"):
+        svc.config.cameras[protect_id] = CameraContextConfig(face_scan_person_regions=False)
+    svc._update_camera_names(
+        [
+            {"id": "6b039e9301c6cf03e415a5bb", "mac": "02:11:22:33:44:BB", "name": "Dual"},
+            {"id": "6b039e9301c6cf03e415a5dd", "mac": "02:11:22:33:44:DD", "name": "ProtectOnly"},
+        ]
+    )
+
+    people = [
+        Detection("person", 0.9, (450, 180, 150, 700), (0.45, 0.18, 0.60, 0.88)),
+        Detection("person", 0.8, (100, 180, 150, 700), (0.10, 0.18, 0.25, 0.88)),
+    ]
+    regions = {}
+    for suffix in ("CC", "AA", "BB", "DD"):
+        dev_id = f"0211223344{suffix}"
+        cam = PairedCameraState(device_id=dev_id, stream_url="rtsp://x", enabled_types={"person", "face"})
+        cam.tracker = SmartDetectTracker(
+            device_id=dev_id, snapshots=SnapshotRingBuffer(), allowed_types=set(cam.enabled_types)
+        )
+        # An empty frame is never scanned, with or without the crops.
+        assert await svc._maybe_scan_faces(cam, [], frame, 100.0) is None
+        assert await svc._maybe_scan_faces(cam, people, frame, 100.0) == [face]
+        (call,) = rec.calls
+        regions[suffix] = len(call[1])
+        rec.calls.clear()
+    # The MAC entry wins over the Protect ID entry, and other cameras keep one crop per person.
+    assert regions == {"CC": 2, "AA": 0, "BB": 2, "DD": 0}
+
+
 def test_yolox_detector_confidence_threshold_override_leaves_default_unchanged(tmp_path):
     det = YoloxDetector(model_dir=tmp_path, auto_download=False, confidence_threshold=0.45)
 

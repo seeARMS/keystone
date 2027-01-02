@@ -88,6 +88,19 @@ On close-range cameras where subjects only face the lens for 0.5–1.5 seconds (
 
 Both options need Person detection as well as Face enabled for the camera in Protect.
 
+### Close-range cameras [#close-range-cameras]
+
+Each face scan searches the full frame, then a head-and-shoulders crop around each person. The crops find small, distant faces that the full-frame pass misses. In an elevator, a small lobby or a similar close-range view, faces are already large in the full frame, so the crops mostly repeat work. Turn them off under that camera's [`cameras:`](/docs/reference/configuration/core/#cameras) entry:
+
+```yaml title="config.yaml"
+cameras:
+  cam_elevator:
+    name: Elevator
+    face_scan_person_regions: false # search only the full frame; default true
+```
+
+A scan then runs one detector pass, plus one for each `face_scan_rotations` angle, however many people are in view. This applies to AI Port and AI Key, and doesn't change when Keystone scans. If faces stop appearing in Protect after the change, remove the option.
+
 ## OpenCV Zoo models [#opencv-zoo]
 
 To use the OpenCV Zoo models instead of InsightFace:
