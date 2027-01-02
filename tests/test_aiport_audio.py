@@ -107,7 +107,7 @@ from keystone.aiport_flv import (
     terminate_process,
 )
 from keystone.brand import env_var
-from keystone.config import Config, load_config
+from keystone.config import CameraContextConfig, Config, load_config
 
 CAM = "AABBCCDDEEFF"
 PROTECT_AUDIO_TYPES = {
@@ -518,7 +518,7 @@ if url == "pipe:0":
         assert tag_header[0] == 8
         assert source.read(int.from_bytes(tag_header[1:4], "big")).hex() == expected
         source.read(4)
-    url = "speech-hold"
+    url = "relay-eof" if "-xerror" in sys.argv else "speech-hold"
 def write(seconds, amp):
     n = int(16000 * seconds)
     out.write(struct.pack("<%dh" % n, *[int(amp * 32767 * math.sin(i * 0.2)) for i in range(n)]))
@@ -529,7 +529,20 @@ elif "speech-hold" in url:
     write(0.3, 0.0); write(1.5, 0.6)
     while True:
         write(0.25, 0.6); time.sleep(0.05)
+elif url == "relay-eof":
+    write(1.6, 0.6)
+elif "packet-gap" in url:
+    print("#tb 0: 1/1000", "0, 45000, 45000, 1, 1, 0x00", sep="\\n", file=sys.stderr)
+    edges = [0, 513, 4095, 4608, 8000, 15600, 15999, 20300, 25473]
+    for n, (i, j) in enumerate(zip(edges, edges[1:])):
+        pts = 720008 + i + (32000 if i >= 15600 else 0)
+        print(f"keystone_frame {n} {pts} 1/16000 {j-i}", file=sys.stderr, flush=True)
+    write(25473 / 16000, 0.6)
 elif "speech-eof" in url:
+    if "framecrc" in sys.argv:
+        print("#tb 0: 1/1000", "0, 45000, 45000, 1, 1, 0x00", sep="\\n", file=sys.stderr)
+        for i in range(0, int(1.6 * 16000), 4096):
+            print(f"keystone_frame {i // 4096} {720000 + i} 1/16000 {min(4096, 25600 - i)}", file=sys.stderr, flush=True)
     write(0.3, 0.0); write(1.2, 0.6); write(0.1, 0.0)
 """
 
@@ -751,9 +764,13 @@ async def test_change_audio_events_settings_starts_and_stops_vad(tmp_path: Path)
     gate.set()
 
 
-async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path):
+@pytest.mark.parametrize("mode", ["off", "auto"])
+@pytest.mark.parametrize("calibrate", [False, True])
+async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path, mode, calibrate):
     vad = _FakeVad()
     svc = _service(tmp_path, fake_vad=vad)
+    svc.config.cameras[CAM] = CameraContextConfig(exact_frame_matching=mode)
+    svc.config.aiport.camera_clock = "ALL" if calibrate else ""
     sent = _capture(svc)
     cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/speech-eof", audio=True)
     svc._cameras[CAM] = cam
@@ -765,9 +782,82 @@ async def test_real_loop_emits_enter_and_flushes_leave_on_eof(tmp_path: Path):
     _assert_protect_payload(events[1], "leave")
     assert events[0]["eventId"] == events[1]["eventId"] == 1
     assert events[0]["clockWall"] <= events[1]["clockWall"]
+    if mode == "auto":
+        assert 45_000 <= events[0]["clockStream"] <= events[1]["clockStream"] <= 46_600
+        assert len({e["clockWall"] - e["clockStream"] for e in events[:2]}) == 1
     assert vad.prepared >= 1
     await svc._stop_camera_pipelines(cam)
     assert cam.audio_vad_task is None
+
+
+async def test_exact_audio_packet_gap(tmp_path: Path):
+    from unittest.mock import Mock
+
+    svc = _service(tmp_path, vad_yamnet_verify=False)
+    svc.config.cameras[CAM] = CameraContextConfig(exact_frame_matching="auto")
+    sent = _capture(svc)
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam/packet-gap", audio=True)
+    svc._cameras[CAM] = cam
+    tracker = cam.audio_tracker = svc._new_audio_tracker(cam)
+    tracker.update_speech = Mock(wraps=tracker.update_speech)
+    tracker.update_alarms = Mock(wraps=tracker.update_alarms)
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(1, enableAlrmBark=1))
+    await _wait_for(lambda: any(e.get("alrmSpeak") == "leave" for e in _audio(sent)))
+    await svc._stop_camera_pipelines(cam)
+
+    def expected(end):
+        return 45000 + (end + 15) // 16 + (2000 if end > 15600 else 0)
+
+    hop = svc.config.aiport.audio_alarms_hop_ms * 16
+    for method, ends in ((tracker.update_speech, range(512, 25474, 512)),
+                         (tracker.update_alarms, range(15600, 25474, hop))):
+        assert [c.kwargs["stream_ms"] for c in method.call_args_list] == [expected(i) for i in ends]
+    events = _audio(sent)
+    assert [e["clockStream"] for e in events] == sorted(e["clockStream"] for e in events)
+    assert events[0]["clockStream"] == expected(19 * 512)  # 600 ms threshold
+    assert events[-1]["clockStream"] == expected(25088)
+    assert len({e["clockWall"] - e["clockStream"] for e in events}) == 1
+
+
+@pytest.mark.parametrize(("skip", "expected"), [(0, 46515), (2, 48558)])
+async def test_exact_audio_relay_join_and_gap(tmp_path: Path, skip, expected):
+    from keystone.aiport_flv import (
+        FlvStreamRelay,
+        LocalFlvSubscription,
+        _AacSampleClock,
+        build_flv_tag,
+    )
+
+    svc = _service(tmp_path, vad_yamnet_verify=False)
+    svc.config.aiport.audio_vad_min_speech_ms = 1536
+    svc.config.cameras[CAM] = CameraContextConfig(exact_frame_matching="auto")
+    relay = FlvStreamRelay(ffmpeg_path="ffmpeg", device_id=CAM, rtsp_url="rtsp://cam", exact_frame_matching=True)
+    clock = relay._camera_clock = aiport_mod.CameraClock(exact_frame_matching=True)
+    clock.origin_ms, clock.mono_origin_ms, clock.flv_offset_ms = 100000, 20000, 0
+    clock.flv_ready.set()
+    relay._aac_sequence = bytes.fromhex("af001190")
+    sub = LocalFlvSubscription(relay, 8)
+    aac = _AacSampleClock()
+    for i in range(80):
+        if i == skip:
+            relay._local_subscribers.add(sub)
+            relay._bootstrap_local(sub)
+        # 72 packets at 48 kHz end exactly at the speech threshold.
+        ms = 44979 + i * 1024 // 48 + (2000 if i >= 72 else 0)
+        aac.advance(ms)
+        relay._publish_local(8, build_flv_tag(8, bytes.fromhex("af0142"), ms, extended=False), ms, audio_clock=aac)
+    sub._queue.put_nowait(None)
+    relay.subscribe_local = lambda **kw: sub
+    svc._local_flv_relay = lambda cam: relay
+    cam = PairedCameraState(device_id=CAM, stream_url="rtsp://cam", audio=True)
+    svc._cameras[CAM] = cam
+    sent = _capture(svc)
+    await svc._dispatch_rpc("ChangeAudioEventsSettings", _settings(1))
+    await _wait_for(lambda: len(_audio(sent)) >= 2)
+    await svc._stop_camera_pipelines(cam)
+    enter = _audio(sent)[0]
+    assert enter["clockStream"] == expected
+    assert enter["clockWall"] == 100000 + expected
 
 
 async def test_unpair_reset_and_url_change_stop_vad_and_flush(tmp_path: Path, monkeypatch):

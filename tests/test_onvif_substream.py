@@ -1318,3 +1318,37 @@ async def test_substream_healthy_main_fallback_backs_off_and_stops(tmp_path: Pat
     finally:
         await svc._stop_camera_pipelines(svc._cameras["CAM_SINGLE"])
 
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_exact_timing_refresh_preserves_channels(tmp_path, monkeypatch, late):
+    monkeypatch.setattr(AiPortService, "_analyze_camera_loop", lambda self, cam: asyncio.sleep(0))
+    monkeypatch.setattr(FlvStreamRelay, "start", lambda self: None)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        f"state_dir: {tmp_path / 'state'}\n"
+        "device: {enabled: false, advertise_ip: 127.0.0.1}\n"
+        "aiport: {enabled: true, camera_motion_events: off, substream_discovery: false}\n"
+        "cameras:\n  cam_id:\n    exact_frame_matching: auto\n    face_confirms_person: true\n"
+    )
+    svc = AiPortService(load_config(path, use_env=False), expected_fingerprint="0" * 64, detector=_DummyDetector())
+    mapping = [{"id": "cam_id", "mac": "00:00:5e:00:53:01", "name": "Camera"}]
+    try:
+        if not late:
+            svc._update_camera_names(mapping)
+        await svc._handle_onvif_stream_control({"deviceID": "00005E005301", "streamUrl": "rtsp://192.0.2.1/main"})
+        cam = svc._cameras["00005E005301"]
+        if late:
+            old = cam.relay
+            cam.channels["video1"] = ("tcp://192.0.2.20:7550", "test")
+            svc._update_camera_names(mapping)
+            await cam.timing_task
+            assert cam.relay is not old
+            assert "video1" in cam.relay.active_channels
+        assert cam.tracker.face_confirms_person
+        for relay in (cam.relay, svc._create_substream_relay(cam, cam.stream_url)):
+            assert relay.exact_frame_matching
+        current = cam.relay
+        svc._update_camera_names(mapping)
+        assert cam.relay is current
+    finally:
+        await svc.stop()

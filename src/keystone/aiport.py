@@ -24,6 +24,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -336,6 +337,9 @@ class PairedCameraState:
     ui_stream: bool = False  # UiStreamControl may supply only a stream URL.
     # Protect's own restream (ip, port, uri) for a non-AI UniFi camera paired via UiStreamControl
     ui_source: dict[str, Any] | None = None
+    exact_frame_matching: bool | None = None
+    pairing: dict[str, Any] = field(default_factory=dict, repr=False)
+    timing_task: asyncio.Task | None = None
 
     def record_analyzer_lag(self, lag_ms: int, now: float) -> None:
         lags = self.analyzer_lags
@@ -852,7 +856,8 @@ class _AnalyzerFrameReader:
         media_clock = (self._local.camera_clock if self._local is not None else None) or pts_clock
         if (
             not self._skip_until_next_frame
-            and pts_clock is not None and not pts_clock.failed and media_clock is not None and media_clock.calibrated
+            and pts_clock is not None and not pts_clock.failed
+            and (media_clock.calibrated or media_clock.origin_ms is not None)
             and len(self._pending) <= self._max_pending
             and now - self._pending[0].arrival_mono < ANALYZER_CATCHUP_SECONDS
         ):
@@ -1191,6 +1196,9 @@ class AiPortService:
                 ids_by_mac[normalize_camera_id(cam_mac)] = cam_id
         self._protect_camera_ids_by_mac = ids_by_mac
         for cam in self._cameras.values():
+            if (cam.pairing and cam.exact_frame_matching != self._configured_exact_matching(cam)
+                    and (cam.timing_task is None or cam.timing_task.done())):
+                cam.timing_task = asyncio.create_task(self._refresh_timing(cam))
             if cam.tracker is not None:
                 cam.tracker.face_confirms_person = self._camera_face_confirms_person(cam.device_id)
 
@@ -1217,6 +1225,16 @@ class AiPortService:
             if entry.face_scan_interval_until_face is not None:
                 return entry.face_scan_interval_until_face
         return None
+
+    async def _refresh_timing(self, cam: PairedCameraState) -> None:
+        """Replace all readers together, using the saved pairing and channel destinations."""
+        try:
+            async with self._cameras_lock:
+                if (self._camera_active(cam) and not self._stopping
+                        and cam.exact_frame_matching != self._configured_exact_matching(cam)):
+                    await self._handle_onvif_stream_control(cam.pairing, onvif=not cam.ui_stream)
+        except Exception:
+            LOG.exception("Could not refresh per-camera timing for %s", cam.device_id)
 
     def _camera_face_confirms_person(self, device_id: str) -> bool:
         for entry in self._camera_config_entries(device_id):
@@ -2545,6 +2563,7 @@ class AiPortService:
             self._cameras[dev_id] = cam
         elif (
             cam.stream_url != stream_url
+            or (cam.exact_frame_matching is not None and cam.exact_frame_matching != self._configured_exact_matching(cam))
             or cam.audio != audio
             or getattr(cam.relay, "avc_incompatible", False)
         ):
@@ -2561,14 +2580,15 @@ class AiPortService:
             cam.motion_video = None
             cam.stopping_pipelines = False
 
+        cam.pairing = dict(payload)
+        cam.exact_frame_matching = self._configured_exact_matching(cam)
         cam.ui_stream = not onvif
         cam.ui_source = ui_source
         cam.motion_uses_relay_clock = onvif and self.config.aiport.camera_motion_events == "auto"
         cam.camera_motion_selected = (
             cam.motion_uses_relay_clock and normalize_camera_id(dev_id) in self.store.state.get("motion_alarm_cameras", ())
         )
-        # Replay uses packet receipt times. Keep the RTCP clock on the live reader.
-        use_buffer = cam.motion_uses_relay_clock and not self._uses_camera_clock(cam)
+        use_buffer = cam.motion_uses_relay_clock and (self._exact_frame_matching(cam) or not self._uses_camera_clock(cam))
         if cam.motion_video is not None and not use_buffer:
             cam.motion_video.reset()
             cam.motion_video = None
@@ -2646,6 +2666,19 @@ class AiPortService:
         target = str(self.config.aiport.camera_clock or "").strip().upper()
         return target in {"ALL", cam.device_id}
 
+    def _exact_frame_matching(self, cam: PairedCameraState) -> bool:
+        if isinstance(cam.relay, FlvStreamRelay):
+            return cam.relay.exact_frame_matching
+        if cam.exact_frame_matching is not None:
+            return cam.exact_frame_matching
+        return self._configured_exact_matching(cam)
+
+    def _configured_exact_matching(self, cam: PairedCameraState) -> bool:
+        for entry in self._camera_config_entries(cam.device_id):
+            if entry.exact_frame_matching is not None:
+                return entry.exact_frame_matching == "auto"
+        return False
+
     def _create_camera_relay(self, cam: PairedCameraState) -> FlvStreamRelay:
         def local_consumers_wanted() -> bool:
             # Keep the upstream alive across a decoder restart, even without Protect channels.
@@ -2660,6 +2693,7 @@ class AiPortService:
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            exact_frame_matching=self._exact_frame_matching(cam),
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=self._uses_camera_clock(cam),
             local_consumers_wanted=local_consumers_wanted,
@@ -2695,6 +2729,7 @@ class AiPortService:
             audio_header_timeout=self.config.aiport.flv_audio_header_timeout,
             client_ssl_context=self._client_ssl,
             expected_fingerprint=self.expected_fingerprint,
+            exact_frame_matching=self._exact_frame_matching(cam),
             clock_offset_ms=lambda: self._clock_offset_ms,
             camera_clock=False,
             max_consecutive_failures=3,
@@ -3715,7 +3750,20 @@ class AiPortService:
         stream_ms = int((now_mono - self._started_at) * 1000)
         return wall_ms, stream_ms
 
-    def _audio_clocks(self, cam: PairedCameraState) -> tuple[int, int, int]:
+    def _audio_clocks(self, cam: PairedCameraState, batch=None, trailing=0) -> tuple[int, int, int]:
+        tracker = cam.audio_tracker
+        if batch is not None:
+            clock, spans, batch_end = batch
+            # Resolve the last sample inside the window, even across packet PTS gaps.
+            end = batch_end - trailing
+            offset = next(offset for stop, offset in spans if stop > end - 1)
+            stream_ms = ((end - 1 + offset) * 1000 + SAMPLE_RATE // 2) // SAMPLE_RATE
+            clocks = clock.wall_ms(stream_ms), stream_ms, clock.mono_origin_ms + stream_ms
+            if tracker.exact_clocks is None or end >= tracker.exact_clocks[0]:
+                tracker.exact_clocks = end, clocks
+            return clocks
+        if tracker is not None and tracker.exact_clocks is not None:
+            return tracker.exact_clocks[1]
         now_mono = time.monotonic()
         wall_ms, stream_ms = self._camera_clocks(cam, now_mono, video=False)
         return wall_ms, stream_ms, int(now_mono * 1000)
@@ -3927,7 +3975,19 @@ class AiPortService:
             local = relay.subscribe_local(video=False, audio=True) if relay is not None else None
             feeder = None
             got_audio = False
+            exact = self._exact_frame_matching(cam)
+            timing_reader = None
             try:
+                audio_clock = CameraClock(exact_frame_matching=True) if exact and local is None else None
+                probe_args = []
+                if audio_clock:
+                    audio_clock.configure_timing(probe_args, direct=True, offset_ms=self._clock_offset_ms)
+                    probe_args.extend([
+                        "-copyts", "-af", f"aresample={SAMPLE_RATE}",
+                        "-stats_enc_pre", "pipe:2", "-stats_enc_pre_fmt", "keystone_frame {n} {pts} {tb} {samp}",
+                    ])
+                elif exact:
+                    probe_args.append("-xerror")
                 input_args = (
                     _LOCAL_FLV_INPUT if local is not None
                     else [*RTSP_INPUT_OPTIONS, "-i", cam.stream_url]
@@ -3939,6 +3999,7 @@ class AiPortService:
                     "-loglevel",
                     "error",
                     *input_args,
+                    *probe_args,
                     "-vn",
                     "-ac",
                     "1",
@@ -3952,8 +4013,15 @@ class AiPortService:
                     *args,
                     stdin=asyncio.subprocess.PIPE if local is not None else None,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE if audio_clock else asyncio.subprocess.DEVNULL,
                 )
+                if exact:
+                    spans = deque()
+                    packet_end = batch_end = 0
+                    if audio_clock:
+                        assert proc.stderr is not None
+                        packets = asyncio.Queue(maxsize=AUDIO_VAD_BATCH_BYTES // 2)
+                        timing_reader = asyncio.create_task(audio_clock.read_stderr(proc.stderr, packets))
                 if local is not None:
                     assert proc.stdin is not None
                     feeder = asyncio.create_task(local.feed(proc.stdin))
@@ -3966,8 +4034,13 @@ class AiPortService:
                 while self._audio_vad_wanted(cam):
                     timeout = AUDIO_VAD_READ_TIMEOUT if got_audio else AUDIO_VAD_FIRST_READ_TIMEOUT
                     try:
+                        # End a batch at the next alarm boundary. All speech windows
+                        # processed first then end at or before this alarm sample.
+                        size = AUDIO_VAD_BATCH_BYTES
+                        if exact and run_yamnet:
+                            size = min(size, 2 * (yamnet_stream.window_samples - len(yamnet_stream.buf)))
                         chunk = await asyncio.wait_for(
-                            proc.stdout.readexactly(AUDIO_VAD_BATCH_BYTES), timeout=timeout
+                            proc.stdout.readexactly(size), timeout=timeout
                         )
                         eof = False
                     except asyncio.IncompleteReadError as exc:
@@ -3989,7 +4062,29 @@ class AiPortService:
                             break
 
                         samples = pcm_s16le_to_float32(chunk)
-                        wall_ms, stream_ms, mono_ms = self._audio_clocks(cam)
+                        if exact:
+                            while spans and spans[0][0] <= batch_end:
+                                spans.popleft()
+                            batch_end += len(samples)
+                            while packet_end <= batch_end - 1:
+                                if local is None:
+                                    pts, size = await asyncio.wait_for(packets.get(), 0.5)
+                                else:
+                                    # Preserve the relay's AAC packet boundaries across resampling.
+                                    dts, count, rate = local.audio_packets.get_nowait()
+                                    pts, size = Fraction(dts * SAMPLE_RATE, rate), Fraction(count * SAMPLE_RATE, rate)
+                                spans.append((packet_end + size, pts - packet_end))
+                                packet_end += size
+                            clock = audio_clock or local.camera_clock
+                            if audio_clock:
+                                await clock.wait_origin(AUDIO_VAD_FIRST_READ_TIMEOUT)
+                            else:
+                                await asyncio.wait_for(clock.flv_ready.wait(), AUDIO_VAD_FIRST_READ_TIMEOUT)
+                                if clock.flv_offset_ms is None:
+                                    break
+                            batch = clock, spans, batch_end
+                        else:
+                            wall_ms, stream_ms, mono_ms = self._audio_clocks(cam)
 
                         if run_speak:
                             ap_cfg = self.config.aiport
@@ -4013,10 +4108,12 @@ class AiPortService:
                                     vad_stream.reset()
                                     speech_ring.reset()
                                     break
-                                back = (n - 1 - i) * FRAME_MS
-                                frame_wall = wall_ms - back
-                                frame_stream = stream_ms - back
-                                frame_mono = mono_ms - back
+                                trailing_samples = (n - 1 - i) * WINDOW_SAMPLES + pending_samples
+                                if exact:
+                                    frame_wall, frame_stream, frame_mono = self._audio_clocks(cam, batch, trailing_samples)
+                                else:
+                                    back = (n - 1 - i) * FRAME_MS
+                                    frame_wall, frame_stream, frame_mono = wall_ms - back, stream_ms - back, mono_ms - back
                                 defer_enter = verify_enabled and (
                                     yamnet_prepared or batch_now >= yamnet_retry_mono
                                 )
@@ -4030,9 +4127,6 @@ class AiPortService:
                                 ):
                                     await self._emit_audio_event(cam, payload)
                                 if tracker.speech_candidate_ready:
-                                    trailing_samples = (
-                                        (n - 1 - i) * WINDOW_SAMPLES + pending_samples
-                                    )
                                     window = speech_ring.window_ending_before(trailing_samples)
                                     if not await _verify_speech_candidate(
                                         window,
@@ -4049,6 +4143,7 @@ class AiPortService:
 
                         yamnet_types = effective - {SPEAK_TYPE}
                         if run_yamnet and yamnet_types:
+                            trailing = len(yamnet_stream.buf) + len(samples) - yamnet_stream.window_samples
                             results = await self.audio_classifier.process(yamnet_stream, samples)
                             if not self._camera_active(cam):
                                 return
@@ -4060,6 +4155,9 @@ class AiPortService:
                                     k: alarm_scores[k] for k in yamnet_types if k in alarm_scores
                                 }
                                 diag = diags[idx] if idx < len(diags) else ""
+                                if exact:
+                                    wall_ms, stream_ms, mono_ms = self._audio_clocks(cam, batch, trailing - idx * yamnet_stream.hop_samples)
+                                    trailing_ms = 0
                                 for payload in tracker.update_alarms(
                                     filtered,
                                     win_rms,
@@ -4092,6 +4190,10 @@ class AiPortService:
                     await feeder
                 with contextlib.suppress(Exception):
                     await self._flush_audio_leave(cam)
+                tracker.exact_clocks = None
+                if timing_reader is not None:
+                    timing_reader.cancel()
+                    await join_cancelled_task(timing_reader)
 
             if not self._audio_vad_wanted(cam):
                 break
@@ -4643,6 +4745,7 @@ class AiPortService:
         use_camera_clock = self._uses_camera_clock(cam)
         camera_clock_retry_at = 0.0
         camera_clock_backoff = 1.0
+        exact = self._exact_frame_matching(cam)
         read_clock_epoch = object()
         read_clock_offset_ms = None
         recording = None
@@ -4729,6 +4832,7 @@ class AiPortService:
             relay = self._local_flv_relay(cam)
             local = relay.subscribe_local() if relay is not None and replay is None else None
             decoder_input = replay or local
+            replay_clock = relay._camera_clock if exact and replay and relay else None
             local_generation = relay.restarts if local is not None else None
             feeder = None
             frames_this_run = 0
@@ -4736,6 +4840,7 @@ class AiPortService:
             probe_task = None
             probe_transport = None
             camera_clock = None
+            probe = use_camera_clock and (not exact or decoder_input is None) and time.monotonic() >= camera_clock_retry_at
             probe_fds: tuple[int, ...] = ()
             probe_read = None
             failure = ""
@@ -4761,9 +4866,10 @@ class AiPortService:
                     stream_height=cam.height,
                     stdin_flv=local is not None,
                 )
-                if use_camera_clock and time.monotonic() >= camera_clock_retry_at:
+                if exact or probe:
                     camera_clock = CameraClock()
-                    if local is not None:
+                    camera_clock.exact_frame_matching = exact
+                    if local is not None or not probe:
                         # The FPS filter starts at the first input PTS, including a mid-stream
                         # GOP. Keep those absolute media timestamps for the upstream probe.
                         args.insert(1, "-copyts")
@@ -4773,12 +4879,14 @@ class AiPortService:
                         probe_read = os.fdopen(read_fd, "rb", buffering=0)
                         probe_fds = (write_fd,)
                         args = camera_clock.ffmpeg_args(args, write_fd)
+                    camera_clock.configure_timing(args, direct=decoder_input is None, offset_ms=self._clock_offset_ms)
                 pass_fds = probe_fds + ((snapshot_frames.write_fd,) if snapshot_frames else ())
                 proc = await asyncio.create_subprocess_exec(
                     *args,
                     stdin=asyncio.subprocess.PIPE if decoder_input is not None else None,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    **({"limit": 256 * 1024} if exact else {}),  # VA-API diagnostics can exceed the default limit.
                     **({"pass_fds": pass_fds} if pass_fds else {}),
                 )
                 if decoder_input is not None:
@@ -4865,7 +4973,7 @@ class AiPortService:
                             zero_frame_failures = 0
                             cam.hwaccel_backend = hwaccel
                             retrying_videotoolbox_format = False
-                            if camera_clock is not None and camera_clock_retry_at:
+                            if probe and camera_clock_retry_at:
                                 LOG.info("AI Port camera clock startup recovered camSuffix=%s", cam.device_id[-4:])
                                 camera_clock_retry_at = 0.0
                                 camera_clock_backoff = 1.0
@@ -4895,7 +5003,7 @@ class AiPortService:
                             current_lag_ms = max(0, round((now_mono - live_origin_mono) * 1000 - sampled_ms))
                         frame_read_wait_ms = 0.0
                         direct_behind_ms = (
-                            direct_lag.observe(sampled_ms, read_mono_ms) if direct_lag is not None else 0
+                            direct_lag.observe(sampled_ms, read_mono_ms) if not exact and direct_lag is not None else 0
                         )
                         clock_epoch = None
                         media_clock = camera_clock
@@ -4908,7 +5016,10 @@ class AiPortService:
                                 )
                             else:
                                 wall_ms, clock_epoch = await camera_clock.frame_timestamp(wall_ms, read_mono_ms)
-                            stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                            if not exact:
+                                stream_ms = max(0, stream_ms + wall_ms - read_wall_ms)
+                            elif (stream_ms := camera_clock.picture_ms) is None:
+                                raise ValueError("Missing FFmpeg picture timestamp")
                             if frames_this_run == 10:
                                 LOG.info(
                                     "AI Port camera clock cam=%s samples=%d valid=%s correctionMs=%d originMonoMs=%s",
@@ -4921,6 +5032,7 @@ class AiPortService:
                         # A fallback timestamp here would split a track between calibrated frames.
                         if (
                             camera_clock is not None and clock_epoch is None
+                            and (not exact or media_clock.calibrated)
                             and frame_reader is not None and frame_reader.drop_if_superseded()
                         ):
                             continue
@@ -4934,7 +5046,9 @@ class AiPortService:
                         current_lag_ms += queue_ms
                         if timing is not None or clock_epoch is not None:
                             cam.record_analyzer_lag(current_lag_ms, analysis_mono)
-                        if clock_epoch is None:
+                        if exact and clock_epoch is None:
+                            clock_epoch = media_clock.epoch if media_clock is not camera_clock else read_clock_epoch
+                        if clock_epoch is None or (exact and direct_lag is not None):
                             last_wall_ms = cam.tracker.last_frame_wall_ms
                             behind_ms = 0
                             if timing is not None:
@@ -4948,25 +5062,31 @@ class AiPortService:
                                         wall_ms = max(wall_ms, min(read_wall_ms, last_wall_ms))
                                     stream_ms = timing[0] + wall_ms - anchored_wall_ms
                             elif direct_lag is not None:
-                                behind_ms = direct_behind_ms
+                                behind_ms = direct_lag.observe(stream_ms, read_mono_ms) if exact else direct_behind_ms
                                 decoder_lag_ms = behind_ms + queue_ms
                                 current_lag_ms = max(current_lag_ms, decoder_lag_ms)
                                 cam.record_analyzer_lag(decoder_lag_ms, analysis_mono)
                                 if frames_this_run > 1 and behind_ms >= DIRECT_RTSP_MAX_LAG_MS:
                                     direct_overflowed = True
                                     break
+                                if exact:
+                                    behind_ms = 0  # Check decoder backlog without backdating a known picture.
                             if last_wall_ms is not None:
                                 behind_ms = min(behind_ms, max(0, read_wall_ms - last_wall_ms))
                             wall_ms -= behind_ms
                             stream_ms -= behind_ms
                         clock_epoch = frame_epoch(clock_epoch, read_wall_ms - read_mono_ms)
                         frame_mono_ms = read_mono_ms + wall_ms - read_wall_ms
+                        if exact and media_clock.mono_origin_ms is not None:
+                            frame_mono_ms = media_clock.mono_origin_ms + stream_ms
                         if replay is not None:
                             if video.epoch is not replay.epoch:
                                 park = True
                                 break
                             first = replay.first
                             stream_ms, lag_ms = replay.frame_timing(frame_index - 1, read_mono_ms)
+                            if exact:
+                                stream_ms = camera_clock.picture_ms
                             current_lag_ms = lag_ms
                             cam.record_analyzer_lag(lag_ms, now_mono)
                             frame_mono_ms = first.mono_ms + stream_ms - first.stream_ms
@@ -4975,6 +5095,8 @@ class AiPortService:
                                 continue  # replaying the keyframe needed to decode a later sample
                             wall_ms = read_wall_ms + frame_mono_ms - read_mono_ms
                             stream_ms = max(0, stream_ms)
+                            if replay_clock is not None:
+                                wall_ms = replay_clock.wall_ms(stream_ms)
                             now_mono = frame_mono_ms / 1000
                             if timeline_origin_ms is None:
                                 timeline_origin_ms = frame_mono_ms - cam.analyzer_timeline_ms
@@ -5179,6 +5301,7 @@ class AiPortService:
                                     clock_epoch=clock_epoch,
                                     frame_timeline_ms=round(cam.analyzer_timeline_ms),
                                     camera_source=cam.has_selected_motion_subscription,
+                                    exact_picture=exact,
                                     box_motion_fn=motion_gate.box_has_motion,
                                     box_foreground_fn=motion_gate.box_foreground,
                                     fixtures=fixtures,
@@ -5202,6 +5325,7 @@ class AiPortService:
                                 clock_epoch=clock_epoch,
                                 frame_timeline_ms=round(cam.analyzer_timeline_ms),
                                 camera_source=cam.has_selected_motion_subscription,
+                                exact_picture=exact,
                                 box_motion_fn=motion_gate.box_has_motion,
                                 box_foreground_fn=motion_gate.box_foreground,
                                 faces=faces,
@@ -5235,7 +5359,7 @@ class AiPortService:
             except Exception as exc:
                 failure = str(exc)
                 network_timeout = isinstance(exc, (TimeoutError, ConnectionError))
-                if camera_clock is not None and frames_this_run == 0:
+                if camera_clock is not None and probe and frames_this_run == 0:
                     details = type(exc).__name__
                 else:
                     details = redact_stream_urls(failure, stream_url=cam.stream_url) or type(exc).__name__
@@ -5338,7 +5462,7 @@ class AiPortService:
             local_error = ffmpeg_failed and diagnostic and not network_timeout
             hardware_failure = hwaccel and _HARDWARE_FAILURE.search(diagnostic)
             if (
-                camera_clock is not None and frames_this_run == 0
+                camera_clock is not None and probe and frames_this_run == 0
                 and local_error and not network_error and not hardware_failure
             ):
                 camera_clock_retry_at = time.monotonic() + camera_clock_backoff

@@ -53,6 +53,50 @@ def make_relay(**kwargs) -> aiport_flv.FlvStreamRelay:
     )
 
 
+async def test_exact_aac_rejects_unpaired_timestamps():
+    clock = aiport_flv._AacSampleClock()
+    for row in (b"", b"bad", b"#tb 0: 1/44100", b"0, 789, 789, 1024, 3, 0x00"):
+        stream = asyncio.StreamReader()
+        stream.feed_data(row + b"\n")
+        stream.feed_eof()
+        with pytest.raises(aiport_flv._AudioHeaderError):
+            await clock.packet_dts(stream, b"abc", 16)
+        assert clock.last_dts is None
+
+
+async def test_exact_relay_retains_parameters_and_uses_presentation_origin(ffmpeg_launches, monkeypatch):
+    relay = make_relay(exact_frame_matching=True, include_audio=False, local_consumers_wanted=lambda: True)
+    motion = relay.motion_video = aiport_flv.MotionVideoBuffer()
+    motion.enabled = True
+    video = relay.subscribe_local()
+    try:
+        async with asyncio.timeout(2):
+            proc = await ffmpeg_launches.get()
+            proc.stderr.feed_data(b"#tb 0: 1/1000\n0, 0, 200, 40, 1, 0x12\n")
+            proc.stdout.feed_data(_FLV_HEADER)
+            proc.tag(_VIDEO, _AVC_SEQUENCE, 0)
+            for nal in (b"\x67", b"\x68"):
+                proc.tag(_VIDEO, b"\x27\x01\0\0\0\0\0\0\x01" + nal, 0)
+            proc.tag(_VIDEO, _KEYFRAME[:2] + b"\0\0\xc8" + _KEYFRAME[5:], 0)
+            assert await video.read() is not None
+            assert [pkt.has_picture for pkt in motion._packets] == [False, False, True]
+            clock = relay._camera_clock
+            replay = motion.replay(clock.mono_origin_ms + 200, 1)
+            assert replay.first.mono_ms == clock.mono_origin_ms
+            assert motion.stream_time(clock.mono_origin_ms + 200) == 200
+            assert replay.first.composition_ms == 200
+            write = Mock(return_value=True)
+            monkeypatch.setattr(relay, "_write_to_sink", write)
+            sink = aiport_flv._FlvChannelSink("video1", "tcp://192.0.2.20:7550", "CAM_TIMING_0")
+            assert relay._bootstrap_sink(
+                sink, ext_head=_FLV_HEADER, cached_metadata=None, cached_avc_seq=_AVC_SEQUENCE,
+                cached_aac_seq=None, gop_tags=[], ts_ms=200, now_mono=10.0,
+            )
+            assert aiport_flv.build_clock_sync_tag(200, clock.wall_ms(200)) in write.call_args.args[1]
+    finally:
+        await relay.stop()
+
+
 async def test_video_clocks_fall_back_to_legacy_clock(monkeypatch):
     monkeypatch.setattr(aiport_flv, "time", SimpleNamespace(time=lambda: 100.0))
     relay = make_relay(clock_offset_ms=lambda: 125)
