@@ -46,7 +46,7 @@ The built-in virtual AI Port (`UP AI PORT X`, `0xa5f5`) for ONVIF cameras and ol
 | `substream_discovery` | `true` | `KEYSTONE_AIPORT_SUBSTREAM_DISCOVERY` | Query ONVIF `GetProfiles`/`GetStreamUri` so Protect's `video2`/`video3` use the camera's H.264 substream. Override this default for a paired camera with `cameras.<camera-id>.substream_discovery`. See [Substreams](/docs/features/third-party-cameras/#substreams). |
 | `transcode_bitrate_kbps` | `8000` | `KEYSTONE_AIPORT_TRANSCODE_BITRATE_KBPS` | Target bitrate in kbps for all AI Port relays using VA-API in `bitrate` mode. Use a positive integer. See [Rate control](/docs/hardware/intel/#rate-control). |
 | `transcode_maxrate_kbps` | `12000` | `KEYSTONE_AIPORT_TRANSCODE_MAXRATE_KBPS` | Maximum bitrate in kbps for the same relays. Use a positive integer at least as large as `transcode_bitrate_kbps`. |
-| `flv_audio_header_timeout` | `15` | `KEYSTONE_AIPORT_FLV_AUDIO_HEADER_TIMEOUT` | Seconds to wait for the initial FLV audio header before falling back to video-only (retried on reconnect). Range `2`–`120`. |
+| `flv_audio_header_timeout` | `15` | `KEYSTONE_AIPORT_FLV_AUDIO_HEADER_TIMEOUT` | Seconds to wait for the initial FLV audio header per attempt. With camera-level `aac_passthrough: auto`, a copy timeout triggers a second attempt with AAC transcoding before video-only fallback (retried on reconnect). Range `2`–`120`. |
 
 ## Camera motion events [#aiport-camera-motion]
 
