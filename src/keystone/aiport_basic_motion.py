@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
-from .aiport_detector import MotionGate, SmartDetectTracker
+from .aiport_detector import MotionGate, SmartDetectTracker, parse_protect_zones, segments_intersect
 
 LOG = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ class BasicMotionPolicy:
     start_ms: int = 0
     stop_ms: int = 0
     local_thresholds: tuple[tuple[int, float], ...] = ()
+    polygons: tuple[tuple[int, tuple[tuple[float, float], ...]], ...] = ()
 
     @classmethod
     def from_settings(cls, payload: dict[str, Any], zone_ids: tuple[int, ...]) -> "BasicMotionPolicy | None":
@@ -71,6 +72,11 @@ class BasicMotionPolicy:
 
     @classmethod
     def automatic(cls, payload: dict[str, Any], zone_ids: tuple[int, ...], *, camera: bool) -> "BasicMotionPolicy | None":
+        polygons = ()
+        if not camera:
+            polygons = tuple((z.zone_id, tuple(z.polygon)) for z in parse_protect_zones(payload.get("zones"))
+                             if z.zone_id not in zone_ids and _valid_motion_polygon(z.polygon))
+            zone_ids += tuple(zid for zid, _ in polygons)
         policy = cls.from_settings(payload, zone_ids)
         if policy is None:
             return None
@@ -82,7 +88,24 @@ class BasicMotionPolicy:
             and type(sensitivity := zone.get("sensitivity")) in (int, float) and 0 <= sensitivity <= 100
         ) if isinstance(zones, dict) else ()
         ids = policy.zone_ids if camera else tuple(zid for zid, _ in thresholds)
-        return cls(ids, policy.start_ms, policy.stop_ms, thresholds) if ids else None
+        polygons = tuple((zid, points) for zid, points in polygons if zid in ids)
+        return cls(ids, policy.start_ms, policy.stop_ms, thresholds, polygons) if ids else None
+
+
+def _valid_motion_polygon(points: list[tuple[float, float]]) -> bool:
+    if points and points[0] == points[-1]:
+        points = points[:-1]
+    if len(points) < 3 or len(set(points)) != len(points) or any(not (0 <= x <= 1000 and 0 <= y <= 1000) for x, y in points):
+        return False
+    edges = list(zip(points, points[1:] + points[:1], strict=True))
+    # Adjacent edges share a vertex, including the closing edge and the first.
+    if not sum(x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in edges):
+        return False
+    for i, edge in enumerate(edges):
+        others = edges[i + 2:-1] if i == 0 else edges[i + 2:]
+        if any(segments_intersect(*edge, *other) for other in others):
+            return False
+    return True
 
 
 def _confirmation(edge: dict[str, Any], delay_ms: int, zones: tuple[int, ...], has_stream: bool) -> dict[str, Any]:
@@ -145,7 +168,7 @@ class BasicMotionDelivery:
         if tracker.camera_motion is not None:
             self._previous = sample if tracker.camera_motion and not gate.scene_transition else None
             return
-        zones = gate.qualified_motion_zones(policy.local_thresholds) if valid else None
+        zones = gate.qualified_motion_zones(policy.local_thresholds, tracker.exclude_zones, policy.polygons) if valid else None
         if zones is None:
             self._open.clear()
             self._previous = sample

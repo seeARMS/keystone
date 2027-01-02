@@ -3249,7 +3249,12 @@ class AiPortService:
                     )
             if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
                 exclusions = parse_protect_zones(payload["excludeZones"])
-                if self.config.aiport.basic_motion_events != "auto" and bool(exclusions) != bool(cam.exclude_zones):
+                cfg = self.config.aiport
+                if cfg.basic_motion_events == "auto":
+                    changed = cfg.camera_motion_events == "off" and exclusions != cam.exclude_zones
+                else:
+                    changed = bool(exclusions) != bool(cam.exclude_zones)
+                if changed:
                     cam.basic_motion.clear()
                     cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                 cam.exclude_zones = exclusions
@@ -4648,6 +4653,7 @@ class AiPortService:
         """Sample low-FPS frames from RTSP, motion-gate YOLOX, and emit EventSmartDetect."""
         backoff = 1.0
         local_key = normalize_camera_id(cam.device_id) if self.config.aiport.basic_motion_events == "auto" else None
+        local_only = self.config.aiport.camera_motion_events == "off"
         motion_gate = MotionGate(
             threshold=self.config.aiport.motion_threshold,
             jpeg_draft=self.config.aiport.motion_jpeg_draft,
@@ -5041,6 +5047,7 @@ class AiPortService:
                             motion_gate.has_motion(idle_reference)
                             idle_reference = None
                         policy = self._motion_policies.get(local_key) if local_key else None
+                        motion_gate.track_zones = bool(local_only and policy and (policy.polygons or cam.exclude_zones))
                         frame_motion = motion_gate.has_motion(frame)
                         if (policy and policy.local_thresholds and not motion_clock_changed
                                 and frame_mono_ms >= max(cam.basic_policy_since_ms, cam.basic_motion.local_policy_since_ms)):

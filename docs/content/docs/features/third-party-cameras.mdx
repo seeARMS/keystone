@@ -101,13 +101,13 @@ Enable motion in Protect and define at least one motion zone. Set `aiport.basic_
 | --- | --- | --- |
 | Omitted (default) | No basic reports | Report camera alarms only when no smart event overlaps and Protect has no exclusion zones. |
 | `off` | No basic reports | No basic reports |
-| `auto` | Detect full-frame motion locally. | Prefer verified camera alarms. Fall back to local full-frame detection. |
+| `auto` | Detect local motion in full-frame and polygon zones. Use Protect exclusions for both. | Prefer verified camera alarms. Fall back to local full-frame detection. |
 
 With `basic_motion_events: auto`, basic and smart events can overlap. Protect controls minimum duration and confirmation delays. Disabling basic reports leaves motion source selection unchanged.
 
-Both sources require **at least one full-frame zone** covering all four corners. Partial zones do not qualify. Automatic reporting ignores exclusions.
+For polygons, set `camera_motion_events: "off"` and `basic_motion_events: auto`. Keystone measures only non-excluded pixels in each zone. Continuous decoding can use more CPU than parking the decoder between alarms.
 
-With both settings on `auto`, Keystone checks frames until the camera reports a verified level and resumes local detection if that level becomes unavailable. An idle camera stays in control. Continuous motion can retain its start time across source changes.
+With both settings on `auto`, only full-frame zones covering all four corners qualify, even during fallback. Both sources ignore exclusions in this mode. Keystone checks frames until the camera reports a verified level and resumes local detection if that level becomes unavailable. An idle camera stays in control. Continuous motion can retain its start time across source changes.
 
 - **Camera alarms** qualify every full-frame zone regardless of Protect sensitivity. Adjust motion sensitivity directly on the camera.
 - **Local detection** uses each zone’s Protect sensitivity (0–100, including zero). Missing or invalid values disable local reporting for that zone. Keystone compensates for uniform brightness shifts. At 50, a mean change of 1.8 or a change of at least 22 levels in 1.2% of sampled cells qualifies. Each 25-point increase halves the required mean and fraction. Brief motion between samples can be missed.
