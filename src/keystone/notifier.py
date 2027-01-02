@@ -33,7 +33,7 @@ def _webhook_thumbnail(frame_jpeg: bytes) -> str | None:
 
 
 class EventNotifier:
-    """Publishes rich VLM captions and structured attributes to webhooks / MQTT."""
+    """Publishes captions to webhooks and MQTT, with optional MQTT snapshots and transcripts."""
 
     def __init__(self, config: NotifierConfig) -> None:
         self.config = config
@@ -42,6 +42,14 @@ class EventNotifier:
     @property
     def enabled(self) -> bool:
         return bool(self.config.webhook_url or self.config.mqtt_host)
+
+    @property
+    def transcript_enabled(self) -> bool:
+        return bool(self.config.mqtt_host and self.config.mqtt_transcript is True)
+
+    @property
+    def wants_thumbnail(self) -> bool:
+        return bool(self.config.webhook_url or (self.config.mqtt_host and self.config.mqtt_snapshot is True))
 
     async def close(self) -> None:
         if self._session is not None and not self._session.closed:
@@ -85,7 +93,29 @@ class EventNotifier:
         if self.config.webhook_url:
             await self._send_webhook(payload, thumbnail_jpeg=thumbnail_jpeg)
         if self.config.mqtt_host:
-            await self._send_mqtt(camera_id, payload)
+            snapshot = thumbnail_jpeg if self.config.mqtt_snapshot is True else None
+            await self._send_mqtt(camera_id, payload, snapshot=snapshot)
+
+    async def notify_transcript(
+        self,
+        *,
+        camera_id: str,
+        camera_name: str,
+        event_id: str,
+        timestamp_ms: int,
+        transcript: str,
+    ) -> None:
+        if not self.transcript_enabled or not transcript:
+            return
+        payload = {
+            "source": APP_SLUG,
+            "timestamp": timestamp_ms,
+            "cameraId": camera_id,
+            "cameraName": camera_name,
+            "eventId": event_id,
+            "transcript": transcript,
+        }
+        await self._send_mqtt(camera_id, payload, suffix="/transcript")
 
     async def _send_webhook(self, payload: dict[str, Any], *, thumbnail_jpeg: bytes | None) -> None:
         try:
@@ -111,20 +141,29 @@ class EventNotifier:
         except Exception as exc:
             LOG.warning("Webhook notification failed: %s", exc)
 
-    async def _send_mqtt(self, camera_id: str, payload: dict[str, Any]) -> None:
+    async def _send_mqtt(
+        self,
+        camera_id: str,
+        payload: dict[str, Any],
+        *,
+        suffix: str = "",
+        snapshot: bytes | None = None,
+    ) -> None:
         try:
             import aiomqtt  # type: ignore[import-not-found]
         except ImportError:
             LOG.warning("MQTT configured but aiomqtt is not installed (`pip install -e \".[mqtt]\"`)")
             return
-        topic = f"{self.config.mqtt_topic_prefix.rstrip('/')}/events/{camera_id}"
         try:
+            topic = f"{self.config.mqtt_topic_prefix.rstrip('/')}/events/{camera_id}"
             async with aiomqtt.Client(
                 hostname=self.config.mqtt_host,
                 port=self.config.mqtt_port,
                 username=self.config.mqtt_username or None,
                 password=self.config.mqtt_password or None,
             ) as client:
-                await client.publish(topic, json.dumps(payload), retain=False)
+                await client.publish(f"{topic}{suffix}", json.dumps(payload), retain=False)
+                if snapshot:
+                    await client.publish(f"{topic}/snapshot", snapshot, retain=False)
         except Exception as exc:
             LOG.warning("MQTT notification failed: %s", exc)

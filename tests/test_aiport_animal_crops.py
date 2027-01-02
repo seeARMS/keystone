@@ -14,6 +14,7 @@ from keystone.aiport_animal import _WILDLIFE_POSITIVE_PROMPTS, ClipAnimalSpotter
 from keystone.aiport_detector import (
     MOTION_GRID_SHAPE,
     Detection,
+    ForegroundLevel,
     MotionGate,
     SmartDetectTracker,
     SmartZone,
@@ -320,7 +321,7 @@ async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_veri
     hi_res = _scene((0.7, 0.4, 30), size=(1920, 1080))
     crops = MotionCrops(gate, hi_res, SIZE, (1920, 1080), frozenset({"animal"}))
 
-    dets = await svc._detect_objects(cam, b"lowres-960", 1.0, [], crops)
+    dets, _ = await svc._detect_objects(cam, b"lowres-960", 1.0, [], crops)
     assert [d.box_norm for d in dets] == [hen.box_norm, SQUIRREL]
     assert seen_verify_frames == [hi_res, hi_res]
 
@@ -335,7 +336,7 @@ async def test_crop_pass_filters_types_dedupes_by_iou_and_passes_highres_to_veri
         return [d for d in candidates if d.from_crop]
 
     svc_fp.animal_verifier.filter = reject_whole_only  # type: ignore[method-assign]
-    found_after_fp = await svc_fp._detect_objects(cam_fp, b"lowres-960", 1.0, [], crops)
+    found_after_fp, _ = await svc_fp._detect_objects(cam_fp, b"lowres-960", 1.0, [], crops)
     assert [d.box_norm for d in found_after_fp] == [SQUIRREL]
     assert detector_fp.detect_crops.await_count == 1
 
@@ -803,6 +804,57 @@ def test_motion_blobs_reject_sparse_spiderweb_trails_but_keep_small_and_compact_
     assert len(gate.motion_blobs(2)) == 1
 
 
+async def test_paused_confirmed_crop_track_keeps_rescanning_with_partial_foreground(tmp_path):
+    """A paused confirmed crop animal with partial core contrast stays active past leave_grace_ms."""
+    animal_box = (0.3125, 0.4888888888888889, 0.41875, 0.6333333333333333)
+    animal_det = _det(animal_box, confidence=0.72, from_crop=True)
+    detector = _CropDetector([animal_det])
+    embedder = _FakeClipEmbedder({})
+    svc, cam = _service(tmp_path, detector, motion_crops=1, clip_animals=True, embedder=embedder)
+    assert cam.tracker is not None
+
+    hi_res = _scene(size=(1920, 1080))
+    gate = _gate(_scene())
+    gate._local_shift = 0.0
+    # Interior core of animal_box on 90x160 grid is 9x11 = 99 cells; 36/99 (36.4%) strongly
+    # contrasting cells gives PARTIAL foreground (median < 8, frac>=14 >= 0.35).
+    partial_bg = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    partial_bg[46:55, 53:57] = 35.0
+    gate._last_bg_delta = partial_bg
+    gate._last_local_delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    assert gate.box_foreground(animal_box) is ForegroundLevel.PARTIAL
+    assert gate.box_has_foreground(animal_box) is True
+
+    # Confirm the crop track with two initial moving observations.
+    assert cam.tracker.update(
+        [animal_det], hi_res, wall_ms=1000, stream_ms=0,
+        box_motion_fn=lambda _: True, box_foreground_fn=gate.box_foreground,
+    ) == []
+    enter_events = cam.tracker.update(
+        [animal_det], hi_res, wall_ms=1500, stream_ms=500,
+        box_motion_fn=lambda _: True, box_foreground_fn=gate.box_foreground,
+    )
+    assert [e["edgeType"] for e in enter_events] == ["enter"]
+    tid = enter_events[0]["descriptors"][0]["trackerID"]
+
+    # Pause motionless for > leave_grace_ms (3500ms): YOLOX keeps rescanning the partial-foreground
+    # focus box, keeping the same tracker ID alive with no premature leave and no CLIP calls.
+    for step in range(1, 10):
+        wall_ms = 1500 + step * 500
+        crops = MotionCrops(gate, hi_res, SIZE, (1920, 1080), frozenset({"animal"}), quiet_ref=b"ref")
+        extra = await svc._detect_in_motion_crops(cam, crops, [])
+        assert len(extra) == 1
+        events = cam.tracker.update(
+            extra, hi_res, wall_ms=wall_ms, stream_ms=wall_ms - 1000,
+            box_motion_fn=gate.box_has_motion, box_foreground_fn=gate.box_foreground,
+        )
+        assert all(e["edgeType"] != "leave" for e in events)
+        if events:
+            assert events[0]["descriptors"][0]["trackerID"] == tid
+    assert detector.detect_crops.await_count == 9
+    assert embedder.calls == 0
+
+
 async def test_clip_spotter_skips_static_focus_boxes_and_disjoint_yolox_lookalikes(tmp_path):
     # 1. A disjoint static lookalike (e.g. a garden light elsewhere in the 640x640 crop) is dropped,
     # while a detection overlapping the motion blob is kept.
@@ -949,6 +1001,59 @@ async def test_clip_animal_spotter_rejects_oversized_blobs_high_bg_cos_and_borde
     assert await spotter.spot(b"border_curr", b"border_ref", [SQUIRREL], img_size=(1920, 1080)) == []
     # Genuine wildlife passes.
     assert len(await spotter.spot(b"wildlife", b"ref", [SQUIRREL], img_size=(1920, 1080))) == 1
+
+
+async def test_clip_animal_spotter_rejects_tall_and_elongated_spiderweb_strands_before_clip():
+    ref_vec = _clip_vec(0.20, 0.20)
+    wildlife_curr = _clip_vec(0.23, 0.185, shared_ortho=0.80)
+    embedder = _FakeClipEmbedder({b"ref": ref_vec, b"wildlife": wildlife_curr})
+    cfg = AiPortConfig(motion_crops=1, motion_crop_types=["animal"], motion_crop_clip_animals=True)
+    spotter = ClipAnimalSpotter(cfg, embedder)
+
+    # Tall defocused IR spiderweb ribbons stay under 4% rectangular area (0.011–0.027) yet span
+    # 24–33% of frame height; narrow vertical/horizontal filaments also exceed 3.5:1 pixel aspect.
+    tall_thin_web = (0.475, 0.400, 0.512, 0.700)  # 0.037 x 0.300 (area 0.011, dy > 0.20, asp 4.5)
+    tall_thick_web = (0.362, 0.667, 0.444, 1.000)  # 0.082 x 0.333 (area 0.027, dy > 0.20, asp 2.3)
+    tilted_web = (0.562, 0.000, 0.619, 0.389)  # 0.057 x 0.389 (area 0.022, dy > 0.20, asp 3.84)
+    short_thin_vert = (0.450, 0.300, 0.470, 0.450)  # 0.020 x 0.150 (asp_px 4.22 > 3.5 on 1920x1080)
+    short_thin_horiz = (0.200, 0.500, 0.350, 0.540)  # 0.150 x 0.040 (asp_px 6.67 > 3.5 on 1920x1080)
+
+    for web in (tall_thin_web, tall_thick_web, tilted_web, short_thin_vert, short_thin_horiz):
+        assert await spotter.spot(b"wildlife", b"ref", [web], img_size=(1920, 1080)) == []
+    assert embedder.calls == 0
+    assert spotter.checked == 5 and spotter.rejected == 5
+
+    # Genuine small wildlife boxes (climbing squirrel, night deer, running squirrel) pass even
+    # when preceded by rejected spiderweb candidates.
+    climbing_squirrel = (0.650, 0.867, 0.706, 1.000)  # 0.056 x 0.133, asp_px 1.34
+    night_deer = (0.594, 0.256, 0.644, 0.322)  # 0.050 x 0.066, asp_px 1.35
+    running_squirrel = (0.806, 0.933, 0.887, 0.989)  # 0.081 x 0.056, asp_px 2.57
+
+    spotted = await spotter.spot(
+        b"wildlife",
+        b"ref",
+        [tall_thin_web, tall_thick_web, climbing_squirrel],
+        img_size=(1920, 1080),
+    )
+    assert [d.box_norm for d in spotted] == [climbing_squirrel]
+    assert len(await spotter.spot(b"wildlife", b"ref", [night_deer], img_size=(1920, 1080))) == 1
+    assert len(await spotter.spot(b"wildlife", b"ref", [running_squirrel], img_size=(1920, 1080))) == 1
+
+    # Grid-quantized boxes sitting exactly on the 20% dimension or 3.5:1 pixel aspect boundary
+    # must stay eligible regardless of grid offset (avoiding floating-point subtraction drift).
+    rows, cols = MOTION_GRID_SHAPE
+    for row in (0, 36, 37, 72):
+        exact_20pct_h = (10 / cols, row / rows, 20 / cols, (row + 18) / rows)
+        assert len(await spotter.spot(b"wildlife", b"ref", [exact_20pct_h], img_size=(1920, 1080))) == 1
+    over_20pct_h = (10 / cols, 37 / rows, 20 / cols, (37 + 19) / rows)
+    assert await spotter.spot(b"wildlife", b"ref", [over_20pct_h], img_size=(1920, 1080)) == []
+
+    for col in (0, 13, 37, 153):
+        exact_3_5_aspect = (col / cols, 37 / rows, (col + 7) / cols, 39 / rows)
+        for img_size in ((1280, 720), (1920, 1080), (2560, 1440)):
+            assert len(await spotter.spot(b"wildlife", b"ref", [exact_3_5_aspect], img_size=img_size)) == 1
+    over_3_5_aspect = (37 / cols, 37 / rows, 45 / cols, 39 / rows)  # 8x2 -> 4.0:1
+    assert await spotter.spot(b"wildlife", b"ref", [over_3_5_aspect], img_size=(1920, 1080)) == []
 
 
 async def test_stale_quiet_ref_expires_on_continuously_windy_camera(tmp_path, monkeypatch):

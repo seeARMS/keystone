@@ -7,7 +7,7 @@ icon: Terminal
 The `keystone` command starts the daemon and runs the setup and maintenance tools: config generation, TLS pinning, health checks, cross-VLAN discovery, adoption reset, face gallery checks and macOS service setup.
 
 ```text
-keystone [-h] [--version] {run,trust,announce,init,faces,macos,doctor,reset-adoption} ...
+keystone [-h] [--version] {run,trust,trust-recover,announce,init,faces,macos,doctor,reset-adoption} ...
 ```
 
 | Subcommand | What it does |
@@ -15,6 +15,7 @@ keystone [-h] [--version] {run,trust,announce,init,faces,macos,doctor,reset-adop
 | [`init`](#init) | Generate a starter YAML config file |
 | [`run`](#run) | Start the local AI Key daemon |
 | [`trust`](#trust) | Inspect and optionally pin UniFi Protect TLS certs |
+| [`trust-recover`](#trust-recover) | Inspect or replace one existing controller certificate pin |
 | [`doctor`](#doctor) | Check Keystone dependencies and network readiness |
 | [`announce`](#announce) | Send a one-shot unicast v1 discovery packet to Protect (for cross-VLAN adoption) |
 | [`reset-adoption`](#reset-adoption) | Clear adoption state, MACs, and device certs while keeping models and history |
@@ -230,6 +231,30 @@ keystone trust -c config.yaml --pin
 # Verify the control certificate against an independently verified fingerprint, then pin
 keystone trust -c config.yaml --pin --control-fingerprint <SHA256>
 ```
+
+## trust-recover [#trust-recover]
+
+If Find Anything reports **Certificate mismatch**, Keystone has refused the search certificate. Control and AI Port can still work. Leave the pin in place until you can verify the rotation.
+
+Run the command locally as the service user with the same config, environment, working directory and state volume as the service. Choose one connection: `search` (Find Anything), `control` (also used for media) or `api` (Protect integration API on TCP 443). The older `trust --pin` processes multiple channels and can save earlier pins before a later check fails.
+
+1. Inspect the endpoint, pin source and full previous and presented SHA-256 fingerprints. This only probes TLS and prints the comparison. A successful inspection can report a mismatch.
+
+   ```bash
+   keystone trust-recover search -c config.yaml
+   ```
+
+2. Confirm the **full new leaf certificate SHA-256** for that port through a separate trusted source, such as an administrator with direct console access. The presented value alone is insufficient. If the source is a YAML setting or environment variable, update that setting after verification and restart Keystone. Environment variables override YAML. The command refuses to replace managed pins.
+3. For an existing state file, supply both the previous fingerprint from inspection and the independently verified replacement (64 hexadecimal digits each, optional colons).
+
+   ```bash
+   keystone trust-recover search -c config.yaml --previous "$OLD_SHA256" --verified "$VERIFIED_SHA256"
+   ```
+
+   Keystone probes the peer again and rechecks the pin and configuration before replacing only `controller-search.sha256`. It leaves first-use PEM snapshots, other pins and adoption intact. If another Keystone operation changes the selected pin during a probe, both `trust --pin` and `trust-recover` refuse the stale write. Inspect the pin again before retrying. Explicit daemon configuration still takes precedence. Avoid simultaneous manual edits or service configuration changes. The command only sees its own environment and coordinates writes with Keystone on the same state directory.
+4. Restart Keystone. Running connections keep the old pin until restart. Check that the device remains adopted and run a Find Anything query for a known recording to confirm results.
+
+This command requires an existing pin. It cannot approve changes from the dashboard or repair first-time setup.
 
 ## doctor [#doctor]
 

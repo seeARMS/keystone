@@ -29,7 +29,7 @@ import time
 import urllib.request
 import zipfile
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from io import BytesIO
 from itertools import batched
@@ -1808,7 +1808,50 @@ def summarize_matches(matches: Sequence[FaceMatch]) -> list[Identity]:
 # --------------------------------------------------------------------------------------
 
 _NATIVE_NAME_KEYS = ("matchedName", "faceName", "groupName", "licensePlateName", "plateName")
+_VEHICLE_NAME_KEYS = ("matchedName", "licensePlateName", "plateName")
 _NATIVE_META_KEYS = ("faceMeta", "personMeta", "vehicleMeta", "roiMeta", "thumbnailMeta")
+_VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+_MAX_META_ENTRIES = 256
+_MAX_ROIS_PER_ENTRY = 64
+
+# None defers to native classification. A boolean decides whether to omit a matched vehicle.
+type _VehicleNameFilter = Callable[[str, str, str, dict[str, Any]], bool | None]
+
+
+def _meta_rois(item: dict[str, Any]) -> list[Any]:
+    rois = item.get("roi")
+    return rois if isinstance(rois, list) else [rois]
+
+
+def _vehicle_names(roi: dict[str, Any]) -> Iterable[str]:
+    for obj in (roi, roi.get("attributes")):
+        if isinstance(obj, dict):
+            for key in _VEHICLE_NAME_KEYS:
+                if isinstance(raw := obj.get(key), str):
+                    yield raw
+
+
+def _vehicle_roi_kind(source: str, roi: dict[str, Any]) -> str | None:
+    """Return the agreed type, or None for ambiguous vehicle evidence."""
+    if source not in _VEHICLE_META_SOURCES:
+        return None
+    attrs = roi.get("attributes")
+    nested = attrs.get("objectType") if isinstance(attrs, dict) else None
+    kinds = [kind for kind in (roi.get("objectType"), nested) if kind is not None]
+    if not kinds:
+        name = roi.get("name")
+        if name is None:
+            return "vehicle" if source == "vehicleMeta" else None
+        kinds = [name]
+    if any(not isinstance(kind, str) or not kind.strip() for kind in kinds):
+        return None
+    normalized = {kind.strip().lower() for kind in kinds}
+    if len(normalized) != 1:
+        return None
+    (kind,) = normalized
+    if source == "vehicleMeta" and kind != "vehicle":
+        return None
+    return kind
 
 
 def normalize_plate(raw: str) -> str:
@@ -1820,6 +1863,7 @@ def extract_native_identities(
     payload: dict[str, Any],
     *,
     known_vehicles: dict[str, str] | None = None,
+    skip_vehicle_name: _VehicleNameFilter | None = None,
 ) -> list[Identity]:
     """Carry through any identity names Protect attaches to recognizeKeyFrames metadata.
 
@@ -1832,11 +1876,10 @@ def extract_native_identities(
         meta = payload.get(key)
         if not isinstance(meta, list):
             continue
-        for item in meta[:256]:
+        for item in meta[:_MAX_META_ENTRIES]:
             if not isinstance(item, dict):
                 continue
-            rois = item.get("roi")
-            for roi in (rois if isinstance(rois, list) else [rois])[:64]:
+            for roi in _meta_rois(item)[:_MAX_ROIS_PER_ENTRY]:
                 if not isinstance(roi, dict):
                     continue
                 attrs = roi.get("attributes") if isinstance(roi.get("attributes"), dict) else {}
@@ -1850,6 +1893,16 @@ def extract_native_identities(
                                 is_vehicle = (
                                     key == "vehicleMeta" or "plate" in nk.lower() or obj == "vehicle"
                                 )
+                                if (
+                                    skip_vehicle_name is not None
+                                    and nk in _VEHICLE_NAME_KEYS
+                                    and (is_vehicle or _vehicle_roi_kind(key, roi) == "vehicle")
+                                ):
+                                    omit = skip_vehicle_name(key, nk, val, roi)
+                                    if omit:
+                                        continue
+                                    if omit is False:
+                                        is_vehicle = True
                                 if is_vehicle and known_vehicles:
                                     mapped = known_vehicles.get(normalize_plate(name))
                                     if mapped:

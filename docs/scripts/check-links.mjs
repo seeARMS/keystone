@@ -20,12 +20,33 @@ for (const name of await readdir(docs, { recursive: true })) {
   const document = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
   assert.equal((document.match(/ role="tabpanel"/g) ?? []).length,
     (document.match(/ role="tab"/g) ?? []).length, `${path}: missing tab panel in static HTML`);
+  if (path === '/docs/changelog/') {
+    assert.doesNotMatch(document, /<details\b/i, 'Changelog changes must always be visible');
+  }
   if (path === '/docs/install/docker/') {
     assert.ok(document.includes('docker-compose.cuda.yml'), 'Docker: missing NVIDIA tab instructions');
   }
   const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => decode(m[1])));
   const links = [...html.matchAll(/\s(?:href|src)="([^"]+)"/g)].map((m) => decode(m[1]));
   pages.set(path, { ids, links });
+}
+
+// GitHub notes deep-link to the version. Each heading must link back to that release once.
+const changelog = await readFile(new URL('../../CHANGELOG.md', import.meta.url), 'utf8');
+const entryPage = pages.get('/docs/changelog/');
+assert.ok(entryPage, 'Missing the changelog page');
+const tags = [...changelog.matchAll(/^## (.+)$/gm)].map(([, version]) => `v${version}`);
+const releases = 'https://github.com/seeARMS/keystone/releases/tag/';
+assert.deepEqual(entryPage.links.filter((url) => url.startsWith(releases)), tags.map((tag) => releases + tag));
+const markdown = await readFile(join(docs, 'changelog.md'), 'utf8');
+const search = await readFile(join(docs, 'api/search'), 'utf8');
+let tag;
+for (const [, level, title] of changelog.matchAll(/^(##|###) (.+)$/gm)) {
+  if (level === '##') tag = `v${title}`;
+  const id = level === '##' ? tag : `${tag}-${title.toLowerCase()}`;
+  assert.ok(entryPage.ids.has(id) && entryPage.links.includes(`#${id}`), `Missing changelog anchor #${id}`);
+  assert.ok(markdown.includes(`${level} ${title} [#${id}]`), `Missing Markdown anchor #${id}`);
+  assert.ok(search.includes(`"/docs/changelog#${id}"`), `Missing search URL for #${id}`);
 }
 
 const broken = [];

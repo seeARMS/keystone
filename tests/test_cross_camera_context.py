@@ -458,7 +458,7 @@ async def test_gate_to_front_yard_to_garage_flows_tesla_and_colin_across_front_t
         )
     )
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_garage",
             "ev_garage",
@@ -470,6 +470,7 @@ async def test_gate_to_front_yard_to_garage_flows_tesla_and_colin_across_front_t
             ],
         )
     )
+    await notify()
     garage_call = vision.calls[-1]
     # Both Gate AND Front Yard appear chronologically in Garage's prompt!
     assert "Related sightings (chronological):" in garage_call["hint"]
@@ -522,7 +523,7 @@ async def test_garage_vehicle_only_metadata_still_inherits_timeline_and_driver(t
         )
     )
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_garage",
             "ev2",
@@ -530,6 +531,7 @@ async def test_garage_vehicle_only_metadata_still_inherits_timeline_and_driver(t
             thumb_meta=[_roi(3, 1_058_000, [280, 320, 180, 160], "vehicle")],
         )
     )
+    await notify()
     assert "Related sighting on Gate (55s earlier): vehicle —" in vision.calls[-1]["hint"]
     assert len(vision.calls[-1]["people"]) == 1 and "Colin" in vision.calls[-1]["people"][0]
     assert notifier.calls[-1]["identities"][0]["name"] == "Colin"
@@ -728,7 +730,7 @@ async def test_tentative_companion_identity_dropped_if_vlm_rejects_visual_match(
         )
     )
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_garage",
             "ev2",
@@ -739,6 +741,7 @@ async def test_tentative_companion_identity_dropped_if_vlm_rejects_visual_match(
             ],
         )
     )
+    await notify()
     # Prompt offered Colin conditionally, VLM rejected it -> final identities must be empty!
     assert len(vision.calls[-1]["people"]) == 1
     assert notifier.calls[-1]["identities"] == []
@@ -772,7 +775,7 @@ async def test_chained_propagation_expires_at_origin_ttl(tmp_path: Path):
     # t=50..56s Front Yard (strong match -> carries Gate's origin_ms=1_006_000)
     vision.script.append(VisionResult(description="Colin drives white Tesla down driveway.", tags=["tesla"]))
     embedder.current_camera = "cam_front"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_front",
             "ev2",
@@ -780,12 +783,13 @@ async def test_chained_propagation_expires_at_origin_ttl(tmp_path: Path):
             thumb_meta=[_roi(3, 1_053_000, [300, 200, 300, 250], "vehicle")],
         )
     )
+    await notify()
     assert notifier.calls[-1]["identities"][0]["name"] == "Colin"
 
     # t=110..116s Backyard: only 54s after Front Yard, but 104s (> 90s) after Gate's direct match!
     vision.script.append(VisionResult(description="White Tesla parked.", tags=["tesla"]))
     embedder.current_camera = "cam_back"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_back",
             "ev3",
@@ -796,6 +800,7 @@ async def test_chained_propagation_expires_at_origin_ttl(tmp_path: Path):
             ],
         )
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
 
@@ -995,7 +1000,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
         VisionResult(description="Colin walks golden retriever across backyard lawn.", tags=["person", "dog"], animals=["dog"])
     )
     embedder.current_camera = "cam_back"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_back",
             "ev2",
@@ -1006,6 +1011,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
             ],
         )
     )
+    await notify()
     assert len(vision.calls[-1]["people"]) == 1
     assert "Colin" in vision.calls[-1]["people"][0] and "matching animal" in vision.calls[-1]["people"][0]
     assert notifier.calls[-1]["identities"][0]["viaClass"] == "animal"
@@ -1014,7 +1020,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
     embedder.by_camera["cam_coop"] = [dog_vec]
     vision.script.append(VisionResult(description="Golden retriever sniffs near chicken coop.", tags=["dog"]))
     embedder.current_camera = "cam_coop"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_coop",
             "ev3",
@@ -1022,6 +1028,7 @@ async def test_person_with_dog_propagates_to_person_plus_dog_but_not_dog_alone(t
             thumb_meta=[_roi(5, 3_048_000, [300, 360, 180, 160], "animal")],
         )
     )
+    await notify()
     assert "animal (species=dog)" in vision.calls[-1]["hint"]
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
@@ -1142,9 +1149,10 @@ async def test_lpr_vehicle_identity_propagates_to_matching_vehicle_but_never_to_
         VisionResult(description="Colin's white Tesla Model 3 drives down driveway.", tags=["white", "tesla"])
     )
     embedder.current_camera = "cam_front"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_front", "ev2", 5_025_000, thumb_meta=[_roi(2, 5_028_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert len(vision.calls[-1]["vehicles"]) == 1
     assert "Colin's white Tesla Model 3" in vision.calls[-1]["vehicles"][0]
@@ -1224,9 +1232,10 @@ async def test_person_multiview_late_crop_propagates_when_early_front_crop_diffe
     embedder.by_camera["cam_back"] = [_cos_vec(0.91, base_axis=2, ortho_axis=3)]
     vision.script.append(VisionResult(description="Colin walks away down hallway.", tags=["person"]))
     embedder.current_camera = "cam_back"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_back", "ev_hall", 7_020_000, thumb_meta=[_roi(2, 7_023_000, [300, 200, 140, 340], "person")])
     )
+    await notify()
     assert len(vision.calls[-1]["people"]) == 1
     assert vision.calls[-1]["people"][0].startswith("Colin (identified by face on Front Door")
     assert notifier.calls[-1]["identities"][0]["source"] == "propagated"
@@ -1358,9 +1367,10 @@ async def test_pedestrian_walking_past_parked_car_is_not_linked_as_driver(tmp_pa
             VisionResult(description="White sedan drives out through gate.", tags=["white", "sedan"])
         )
         embedder.current_camera = "cam_gate"
-        await worker._run_recognize_keyframes(
+        notify = await worker._run_recognize_keyframes(
             _job("cam_gate", "ev_drive", 9_030_000, thumb_meta=[_roi(3, 9_033_000, [300, 200, 300, 250], "vehicle")])
         )
+        await notify()
         assert vision.calls[-1]["people"] == []
         assert notifier.calls[-1]["identities"] == []
 
@@ -1416,9 +1426,10 @@ async def test_same_episode_conflicting_plate_reads_still_enforce_margin(tmp_pat
     embedder.by_camera["cam_garage"] = [v_query]
     vision.script.append(VisionResult(description="White sedan enters garage.", tags=["car"]))
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_garage", "ev_c", 10_020_000, thumb_meta=[_roi(3, 10_023_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
 
@@ -1450,9 +1461,10 @@ async def test_vehicle_only_event_scans_driver_face_before_inheriting_person_nam
     embedder.by_camera["cam_front"] = [car_vec]
     vision.script.append(VisionResult(description="White Tesla drives down driveway.", tags=["tesla"]))
     embedder.current_camera = "cam_front"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_front", "ev_f_unknown", 11_020_000, thumb_meta=[_roi(3, 11_023_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
 
@@ -1460,9 +1472,10 @@ async def test_vehicle_only_event_scans_driver_face_before_inheriting_person_nam
     embedder.by_camera["cam_garage"] = [car_vec]
     vision.script.append(VisionResult(description="Alice drives white Tesla into garage.", tags=["tesla"]))
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_garage", "ev_g_alice", 11_035_000, thumb_meta=[_roi(4, 11_038_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     assert vision.calls[-1]["people"] == ["Alice (identified by face recognition)"]
     assert notifier.calls[-1]["identities"][0]["name"] == "Alice"
     assert notifier.calls[-1]["identities"][0]["source"] == "face"
@@ -1517,9 +1530,10 @@ async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path
     embedder.by_camera["cam_front"] = [car_vec]
     vision.script.append(VisionResult(description="Colin drives White Tesla down driveway.", tags=["tesla"]))
     embedder.current_camera = "cam_front"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_front", "ev_2", 12_050_000, thumb_meta=[_roi(3, 12_053_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     people = vision.calls[-1]["people"]
     assert len(people) == 1 and people[0].startswith("Colin (")
     assert vision.calls[-1]["vehicles"] == ["White Tesla (vehicle identified by license plate 8ABC123)"]
@@ -1530,7 +1544,7 @@ async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path
     embedder.by_camera["cam_garage"] = [car_vec, _vec({5: 1.0})]
     vision.script.append(VisionResult(description="White Tesla enters garage, person exits.", tags=["tesla"]))
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_garage",
             "ev_3",
@@ -1541,6 +1555,7 @@ async def test_fresh_plate_read_does_not_extend_inherited_person_expiry(tmp_path
             ],
         )
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert any("White Tesla" in label for label in vision.calls[-1]["vehicles"])
     assert [i["name"] for i in notifier.calls[-1]["identities"]] == ["White Tesla"]
@@ -1587,9 +1602,10 @@ async def test_lpr_vehicle_nickname_redacted_from_free_text_context_when_propaga
     embedder.by_camera["cam_garage"] = [_cos_vec(0.37, base_axis=0, ortho_axis=1)]
     vision.script.append(VisionResult(description="White sedan enters garage.", tags=["sedan"]))
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job("cam_garage", "ev_2", 13_025_000, thumb_meta=[_roi(2, 13_028_000, [300, 200, 300, 250], "vehicle")])
     )
+    await notify()
     assert "Alice" not in vision.calls[-1]["hint"]
     assert "8ABC123" not in vision.calls[-1]["hint"]
     assert vision.calls[-1]["people"] == []
@@ -1644,7 +1660,7 @@ async def test_companion_similarity_floor_never_lowered_below_configured_value(t
     embedder.by_camera["cam_garage"] = [_cos_vec(0.70, base_axis=0, ortho_axis=1), _vec({5: 1.0})]
     vision.script.append(VisionResult(description="White sedan enters garage, person exits.", tags=["sedan"]))
     embedder.current_camera = "cam_garage"
-    await worker._run_recognize_keyframes(
+    notify = await worker._run_recognize_keyframes(
         _job(
             "cam_garage",
             "ev_2",
@@ -1655,6 +1671,7 @@ async def test_companion_similarity_floor_never_lowered_below_configured_value(t
             ],
         )
     )
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
 

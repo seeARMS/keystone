@@ -55,9 +55,32 @@ If the dashboard's **License plates** card shows **Off in Protect**, Protect has
 
 ## Parked cars and repeat reads [#stationary-cooldown]
 
-On the AI Key, exact and near-identical reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires.
+On the AI Key, exact and near-identical local reads at the same position on the same camera count as the same plate. Repeat reads are excluded from Protect uploads and caption identities and refresh the one-hour cooldown. A plate is reported again when it moves or the cooldown expires.
 
 Set `lpr.stationary_cooldown_seconds` or `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` to change the duration in seconds (default `3600`). Set it to `0` to disable suppression.
+
+Protect can also supply a vehicle name directly in an AI Key `recognizeKeyFrames` event. By default, Keystone keeps that name even when it suppresses the local read. If you set `lpr.stationary_apply_to_protect` or `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` to `true`, Keystone skips the Protect name only when all four conditions hold.
+
+- Keystone suppressed a local plate in this event and its text exactly matches the raw `matchedName`, `plateName` or `licensePlateName` on the vehicle or its attributes.
+- The same vehicle's unpadded box contains the entire unrounded plate detection at each relevant read and every time Protect supplies the name. A later name cannot make up for a missing vehicle box or a plate that was visible only in the search padding.
+- Every pair of distinct vehicle positions for that tracker shows no movement. Keystone includes lower-confidence boxes at the same timestamp, unsampled frames and boxes with missing or string timestamps. Movement by another vehicle outside the plate has no effect.
+- No other read that passed the cooldown shares the plate text or tracker. Keystone checks the local reads and the optional second reader. A legible match from even one crop can keep the Protect name, including when the reader rejects conflicting crops or runs out of time waiting for other replies. On timeout Keystone uses the original local reads for reporting and uploads. It never reports or uploads rejected or partial results from the second reader.
+
+Keystone checks detections before voting. It keeps the name if the same tracker reads the exact plate away from the parked position, even if a different plate wins that frame. A second tracker reading the same or a near-identical plate at the parked position also keeps the name. Only the local comparison allows small spelling differences. If Protect names the vehicle on a frame without a matching read, Keystone checks all known positions of the matching plate. A weaker read of a different plate cannot narrow those positions.
+
+If two vehicles enclose the plate at a relevant time, Keystone keeps the name even when one detector misses it. A local read without a timestamp cannot establish ownership. If the requested frame precedes the start of the recording or Keystone uses a fallback frame from the end of the clip, it keeps the name and handles the local read and upload as usual.
+
+A vehicle box without a timestamp can coincide with any read or name. If Protect supplies the name without a timestamp, Keystone checks all times. In both cases it checks the named vehicle's own box as well as other vehicles. An overlap at an unrelated time or position has no effect.
+
+Keystone keeps the name if one region has conflicting object types or tracker IDs, or if the vehicle has missing or invalid coordinates. A separate person, animal or package region can reuse the same ID without affecting the vehicle. Keystone also keeps names when it can't identify a vehicle's tracker or the event exceeds 256 entries per metadata source or 64 regions per entry. It allows up to 8,192 ownership checks and 8,192 position comparisons per event. If it can't finish either check for a plate, it keeps the name.
+
+Both local recognition and this optional check count a shift of **35 or more units** between vehicle box centers as movement on Protect's 0–1,000 coordinate scale. For smaller shifts, movement requires an intersection over union **below 80%**. Exactly 80% still counts as stationary, including for fractional coordinates.
+
+These boundaries affect local uploads even with the name filter off. At a 35-unit shift Keystone can scan the vehicle again and upload a moved plate. At exactly 80% overlap with a smaller shift it can skip the second scan and upload nothing.
+
+Protect-only names still appear when local recognition is disabled, the plate is unreadable or the position is uncertain. Different capitalization, punctuation and friendly names can also keep the vehicle in the caption. This setting applies with either value of `lpr.native_protect`.
+
+To check the incoming metadata, set `KEYSTONE_LOG_LEVEL=DEBUG` and look for `Protect vehicle ROI`. Keystone logs up to 16 entries per event even with the option off. Each entry shows the metadata source, name key and box in thousandths of the frame (left, top, width, height), or `missing` or `invalid`. `local_suppressed=True` means the raw text matched a suppressed local read. `action=skip` means Keystone omitted that name. These lines omit names, plate text and identifiers.
 
 ## Plate formats and look-alike characters [#plate-formats]
 
@@ -120,6 +143,7 @@ Models can still misread a blurred or partly hidden plate the same way in every 
 | `min_plate_px` | `24` | Ignores plates whose short side is smaller, in source pixels. |
 | `max_frames` | `6` | Vehicle frames scanned per AI Key event. |
 | `stationary_cooldown_seconds` | `3600` | Suppresses same-position repeats per AI Key camera, near-identical reads included (`0` disables). |
+| `stationary_apply_to_protect` | `false` | Also skip a Protect vehicle name when the same AI Key event confirms the suppressed plate text, position and tracker. |
 | `plate_formats` | `[us]` | Formats used to fix look-alike characters: `us`, `de`. |
 | `reader` | `local` | `local` or `openai` (AI Key only; local OCR still runs). |
 | `openai_base_url` | `https://api.openai.com/v1` | OpenAI-compatible server for the OpenAI reader. |

@@ -624,7 +624,7 @@ describe("services", () => {
   })
 
   it.each([
-    ["unreachable", "error", "Protect can't reach database"],
+    ["unreachable", "error", "Protect connection unconfirmed"],
     ["not_saving", "warn", "Not saving results"],
     ["query_failed", "warn", "Database check failed"],
   ] as const)("shows search database state %s even when the search channel is online", (state, tone, label) => {
@@ -637,6 +637,55 @@ describe("services", () => {
     expect(search).toMatchObject({ tone, state: label, error: "Check the search database." })
     expect(search?.rows).toContainEqual({ label: "Search database", value: label })
     expect(overallHealth(services).attention.map((s) => s.id)).toEqual(["search"])
+  })
+
+  it("keeps the unconfirmed session urgent without claiming a failure", () => {
+    const input: KeystoneStatus = { ...status, searchDb: { state: "unreachable" } }
+    const services = deriveServices(input, [], [])
+    expect(overallHealth(services)).toMatchObject({
+      tone: "error", title: "Find Anything needs attention", detail: "7 of 8 services healthy",
+    })
+
+    const broken = { ...input, control: { ...status.control, connected: false, lastError: "TLS handshake failed" } }
+    const health = overallHealth(deriveServices(broken, [], []))
+    expect(health.title).toBe("Protect control is failing")
+    expect(health.attention.map((s) => s.id)).toEqual(["control", "search"])
+  })
+
+  it.each([
+    { search: { connected: false, lastError: "Search channel failed." } },
+    { search: { connected: false, lastError: "Controller certificate pin mismatch: expected 123..." } },
+    { inference: { "clip:vision": { failing: true, consecutiveFailures: 3 } } },
+  ])("reports an independent Find Anything fault alongside an unconfirmed session (%#)", (fault) => {
+    const services = deriveServices({ ...status, ...fault, searchDb: { state: "unreachable" } }, [], [])
+    expect(overallHealth(services)).toMatchObject({ tone: "error", title: "Find Anything is failing" })
+  })
+
+  it("directs a disconnected Find Anything pin mismatch to local inspection", () => {
+    const lastError = "ClientOSError: Controller certificate pin mismatch: expected 123..., got 456..."
+    const search = service("search", {
+      ...status,
+      search: { ...status.search, connected: false, lastError },
+      searchDb: { monitored: true, state: "query_failed", message: "Check the search database." },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Certificate mismatch" })
+    expect(search.error).toContain("keystone trust-recover search")
+    expect(search.error).toContain("independently")
+  })
+
+  it.each([
+    { failing: false, consecutiveFailures: 1 },
+    { failing: true, consecutiveFailures: 3 },
+  ])("keeps certificate guidance alongside $consecutiveFailures CLIP failures", (health) => {
+    const search = service("search", {
+      ...status,
+      search: { connected: false, lastError: "ClientOSError: Controller certificate pin mismatch: expected 123..., got 456..." },
+      inference: { "clip:vision": { ...health, lastError: "Model run failed" } },
+    })
+    expect(search).toMatchObject({ tone: "error", state: "Certificate mismatch" })
+    expect(search.error).toContain("keystone trust-recover search")
+    expect(search.noticeLabel).toContain("clip:vision")
+    expect(search.notice).toBe("Model run failed")
   })
 
   it("keeps a search channel error over a database warning", () => {

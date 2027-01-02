@@ -64,7 +64,7 @@ See [Adopting across VLANs](/docs/networking/ports-and-vlans/#adopting-across-vl
 
 ## notifier [#notifier]
 
-Webhook and MQTT delivery of captions. Payloads include `identities` and `people`. See [Webhooks and MQTT](/docs/features/dashboard-and-integrations/#webhooks-and-mqtt).
+Webhooks and MQTT deliver captions with `identities` and `people`. With `mqtt_host` set, you can also enable snapshots and transcripts independently. See [Webhooks and MQTT](/docs/features/dashboard-and-integrations/#webhooks-and-mqtt).
 
 | Key | Default | Env var | Description |
 | --- | --- | --- | --- |
@@ -74,7 +74,9 @@ Webhook and MQTT delivery of captions. Payloads include `identities` and `people
 | `mqtt_port` | `1883` | `KEYSTONE_MQTT_PORT` | Broker port |
 | `mqtt_username` | empty | `KEYSTONE_MQTT_USERNAME` | Broker login |
 | `mqtt_password` | empty | `KEYSTONE_MQTT_PASSWORD` | Broker password |
-| `mqtt_topic_prefix` | `keystone` | `KEYSTONE_MQTT_TOPIC_PREFIX` | Messages publish to `<prefix>/events/<camera-id>` |
+| `mqtt_topic_prefix` | `keystone` | `KEYSTONE_MQTT_TOPIC_PREFIX` | Caption JSON goes to `<prefix>/events/<cameraId>`. Keystone strips trailing slashes from the prefix. |
+| `mqtt_snapshot` | `false` | `KEYSTONE_MQTT_SNAPSHOT` | Send the middle frame as a raw JPEG to `<prefix>/events/<cameraId>/snapshot` when available. |
+| `mqtt_transcript` | `false` | `KEYSTONE_MQTT_TRANSCRIPT` | Send nonempty [Speech-to-Text](/docs/features/speech-and-audio/#speech-to-text) results as JSON to `<prefix>/events/<cameraId>/transcript`, up to 500 characters of text. |
 
 ## web [#web]
 

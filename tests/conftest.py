@@ -1,6 +1,29 @@
 import asyncio
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+
+
+@pytest.fixture
+def mqtt_client(monkeypatch):
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setitem(sys.modules, "aiomqtt", SimpleNamespace(Client=Mock(return_value=client)))
+    return client
+
+
+@pytest.fixture
+async def worker_clock(monkeypatch):
+    # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    clock = SimpleNamespace(elapsed=0)
+    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
+    monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
+    return clock
 
 
 @pytest.fixture

@@ -21,10 +21,13 @@ export const source = loader({
  * Links are absolute so the files work when fetched on their own.
  */
 export const docsLlms = llms(source, {
-  renderPage: async (page) =>
-    absoluteLinks(
-      `# ${page.data.title}\n\nURL: ${SITE}${page.url}/\n${page.data.description ? `\n${page.data.description}\n` : ''}\n${await page.data.getText('processed')}`,
-    ),
+  renderPage: async (page) => {
+    const body = await page.data.getText('processed');
+    const content = page.path === 'changelog.mdx' ? body.replace(/^# Changelog.*\n+/, '') : body;
+    return absoluteLinks(
+      `# ${page.data.title}\n\nURL: ${SITE}${page.url}/\n${page.data.description ? `\n${page.data.description}\n` : ''}\n${content}`,
+    );
+  },
   renderUrl: (item) => SITE + (item.url === `${DOCS_PATH}.md` ? markdownUrl(DOCS_PATH) : item.url),
 });
 

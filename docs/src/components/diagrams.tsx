@@ -98,8 +98,8 @@ export function NetworkDiagram() {
 
         {/* Arrow 3: Keystone -> Protect AI Port */}
         <line x1="348" y1="184" x2="190" y2="184" stroke="var(--color-fd-muted-foreground)" strokeWidth="1.25" markerEnd="url(#ks-arrow-muted)" />
-        <text x="266" y="176" textAnchor="middle" fontSize="10" fontFamily="var(--font-mono)" fill="var(--color-fd-muted-foreground)">TCP 7550/7551 · 7447</text>
-        <text x="266" y="198" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">AI Port FLV &amp; RTSP</text>
+        <text x="266" y="176" textAnchor="middle" fontSize="9" fontFamily="var(--font-mono)" fill="var(--color-fd-muted-foreground)">TCP 6666 · 7550/7551 · 7447</text>
+        <text x="266" y="198" textAnchor="middle" fontSize="10" fill="var(--color-fd-muted-foreground)">AI Port snapshots · FLV · RTSP</text>
 
         {/* Arrow 4: UDP 10001 Discovery */}
         <line x1="190" y1="234" x2="342" y2="234" stroke="var(--color-fd-muted-foreground)" strokeWidth="1.25" strokeDasharray="4 3" markerStart="url(#ks-arrow-muted)" markerEnd="url(#ks-arrow-muted)" />

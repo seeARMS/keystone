@@ -11,6 +11,8 @@ import site
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +20,8 @@ import pytest
 
 from keystone import acceleration, doctor, hw_probe, ort_runtime
 from keystone.acceleration import acceleration_diagnostics
-from keystone.config import AccelerationConfig
+from keystone.config import AccelerationConfig, Config, VisionConfig
+from keystone.vlm_openvino import OpenVinoCaptioner
 
 CPU = ort_runtime.CPU_EP
 MIGRAPHX = ort_runtime.MIGRAPHX_EP
@@ -267,12 +270,56 @@ def test_openvino_probe_names_and_optional_runtime(linux_devices, monkeypatch):
         assert ort_runtime.probe_openvino_devices() == (
             ("CPU", "Intel CPU"), ("GPU.0", "Intel UHD Graphics 770"), ("NPU", "NPU"),
         )
+    cpu = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none")
+    report = acceleration_diagnostics(cpu, "ffmpeg")
+    assert report["openvinoProbeFailed"] is False
+    assert report["openvinoDevices"] == []
     assert len(calls) == 1
 
     ort_runtime.probe_openvino_devices.cache_clear()
     monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("Should skip subprocess when openvino is absent"))
     assert ort_runtime.probe_openvino_status() == ort_runtime.OpenVinoProbeResult(None)
+
+
+@pytest.mark.parametrize(
+    ("online", "expected"),
+    [("2,5", True), ("2", True), ("2-5", False), ("2-3,5", False), ("invalid", False), (None, False)],
+)
+def test_openvino_abort_cpu_topology_hint(linux_devices, monkeypatch, tmp_path, online, expected):
+    path = tmp_path / "online"
+    if online is not None:
+        path.write_text(online + "\n")
+    monkeypatch.setattr(ort_runtime, "_CPU_ONLINE", path)
+    result = ort_runtime._classify_openvino_probe_failure(-signal.SIGABRT, "allocator error")
+    assert result.crashed and result.devices is None
+    assert "SIGABRT" in result.error and "allocator error" in result.error
+    assert ("CPU topology" in result.error) is expected
+    assert ("Check cpu.max separately" in result.error) is expected
+    if expected:
+        assert f"{path}={online}" in result.error
+        assert "at least two CPUs already allocated" in result.error
+        assert "contiguous range of online CPUs" in result.error
+        assert "same CPU count" in result.error
+    other = ort_runtime._classify_openvino_probe_failure(-signal.SIGSEGV, "")
+    assert "CPU topology" not in other.error
+    assert "cpu.max" not in other.error
+
+
+@pytest.mark.parametrize(
+    ("start", "tail", "expected_tail"),
+    [(0, ",82", ",82"), (0, ",100", ",…"), (2, ",100", ",…")],
+    ids=["exact-fit", "partial-id", "ellipsis-at-limit"],
+)
+def test_cpu_topology_hint_preserves_whole_ids(tmp_path, monkeypatch, start, tail, expected_tail):
+    prefix = ",".join(map(str, range(start, start + 82, 2)))
+    path = tmp_path / "online"
+    path.write_text(prefix + tail)
+    monkeypatch.setattr(ort_runtime, "_CPU_ONLINE", path)
+
+    hint = ort_runtime._openvino_cpu_topology_hint()
+    assert f"({path}={prefix}{expected_tail})" in hint
+    assert len(prefix + expected_tail) <= 120
 
 
 def test_openvino_probe_isolates_native_crash_and_timeout(linux_devices, monkeypatch):
@@ -417,6 +464,63 @@ def test_diagnostics_skips_openvino_probe_when_unused(linux_devices, monkeypatch
     assert report["openvinoDevices"] == []
 
 
+def test_cpu_status_reads_cached_caption_probe_without_probing(linux_devices, monkeypatch, capsys):
+    cfg = Config(acceleration=AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none"))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, -signal.SIGABRT, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def status():
+        return acceleration_diagnostics(cfg.acceleration, "ffmpeg")["openvinoProbeFailed"]
+
+    assert status() is False
+    assert not calls
+    cap = OpenVinoCaptioner(VisionConfig(provider="openvino", model="qwen3-vl-4b"), cfg.acceleration)
+    cap.pipeline_factory = lambda *args: pytest.fail("must not load after a probe crash")
+    cap._load_sync()
+    assert cap.state == "failed" and "SIGABRT" in cap.last_error
+    assert status() is True
+    doctor._report_acceleration(cfg)
+    assert "INFO  OpenVINO devices: skipped (provider=cpu)" in capsys.readouterr().out
+    ort_runtime.probe_openvino_status.cache_clear()
+    assert status() is False
+    assert len(calls) == 1
+
+
+def test_cpu_diagnostics_does_not_wait_for_caption_probe(linux_devices, monkeypatch):
+    cpu = AccelerationConfig(provider="cpu", ffmpeg_hwaccel="none")
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "openvino" else None)
+    monkeypatch.setattr(acceleration, "available_providers", lambda: (CPU,))
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        started.set()
+        assert release.wait(timeout=10)
+        return subprocess.CompletedProcess(argv, -signal.SIGABRT, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probe = pool.submit(ort_runtime.probe_openvino_status)
+        try:
+            assert started.wait(timeout=5)
+            status = pool.submit(acceleration_diagnostics, cpu, "ffmpeg")
+            assert status.result(timeout=2)["openvinoProbeFailed"] is False
+        finally:
+            release.set()
+        assert probe.result(timeout=5).crashed
+
+    assert acceleration_diagnostics(cpu, "ffmpeg")["openvinoProbeFailed"] is True
+    assert len(calls) == 1
+
+
 def test_diagnostics_reports_openvino_probe_crash(linux_devices, monkeypatch):
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (OPENVINO, CPU))
     monkeypatch.setattr(hw_probe, "probe_video_decode", lambda *_: (None, None))
@@ -499,6 +603,28 @@ def test_migraphx_diagnostics_filter_render_nodes_by_vendor(linux_devices, monke
     assert len(report["diagnostics"]) == 1
     assert str(amd) in report["diagnostics"][0]
     assert str(intel) not in report["diagnostics"][0]
+
+
+@pytest.mark.parametrize(
+    ("probe", "expected"),
+    [
+        (ort_runtime.OpenVinoProbeResult(None, "OpenVINO device probe crashed (SIGABRT)", crashed=True),
+         "WARN  OpenVINO devices: probe failed"),
+        (ort_runtime.OpenVinoProbeResult(()), "INFO  OpenVINO devices: none detected"),
+    ],
+    ids=["sigabrt", "empty"],
+)
+def test_doctor_openvino_device_report(linux_devices, monkeypatch, capsys, probe, expected):
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(get_available_providers=lambda: [OPENVINO, CPU]))
+    monkeypatch.setattr(acceleration, "probe_openvino_status", lambda: probe)
+    cfg = Config(acceleration=AccelerationConfig(provider="auto", ffmpeg_hwaccel="none"))
+
+    doctor._report_acceleration(cfg)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if "OpenVINO devices:" in line] == [expected]
+    if probe.crashed:
+        assert any(line.startswith("WARN  OpenVINO device probe crashed (SIGABRT)") for line in lines)
 
 
 @pytest.mark.parametrize("explicit_vaapi", [True, False])

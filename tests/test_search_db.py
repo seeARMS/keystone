@@ -50,6 +50,23 @@ def monitor(cfg, monkeypatch):
     return SearchDbMonitor(cfg, clock=clock), clock, control, run
 
 
+def assert_unreachable(db, caplog, *, password_pending=False):
+    status = db.status()
+    assert status["state"] == "unreachable"
+    message = status["message"]
+    assert message.startswith("PostgreSQL password sync is pending") == password_pending
+    assert "Keystone hasn't observed a new Protect session" in message
+    assert "since the last control connection or PostgreSQL restart" in message
+    assert "Find Anything results may be unavailable" in message
+    assert "TCP 5432" in message
+    assert "firewall rules" in message
+    assert "2010939" in message
+    assert "controller.trusted_peers" in message
+    assert "pg_hba.conf" in message
+    assert "restart Keystone" in message
+    assert caplog.messages.count(message) == 1
+
+
 async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     db, clock, control, run = monitor
     caplog.set_level(logging.INFO, logger="keystone.search_db")
@@ -62,11 +79,7 @@ async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     clock.now = 190
     await db.poll(control)
     await db.poll(control)
-    assert db.status()["state"] == "unreachable"
-    assert "2010939" in db.status()["message"]
-    assert "controller.trusted_peers" in db.status()["message"]
-    assert "restart Keystone" in db.status()["message"]
-    assert caplog.text.count("hasn't connected") == 1
+    assert_unreachable(db, caplog)
 
     clock.now = 220
     run.return_value = (0, "1|200||server1", "")
@@ -82,11 +95,18 @@ async def test_unreachable_after_grace_and_recovers(monitor, caplog):
     control.connected_since = 230
     await db.poll(control)
     assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] == 20
     clock.now = 410
     control.postgres_password_sync_pending = True
     await db.poll(control)
-    assert db.status()["state"] == "unreachable"
-    assert db.status()["message"].startswith("PostgreSQL password sync is pending")
+    assert db.status()["lastSessionSecondsAgo"] == 190
+    assert_unreachable(db, caplog, password_pending=True)
+
+    clock.now = 420
+    run.return_value = (0, "1|200||server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
 
     cmd, env, sql = run.call_args.args
     assert "postgresql://admin@192.0.2.1/postgres" in cmd
@@ -113,6 +133,107 @@ async def test_server_restart_rebaselines_writes(monitor):
     run.return_value = (0, "0|501||server2", "")
     await db.poll(control)
     assert db.status()["lastWriteSecondsAgo"] == 0
+
+
+async def test_time_zone_change_keeps_idle_pool_connected(monitor):
+    db, clock, control, run = monitor
+    control.connected_since = 5
+    clock.now = 30
+    run.return_value = (0, "1|100|2026-01-01 01:00:00+00|1767225600.123456", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert "EXTRACT(EPOCH FROM pg_postmaster_start_time())" in run.call_args.args[2]
+
+    # The same reset time renders differently in Los Angeles, but the start epoch is stable.
+    clock.now = 60
+    run.return_value = (0, "0|100|2025-12-31 17:00:00-08|1767225600.123456", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    clock.now = 240
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+
+
+async def test_server_restart_requires_a_new_protect_session(monitor, caplog):
+    db, clock, control, run = monitor
+    control.connected_since = 5
+    clock.now = 30
+    run.return_value = (0, "1|100|reset1|1767225600.123456", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+
+    # A statistics reset keeps the server and its sessions, so the latched
+    # session evidence still counts while Protect's pool is idle.
+    clock.now = 45
+    run.return_value = (0, "0|10|reset2|1767225600.123456", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 15
+
+    # A new postmaster has none of the old sessions. With no Protect backend
+    # on the new server the monitor waits out a fresh connect grace, then
+    # reports unreachable instead of staying connected on stale evidence.
+    clock.now = 60
+    run.return_value = (0, "0|500|reset2|1767225600.987654", "")
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] is None
+    clock.now = 239
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    clock.now = 240
+    control.postgres_password_sync_pending = True
+    await db.poll(control)
+    assert_unreachable(db, caplog, password_pending=True)
+
+    clock.now = 250
+    run.return_value = (0, "1|500|reset2|1767225600.987654", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
+
+
+async def test_short_protect_session_before_restart_detection(monitor, caplog):
+    db, clock, control, run = monitor
+    caplog.set_level(logging.INFO, logger="keystone.search_db")
+    control.connected_since = 5
+    clock.now = 30
+    run.return_value = (0, "1|100||server1", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+
+    # After a restart, Protect writes during a session from t=40 to t=50.
+    # The next healthy-interval poll sees the write count but no backend.
+    clock.now = 60
+    writes = 1
+    run.return_value = (0, f"0|{writes}||server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "waiting"
+    assert db.status()["lastSessionSecondsAgo"] is None
+    assert db.status()["lastWriteSecondsAgo"] is None
+
+    # Admin writes increase the database-wide counter without a Protect backend.
+    for poll_at in range(65, 240, 5):
+        clock.now = poll_at
+        writes += 1
+        run.return_value = (0, f"0|{writes}||server2", "")
+        await db.poll(control)
+        assert db.status()["state"] == "waiting"
+        assert db.status()["lastSessionSecondsAgo"] is None
+        assert db.status()["lastWriteSecondsAgo"] == 0
+
+    clock.now = 240
+    await db.poll(control)
+    assert_unreachable(db, caplog)
+    assert db.status()["lastSessionSecondsAgo"] is None
+    assert "A short session can go unnoticed between checks." in db.status()["message"]
+
+    clock.now = 245
+    run.return_value = (0, f"1|{writes}||server2", "")
+    await db.poll(control)
+    assert db.status()["state"] == "connected"
+    assert db.status()["lastSessionSecondsAgo"] == 0
+    assert caplog.text.count("check recovered") == 1
 
 
 async def test_backend_counts_only_after_control_connects(monitor):

@@ -13,16 +13,17 @@ import socket
 import ssl
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import numpy as np
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from keystone_perception.vlm import CameraNotAllowedError
+from keystone_perception.vlm import CameraNotAllowedError, VisionResult
 
 from keystone import stt as stt_mod
 from keystone.config import Config, SttConfig, load_config
@@ -1263,9 +1264,13 @@ async def test_sha256_mismatch_rejects_download(tmp_path):
 class _MockProtectMedia:
     """Plain-HTTP stand-in for Protect's :7444 video export + speech-to-text callback."""
 
-    def __init__(self, media: bytes, fail_first: int = 0) -> None:
+    def __init__(
+        self, media: bytes, fail_first: int = 0, *, export_status: int = 200, callback_status: int = 200
+    ) -> None:
         self.media = media
         self.fail_first = fail_first
+        self.export_status = export_status
+        self.callback_status = callback_status
         self.export_queries: list[dict[str, str]] = []
         self.callbacks: list[dict] = []
         self.callback_event = asyncio.Event()
@@ -1276,7 +1281,7 @@ class _MockProtectMedia:
         self.export_queries.append(dict(request.query))
         if len(self.export_queries) <= self.fail_first:
             return web.Response(status=404, text="clip not flushed yet")
-        return web.Response(body=self.media, content_type="video/mp4")
+        return web.Response(status=self.export_status, body=self.media, content_type="video/mp4")
 
     async def callback(self, request: web.Request) -> web.Response:
         # Protect 7.3.74 checks Content-Type === "application/json" strictly
@@ -1287,6 +1292,8 @@ class _MockProtectMedia:
             return web.json_response({"error": "zod validation failed"}, status=400)
         self.callbacks.append(body)
         self.callback_event.set()
+        if self.callback_status != 200:
+            return web.Response(status=self.callback_status, text="private callback detail")
         return web.json_response({"success": True})
 
     async def __aenter__(self) -> _MockProtectMedia:
@@ -1323,15 +1330,318 @@ class _MockProtectMedia:
 
 async def _run_one_job(worker: WorkerService, body: dict) -> None:
     worker._export_retry_delays = (0.0, 0.01, 0.02)
-    worker._session = aiohttp.ClientSession()
-    loop_task = asyncio.create_task(worker._worker_loop())
+    await worker.start()
     try:
+        # The local Protect fixture serves plain HTTP instead of pinned TLS.
+        await worker._session.close()
+        worker._session = aiohttp.ClientSession()
         await worker.submit({"command": "speechToText", "payload": body})
         await asyncio.wait_for(worker._queue.join(), timeout=30)
     finally:
-        loop_task.cancel()
-        await asyncio.gather(loop_task, return_exceptions=True)
-        await worker._session.close()
+        await worker.stop()
+
+
+@pytest.fixture
+def speech_job(tmp_path, monkeypatch):
+    cfg = _stt_config(tmp_path)
+    cfg.notifier.mqtt_host = "192.0.2.30"
+    cfg.notifier.mqtt_topic_prefix = "home/"
+    cfg.notifier.mqtt_transcript = True
+    cfg.notifier.webhook_url = "http://192.0.2.20/hook"
+    fake = _FakeTranscriber([SttSegment(0, 500, "Hello"), SttSegment(500, 1000, "a" * 500)])
+    worker = _worker(cfg, fake)
+    worker.camera_name_lookup = lambda _: "Front Door"
+    worker._fetch_media = AsyncMock(return_value=(b"audio", {}))
+    worker._post_json_callback = AsyncMock()
+    worker.notifier._send_webhook = AsyncMock()
+    monkeypatch.setattr("keystone.worker.extract_audio", AsyncMock(return_value=np.zeros(16_000)))
+    return worker, _MockProtectMedia(b"").stt_body()
+
+
+@pytest.mark.parametrize("broker_error", [False, True])
+async def test_mqtt_transcript_after_protect_and_activity(speech_job, mqtt_client, broker_error, caplog):
+    worker, body = speech_job
+    transcript = "Hello " + "a" * 494
+    at_publish = []
+
+    async def publish(*args, **kwargs):
+        at_publish.append((worker._post_json_callback.await_count, worker.recent_activity[0]["transcript"]))
+        if broker_error:
+            raise OSError("broker unavailable")
+
+    mqtt_client.publish.side_effect = publish
+    await _run_one_job(worker, body)
+
+    assert (worker.completed, worker.failed) == (1, 0)
+    assert at_publish == [(1, transcript)]
+    mqtt_client.publish.assert_awaited_once()
+    topic, payload = mqtt_client.publish.await_args.args
+    assert topic == "home/events/cam-1/transcript"
+    assert mqtt_client.publish.await_args.kwargs == {"retain": False}
+    assert json.loads(payload) == {
+        "source": "keystone",
+        "timestamp": worker.recent_events[0]["timestamp"],
+        "cameraId": "cam-1",
+        "cameraName": "Front Door",
+        "eventId": "evt-1",
+        "transcript": transcript,
+    }
+    worker.notifier._send_webhook.assert_not_awaited()
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
+    if broker_error:
+        assert "MQTT notification failed: broker unavailable" in caplog.text
+
+
+@pytest.mark.parametrize("reason", ["disabled", "no_broker", "empty", "excluded", "failure"])
+async def test_mqtt_transcript_skips_ineligible_jobs(speech_job, mqtt_client, reason, caplog, monkeypatch):
+    worker, body = speech_job
+    # Any attempted admission would overflow, including an empty transcript.
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1)
+    if reason == "disabled":
+        worker.config.notifier.mqtt_transcript = False
+        worker.config.notifier.mqtt_snapshot = True
+    elif reason == "no_broker":
+        worker.config.notifier.mqtt_host = ""
+    elif reason == "empty":
+        worker.stt.segments = [SttSegment(0, 500, "   ")]
+    elif reason == "excluded":
+        worker.config.stt.allowed_cameras = ["cam-2"]
+    elif reason == "failure":
+        worker.stt.exc = RuntimeError("transcription failed")
+
+    await _run_one_job(worker, body)
+    if reason == "failure":
+        assert worker.failed == worker.stt_failed == 1
+        assert "posted empty transcript" in caplog.text
+    worker._post_json_callback.assert_awaited_once()
+    mqtt_client.publish.assert_not_awaited()
+    worker.notifier._send_webhook.assert_not_awaited()
+    assert worker.status()["notificationsDropped"] == 0
+
+
+@pytest.mark.parametrize("field", ["transcript", "camera_name"])
+async def test_transcript_byte_limit_counts_utf8(speech_job, mqtt_client, field, monkeypatch):
+    worker, body = speech_job
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1024)
+    text = "🌲" * 500
+    if field == "transcript":
+        worker.stt.segments = [SttSegment(0, 500, text)]
+    else:
+        worker.camera_name_lookup = lambda _: text
+
+    await _run_one_job(worker, body)
+
+    assert worker.completed == worker.stt_completed == 1
+    assert worker.failed == worker.stt_failed == 0
+    assert worker.status()["notificationsDropped"] == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    worker._post_json_callback.assert_awaited_once()
+    mqtt_client.publish.assert_not_awaited()
+
+
+async def test_speech_bypasses_same_camera_video_backlog_and_shutdown_discards_it(speech_job, mqtt_client):
+    worker, body = speech_job
+    worker.config.embeddings.enabled = False
+    worker.vision = SimpleNamespace(
+        enabled=True, describe=AsyncMock(return_value=VisionResult(description="Parcel."))
+    )
+    worker._fetch_bytes = AsyncMock(return_value=b"video")
+    worker._extract_frame = AsyncMock(return_value=b"jpeg")
+    started = asyncio.Event()
+    second_processed = asyncio.Event()
+    published = asyncio.Event()
+
+    def callback(url, payload, **kwargs):
+        if payload["eventId"] == "second":
+            second_processed.set()
+
+    async def stall(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    worker._post_ram_callback = AsyncMock(side_effect=callback)
+    worker.notifier._send_webhook.side_effect = stall
+    mqtt_client.publish.side_effect = lambda *args, **kwargs: published.set()
+    await worker.start()
+    try:
+        async with asyncio.timeout(3):
+            for event in ("first", "second"):
+                video = {
+                    "camera": body["camera"], "event": event, "ramType": "video", "reqUrl": "/export",
+                    "start": 1000, "end": 5000, "keyMoments": [3000], "thumbnailMeta": [],
+                }
+                await worker.submit({"command": "recognizeKeyFrames", "payload": video})
+                await (started if event == "first" else second_processed).wait()
+            await worker.submit({"command": "speechToText", "payload": body})
+            await published.wait()
+            assert mqtt_client.publish.await_args.args[0] == "home/events/cam-1/transcript"
+            assert worker.completed == 3 and worker.failed == worker.active == 0
+            assert worker._post_ram_callback.await_count == 2
+            assert worker._delivery_count == 2
+    finally:
+        await worker.stop()
+
+    await asyncio.wait_for(worker._queue.join(), 1)
+    worker.notifier._send_webhook.assert_awaited_once()
+    mqtt_client.publish.assert_awaited_once()
+    assert not worker._waiting_videos
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+async def test_two_stalled_transcripts_leave_workers_free_for_manual_summary(speech_job, mqtt_client, worker_clock):
+    worker, body = speech_job
+    worker.config.embeddings.enabled = False
+    worker._fetch_bytes = AsyncMock(return_value=b"\xff\xd8\xff")
+    connected = asyncio.Queue()
+    release = asyncio.Event()
+    summary = asyncio.Event()
+    clients = [mqtt_client, AsyncMock()]
+    sys.modules["aiomqtt"].Client.side_effect = clients
+
+    async def connect(client):
+        connected.put_nowait(client)
+        await release.wait()
+        return client
+
+    for client in clients:
+        client.__aenter__.side_effect = partial(connect, client)
+
+    async def describe(*args, **kwargs):
+        assert kwargs["summary_only"]
+        worker_clock.elapsed += 6
+        return VisionResult(description="Motion in the yard.")
+
+    def callback(url, payload):
+        if url.endswith("/result"):
+            summary.set()
+
+    worker.vision = SimpleNamespace(enabled=True, describe=describe)
+    worker._post_json_callback.side_effect = callback
+    await worker.start()
+    try:
+        async with asyncio.timeout(10):
+            for event in ("first", "second"):
+                await worker.submit({"command": "speechToText", "payload": {**body, "event": event}})
+            await connected.get()
+            await connected.get()
+            assert len(worker._tasks) == len(worker._delivery_tasks) == 2
+            assert worker.completed == worker.stt_completed == worker._delivery_count == 2
+            assert worker.status()["stt"] == worker.active == worker.live_active == 0
+            assert worker._post_json_callback.await_count == 2
+            await worker.submit({
+                "command": "RequestAI",
+                "payload": {
+                    "targetUri": ":7968/on_demand_inference",
+                    "timeoutMs": 15_000,
+                    "resUrl": "/result",
+                    "payload": {"cameraId": "cam", "eventId": "manual", "videoUrl": "/media"},
+                },
+            })
+            await summary.wait()
+            assert worker._post_json_callback.await_args.args[1] == {"description": "Motion in the yard."}
+            assert (worker.completed, worker.failed, worker.active) == (3, 0, 0)
+            assert worker._delivery_count == 2
+            for client in clients:
+                client.publish.assert_not_awaited()
+                client.__aexit__.assert_not_awaited()
+            release.set()
+            await worker._queue.join()
+    finally:
+        await worker.stop()
+
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
+    assert worker._post_json_callback.await_count == len(worker.recent_activity) == 3
+    delivered = []
+    for client in clients:
+        client.publish.assert_awaited_once()
+        client.__aexit__.assert_awaited_once()
+        topic, payload = client.publish.await_args.args
+        assert topic == "home/events/cam-1/transcript"
+        assert client.publish.await_args.kwargs == {"retain": False}
+        delivered.append(json.loads(payload)["eventId"])
+    assert sorted(delivered) == ["first", "second"]
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "timeout", "shutdown"])
+async def test_slow_transcript_after_success(speech_job, mqtt_client, worker_clock, outcome, caplog):
+    worker, body = speech_job
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def publish(*args, **kwargs):
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            finished.set()
+
+    mqtt_client.publish.side_effect = publish
+    await worker.submit({"command": "speechToText", "payload": body})
+    worker_clock.elapsed = 115
+    await worker.start()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        worker._post_json_callback.assert_awaited_once()
+        assert len(worker.recent_activity) == 1
+        assert worker.completed == worker.stt_completed == 1
+        assert worker.status()["stt"] == worker.active == 0
+        assert worker._delivery_count == 1 and worker._delivery_bytes > 0
+        worker_clock.elapsed = 121
+        await asyncio.sleep(0.01)
+        assert not finished.is_set()
+        if outcome == "delivered":
+            release.set()
+        elif outcome == "timeout":
+            worker_clock.elapsed = 146
+        if outcome != "shutdown":
+            await asyncio.wait_for(worker._queue.join(), 2)
+    finally:
+        await asyncio.wait_for(worker.stop(), 2)
+
+    assert finished.is_set()
+    await asyncio.wait_for(worker._queue.join(), 1)
+    mqtt_client.publish.assert_awaited_once()
+    assert worker.active == worker.failed == worker.stt_failed == 0
+    assert worker.completed == worker.stt_completed == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == 0
+    assert ("Notification for speechToText failed: TimeoutError" in caplog.text) == (outcome == "timeout")
+
+
+@pytest.mark.parametrize("stage", ["_fetch_media", "record_activity"])
+async def test_speech_processing_timeout_before_notification(speech_job, mqtt_client, worker_clock, stage, caplog):
+    worker, body = speech_job
+
+    async def stall(*args, **kwargs):
+        worker_clock.elapsed = 121
+        await asyncio.sleep(0.01)
+
+    setattr(worker, stage, stall)
+    await worker.submit({"command": "speechToText", "payload": body})
+    worker_clock.elapsed = 115
+    await worker.start()
+    try:
+        await asyncio.wait_for(worker._queue.join(), 8)
+    finally:
+        await worker.stop()
+    assert "TimeoutError" in caplog.text
+    assert worker._post_json_callback.await_count == (1 if stage == "record_activity" else 0)
+    assert worker.failed == worker.stt_failed == 1
+    assert worker.completed == worker.stt_completed == worker.stt_segments == 0
+    mqtt_client.publish.assert_not_awaited()
+
+
+async def test_numeric_mqtt_prefix_is_a_delivery_error(speech_job, mqtt_client, caplog):
+    worker, body = speech_job
+    worker.config.notifier.mqtt_topic_prefix = 42
+    await _run_one_job(worker, body)
+    assert worker.completed == worker.stt_completed == 1
+    assert worker.failed == worker.stt_failed == 0
+    assert "MQTT notification failed" in caplog.text
+    mqtt_client.publish.assert_not_awaited()
 
 
 @needs_ffmpeg
@@ -1389,6 +1699,102 @@ async def test_worker_speech_to_text_no_audio_and_failure_still_answer(tmp_path)
         await _run_one_job(worker2, protect.stt_body("evt-err"))
         assert protect.callbacks == [{"camera": "cam-1", "event": "evt-err", "stt": []}]
     assert worker2.status()["sttFailed"] == 1 and worker2.status()["failed"] == 1
+
+    # Export never becomes available -> retries, then closes out the task the same way
+    fake3 = _FakeTranscriber([SttSegment(0, 100, "should not be used")])
+    worker3 = _worker(cfg, fake3)
+    async with _MockProtectMedia(b"", fail_first=99) as protect:
+        await _run_one_job(worker3, protect.stt_body("evt-gone"))
+        assert len(protect.export_queries) == 3
+        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-gone", "stt": []}]
+    assert fake3.calls == []
+    assert worker3.status()["sttFailed"] == 1 and worker3.status()["failed"] == 1
+
+
+@pytest.mark.parametrize(
+    "export, callback, gets, posts", [(403, 400, 1, 1), (403, 429, 1, 3), (503, 503, 3, 3)]
+)
+async def test_worker_speech_to_text_logs_download_and_callback_failures(
+    tmp_path, caplog, export, callback, gets, posts
+):
+    fake = _FakeTranscriber()
+    worker = _worker(_stt_config(tmp_path), fake)
+    async with _MockProtectMedia(b"", export_status=export, callback_status=callback) as protect:
+        body = protect.stt_body("evt-denied")
+        body["reqUrl"] += "&token=private-query"
+        body["resUrl"] += "?token=private-reply"
+        with caplog.at_level(logging.DEBUG, logger="keystone.worker"):
+            await _run_one_job(worker, body)
+        assert len(protect.export_queries) == gets
+        assert protect.callbacks == [{"camera": "cam-1", "event": "evt-denied", "stt": []}] * posts
+    assert fake.calls == []
+    status = worker.status()
+    assert status["sttFailed"] == status["failed"] == 1
+    assert status["sttCompleted"] == status["completed"] == 0
+    [failure] = [msg for msg in caplog.messages if "Job speechToText failed" in msg]
+    assert f"GET HTTP {export}" in failure and f"callback failed (HTTP {callback})" in failure
+    retries = [msg for msg in caplog.messages if "Transient JSON callback" in msg]
+    assert len(retries) == posts - 1
+    assert all(f"HTTP {callback}" in msg for msg in retries)
+    assert "private" not in caplog.text
+    assert "http://" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "stage, cancel", [("export", True), ("callback", True), ("callback", False)]
+)
+async def test_worker_speech_to_text_interrupted_request(tmp_path, caplog, monkeypatch, stage, cancel):
+    fake = _FakeTranscriber()
+    worker = _worker(_stt_config(tmp_path), fake)
+    protect = _MockProtectMedia(b"", export_status=403)
+    handle = getattr(protect, stage)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stall(request):
+        response = await handle(request)
+        entered.set()
+        await release.wait()
+        return response
+
+    monkeypatch.setattr(protect, stage, stall)
+    async with protect, aiohttp.ClientSession() as worker._session:
+        body = protect.stt_body("evt-stalled")
+        body["reqUrl"] += "&token=private-query"
+        await worker.submit({"command": "speechToText", "payload": body})
+        task = asyncio.create_task(worker._worker_loop())
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            if cancel:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 5)
+            else:
+                # Advance only after the POST arrives, keeping real timeouts on the test waits.
+                loop = asyncio.get_running_loop()
+                now = loop.time
+                monkeypatch.setattr(loop, "time", lambda: now() + 121)
+            await asyncio.wait_for(worker._queue.join(), 5)
+            if not cancel:
+                assert not task.done()
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert fake.calls == []
+    assert len(protect.export_queries) == 1
+    expected = [{"camera": "cam-1", "event": "evt-stalled", "stt": []}]
+    assert protect.callbacks == (expected if stage == "callback" else [])
+    status = worker.status()
+    assert status["active"] == status["stt"] == status["completed"] == 0
+    assert status["failed"] == status["sttFailed"] == (0 if cancel else 1)
+    if cancel:
+        assert "Job speechToText failed" not in caplog.text
+    else:
+        [failure] = [msg for msg in caplog.messages if "Job speechToText failed" in msg]
+        assert "HTTP 403" in failure and "empty transcript callback" in failure
+        assert "TimeoutError" in failure and "private" not in caplog.text
 
 
 # ---------------------------------------------------------------------------------------------

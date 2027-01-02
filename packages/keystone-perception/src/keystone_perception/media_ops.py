@@ -18,8 +18,8 @@ from PIL import Image, ImageOps
 from .clip_crops import (
     MIN_MULTI_CROP_EDGE,
     extract_sampled_frames,
-    match_detector_box,
     scan_motion_candidates,
+    select_crop_items,
 )
 from .crops import encode_jpeg
 from .geometry import iou_xyxy
@@ -427,23 +427,23 @@ async def select_multi_crops(service, ffmpeg, video, timestamp, kind, hint, max_
         candidates, fps = await scan_motion_candidates(
             run_process, ffmpeg, path, duration, max_crops=max_crops, exclude=exclude
         )
+        unique_indices = sorted({cand.frame_index for cand in candidates})
         jpegs = await extract_sampled_frames(
             run_process,
             ffmpeg,
             path,
             fps,
-            [cand.frame_index for cand in candidates],
+            unique_indices,
             NATIVE_CROP_MAX_WIDTH,
         )
         if jpegs:
-            all_dets = await detect_optional(service, [jpegs[cand.frame_index] for cand in candidates])
+            ordered = [idx for idx in unique_indices if idx in jpegs]
+            all_dets = await detect_optional(service, [jpegs[idx] for idx in ordered])
+            detections_by_index = {
+                idx: list(subject_boxes(dets)) for idx, dets in zip(ordered, all_dets, strict=True)
+            }
             detect_kind = kind if kind in DETECTABLE_KINDS else None
-            items = []
-            for cand, dets in zip(candidates, all_dets, strict=True):
-                matched = match_detector_box(list(subject_boxes(dets)), cand.box, detect_kind)
-                box = matched or cand.box
-                source = "detector" if matched is not None else "motion"
-                items.append((jpegs[cand.frame_index], box, cand.timestamp_sec, source, cand.strength))
+            items = select_crop_items(candidates, jpegs, detections_by_index, kind=detect_kind)
             return None, items
 
         extracted = await extract_timed_jpeg_at(ffmpeg, path, timestamp, NATIVE_CROP_MAX_WIDTH)
@@ -544,8 +544,8 @@ def _crop_image(image, box, padding, *, min_edge=0, min_padding=0):
     return image.crop((left, top, right, bottom))
 
 
-def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE):
-    crop = _crop_image(image, box, padding, min_edge=min_edge)
+def _encode_crop(image, box, padding, *, min_edge=0, max_edge=CROP_MAX_EDGE, min_padding=0):
+    crop = _crop_image(image, box, padding, min_edge=min_edge, min_padding=min_padding)
     crop.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     output = io.BytesIO()
     crop.save(output, format="JPEG", quality=90)
@@ -571,7 +571,7 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
     result = None
     crops = []
     for index, (jpeg, box, timestamp_sec, source, _) in enumerate(items):
-        eff_padding = max(padding, 0.35) if source == "motion" else padding
+        eff_padding = max(padding, 0.35)
         with Image.open(io.BytesIO(jpeg)) as image:
             if index == hero_index:
                 result = _encode_wide(jpeg, image, max_width)
@@ -581,6 +581,7 @@ def multi_crop_result(fallback_jpeg, items, padding, max_width):
                 eff_padding,
                 min_edge=MIN_MULTI_CROP_EDGE,
                 max_edge=MULTI_CROP_MAX_EDGE,
+                min_padding=0.04,
             )
         crops.append(
             {

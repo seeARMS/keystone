@@ -35,7 +35,7 @@ from dataclasses import dataclass, field, replace
 from io import BytesIO
 from itertools import count
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from PIL import Image
@@ -56,6 +56,7 @@ USER_AGENT = "keystone-lpr/1.0"
 LPR_TRACKER_ID_BASE = 920_000
 # AI Port stops re-scanning a vehicle track once a read at least this confident is locked in.
 LPR_LOCK_CONFIDENCE = 0.88
+MAX_PLATE_OWNERSHIP_CHECKS = 8192
 LPR_TOP_K = 3
 STATIONARY_PLATE_IOU = 0.45
 STATIONARY_PLATE_MAX_SHIFT = 0.05
@@ -288,6 +289,16 @@ class PlateDetection:
     region: str = ""  # OCR region head label (OCR_REGIONS), "" when unavailable
     region_confidence: float = 0.0
     vote_crops: tuple[bytes, ...] = field(default=(), repr=False, compare=False)
+    # Ownership evidence stays with the read, independent of the crop selected for upload.
+    _other_trackers: frozenset[int | None] = field(default_factory=frozenset, repr=False, compare=False, kw_only=True)
+    _contributors: tuple[PlateObservation, ...] = field(default=(), repr=False, compare=False, kw_only=True)
+    _stationary_anchor: tuple[float, float, float, float] | None = field(
+        default=None, repr=False, compare=False, kw_only=True,
+    )
+
+    def with_contributors(self, reads: Iterable[PlateDetection]) -> PlateDetection:
+        contributors = tuple(PlateObservation.from_read(read, self.text) for read in reads)
+        return replace(self, observed_boxes=tuple(o.box_norm for o in contributors), _contributors=contributors)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -578,8 +589,8 @@ def _consensus(
             candidates[name] = max(score, candidates.get(name, 0.0))
     ranked = sorted(candidates.items(), key=lambda item: -item[1])
     top = [(text, confidence)] + [(alt, c) for alt, c in ranked if alt != text][:LPR_TOP_K - 1]
-    observed = tuple(read.box_norm for read, _ in group if matches(read) >= max(1, length - 1))
-    return replace(best, text=text, confidence=confidence, candidates=top, observed_boxes=observed or (best.box_norm,))
+    supporting = [read for read, _ in group if matches(read) >= max(1, length - 1)]
+    return replace(best, text=text, confidence=confidence, candidates=top).with_contributors(supporting or [best])
 
 
 def aggregate_plate_reads(
@@ -608,6 +619,36 @@ class PlateVoteTracker:
         return _consensus(list(self._votes), self._formats)
 
 
+@dataclass(frozen=True, slots=True)
+class PlateObservation:
+    """A plate's location and possible owners, without its crop or OCR tensors."""
+
+    timestamp_ms: int | None
+    box_norm: tuple[float, float, float, float]
+    text: str
+    trackers: frozenset[int | None]
+
+    @classmethod
+    def from_read(cls, read: PlateDetection, voted_text: str | None = None) -> PlateObservation:
+        owners = read._other_trackers | {read.vehicle_tracker_id}
+        return cls(read.timestamp_ms, read.box_norm, voted_text or read.text, owners)
+
+    def ownership(self, plate: PlateDetection) -> Literal["support", "veto_only", "conflict", "unrelated"]:
+        """Assess the raw read before discarding other locations or weaker spellings."""
+        anchor = plate._stationary_anchor or plate.box_norm
+        same_tracker = plate.vehicle_tracker_id in self.trackers
+        if not _is_stationary_plate_box(anchor, self.box_norm):
+            # Even a losing read can show the named plate moving on this track.
+            return "conflict" if same_tracker and self.text == plate.text else "unrelated"
+        if not same_tracker:
+            return "conflict" if same_plate_text(self.text, plate.text) else "unrelated"
+        if len(self.trackers) != 1:
+            return "conflict"
+        # A losing read near the anchor can reveal another owner, but only the
+        # target text (including its vote contributors) locates this plate.
+        return "support" if self.text == plate.text else "veto_only"
+
+
 @dataclass
 class PlateEventResult:
     plates: list[PlateDetection] = field(default_factory=list)
@@ -617,6 +658,29 @@ class PlateEventResult:
     infer_ms: int = 0
     pre_process_ms: int = 0
     elapsed_ms: int = 0
+    _observations: list[PlateObservation] = field(default_factory=list, init=False, repr=False, compare=False)
+    unreliable_timestamps: set[int] = field(default_factory=set, init=False, repr=False, compare=False)
+
+    def ownership_observations(self) -> list[PlateObservation] | None:
+        """Keep both pre-vote detections and the timed contributors under their voted text."""
+        if max(self.detections, len(self.suppressed_plates)) > MAX_PLATE_OWNERSHIP_CHECKS:
+            return None
+        # Only timed origins establish where each tracker actually saw the plate.
+        # A result's union of tracker IDs need not all belong to its chosen crop.
+        observations = dict.fromkeys(self._observations)
+        for plate in self.suppressed_plates:
+            if plate._contributors:
+                observations.update(dict.fromkeys(plate._contributors))
+            else:
+                owners = frozenset({plate.vehicle_tracker_id})
+                observations[PlateObservation(plate.timestamp_ms, plate.box_norm, plate.text, owners)] = None
+        if self.unreliable_timestamps:
+            # Keep the requested timestamps on local detections and uploads.
+            return [
+                replace(obs, timestamp_ms=None) if obs.timestamp_ms in self.unreliable_timestamps else obs
+                for obs in observations
+            ]
+        return list(observations)
 
     @property
     def best(self) -> PlateDetection | None:
@@ -784,6 +848,30 @@ def same_plate_text(first: str, second: str) -> bool:
     return previous[-1] <= limit
 
 
+def vehicle_boxes_show_motion(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    # IoU < 4/5 iff 9 * intersection < 4 * (area A + area B). Bound roundoff
+    # in each area by the normalized edge precision times its width plus height.
+    # A fixed tolerance on the ratio loses precision as a box gets narrower.
+    iw = min(a[2], b[2]) - max(a[0], b[0])
+    ih = min(a[3], b[3]) - max(a[1], b[1])
+    if iw <= 0 or ih <= 0:
+        return True
+    aw, ah = a[2] - a[0], a[3] - a[1]
+    bw, bh = b[2] - b[0], b[3] - b[1]
+    area_error = math.ulp(1.0) * (9 * (iw + ih) + 4 * (aw + ah + bw + bh))
+    if 9 * iw * ih + area_error < 4 * (aw * ah + bw * bh):
+        return True
+    # Subtract corresponding edges first so reversing the boxes only changes the signs.
+    dx = ((a[0] - b[0]) + (a[2] - b[2])) / 2
+    dy = ((a[1] - b[1]) + (a[3] - b[3])) / 2
+    shift = math.hypot(dx, dy)
+    # Normalized coordinates carry rounding error up to the scale of the full frame.
+    threshold = 0.035
+    return shift >= threshold or math.isclose(shift, threshold, rel_tol=0, abs_tol=math.ulp(1.0))
+
+
 def _tracker_moves_later(
     frames: Sequence[FrameInput],
     start_idx: int,
@@ -792,9 +880,7 @@ def _tracker_moves_later(
 ) -> bool:
     for _ts, _data, later_regions in frames[start_idx + 1 :]:
         for later_tid, later_box in later_regions:
-            if later_tid == tid and (
-                _iou(cur_box, later_box) < 0.80 or _box_center_shift(cur_box, later_box) >= 0.035
-            ):
+            if later_tid == tid and vehicle_boxes_show_motion(cur_box, later_box):
                 return True
     return False
 
@@ -904,8 +990,10 @@ class StationaryPlateFilter:
             kept: list[PlateDetection] = []
             suppressed: list[PlateDetection] = []
             for plate in plates:
-                if self._find_sighting_locked(cam_key, plate, ts) is not None:
-                    suppressed.append(plate)
+                key = self._find_sighting_locked(cam_key, plate, ts)
+                if key is not None:
+                    # Snapshot the matched anchor under the lock, before any sighting updates.
+                    suppressed.append(replace(plate, _stationary_anchor=self._sightings[key].box_norm))
                 else:
                     kept.append(plate)
             if record:
@@ -1011,13 +1099,19 @@ def _aggregate_event_plates(
             )
             assert merged is not None  # every group voted, so each frame keeps a weighted read
             # Keep every merged read's position, so a spelling the vote outweighed still shows movement.
-            boxes = tuple(read.box_norm for _, reads in group for read in reads.values())
-            winner = replace(merged, observed_boxes=boxes)
+            winner = merged.with_contributors(read for _, reads in group for read in reads.values())
         vote_crops = tuple(
             read.crop_jpeg for read in sorted(best_by_frame.values(), key=_vote_weight, reverse=True)
             if read.crop_jpeg
         )
-        yield replace(winner, vote_crops=vote_crops)
+        # Preserve origins of every member of the merged vote.
+        trackers = set()
+        for _, reads in group:
+            for read in reads.values():
+                trackers.add(read.vehicle_tracker_id)
+                trackers.update(read._other_trackers)
+        trackers.discard(winner.vehicle_tracker_id)
+        yield replace(winner, vote_crops=vote_crops, _other_trackers=frozenset(trackers))
 
 
 class LicensePlateRecognizer:
@@ -1251,7 +1345,7 @@ class LicensePlateRecognizer:
         else:
             regions.append(((0.0, 0.0, 1.0, 1.0), None))
 
-        found: list[tuple[tuple[float, float, float, float], float, int | None]] = []
+        found: list[tuple[tuple[float, float, float, float], float, int | None, set[int | None]]] = []
         for region, tid in regions:
             rx1, ry1, rx2, ry2 = _px_box(region, fw, fh)
             if rx2 - rx1 < 16 or ry2 - ry1 < 16:
@@ -1267,17 +1361,19 @@ class LicensePlateRecognizer:
                     continue
                 dup = next((i for i, f in enumerate(found) if _iou(f[0], norm) > _PLATE_NMS_IOU), None)
                 if dup is not None:
-                    if score > found[dup][1]:
-                        found[dup] = (norm, score, found[dup][2] if found[dup][2] is not None else tid)
+                    _, previous_score, previous_tid, trackers = found[dup]
+                    trackers.add(tid)
+                    if score > previous_score:
+                        found[dup] = (norm, score, previous_tid if previous_tid is not None else tid, trackers)
                     continue
-                found.append((norm, score, tid))
+                found.append((norm, score, tid, {tid}))
         self.frames_scanned += 1
         if not found:
             return []
         self.plates_detected += len(found)
 
         crops: list[Image.Image] = []
-        for norm, _score, _tid in found:
+        for norm, _score, _tid, _trackers in found:
             padded = _pad_box(norm, _PLATE_PAD_X, _PLATE_PAD_Y)
             crops.append(frame.crop(_px_box(padded, fw, fh)))
         small = [i for i, crop in enumerate(crops) if is_small_plate_crop(crop)]
@@ -1291,7 +1387,7 @@ class LicensePlateRecognizer:
                 reads[i] = alt
 
         out: list[PlateDetection] = []
-        for (norm, score, tid), crop, read in zip(found, crops, reads, strict=True):
+        for (norm, score, tid, trackers), crop, read in zip(found, crops, reads, strict=True):
             cands = read.candidates
             if not cands or cands[0][1] < float(self.config.min_ocr_confidence):
                 continue
@@ -1311,6 +1407,7 @@ class LicensePlateRecognizer:
                     crop_quality=_crop_quality(crop),
                     timestamp_ms=timestamp_ms,
                     vehicle_tracker_id=tid,
+                    _other_trackers=frozenset(trackers - {tid}),
                     char_probs=read.char_probs,
                     region=read.region,
                     region_confidence=read.region_confidence,
@@ -1380,6 +1477,9 @@ class LicensePlateRecognizer:
                 continue
             result.frames_scanned += 1
             result.detections += len(dets)
+            # A different plate can win this tracker's vote and discard a shared detection.
+            if result.detections <= MAX_PLATE_OWNERSHIP_CHECKS:
+                result._observations.extend(map(PlateObservation.from_read, dets))
             # Nearby vehicles can yield multiple boxes inside the same padded ROI.
             # Each frame may contribute at most one observation per group.
             frame_best: dict[int | str, PlateDetection] = {}

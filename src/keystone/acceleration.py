@@ -11,6 +11,7 @@ from .ort_runtime import (
     MIGRAPHX_EP,
     OPENVINO_EP,
     available_providers,
+    cached_openvino_status,
     openvino_targets_gpu,
     probe_openvino_status,
 )
@@ -80,6 +81,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
     providers = available_providers()
     hints = []
     devices: tuple[tuple[str, str], ...] | None = None
+    probe = None
     if not accel.enabled:
         backend, device = None, None
     else:
@@ -105,6 +107,9 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
                     "Keystone could not enumerate OpenVINO devices. Check that the OpenVINO Python package "
                     "can load in the runtime environment."
                 )
+        elif accel.provider == "cpu":
+            # The caption loader can probe OpenVINO even when ONNX uses CPU.
+            probe = cached_openvino_status()
         if wants_migraphx and MIGRAPHX_EP not in providers:
             hints.append(
                 f"MIGraphX requires an ONNX Runtime build with {MIGRAPHX_EP}. "
@@ -163,6 +168,7 @@ def acceleration_diagnostics(accel: AccelerationConfig, ffmpeg_path: str) -> dic
 
     return {
         "openvinoDevices": [{"id": device_id, "name": name} for device_id, name in devices or ()],
+        "openvinoProbeFailed": probe is not None and probe.devices is None,
         "hardware": {
             "renderNodes": [
                 {

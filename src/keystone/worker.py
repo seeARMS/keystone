@@ -30,7 +30,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -81,18 +81,33 @@ from .control import CommandError, DeviceStateStore
 from .embedder import CLIP_DIM, Embedder
 from .enhancer import FaceEnhancer
 from .event_clips import EventClips
-from .face import FaceEventResult, FaceRecognizer, Identity, extract_native_identities
+from .face import (
+    _MAX_META_ENTRIES,
+    _MAX_ROIS_PER_ENTRY,
+    _VEHICLE_META_SOURCES,
+    FaceEventResult,
+    FaceRecognizer,
+    Identity,
+    _meta_rois,
+    _vehicle_names,
+    _vehicle_roi_kind,
+    _VehicleNameFilter,
+    extract_native_identities,
+)
 from .frame_cache import EventFrameCache
 from .history import MAX_THUMB_ITEMS, HistoryStore
 from .lpr import (
+    MAX_PLATE_OWNERSHIP_CHECKS,
     PROTECT_VEHICLE_TYPES,
     LicensePlateRecognizer,
     PlateDetection,
     PlateEventResult,
+    PlateObservation,
     StationaryPlateFilter,
     build_lpr_inference_payload,
     same_plate_text,
     vehicle_attrs_from_vlm,
+    vehicle_boxes_show_motion,
 )
 from .lpr_reader import OpenAIPlateReader
 from .native_face import build_face_inference_payload, deduplicate_event_faces
@@ -339,6 +354,12 @@ class MediaTooLargeError(RuntimeError):
         super().__init__(f"Protect media response exceeds {limit} bytes (controller.media_max_bytes)")
 
 
+class JsonCallbackError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"JSON callback HTTP {status}")
+        self.status = status
+
+
 async def _read_media_body(resp: aiohttp.ClientResponse, limit: int) -> bytes:
     declared = resp.content_length
     if declared is not None and declared > limit:
@@ -411,6 +432,9 @@ _PRIORITY_ORDER = {
 ENHANCE_RES_PATH = "/internal/aiprocessors/image/enhanced"
 _PROTECT_CAPTION_BUDGET_S = 120.0
 _LOCAL_CAPTION_BUDGET_S = 600.0
+_NOTIFICATION_TIMEOUT_S = 30.0
+_NOTIFICATION_MAX_COUNT = 32
+_NOTIFICATION_MAX_BYTES = 8 * 1024 * 1024
 _LATE_CALLBACK_GRACE_S = 15.0
 _ENHANCE_BUDGET_SECONDS = 90.0
 _STT_BUDGET_SECONDS = 120.0
@@ -489,6 +513,27 @@ def append_activity(
 _EVENT_CAPTIONS = frozenset({"recognizeKeyFrames", "describeImage"})
 #: Worker operations that produce a vision caption (the dashboard's "Vision captions").
 _CAPTION_OPERATIONS = _EVENT_CAPTIONS | {"on_demand"}
+_Notification = partial[Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Delivery:
+    operation: str
+    arguments: bytes
+    thumbnail_jpeg: bytes | None
+    video_camera: bytes | None
+
+    @property
+    def size(self) -> int:
+        return len(self.arguments) + len(self.thumbnail_jpeg or b"") + len(self.video_camera or b"")
+
+    async def send(self, notifier: EventNotifier) -> None:
+        arguments = json.loads(self.arguments)
+        if self.video_camera is None:
+            await notifier.notify_transcript(**arguments)
+        else:
+            camera_id = self.video_camera.decode(errors="surrogatepass")
+            await notifier.notify(**arguments, camera_id=camera_id, thumbnail_jpeg=self.thumbnail_jpeg)
 
 
 def _job_category(operation: str) -> str:
@@ -510,6 +555,7 @@ class _QueuedJob:
     camera_skipped: bool = field(default=False, compare=False)
     active_phase: tuple[str, float] | None = field(default=None, compare=False)
     frame_write: asyncio.Task[None] | None = field(default=None, compare=False)
+    failure_context: str | None = field(default=None, compare=False)
 
     def set_phase(self, phase: str | None) -> float:
         now = time.monotonic()
@@ -970,6 +1016,12 @@ def _clip_meta_coord(coord: Any) -> list[float] | None:
     return [float(left), float(top), float(width), float(height)]
 
 
+def _meta_integer(raw: Any) -> int | None:
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return _as_tracker_id(raw)
+
+
 def extract_meta_regions(
     meta: Any, *, malformed: Counter[str] | None = None
 ) -> list[tuple[int, int, list[float], str | None, float]]:
@@ -979,27 +1031,23 @@ def extract_meta_regions(
             malformed["source"] += 1
         return []
     regions: list[tuple[int, int, list[float], str | None, float]] = []
-    for item in meta[:256]:
+    for item in meta[:_MAX_META_ENTRIES]:
         if not isinstance(item, dict):
             if malformed is not None:
                 malformed["entry"] += 1
             continue
         ts = item.get("ts")
-        rois = item.get("roi")
-        roi_list = rois if isinstance(rois, list) else [rois]
+        roi_list = _meta_rois(item)
         if type(ts) is not int:
             if malformed is not None:
-                malformed["timestamp"] += min(len(roi_list), 64)
+                malformed["timestamp"] += min(len(roi_list), _MAX_ROIS_PER_ENTRY)
             continue
-        for roi in roi_list[:64]:
+        for roi in roi_list[:_MAX_ROIS_PER_ENTRY]:
             if not isinstance(roi, dict):
                 if malformed is not None:
                     malformed["roi"] += 1
                 continue
-            raw_tracker = roi.get("trackerId", roi.get("trackerID"))
-            tracker = _as_tracker_id(raw_tracker)
-            if isinstance(raw_tracker, str) and re.fullmatch(r"[0-9]{1,20}", raw_tracker):
-                tracker = int(raw_tracker)
+            tracker = _meta_integer(roi.get("trackerId", roi.get("trackerID")))
             coord = _clip_meta_coord(roi.get("coord"))
             if tracker is None or coord is None:
                 if malformed is not None:
@@ -1179,7 +1227,229 @@ def event_may_contain_people(body: dict[str, Any]) -> bool:
     return not kinds or bool(kinds & {"person", "face"})
 
 
-_VEHICLE_META_SOURCES = ("vehicleMeta", "thumbnailMeta", "roiMeta")
+# Enough for every pair of 128 distinct positions, shared across the whole event.
+_MAX_VEHICLE_MOTION_PAIRS = 8192
+type _Box = tuple[float, float, float, float]
+
+
+def _roi_tracker_ids(roi: dict[str, Any]) -> set[int | None]:
+    return {_meta_integer(roi[key]) for key in ("trackerId", "trackerID") if key in roi}
+
+
+def _contains_plate(bounds: _Box, plate_box: _Box) -> bool:
+    left, top, right, bottom = bounds
+    x1, y1, x2, y2 = plate_box
+    return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom
+
+
+@dataclass
+class _VehicleEvidence:
+    observations: list[PlateObservation]
+    positions: dict[int, set[_Box]]
+    name_times: dict[tuple[str, int], set[int | None]]
+    by_time: dict[int | None, set[tuple[int, _Box]]] = field(default_factory=dict)
+    ownership_checks: int = MAX_PLATE_OWNERSHIP_CHECKS
+    motion_pairs: int = _MAX_VEHICLE_MOTION_PAIRS
+
+    def unique_owner(self, plate: PlateDetection) -> bool:
+        tracker = plate.vehicle_tracker_id
+        if tracker is None or len(self.observations) > self.ownership_checks:
+            return False
+        self.ownership_checks -= len(self.observations)
+        readings: dict[int, set[_Box]] = {}
+        support_times: set[int] = set()
+        positions: set[_Box] = set()
+        for observation in self.observations:
+            ownership = observation.ownership(plate)
+            if ownership == "unrelated":
+                continue
+            if ownership == "conflict" or observation.timestamp_ms is None:
+                return False
+            readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)
+            if ownership == "support":
+                support_times.add(observation.timestamp_ms)
+                positions.add(observation.box_norm)
+
+        name_times = self.name_times[plate.text, tracker]
+        if not positions or not name_times:
+            return False
+        # Check every relevant read. At a name time without a supporting read,
+        # every known position of the target plate is still possible.
+        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items()) and all(
+            self._owns_at(tracker, ts, positions) for ts in name_times if ts not in support_times
+        )
+
+    def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:
+        """Require an owner at this time. Any possibly coincident box can disprove ownership."""
+        owner_found = False
+        times = self.by_time if ts is None else (ts, None)
+        for time_ms in times:
+            group = self.by_time.get(time_ms, ())
+            cost = len(group) * len(plate_boxes)
+            if cost > self.ownership_checks:
+                return False
+            self.ownership_checks -= cost
+            for tid, box in group:
+                if tid != tracker:
+                    if any(_contains_plate(box, p) for p in plate_boxes):
+                        return False
+                elif not all(_contains_plate(box, p) for p in plate_boxes):
+                    return False
+                elif time_ms == ts:
+                    owner_found = True
+        return owner_found
+
+    def stationary(self, tracker: int) -> bool:
+        boxes = self.positions.get(tracker)
+        if not boxes:
+            return False
+        cost = math.comb(len(boxes), 2)
+        if cost > self.motion_pairs:
+            return False
+        self.motion_pairs -= cost
+        return not any(vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2))
+
+
+def _vehicle_evidence(
+    body: dict[str, Any], candidates: set[tuple[str, int]], result: PlateEventResult,
+) -> _VehicleEvidence | None:
+    """Index the whole event before deciding whether to omit even the first occurrence of a name."""
+    observations = result.ownership_observations()
+    if observations is None:
+        return None
+    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: set() for k in candidates})
+    for source in _VEHICLE_META_SOURCES:
+        if source not in body:
+            continue
+        meta = body[source]
+        if not isinstance(meta, list) or len(meta) > _MAX_META_ENTRIES:
+            return None
+        for entry in meta:
+            if not isinstance(entry, dict):
+                return None
+            ts = _meta_integer(entry.get("ts"))
+            rois = _meta_rois(entry)
+            if len(rois) > _MAX_ROIS_PER_ENTRY:
+                return None
+            for roi in rois:
+                if not isinstance(roi, dict):
+                    return None
+                kind = _vehicle_roi_kind(source, roi)
+                if kind in _SNAPSHOT_TYPES and kind != "vehicle":
+                    continue
+                ids = _roi_tracker_ids(roi)
+                if not ids or ids == {None}:
+                    return None
+                raw = roi.get("coord")
+                coord = _clip_meta_coord(raw)
+                box = _pad_xywh_1000(coord, margin=0) if coord is not None else None
+                for tid in ids:
+                    if tid is None:
+                        continue
+                    if box is not None:
+                        evidence.by_time.setdefault(ts, set()).add((tid, box))
+                    if len(ids) > 1 or box is None or coord != raw or kind != "vehicle":
+                        evidence.positions.pop(tid, None)
+                    elif tid in evidence.positions:
+                        evidence.positions[tid].add(box)
+                        for name in _vehicle_names(roi):
+                            if (times := evidence.name_times.get((name, tid))) is not None:
+                                times.add(ts)
+    return evidence
+
+
+def _protect_vehicle_name_filter(
+    body: dict[str, Any],
+    result: PlateEventResult | None,
+    *,
+    enabled: bool,
+    dropped_plates: Sequence[PlateDetection],
+    local_plate_aliases: Sequence[PlateDetection],
+    reader_texts: Iterable[str] = (),
+) -> _VehicleNameFilter | None:
+    """Check each raw name against this job's plate detections before display-name mapping."""
+    suppressed = result.suppressed_plates if result else []
+    debug = LOG.isEnabledFor(logging.DEBUG)
+    if not debug and not (enabled and suppressed):
+        return None
+    suppressed_texts = {p.text for p in suppressed} if debug else set()
+    candidates: dict[str, dict[int, list[PlateDetection]]] = {}
+    if enabled and result is not None and suppressed:
+        # Keep evidence from both sides of the optional second read.
+        reads = [*result.plates, *dropped_plates, *local_plate_aliases]
+        conflicting_texts = {p.text for p in reads}
+        conflicting_texts.update(reader_texts)
+        kept_trackers = {p.vehicle_tracker_id for p in reads}
+        for read in reads:
+            kept_trackers.update(read._other_trackers)
+        for plate in suppressed:
+            tid = plate.vehicle_tracker_id
+            if tid is None or plate.text in conflicting_texts or tid in kept_trackers:
+                continue
+            if not plate._contributors and (plate._other_trackers or len(plate.observed_boxes) > 1):
+                # A summary alone cannot place multiple positions or origins in time.
+                continue
+            candidates.setdefault(plate.text, {}).setdefault(tid, []).append(plate)
+
+    logged = 0
+
+    @cache
+    def evidence() -> _VehicleEvidence | None:
+        targets = {(text, tid) for text, by_tracker in candidates.items() for tid in by_tracker}
+        return _vehicle_evidence(body, targets, result) if result is not None else None
+
+    @cache
+    def can_omit(raw: str, tracker: int) -> bool:
+        event = evidence()
+        return (
+            event is not None
+            and all(event.unique_owner(p) for p in candidates[raw][tracker])
+            and event.stationary(tracker)
+        )
+
+    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool | None:
+        nonlocal logged
+        if source not in _VEHICLE_META_SOURCES:
+            return None
+        by_tracker = candidates.get(raw, {})
+        log_roi = debug and logged < 16
+        if not log_roi and not by_tracker:
+            return None
+        tracker = None
+        if by_tracker and _vehicle_roi_kind(source, roi) == "vehicle":
+            ids = _roi_tracker_ids(roi)
+            if len(ids) == 1:
+                (tracker,) = ids
+        omit = None
+        if tracker is not None and tracker in by_tracker:
+            omit = can_omit(raw, tracker)
+        if log_roi:
+            raw_coord = roi.get("coord")
+            coord = _clip_meta_coord(raw_coord)
+            if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):
+                coord = None
+            if coord is None:
+                position = "invalid" if "coord" in roi else "missing"
+            else:
+                position = ", ".join(f"{v:g}" for v in coord)
+            LOG.debug(
+                "Protect vehicle ROI source=%s key=%s coord=%s local_suppressed=%s action=%s",
+                source, key, position, raw in suppressed_texts, "skip" if omit else "keep",
+            )
+            logged += 1
+        return omit
+
+    return skip
+
+
+def _iter_vehicle_regions(
+    body: dict[str, Any],
+) -> Iterable[tuple[int, int, list[float], float]]:
+    """Yield vehicle boxes before clip filtering or confidence deduplication."""
+    for source in _VEHICLE_META_SOURCES:
+        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
+            if source == "vehicleMeta" or (kind or "").lower() == "vehicle":
+                yield tracker, ts, coord, conf
 
 
 def collect_vehicle_regions(
@@ -1191,17 +1461,12 @@ def collect_vehicle_regions(
     their objectType is ``vehicle``. One box per (ts, tracker), keeping the most confident.
     """
     best: dict[tuple[int, int], tuple[tuple[float, float, float, float], float]] = {}
-    for source in _VEHICLE_META_SOURCES:
-        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):
-            if not start_ms <= ts <= end_ms:
-                continue
-            if source != "vehicleMeta" and (kind or "").lower() != "vehicle":
-                continue
-            x, y, w, h = coord
-            box = (x / 1000.0, y / 1000.0, min(1.0, (x + w) / 1000.0), min(1.0, (y + h) / 1000.0))
-            key = (ts, tracker)
-            if key not in best or conf > best[key][1]:
-                best[key] = (box, conf)
+    for tracker, ts, coord, conf in _iter_vehicle_regions(body):
+        if not start_ms <= ts <= end_ms:
+            continue
+        key = (ts, tracker)
+        if key not in best or conf > best[key][1]:
+            best[key] = (_pad_xywh_1000(coord, margin=0), conf)
     out: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] = {}
     for (ts, tracker), (box, conf) in sorted(best.items()):
         out.setdefault(ts, []).append((tracker, box, conf))
@@ -1316,6 +1581,15 @@ def _job_camera_event(payload: dict[str, Any]) -> tuple[str, str]:
 def _format_exc(exc: Exception) -> str:
     msg = str(exc).strip()
     return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
+def _safe_error_summary(exc: Exception) -> str:
+    """Identify the failure without copying URLs or response bodies into logs."""
+    if isinstance(exc, MediaFetchError):
+        return f"Protect media GET HTTP {exc.status}"
+    if isinstance(exc, JsonCallbackError):
+        return f"HTTP {exc.status}"
+    return type(exc).__name__
 
 
 def face_search_regions(
@@ -1685,6 +1959,14 @@ class WorkerService:
         self.retro_images_skipped = 0
         self._seq = itertools.count()
         self._tasks: list[asyncio.Task[None]] = []
+        self._delivery_tasks: list[asyncio.Task[None]] = []
+        self._delivery_queue: asyncio.Queue[_Delivery] = asyncio.Queue(maxsize=_NOTIFICATION_MAX_COUNT)
+        # Only the first video per camera is runnable. Speech never waits on a camera.
+        self._waiting_videos: dict[bytes, deque[_Delivery]] = {}
+        # Both limits include waiting, runnable and in-flight deliveries.
+        self._delivery_count = 0
+        self._delivery_bytes = 0
+        self.notifications_dropped = 0
         self._session: aiohttp.ClientSession | None = None
         self._vlm_gate = _VlmGate(config.vision.max_concurrency)
         self._verify_vectors: dict[str, list[float]] | None = None
@@ -2324,6 +2606,7 @@ class WorkerService:
         else:
             timestamps = [ts for ts in fallback_ts if clip_start <= ts <= clip_end][:max_frames]
         frames: list[tuple[int | None, bytes, list[tuple[int, tuple[float, float, float, float]]]]] = []
+        unreliable_timestamps: set[int] = set()
         camera_id = str(body.get("camera") or "")
         is_stationary = (
             partial(self._stationary_plates.is_stationary, camera_id)
@@ -2340,11 +2623,14 @@ class WorkerService:
                     data = await self._extract_frame(
                         mp4_bytes, (ts - clip_start) / 1000.0, max_side=2560
                     )
+                if isinstance(data, _EndOfClipFrame) or self._clip_frame_ts(mp4_bytes, clip_start, ts) != ts:
+                    unreliable_timestamps.add(ts)
                 regions = [(tracker, box) for tracker, box, _conf in regions_by_ts.get(ts, [])]
                 frames.append((ts, data, regions))
             if not frames:
                 return None
             result = await self.lpr.analyze_frames(frames, is_stationary=is_stationary)
+            result.unreliable_timestamps = unreliable_timestamps
         except Exception as exc:
             self.lpr.last_error = f"{type(exc).__name__}: {exc}"
             LOG.warning("License plate recognition failed (event=%s): %s", body.get("event"), exc)
@@ -3129,6 +3415,7 @@ class WorkerService:
             "active": self.active,
             "completed": self.completed,
             "failed": self.failed,
+            "notificationsDropped": self.notifications_dropped,
             "captionConsecutiveFailed": self.caption_consecutive_failed,
             "captionLastError": self.caption_last_error,
             "captionLastErrorAt": self.caption_last_error_at,
@@ -3179,6 +3466,10 @@ class WorkerService:
         )
         if self.lpr_reader is not None:
             self.lpr_reader.start()
+        for idx in range(2):
+            self._delivery_tasks.append(
+                asyncio.create_task(self._delivery_loop(), name=f"keystone-delivery-{idx}")
+            )
         worker_count = max(2, self.config.vision.max_concurrency + 1)
         for idx in range(worker_count):
             self._tasks.append(
@@ -3186,11 +3477,15 @@ class WorkerService:
             )
 
     async def stop(self) -> None:
-        for task in self._tasks:
+        tasks = [*self._tasks, *self._delivery_tasks]
+        for task in tasks:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
+        self._delivery_tasks.clear()
+        while not self._delivery_queue.empty():
+            self._finish_delivery(self._delivery_queue.get_nowait())
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -3407,6 +3702,71 @@ class WorkerService:
             self._work_ready.clear()
             await self._work_ready.wait()
 
+    def _enqueue_notification(self, operation: str, notify: _Notification) -> bool:
+        """Transfer the live job's drain obligation only if the whole notification fits."""
+        if not self.notifier.enabled:
+            return False
+        if operation == "speechToText" and (
+            not self.notifier.transcript_enabled or not notify.keywords["transcript"]
+        ):
+            return False
+
+        arguments = notify.keywords.copy()
+        jpeg = arguments.pop("thumbnail_jpeg", None)
+        if jpeg is not None and not self.notifier.wants_thumbnail:
+            jpeg = None
+        available = _NOTIFICATION_MAX_BYTES - self._delivery_bytes
+        if self._delivery_count >= _NOTIFICATION_MAX_COUNT or len(jpeg or b"") >= available:
+            self.notifications_dropped += 1
+            return False
+        camera = None
+        if operation != "speechToText":
+            camera = arguments.pop("camera_id").encode(errors="surrogatepass")
+        data = json.dumps(arguments, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", errors="backslashreplace"
+        )
+        delivery = _Delivery(operation, data, jpeg, camera)
+        if delivery.size > available:
+            self.notifications_dropped += 1
+            return False
+
+        if camera is not None and camera in self._waiting_videos:
+            self._waiting_videos[camera].append(delivery)
+        else:
+            if camera is not None:
+                self._waiting_videos[camera] = deque()
+            self._delivery_queue.put_nowait(delivery)
+        self._delivery_count += 1
+        self._delivery_bytes += delivery.size
+        return True
+
+    def _finish_delivery(self, delivery: _Delivery) -> None:
+        # Promote before task_done so join and the shutdown drain include every successor.
+        if (camera := delivery.video_camera) is not None:
+            waiting = self._waiting_videos.pop(camera)
+            if waiting:
+                successor = waiting.popleft()
+                # Keep the key owned by a delivery still charged to the byte limit.
+                assert successor.video_camera is not None
+                self._waiting_videos[successor.video_camera] = waiting
+                self._delivery_queue.put_nowait(successor)
+        self._delivery_count -= 1
+        self._delivery_bytes -= delivery.size
+        self._delivery_queue.task_done()
+        self._queue.task_done()
+
+    async def _delivery_loop(self) -> None:
+        while True:
+            delivery = await self._delivery_queue.get()
+            try:
+                async with asyncio.timeout(_NOTIFICATION_TIMEOUT_S):
+                    await delivery.send(self.notifier)
+            except Exception as exc:
+                LOG.warning("Notification for %s failed: %s", delivery.operation, type(exc).__name__)
+            finally:
+                self._finish_delivery(delivery)
+                del delivery
+
     async def _worker_loop(self) -> None:
         while True:
             job, is_retro = await self._next_job()
@@ -3424,6 +3784,7 @@ class WorkerService:
             else:
                 self.live_active += 1
             ok = False
+            delivery_queued = False
             try:
                 if is_retro:
                     grace = 0.0
@@ -3452,7 +3813,7 @@ class WorkerService:
                     self._record_job_failure(job.operation, cam_id, "expired before it could run")
                     continue
                 async with asyncio.timeout(remaining):
-                    await self._execute(job)
+                    notify = await self._execute(job)
                 if not job.camera_skipped:
                     self.completed += 1
                     if not job.caption_skipped:
@@ -3465,7 +3826,10 @@ class WorkerService:
                 if category == "stt":
                     self.stt_failed += 1
                 cam_id, evt_id = _job_camera_event(job.payload)
-                error = _format_exc(exc)
+                if job.failure_context:
+                    error = f"{job.failure_context} ({_safe_error_summary(exc)})"
+                else:
+                    error = _format_exc(exc)
                 self._record_job_failure(job.operation, cam_id, error)
                 if job.timings:
                     now = time.monotonic()
@@ -3477,6 +3841,15 @@ class WorkerService:
                     evt_id,
                     error,
                 )
+            else:
+                # Admission happens after the processing deadline and success accounting.
+                if notify is not None:
+                    try:
+                        delivery_queued = self._enqueue_notification(job.operation, notify)
+                    except Exception as exc:
+                        LOG.warning("Notification for %s failed: %s", job.operation, type(exc).__name__)
+                    finally:
+                        del notify
             finally:
                 if is_caption:
                     self._active_captions -= 1
@@ -3503,9 +3876,11 @@ class WorkerService:
                         self._work_ready.set()
                 else:
                     self.live_active -= 1
-                    self._queue.task_done()
+                    if not delivery_queued:
+                        self._queue.task_done()
                 # Finish this worker's one optional write outside the Protect callback deadline.
                 await self._await_frame_write(job)
+                del job
 
     async def _fetch_bytes(self, url: str) -> bytes:
         data, headers = await self._fetch_media(url)
@@ -3899,27 +4274,19 @@ class WorkerService:
                 ) as resp:
                     if 200 <= resp.status < 300:
                         return
-                    text = (await resp.text())[:200]
-                    if LOG.isEnabledFor(logging.DEBUG):
-                        LOG.debug(
-                            "JSON callback HTTP %d %s (path=%s bytes=%d keys=%s "
-                            "resp_ct=%r body=%r)",
-                            resp.status,
-                            resp.reason,
-                            urlsplit(url).path,
-                            len(body),
-                            sorted(payload),
-                            resp.headers.get("Content-Type"),
-                            text,
-                        )
-                    err = RuntimeError(f"JSON callback HTTP {resp.status}: {text}")
+                    await resp.text()  # Consume the error response without logging its contents.
+                    LOG.debug("JSON callback HTTP %d", resp.status)
+                    err = JsonCallbackError(resp.status)
                     if resp.status < 500 and resp.status != 429:
                         raise err
                     last_err = err
             except (aiohttp.ClientError, TimeoutError) as exc:
                 last_err = exc
             if attempt < len(retry_delays):
-                LOG.warning("Transient JSON callback failure (attempt %d/%d): %s", attempt, len(retry_delays), last_err)
+                LOG.warning(
+                    "Transient JSON callback failure (attempt %d/%d): %s",
+                    attempt, len(retry_delays), _safe_error_summary(last_err),
+                )
         assert last_err is not None
         raise last_err
 
@@ -4031,11 +4398,11 @@ class WorkerService:
             thumb_jpeg=jpeg,
         )
 
-    async def _execute(self, job: _QueuedJob) -> None:
+    async def _execute(self, job: _QueuedJob) -> _Notification | None:
         if job.operation == "enhanceImage":
             await self._run_enhance_image(job)
         elif job.operation == "recognizeKeyFrames":
-            await self._run_recognize_keyframes(job)
+            return await self._run_recognize_keyframes(job)
         elif job.operation == "describeImage":
             await self._run_describe_image(job)
         elif job.operation == "indexImages":
@@ -4047,7 +4414,7 @@ class WorkerService:
         elif job.operation == "reverify":
             await self._run_reverify(job)
         elif job.operation == "speechToText":
-            await self._run_speech_to_text(job)
+            return await self._run_speech_to_text(job)
 
     async def _run_segment(self, job: _QueuedJob) -> None:
         body = job.payload
@@ -4085,11 +4452,11 @@ class WorkerService:
                 })
         await self._post_json_callback(job.res_url, {"results": results})
 
-    async def _run_speech_to_text(self, job: _QueuedJob) -> None:
+    async def _run_speech_to_text(self, job: _QueuedJob) -> _Notification | None:
         """Protect speechToText: fetch audio-only MP4 export, transcribe, POST JSON segments.
 
-        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a
-        transcription failure so Protect can finish the event's AI task.
+        Returns ``stt: []`` for an excluded camera, a clip without audio or speech, or a failed
+        download or transcription so Protect can finish the event's AI task.
         """
         started = time.monotonic()
         body = job.payload
@@ -4113,12 +4480,12 @@ class WorkerService:
         # reqUrl already asks for format=mp4&skipVideo=true; keep every query param (only a
         # legacy format=ubv is rewritten).
         media_url = rewrite_export_to_mp4(self._resolve_controller_url(str(body["reqUrl"])))
-        media, headers = await self._fetch_media(media_url)
 
         error: Exception | None = None
         segments: list[dict[str, Any]] = []
         audio_seconds = 0.0
         try:
+            media, headers = await self._fetch_media(media_url)
             audio = await extract_audio(
                 self.config.ffmpeg_path,
                 media,
@@ -4142,22 +4509,17 @@ class WorkerService:
             error = exc
             segments = []
 
-        await self._post_json_callback(job.res_url, build_stt_payload(camera_id, event_id, segments))
+        payload = build_stt_payload(camera_id, event_id, segments)
+        if error is not None:
+            # Only the outer job timeout can distinguish a deadline from shutdown cancellation.
+            job.failure_context = (
+                f"speech-to-text failed ({_safe_error_summary(error)}), empty transcript callback failed"
+            )
+        await self._post_json_callback(job.res_url, payload)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if error is not None:
+            job.failure_context = None
             raise RuntimeError(f"speech-to-text failed, posted empty transcript: {_format_exc(error)}")
-        self.stt_completed += 1
-        self.stt_segments += len(segments)
-        if not segments:
-            self.stt_empty += 1
-        LOG.info(
-            "STT camera=%s event=%s audio=%.1fs segments=%d (%d ms)",
-            camera_id,
-            event_id,
-            audio_seconds,
-            len(segments),
-            elapsed_ms,
-        )
         transcript = " ".join(seg["text"] for seg in segments)[:500]
         now_ms = int(time.time() * 1000)
         cam_name = self._camera_label(camera_id)
@@ -4180,6 +4542,26 @@ class WorkerService:
                 "audioSeconds": round(audio_seconds, 1),
             },
             worker_event=True,
+        )
+        self.stt_completed += 1
+        self.stt_segments += len(segments)
+        if not segments:
+            self.stt_empty += 1
+        LOG.info(
+            "STT camera=%s event=%s audio=%.1fs segments=%d (%d ms)",
+            camera_id,
+            event_id,
+            audio_seconds,
+            len(segments),
+            elapsed_ms,
+        )
+        return partial(
+            self.notifier.notify_transcript,
+            camera_id=camera_id,
+            camera_name=cam_name,
+            event_id=event_id,
+            timestamp_ms=now_ms,
+            transcript=transcript,
         )
 
     async def _classify_animal(self, vector: list[float]) -> WildlifeResult | None:
@@ -4221,11 +4603,11 @@ class WorkerService:
 
         job.frame_write = asyncio.create_task(write())
 
-    async def _run_recognize_keyframes(self, job: _QueuedJob) -> None:
+    async def _run_recognize_keyframes(self, job: _QueuedJob) -> _Notification | None:
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]] = []
         cached_frames: dict[int, bytes] = {}
         try:
-            await self._run_recognize_keyframes_impl(job, lpr_claim, cached_frames)
+            return await self._run_recognize_keyframes_impl(job, lpr_claim, cached_frames)
         finally:
             self._release_lpr_claim(lpr_claim)
             if job.frame_write is None and self.frame_cache is not None:
@@ -4236,7 +4618,7 @@ class WorkerService:
         job: _QueuedJob,
         lpr_claim: list[tuple[list[tuple[str, str]], asyncio.Event]],
         cached_frames: dict[int, bytes],
-    ) -> None:
+    ) -> _Notification | None:
         started = time.monotonic()
         body = job.payload
         camera_id = str(body["camera"])
@@ -4535,26 +4917,33 @@ class WorkerService:
         lpr_total_ms = round((time.monotonic() - t_lpr_start) * 1000)
         dropped_plates: list[PlateDetection] = []
         local_plate_aliases: list[PlateDetection] = []
+        filter_protect = self.config.lpr.stationary_apply_to_protect
+        reader_texts: set[str] = set()
         if plate_result is not None:
             await self._filter_and_claim_plates(camera_id, event_id, body, plate_result, lpr_claim)
             if self.lpr_reader is not None and plate_result.plates and self._can_record_plates(body):
                 local_reads = plate_result.plates
+                # Capture vetoes separately from acceptance. A batch timeout keeps the local
+                # uploads, but must not discard a legible reply from any completed crop.
+                on_legible = reader_texts.add if filter_protect and plate_result.suppressed_plates else None
                 budget = max(0.0, job.deadline - time.monotonic() - _PLATE_READER_HEADROOM_S)
                 try:
                     async with asyncio.timeout(budget):
-                        reads = await asyncio.gather(*(self.lpr_reader.read(plate) for plate in local_reads))
+                        results = await asyncio.gather(
+                            *(self.lpr_reader.read_with_evidence(plate, on_legible=on_legible) for plate in local_reads)
+                        )
                 except TimeoutError:
                     LOG.warning(
                         "OpenAI plate reader ran out of time for event=%s; keeping local reads", event_id
                     )
-                    reads = local_reads
-                plate_result.plates = []
-                for local, read in zip(local_reads, reads, strict=True):
-                    if read is None:
-                        dropped_plates.append(local)
-                    else:
-                        plate_result.plates.append(read)
-                        if local.text != read.text:
+                else:
+                    plate_result.plates = []
+                    for local, result in zip(local_reads, results, strict=True):
+                        if result.plate is None:
+                            dropped_plates.append(local)
+                            continue
+                        plate_result.plates.append(result.plate)
+                        if local.text != result.plate.text:
                             local_plate_aliases.append(local)
             self.lpr_plates += len(plate_result.plates)
         has_unreported_plates = bool(dropped_plates or (plate_result and plate_result.suppressed_plates))
@@ -4567,7 +4956,18 @@ class WorkerService:
                 plate_result.frames_scanned,
                 lpr_total_ms,
             )
-        native_identities = extract_native_identities(body, known_vehicles=self.config.vehicles)
+        native_identities = extract_native_identities(
+            body,
+            known_vehicles=self.config.vehicles,
+            skip_vehicle_name=_protect_vehicle_name_filter(
+                body,
+                plate_result,
+                enabled=filter_protect,
+                dropped_plates=dropped_plates,
+                local_plate_aliases=local_plate_aliases,
+                reader_texts=reader_texts,
+            ),
+        )
         direct_identities = self._merge_identities(
             native_identities,
             face_result.identities if face_result else [],
@@ -4915,11 +5315,19 @@ class WorkerService:
                 wildlife_species[species] = match
         wildlife_by_crop = {**reconciled_wildlife.by_crop, **extra_wildlife_by_crop}
 
-        # Map VLM output onto Protect's 5,375-tag ramTags vocabulary
-        # An explicitly empty scene can still mention "person" in a negation or carry a person ROI.
-        exclude_tags = ("person",) if vlm_result.subjects == [] else ()
+        # Map VLM output onto Protect's 5,375-tag ramTags vocabulary.
+        # When the VLM explicitly lists subjects (including [] for an empty scene),
+        # exclude absent subject classes so negations ("No vehicle or person visible")
+        # or stale Protect ROIs do not leak false class tags.
+        if vlm_result.subjects is not None:
+            present_subjects = set(vlm_result.subjects)
+            if wildlife_species:
+                present_subjects.add("animal")
+            absent_subjects = tuple(s for s in SUBJECT_TYPES if s not in present_subjects)
+        else:
+            absent_subjects = ()
         scene_ram_tags = self.vocab.map_event_tags(
-            exclude_tags=exclude_tags,
+            exclude_tags=absent_subjects,
             candidate_tags=vlm_result.tags,
             attributes=vlm_result.attributes,
             description=vlm_result.description,
@@ -4977,7 +5385,7 @@ class WorkerService:
                         else {}
                     )
                     obj_tags = self.vocab.map_event_tags(
-                        exclude_tags=exclude_tags,
+                        exclude_tags=absent_subjects if inherit_caption else (),
                         candidate_tags=vlm_result.tags if (inherit_caption and single_class_scene) else None,
                         attributes=obj_attrs,
                         description=vlm_result.description if (inherit_caption and single_class_scene) else "",
@@ -5199,7 +5607,13 @@ class WorkerService:
                 mid_frame,
             ),
         )
-        await self.notifier.notify(
+        if defer_animals:
+            results = self._shadow_animals(body, cached_frames | extra_frames)
+            if animal_absent:
+                await self.animal_reid.mark_absent(results)
+
+        return partial(
+            self.notifier.notify,
             camera_id=camera_id,
             camera_name=cam_name,
             event_id=event_id,
@@ -5211,11 +5625,6 @@ class WorkerService:
             thumbnail_jpeg=mid_frame,
             perception=perception,
         )
-
-        if defer_animals:
-            results = self._shadow_animals(body, cached_frames | extra_frames)
-            if animal_absent:
-                await self.animal_reid.mark_absent(results)
 
     async def _post_caption(
         self, job: _QueuedJob, payload: dict[str, Any], results: list[Detection],

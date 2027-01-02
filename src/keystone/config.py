@@ -500,6 +500,7 @@ class LprConfig:
     min_plate_px: int = 24  # Minimum plate box short side (source pixels)
     max_frames: int = 6  # Frames scanned per AI Key event
     stationary_cooldown_seconds: int = 3600  # AI Key only; 0 disables suppression
+    stationary_apply_to_protect: bool = False  # Require a same-event stationary plate match
     # Plate formats used to fix look-alike characters (0/O, 1/I, 8/B ...): us, de
     plate_formats: list[str] = field(default_factory=lambda: ["us"])
     reader: str = "local"  # AI Key only
@@ -519,6 +520,8 @@ class NotifierConfig:
     mqtt_username: str = ""
     mqtt_password: str = ""
     mqtt_topic_prefix: str = "keystone"
+    mqtt_snapshot: bool = False
+    mqtt_transcript: bool = False
 
 
 @dataclass
@@ -703,6 +706,9 @@ class Config:
         return (self.aiport.advertise_ip or self.device.advertise_ip).strip()
 
     def resolve_defaults(self) -> Config:
+        for key in ("mqtt_snapshot", "mqtt_transcript"):
+            value = getattr(self.notifier, key)
+            setattr(self.notifier, key, _as_bool(value) if isinstance(value, str) else value is True)
         if isinstance(self.device.enabled, str):
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
@@ -716,6 +722,8 @@ class Config:
         self.state_dir = Path(self.state_dir).expanduser().resolve()
         if not self.ffmpeg_path:
             self.ffmpeg_path = resolve_tool("ffmpeg") or "/usr/bin/ffmpeg"
+        if not isinstance(self.controller.host, str) or not self.controller.host.strip():
+            raise ValueError("controller.host must be a nonempty string")
         if not self.device.advertise_ip:
             self.device.advertise_ip = detect_local_ip(self.controller.host)
         if self.device.mac:
@@ -859,7 +867,7 @@ class Config:
         from .lpr import normalize_detector, normalize_ocr_model, normalize_plate_formats
 
         lpr = self.lpr
-        for key in ("enabled", "native_protect", "auto_download"):
+        for key in ("enabled", "native_protect", "auto_download", "stationary_apply_to_protect"):
             if isinstance(getattr(lpr, key), str):
                 setattr(lpr, key, _as_bool(getattr(lpr, key)))
         lpr.detector = normalize_detector(lpr.detector)
@@ -1808,6 +1816,7 @@ def load_config(
         ("LPR_MIN_PLATE_PX", cfg.lpr, "min_plate_px", int),
         ("LPR_MAX_FRAMES", cfg.lpr, "max_frames", int),
         ("LPR_STATIONARY_COOLDOWN_SECONDS", cfg.lpr, "stationary_cooldown_seconds", int),
+        ("LPR_STATIONARY_APPLY_TO_PROTECT", cfg.lpr, "stationary_apply_to_protect", _as_bool),
         ("LPR_PLATE_FORMATS", cfg.lpr, "plate_formats", str),
         ("LPR_READER", cfg.lpr, "reader", str),
         ("LPR_OPENAI_BASE_URL", cfg.lpr, "openai_base_url", str),
@@ -1821,6 +1830,8 @@ def load_config(
         ("MQTT_USERNAME", cfg.notifier, "mqtt_username", str),
         ("MQTT_PASSWORD", cfg.notifier, "mqtt_password", str),
         ("MQTT_TOPIC_PREFIX", cfg.notifier, "mqtt_topic_prefix", str),
+        ("MQTT_SNAPSHOT", cfg.notifier, "mqtt_snapshot", _as_bool),
+        ("MQTT_TRANSCRIPT", cfg.notifier, "mqtt_transcript", _as_bool),
         ("WEB_ENABLED", cfg.web, "enabled", _as_bool),
         ("WEB_BIND_HOST", cfg.web, "bind_host", str),
         ("WEB_PORT", cfg.web, "port", int),

@@ -20,6 +20,7 @@ When Keystone and your Protect console share one flat LAN, there is nothing to c
 | Keystone → Protect | `TCP 7442` | UCP4 control WebSocket (`ds`) and AI Port avclient WSS |
 | Keystone → Protect | `TCP 7443` | Find Anything NL Search WebSocket |
 | Keystone → Protect | `TCP 7444` | Media export downloads and RAM callbacks |
+| Keystone → Protect | `TCP 6666` | AI Port snapshot uploads to `/internal/camera-upload/…`, including face crops |
 | Keystone → Protect | `TCP 7550` / `7551` | AI Port `extendedFlv` video ingest (`ms`, when the AI Port is enabled) |
 | Keystone → Protect | `TCP 7447` | RTSP restream of UniFi cameras paired with the AI Port |
 | Keystone → Protect | `TCP 7441` | RTSPS restream of those cameras instead of 7447, when `aiport.restream_tls: true` (`KEYSTONE_AIPORT_RESTREAM_TLS`) |
@@ -184,7 +185,7 @@ Keystone logs the rejected address as:
 Rejected /api/adopt from unauthorized peer <IP>
 ```
 
-PostgreSQL needs the same address. Without it, adoption and captions work but Find Anything returns nothing. The dashboard's **Find Anything** card reports **Protect can't reach database** when Protect fails to connect.
+PostgreSQL needs the same address. If adoption and captions work but Find Anything returns nothing and the dashboard shows **Protect connection unconfirmed**, check whether PostgreSQL allows the console's address on Keystone's VLAN.
 
 After changing `controller.trusted_peers`, apply it to PostgreSQL:
 

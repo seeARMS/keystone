@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { AUTHOR, DOCS_PATH, SITE, gitConfig } from './shared';
+import { AUTHOR, DOCS_PATH, SITE, contentPath } from './shared';
 
 const SECTION_LABELS: Record<string, string> = {
   install: 'Install',
@@ -18,7 +18,7 @@ const lastModifiedCache = new Map<string, string | undefined>();
 /** Last git commit date (YYYY-MM-DD) for a content file, cached per build. */
 export function getLastModified(pagePath: string): string | undefined {
   if (lastModifiedCache.has(pagePath)) return lastModifiedCache.get(pagePath);
-  const relPath = `${gitConfig.contentDir}/${pagePath}`;
+  const relPath = contentPath(pagePath);
   let date: string | undefined;
   try {
     const out = execFileSync('git', ['log', '-1', '--format=%cs', '--', relPath], {

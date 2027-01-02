@@ -154,7 +154,8 @@ async def recognize(worker, ram_type):
         }
     )
     job = worker._queue.get_nowait()
-    await worker._execute(job)
+    if notify := await worker._execute(job):
+        await notify()
     worker._post_ram_callback.assert_awaited_once()
     await job.frame_write
     return [ts - start for ts, _ in worker.frame_cache.get("event")]

@@ -849,7 +849,8 @@ async def test_doorbell_face_propagates_to_kitchen_back_view(worker_env):
     embedder.by_camera = {"doorbell": _clip_vec(1.0), "kitchen": _clip_vec(0.9)}
 
     embedder.current = "doorbell"
-    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    notify = await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    await notify()
     assert vision.calls[-1]["people"] == ["Alice (identified by face recognition)"]
     assert posted[-1]["description"] == "Alice walks to the door."
     assert notifier.calls[-1]["identities"][0]["name"] == "Alice"
@@ -858,7 +859,8 @@ async def test_doorbell_face_propagates_to_kitchen_back_view(worker_env):
     assert "Alice" not in worker._recent_sightings[-1].description
 
     embedder.current = "kitchen"
-    await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
+    notify = await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
+    await notify()
     kitchen_people = vision.calls[-1]["people"]
     assert len(kitchen_people) == 1 and kitchen_people[0].startswith("Alice (identified by face on doorbell")
     assert "Alice" not in vision.calls[-1]["hint"]
@@ -877,7 +879,8 @@ async def test_weak_clip_match_does_not_propagate(worker_env):
     embedder.current = "doorbell"
     await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
     embedder.current = "kitchen"
-    await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
+    notify = await worker._run_recognize_keyframes(_job("kitchen", "ev2", 1_020_000))
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert notifier.calls[-1]["identities"] == []
     assert vision.calls[-1]["hint"]  # generic cross-camera context still shared
@@ -936,7 +939,8 @@ async def test_stranger_event_gets_no_names_and_vlm_name_leak_is_redacted(worker
     recognizer.script = [_faces_result(unknown=1)]
     vision.reply = "Bob delivers a package."  # model hallucinated a household name
     embedder.current = "doorbell"
-    await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    notify = await worker._run_recognize_keyframes(_job("doorbell", "ev1", 1_000_000))
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert posted[-1]["description"] == "a person delivers a package."
     assert notifier.calls[-1]["identities"] == []
@@ -1009,7 +1013,8 @@ async def test_native_vehicle_name_is_captioned_but_never_seeds_person_propagati
                                                             "matchedName": "Alice's Car"}}]
     vision.reply = "Alice's Car pulls into the driveway."
     embedder.current = "gate"
-    await worker._run_recognize_keyframes(job)
+    notify = await worker._run_recognize_keyframes(job)
+    await notify()
     assert vision.calls[-1]["people"] == []
     assert vision.calls[-1]["vehicles"] == ["Alice's Car (vehicle identified by UniFi Protect license plate)"]
     assert notifier.calls[-1]["identities"][0]["kind"] == "vehicle"

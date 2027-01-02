@@ -110,6 +110,7 @@ The app shares the Home Assistant OS host's network so Protect can discover it b
 | Protect → Home Assistant OS | `5432/TCP` | Find Anything's PostgreSQL connection over TLS, restricted to `controller_ip` (and `trusted_peers`, if set) |
 | Protect → Home Assistant OS | `443/TCP` | AI Port adoption and management over HTTPS, when **AI Port** is on |
 | Home Assistant OS → Protect | `7442–7444/TCP` | Protect control, search and media connections |
+| Home Assistant OS → Protect | `6666/TCP` | AI Port snapshot uploads, including face crops, when Protect requests this port. |
 | Home Assistant OS → Protect | `7550–7551/TCP` | AI Port video ingest, when **AI Port** is on |
 | Home Assistant OS → Protect | `7447/TCP` | Restreaming UniFi cameras paired to the AI Port |
 | Home Assistant Ingress → Keystone | A free TCP port in `62000–65500` that Supervisor assigns, on `172.30.32.1` | Keystone status dashboard, reachable only through Home Assistant |

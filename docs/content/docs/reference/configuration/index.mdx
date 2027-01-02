@@ -103,6 +103,7 @@ These names don't follow the pattern:
 | `lpr.openai_timeout_seconds` | `KEYSTONE_LPR_OPENAI_TIMEOUT` |
 | `notifier.webhook_url` | `KEYSTONE_WEBHOOK_URL` |
 | `notifier.mqtt_host`, `mqtt_port`, `mqtt_username`, `mqtt_password`, `mqtt_topic_prefix` | `KEYSTONE_MQTT_HOST`, `KEYSTONE_MQTT_PORT`, `KEYSTONE_MQTT_USERNAME`, `KEYSTONE_MQTT_PASSWORD`, `KEYSTONE_MQTT_TOPIC_PREFIX` |
+| `notifier.mqtt_snapshot`, `mqtt_transcript` | `KEYSTONE_MQTT_SNAPSHOT`, `KEYSTONE_MQTT_TRANSCRIPT` |
 
 **Values.**
 
@@ -347,6 +348,7 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_LPR_MIN_PLATE_PX` | `lpr.min_plate_px` | integer |
 | `KEYSTONE_LPR_MAX_FRAMES` | `lpr.max_frames` | integer |
 | `KEYSTONE_LPR_STATIONARY_COOLDOWN_SECONDS` | `lpr.stationary_cooldown_seconds` | integer |
+| `KEYSTONE_LPR_STATIONARY_APPLY_TO_PROTECT` | `lpr.stationary_apply_to_protect` | boolean |
 | `KEYSTONE_LPR_PLATE_FORMATS` | `lpr.plate_formats` | comma-separated list |
 | `KEYSTONE_LPR_READER` | `lpr.reader` | text |
 | `KEYSTONE_LPR_OPENAI_BASE_URL` | `lpr.openai_base_url` | text |
@@ -360,6 +362,8 @@ The Linux installers also read install-time variables such as `KEYSTONE_REF`, `K
 | `KEYSTONE_MQTT_USERNAME` | `notifier.mqtt_username` | text |
 | `KEYSTONE_MQTT_PASSWORD` | `notifier.mqtt_password` | text |
 | `KEYSTONE_MQTT_TOPIC_PREFIX` | `notifier.mqtt_topic_prefix` | text |
+| `KEYSTONE_MQTT_SNAPSHOT` | `notifier.mqtt_snapshot` | boolean |
+| `KEYSTONE_MQTT_TRANSCRIPT` | `notifier.mqtt_transcript` | boolean |
 | `KEYSTONE_WEB_ENABLED` | `web.enabled` | boolean |
 | `KEYSTONE_WEB_BIND_HOST` | `web.bind_host` | text |
 | `KEYSTONE_WEB_PORT` | `web.port` | integer |

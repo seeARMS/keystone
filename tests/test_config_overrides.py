@@ -41,6 +41,35 @@ def test_media_max_bytes_rejects_invalid_env(media_config, monkeypatch, value):
         load_config(media_config)
 
 
+def test_mqtt_opt_ins_default_off():
+    notifier = load_config(use_env=False).notifier
+    assert notifier.mqtt_snapshot is False
+    assert notifier.mqtt_transcript is False
+
+
+@pytest.mark.parametrize("value", ['"false"', "invalid", "2", "[true]", "{enabled: true}"])
+def test_mqtt_opt_ins_fail_closed(tmp_path, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"notifier:\n  mqtt_snapshot: {value}\n  mqtt_transcript: {value}\n")
+    notifier = load_config(path, use_env=False).notifier
+    assert notifier.mqtt_snapshot is False
+    assert notifier.mqtt_transcript is False
+
+
+def test_mqtt_opt_ins_independent_yaml_and_env(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text('notifier:\n  mqtt_snapshot: "yes"\n  mqtt_transcript: false\n')
+    notifier = load_config(path, use_env=False).notifier
+    assert notifier.mqtt_snapshot is True
+    assert notifier.mqtt_transcript is False
+
+    monkeypatch.setenv("KEYSTONE_MQTT_SNAPSHOT", "off")
+    monkeypatch.setenv("KEYSTONE_MQTT_TRANSCRIPT", "1")
+    notifier = load_config(path).notifier
+    assert notifier.mqtt_snapshot is False
+    assert notifier.mqtt_transcript is True
+
+
 def test_stt_window_seconds_env_overrides_yaml(tmp_path, monkeypatch):
     path = tmp_path / "config.yaml"
     assert load_config(use_env=False).stt.window_seconds == 0.0

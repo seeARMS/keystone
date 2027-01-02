@@ -8,7 +8,9 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "predev": "node scripts/release-art.mjs --write",
     "dev": "next dev",
+    "prebuild": "node scripts/release-art.mjs --write",
     "build": "next build && node scripts/postbuild.mjs",
     "typecheck": "next typegen && tsc --noEmit && tsc --noEmit -p worker",
     "check-links": "node scripts/check-links.mjs",

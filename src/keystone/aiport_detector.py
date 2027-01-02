@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -95,6 +96,46 @@ _COCO_TO_PROTECT: dict[int, tuple[str, str | None]] = {
     21: ("animal", "bear"),
 }
 
+# Non-Protect COCO fixtures that can sway in wind or IR and intermittently flip to person/animal
+# detections (e.g. closed patio umbrellas, potted plants, chairs, fire hydrants). Only persistent
+# stationary sightings are registered, so carried items (handheld umbrellas) never suppress people.
+_COCO_BACKGROUND_FIXTURES: dict[int, str] = {
+    10: "fire hydrant",
+    11: "stop sign",
+    12: "parking meter",
+    13: "bench",
+    25: "umbrella",
+    56: "chair",
+    57: "couch",
+    58: "potted plant",
+    60: "dining table",
+    75: "vase",
+}
+_FIXTURE_MIN_CONFIDENCE = 0.45
+_FIXTURE_PROMOTE_HITS = 3
+_FIXTURE_PROMOTE_MS = 4_000
+_FIXTURE_MATCH_IOU = 0.35
+_FIXTURE_OVERLAP_IOU = 0.30
+_FIXTURE_CLEAR_IOU = 0.25
+_FIXTURE_UNPROMOTED_EXPIRE_FRAMES = 3
+_FIXTURE_UNPROMOTED_EXPIRE_MS = 15_000
+_FIXTURE_PERSISTENT_EXPIRE_FRAMES = 30
+_FIXTURE_PERSISTENT_EXPIRE_MS = 300_000
+_FIXTURE_MAX_COUNT = 32
+_PERSON_MOVE_SIZE_FRAC = 0.35
+_PERSON_MOVE_SCALE_RATIO = 1.25
+_STATIONARY_ANCHOR_MATCH_IOU = 0.45
+_STATIONARY_ANCHOR_TTL_MS = 900_000
+_STATIONARY_ANCHOR_MAX_COUNT = 32
+_SUPPRESSIBLE_OBJECT_TYPES = frozenset({"person", "animal"})
+
+
+@dataclass(frozen=True)
+class BackgroundFixture:
+    label: str
+    confidence: float
+    box_norm: Box
+
 
 @dataclass(frozen=True)
 class Detection:
@@ -141,6 +182,30 @@ def _box_center_shift(
     dx = ((a[0] + a[2]) - (b[0] + b[2])) * 0.5
     dy = ((a[1] + a[3]) - (b[1] + b[3])) * 0.5
     return math.hypot(dx, dy)
+
+
+def _cleared_suppress_box(suppress_box: Box, box: Box) -> bool:
+    """True once ``box`` has genuinely translated clear of a fixture or unmoved hotspot."""
+    if _iou_norm(suppress_box, box) >= _FIXTURE_CLEAR_IOU:
+        return False
+    cx = (box[0] + box[2]) * 0.5
+    cy = (box[1] + box[3]) * 0.5
+    return not (
+        suppress_box[0] <= cx <= suppress_box[2]
+        and suppress_box[1] <= cy <= suppress_box[3]
+    )
+
+
+def _bounded_envelope(anchor: Box, envelope: Box, box: Box) -> Box:
+    """Expand a fixture's sway envelope by ``box``, clamped near ``anchor`` so it never creeps."""
+    aw = anchor[2] - anchor[0]
+    ah = anchor[3] - anchor[1]
+    return (
+        max(0.0, anchor[0] - 0.5 * aw, min(envelope[0], box[0])),
+        max(0.0, anchor[1] - 0.3 * ah, min(envelope[1], box[1])),
+        min(1.0, anchor[2] + 0.5 * aw, max(envelope[2], box[2])),
+        min(1.0, anchor[3] + 0.3 * ah, max(envelope[3], box[3])),
+    )
 
 
 def _vehicle_resized_in_place(a: Box, b: Box) -> bool:
@@ -294,6 +359,17 @@ class YoloxDetector:
             self._detect_sync, image_bytes, confidence_threshold=confidence_threshold
         )
 
+    async def detect_with_fixtures(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> tuple[list[Detection], list[BackgroundFixture]]:
+        await self.prepare()
+        return await asyncio.to_thread(
+            self._detect_with_fixtures_sync, image_bytes, confidence_threshold=confidence_threshold
+        )
+
     async def detect_crops(
         self,
         image_bytes: bytes,
@@ -334,10 +410,31 @@ class YoloxDetector:
         *,
         confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
+        return self._run_image(image_bytes, confidence_threshold=confidence_threshold, include_fixtures=False)[0]
+
+    def _detect_with_fixtures_sync(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+    ) -> tuple[list[Detection], list[BackgroundFixture]]:
+        return self._run_image(image_bytes, confidence_threshold=confidence_threshold, include_fixtures=True)
+
+    def _run_image(
+        self,
+        image_bytes: bytes,
+        *,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+        include_fixtures: bool = False,
+    ) -> tuple[list[Detection], list[BackgroundFixture]]:
         with Image.open(BytesIO(image_bytes)) as img:
             rgb = img.convert("RGB")
-        return self._detections(
-            rgb, (0, 0, *rgb.size), rgb.size, confidence_threshold=confidence_threshold
+        return self._detections_with_fixtures(
+            rgb,
+            (0, 0, *rgb.size),
+            rgb.size,
+            confidence_threshold=confidence_threshold,
+            include_fixtures=include_fixtures,
         )
 
     def _detect_crops_sync(
@@ -387,10 +484,31 @@ class YoloxDetector:
         confidence_threshold: float | Mapping[str, float] | None = None,
     ) -> list[Detection]:
         """Run YOLOX on ``image``, which covers pixel ``bounds`` of a frame of ``size``."""
+        detections, _ = self._detections_with_fixtures(
+            image,
+            bounds,
+            size,
+            from_crop=from_crop,
+            confidence_threshold=confidence_threshold,
+            include_fixtures=False,
+        )
+        return detections
+
+    def _detections_with_fixtures(
+        self,
+        image: Image.Image,
+        bounds: tuple[int, int, int, int],
+        size: tuple[int, int],
+        *,
+        from_crop: bool = False,
+        confidence_threshold: float | Mapping[str, float] | None = None,
+        include_fixtures: bool = False,
+    ) -> tuple[list[Detection], list[BackgroundFixture]]:
+        """Run YOLOX on ``image``, returning target detections and optional background fixtures."""
         crop_w, crop_h = image.size
         orig_w, orig_h = size
         if crop_w <= 0 or crop_h <= 0:
-            return []
+            return [], []
         ratio = min(self.input_size / crop_w, self.input_size / crop_h)
         new_w = max(1, int(round(crop_w * ratio)))
         new_h = max(1, int(round(crop_h * ratio)))
@@ -413,18 +531,19 @@ class YoloxDetector:
                 floor = min(self.confidence_threshold, *threshold.values())
         else:
             floor = threshold
+        anchor_floor = min(floor, _FIXTURE_MIN_CONFIDENCE) if include_fixtures else floor
 
         # YOLOX emits sigmoid probabilities. No class score can exceed objectness.
-        anchors = np.flatnonzero(raw[0, :, 4] >= floor)
+        anchors = np.flatnonzero(raw[0, :, 4] >= anchor_floor)
         if not anchors.size:
-            return []
+            return [], []
         pred = raw[0, anchors]
         scores_mat = pred[:, 4:5] * pred[:, 5:]
         cls_ids = scores_mat.argmax(axis=1)
         scores = scores_mat[np.arange(len(pred)), cls_ids]
-        mask = scores >= floor
+        mask = scores >= anchor_floor
         if not np.any(mask):
-            return []
+            return [], []
 
         # Preserve the original anchor indices for grid and stride lookup.
         anchors = anchors[mask]
@@ -443,19 +562,27 @@ class YoloxDetector:
         boxes_xyxy = np.stack((x1, y1, x2, y2), axis=1)
 
         out: list[Detection] = []
+        fixtures: list[BackgroundFixture] = []
         # Per Protect-class NMS so overlapping car+truck labels collapse cleanly
         grouped: dict[str, list[int]] = {}
+        fixture_grouped: dict[str, list[int]] = {}
+        score_dtype = scores_f.dtype.type
         for idx, cid in enumerate(cls_f.tolist()):
             mapped = _COCO_TO_PROTECT.get(cid)
-            if mapped is None:
-                continue
-            obj_type = mapped[0]
-            if isinstance(threshold, Mapping):
-                cutoff = threshold.get(obj_type, self.confidence_threshold)
+            if mapped is not None:
+                obj_type = mapped[0]
+                cutoff = (
+                    threshold.get(obj_type, self.confidence_threshold)
+                    if isinstance(threshold, Mapping)
+                    else floor
+                )
                 # Match the precision of the vectorized threshold check above.
-                if scores_f[idx] < scores_f.dtype.type(cutoff):
+                if scores_f[idx] < score_dtype(cutoff):
                     continue
-            grouped.setdefault(obj_type, []).append(idx)
+                grouped.setdefault(obj_type, []).append(idx)
+            elif include_fixtures and (fixture_label := _COCO_BACKGROUND_FIXTURES.get(cid)) is not None:
+                if scores_f[idx] >= score_dtype(_FIXTURE_MIN_CONFIDENCE):
+                    fixture_grouped.setdefault(fixture_label, []).append(idx)
 
         # Drop boxes under 12px at the historical 960px analyzer width. Scale the floor with the
         # frame so aiport.analyze_max_width=416/640 keeps the same normalized minimum size
@@ -464,34 +591,53 @@ class YoloxDetector:
         left, top, right, bottom = bounds
         margin = 0.01 * max(crop_w, crop_h)
 
-        for obj_type, indices in grouped.items():
-            idx_arr = np.array(indices, dtype=np.int64)
-            keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
-            for k in keep:
-                orig_idx = int(idx_arr[k])
-                bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
-                if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
-                    continue
-                if ((left > 0 and bx1 <= margin) or (top > 0 and by1 <= margin)
+        def _iter_nms_boxes(
+            groups: Mapping[str, list[int]],
+        ) -> list[tuple[str, int, Box]]:
+            accepted: list[tuple[str, int, Box]] = []
+            for label, indices in groups.items():
+                idx_arr = np.array(indices, dtype=np.int64)
+                keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)
+                for k in keep:
+                    orig_idx = int(idx_arr[k])
+                    bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()
+                    if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:
+                        continue
+                    if (
+                        (left > 0 and bx1 <= margin)
+                        or (top > 0 and by1 <= margin)
                         or (right < orig_w and bx2 >= crop_w - margin)
-                        or (bottom < orig_h and by2 >= crop_h - margin)):
-                    continue  # cut by a crop edge inside the frame
-                nx1, ny1 = (bx1 + left) / orig_w, (by1 + top) / orig_h
-                nx2, ny2 = (bx2 + left) / orig_w, (by2 + top) / orig_h
-                box_1000 = box_norm_to_1000((nx1, ny1, nx2, ny2))
-                _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
-                out.append(
-                    Detection(
-                        object_type=obj_type,
-                        confidence=float(scores_f[orig_idx]),
-                        box_1000=box_1000,
-                        box_norm=(nx1, ny1, nx2, ny2),
-                        vehicle_type=subtype if obj_type == "vehicle" else None,
-                        subclass=subtype if obj_type == "animal" else None,
-                        from_crop=from_crop,
+                        or (bottom < orig_h and by2 >= crop_h - margin)
+                    ):
+                        continue  # cut by a crop edge inside the frame
+                    accepted.append(
+                        (label, orig_idx, ((bx1 + left) / orig_w, (by1 + top) / orig_h, (bx2 + left) / orig_w, (by2 + top) / orig_h))
                     )
+            return accepted
+
+        for obj_type, orig_idx, box_norm in _iter_nms_boxes(grouped):
+            _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]
+            out.append(
+                Detection(
+                    object_type=obj_type,
+                    confidence=float(scores_f[orig_idx]),
+                    box_1000=box_norm_to_1000(box_norm),
+                    box_norm=box_norm,
+                    vehicle_type=subtype if obj_type == "vehicle" else None,
+                    subclass=subtype if obj_type == "animal" else None,
+                    from_crop=from_crop,
                 )
-        return out
+            )
+
+        for fixture_label, orig_idx, box_norm in _iter_nms_boxes(fixture_grouped):
+            fixtures.append(
+                BackgroundFixture(
+                    label=fixture_label,
+                    confidence=float(scores_f[orig_idx]),
+                    box_norm=box_norm,
+                )
+            )
+        return out, fixtures
 
 
 def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]) -> float:
@@ -517,6 +663,28 @@ class MotionZoneMask(NamedTuple):
 
     allow: np.ndarray | None = None
     exclude: np.ndarray | None = None
+
+
+class ForegroundLevel(Enum):
+    """Strength of interior foreground contrast against the static background model."""
+
+    NONE = "none"
+    PARTIAL = "partial"
+    STRONG = "strong"
+
+
+def _foreground_level(
+    box_foreground_fn: Callable[[Box], bool | ForegroundLevel] | None,
+    box_norm: Box,
+    *,
+    exempt: bool,
+) -> ForegroundLevel:
+    if exempt or box_foreground_fn is None:
+        return ForegroundLevel.STRONG
+    result = box_foreground_fn(box_norm)
+    if isinstance(result, ForegroundLevel):
+        return result
+    return ForegroundLevel.STRONG if result else ForegroundLevel.NONE
 
 
 class MotionGate:
@@ -672,20 +840,20 @@ class MotionGate:
             return True
         return float(np.mean(roi >= pixel_delta)) >= min_active_fraction
 
-    def box_has_foreground(
+    def box_foreground(
         self,
         box_norm: tuple[float, float, float, float],
         *,
         pixel_delta: float = 14.0,
         min_core_fraction: float = 0.35,
         min_core_median: float = 8.0,
-    ) -> bool:
-        """Return True if the interior core of box_norm differs materially from the static background."""
+    ) -> ForegroundLevel:
+        """Classify how strongly the interior core of box_norm differs from the static background."""
         if self.scene_transition:
-            return False
+            return ForegroundLevel.NONE
         delta = self._last_bg_delta
         if delta is None:
-            return True
+            return ForegroundLevel.STRONG
         bounds = _roi_bounds(delta.shape, box_norm)
         x1, y1, x2, y2 = bounds
         mx = int((x2 - x1) * 0.2)
@@ -695,26 +863,46 @@ class MotionGate:
         # Exclude the candidate so a close-up object cannot cancel its own contrast.
         bg_shift = _outside_exposure_shift(delta, bounds)
         core_diff = np.abs(core - bg_shift)
-        if (
-            float(np.median(core_diff)) < min_core_median
-            and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction
-        ):
-            return False
+        strong = float(np.median(core_diff)) >= min_core_median
+        if not strong and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction:
+            return ForegroundLevel.NONE
+        level = ForegroundLevel.STRONG if strong else ForegroundLevel.PARTIAL
         # Local lighting and haze can change brightness while preserving detail.
         # Tiny or flat patches can't establish that the background is unchanged.
         changed = core_diff >= min_core_median
         count = np.count_nonzero(changed)
         if self._prev is None or count < 64:
-            return True
+            return level
         current = self._prev[interior]
         background = current - core  # before this frame blended into the background
         # Check the changed cells separately so a fixed highlight can't hide a real arrival.
         now, before = (current, background) if count == core.size else (current[changed], background[changed])
         if min(now.std(), before.std()) < 8.0:
-            return True
+            return level
         if count < core.size and np.corrcoef(now, before)[0, 1] < 0.80:
-            return True
-        return bool(np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90)
+            return level
+        if np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90:
+            return level
+        return ForegroundLevel.NONE
+
+    def box_has_foreground(
+        self,
+        box_norm: tuple[float, float, float, float],
+        *,
+        pixel_delta: float = 14.0,
+        min_core_fraction: float = 0.35,
+        min_core_median: float = 8.0,
+    ) -> bool:
+        """Return True if the interior core of box_norm differs materially from the static background."""
+        return (
+            self.box_foreground(
+                box_norm,
+                pixel_delta=pixel_delta,
+                min_core_fraction=min_core_fraction,
+                min_core_median=min_core_median,
+            )
+            is not ForegroundLevel.NONE
+        )
 
     def motion_blobs(
         self,
@@ -1236,6 +1424,8 @@ class _Track:
     from_crop: bool = False  # last seen via snapshot-resolution motion crop
     first_box_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)  # box when this event first saw it
     first_motion_ms: int = 0  # motion-clock time of first_box_norm (matches motion.t_ms)
+    anchored_suppress_box: Box | None = None  # persistent fixture or unmoved hotspot that must be cleared
+    ever_translated: bool = False  # genuinely translated clear of first_box_norm
     reentry_pending: bool = False  # defer reporting while checking whether this arrival is a return
     motion: Kinematics | None = None
     appearance: np.ndarray | None = None
@@ -1332,6 +1522,25 @@ class _Track:
 
 
 @dataclass
+class _Fixture:
+    label: str
+    anchor_box: Box
+    envelope_box: Box
+    first_seen_ms: int
+    last_seen_ms: int
+    hits: int = 1
+    persistent: bool = False
+    absent_frames: int = 0
+
+
+@dataclass
+class _StationaryAnchor:
+    object_type: str
+    box_norm: Box
+    last_seen_ms: int
+
+
+@dataclass
 class _CameraMotionInterval:
     start_wall_ms: int
     start_stream_ms: int
@@ -1377,6 +1586,8 @@ class SmartDetectTracker:
 
     _next_id: int = 1000
     _tracks: dict[int, _Track] = field(default_factory=dict)
+    _fixtures: list[_Fixture] = field(default_factory=list)
+    _stationary_anchors: list[_StationaryAnchor] = field(default_factory=list)
     _event_open: bool = False
     _event_started_ms: int = 0
     _event_tracks: dict[int, _Track] = field(default_factory=dict)
@@ -1708,8 +1919,14 @@ class SmartDetectTracker:
             tr.face_best_stream_ms = stream_ms
         return updated
 
-    def seed_baseline(self, detections: list[Detection], *, wall_ms: int) -> None:
-        """Seed pre-existing objects on startup as stationary so parked cars do not alert on restart."""
+    def seed_baseline(
+        self,
+        detections: list[Detection],
+        *,
+        wall_ms: int,
+        fixtures: Sequence[BackgroundFixture] = (),
+    ) -> None:
+        """Seed pre-existing objects on startup as stationary so parked cars and fixtures do not alert."""
         if self._tracks or self._event_open:
             return
         for det in detections:
@@ -1735,6 +1952,167 @@ class SmartDetectTracker:
                 last_moved_ms=wall_ms,
                 stationary=True,
             )
+        for fx in fixtures:
+            if any(_iou_norm(fx.box_norm, det.box_norm) >= 0.25 for det in detections):
+                continue
+            if any(
+                existing.label == fx.label and _iou_norm(existing.anchor_box, fx.box_norm) >= _FIXTURE_MATCH_IOU
+                for existing in self._fixtures
+            ):
+                continue
+            self._fixtures.append(
+                _Fixture(
+                    label=fx.label,
+                    anchor_box=fx.box_norm,
+                    envelope_box=fx.box_norm,
+                    first_seen_ms=wall_ms,
+                    last_seen_ms=wall_ms,
+                    hits=_FIXTURE_PROMOTE_HITS,
+                    persistent=True,
+                )
+            )
+        if len(self._fixtures) > _FIXTURE_MAX_COUNT:
+            del self._fixtures[:-_FIXTURE_MAX_COUNT]
+
+    def _person_translated_beyond_sway(self, anchor: Box, current: Box) -> bool:
+        """Whether a narrow person box genuinely translated rather than swaying laterally in place."""
+        if _box_center_shift(anchor, current) >= self.stationary_shift:
+            return True
+        if _iou_norm(anchor, current) >= self.stationary_iou:
+            return False
+        ax, ay, asize = box_geometry(anchor, self.frame_aspect)
+        bx, by, bsize = box_geometry(current, self.frame_aspect)
+        dist = math.hypot(bx - ax, by - ay)
+        scale = max(asize, bsize) / max(1e-6, min(asize, bsize))
+        return dist >= _PERSON_MOVE_SIZE_FRAC * max(asize, bsize) or scale >= _PERSON_MOVE_SCALE_RATIO
+
+    def _observe_fixtures(
+        self,
+        fixtures: Sequence[BackgroundFixture],
+        detections: Sequence[Detection],
+        wall_ms: int,
+    ) -> None:
+        """Maintain persistent static non-Protect COCO fixtures (e.g. patio umbrellas, chairs)."""
+        active_subjects = [
+            tr.box_norm
+            for tr in self._tracks.values()
+            if tr.confirmed and not tr.stationary and tr.object_type in _SUPPRESSIBLE_OBJECT_TYPES
+        ]
+        det_subjects = [d.box_norm for d in detections if d.object_type in _SUPPRESSIBLE_OBJECT_TYPES]
+        matched: set[int] = set()
+        added: list[_Fixture] = []
+        for obs in fixtures:
+            best_idx: int | None = None
+            best_iou = 0.0
+            for i, fx in enumerate(self._fixtures):
+                if i in matched or fx.label != obs.label:
+                    continue
+                iou_anchor = _iou_norm(fx.anchor_box, obs.box_norm)
+                if iou_anchor >= _FIXTURE_MATCH_IOU and iou_anchor > best_iou:
+                    best_iou = iou_anchor
+                    best_idx = i
+            overlaps_subject = any(_iou_norm(obs.box_norm, b) >= 0.25 for b in active_subjects)
+            if best_idx is not None:
+                matched.add(best_idx)
+                fx = self._fixtures[best_idx]
+                fx.last_seen_ms = wall_ms
+                fx.absent_frames = 0
+                fx.envelope_box = _bounded_envelope(fx.anchor_box, fx.envelope_box, obs.box_norm)
+                if not fx.persistent and not overlaps_subject:
+                    fx.hits += 1
+                    if fx.hits >= _FIXTURE_PROMOTE_HITS and wall_ms - fx.first_seen_ms >= _FIXTURE_PROMOTE_MS:
+                        fx.persistent = True
+            elif not overlaps_subject:
+                added.append(
+                    _Fixture(
+                        label=obs.label,
+                        anchor_box=obs.box_norm,
+                        envelope_box=obs.box_norm,
+                        first_seen_ms=wall_ms,
+                        last_seen_ms=wall_ms,
+                    )
+                )
+
+        kept: list[_Fixture] = []
+        for i, fx in enumerate(self._fixtures):
+            if i in matched:
+                kept.append(fx)
+                continue
+            # Do not age out a fixture while a person/animal box overlaps it (class flip or occlusion).
+            if any(_iou_norm(fx.envelope_box, b) >= _FIXTURE_OVERLAP_IOU for b in det_subjects):
+                kept.append(fx)
+                continue
+            fx.absent_frames += 1
+            age_ms = wall_ms - fx.last_seen_ms
+            if fx.persistent:
+                if fx.absent_frames >= _FIXTURE_PERSISTENT_EXPIRE_FRAMES and age_ms >= _FIXTURE_PERSISTENT_EXPIRE_MS:
+                    continue
+            elif fx.absent_frames >= _FIXTURE_UNPROMOTED_EXPIRE_FRAMES or age_ms > _FIXTURE_UNPROMOTED_EXPIRE_MS:
+                continue
+            kept.append(fx)
+        kept.extend(added)
+        if len(kept) > _FIXTURE_MAX_COUNT:
+            kept.sort(key=lambda fx: (fx.persistent, fx.last_seen_ms), reverse=True)
+            kept = kept[:_FIXTURE_MAX_COUNT]
+        self._fixtures = kept
+
+    def _record_stationary_anchor(self, tr: _Track, wall_ms: int) -> None:
+        """Retain the location of a track that proved stationary without translating or showing a face."""
+        if (
+            not tr.stationary
+            or tr.ever_translated
+            or tr.face is not None
+            or tr.object_type not in _SUPPRESSIBLE_OBJECT_TYPES
+        ):
+            return
+        for anchor in self._stationary_anchors:
+            if (
+                anchor.object_type == tr.object_type
+                and _iou_norm(anchor.box_norm, tr.anchor_box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU
+            ):
+                anchor.last_seen_ms = wall_ms
+                return
+        self._stationary_anchors.append(
+            _StationaryAnchor(
+                object_type=tr.object_type,
+                box_norm=tr.anchor_box_norm,
+                last_seen_ms=wall_ms,
+            )
+        )
+        if len(self._stationary_anchors) > _STATIONARY_ANCHOR_MAX_COUNT:
+            self._stationary_anchors.sort(key=lambda a: a.last_seen_ms, reverse=True)
+            self._stationary_anchors = self._stationary_anchors[:_STATIONARY_ANCHOR_MAX_COUNT]
+
+    def _clear_translated_anchors(self, object_type: str, box: Box) -> None:
+        """Clear any retained stationary anchor once a real subject translates out or shows a face."""
+        self._stationary_anchors = [
+            anchor for anchor in self._stationary_anchors
+            if not (
+                anchor.object_type == object_type
+                and _iou_norm(anchor.box_norm, box) >= _STATIONARY_ANCHOR_MATCH_IOU
+            )
+        ]
+
+    def _suppress_box_for(self, object_type: str, box: Box, wall_ms: int) -> Box | None:
+        """Return the persistent fixture or stationary-proven anchor overlapping ``box``, if any."""
+        if object_type not in _SUPPRESSIBLE_OBJECT_TYPES:
+            return None
+        for fx in self._fixtures:
+            if not fx.persistent:
+                continue
+            if (
+                _iou_norm(box, fx.anchor_box) >= _FIXTURE_OVERLAP_IOU
+                or _iou_norm(box, fx.envelope_box) >= _FIXTURE_OVERLAP_IOU
+            ):
+                return fx.envelope_box
+        for anchor in self._stationary_anchors:
+            if (
+                anchor.object_type == object_type
+                and wall_ms - anchor.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS
+                and _iou_norm(box, anchor.box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU
+            ):
+                return anchor.box_norm
+        return None
 
     def _matching_zones(self, det: Detection) -> list[int]:
         if det.object_type not in self.allowed_types:
@@ -2149,9 +2527,10 @@ class SmartDetectTracker:
         clock_epoch: object | None = None,
         frame_timeline_ms: int | None = None,
         box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
-        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool] | None = None,
+        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool | ForegroundLevel] | None = None,
         faces: Sequence[DetectedFace] | None = None,
         camera_source: bool | None = None,
+        fixtures: Sequence[BackgroundFixture] | None = None,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
 
@@ -2183,6 +2562,11 @@ class SmartDetectTracker:
                 track.rebase_after_clock_change(wall_ms, clock_offset_ms, motion_ms=frame_timeline_ms)
                 if camera_source:
                     track.needs_fresh_sighting = True
+            for fx in self._fixtures:
+                fx.first_seen_ms += clock_offset_ms
+                fx.last_seen_ms += clock_offset_ms
+            for anchor in self._stationary_anchors:
+                anchor.last_seen_ms += clock_offset_ms
         else:
             wall_ms = max(wall_ms, previous_wall_ms)
             stream_ms = max(stream_ms, previous_stream_ms)
@@ -2198,6 +2582,13 @@ class SmartDetectTracker:
         if self._held_until_ms is not None and wall_ms >= self._held_until_ms:
             # A new sighting at or after the deadline belongs to the next event.
             events.append(self._close_event(wall_ms=wall_ms, stream_ms=stream_ms))
+
+        if fixtures is not None:
+            self._observe_fixtures(fixtures, detections, wall_ms)
+        if self._stationary_anchors:
+            self._stationary_anchors = [
+                a for a in self._stationary_anchors if wall_ms - a.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS
+            ]
 
         was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
@@ -2234,7 +2625,12 @@ class SmartDetectTracker:
                         or box_motion_fn is None
                         or box_motion_fn(det.box_norm)
                     )
-                    if clip_moving and not resize_only and (
+                    sway_only = (
+                        tr.object_type == "person"
+                        and not tr.ever_translated
+                        and not self._person_translated_beyond_sway(tr.anchor_box_norm, det.box_norm)
+                    )
+                    if clip_moving and not resize_only and not sway_only and (
                         iou_anchor < self.wake_iou or shift_anchor >= self.wake_shift
                     ):
                         tr.wake_hits += 1
@@ -2251,6 +2647,12 @@ class SmartDetectTracker:
                     tr.motion = self._kinematics(tr.object_type, det.box_norm, motion_ms)
                 else:
                     tr.motion.correct(det.box_norm, motion_ms)
+                prev_high_conf_fg_person = (
+                    not tr.confirmed
+                    and tr.object_type == "person"
+                    and tr.hits >= 1
+                    and tr.confidence >= self.instant_confirm_conf
+                )
                 tr.box_norm = det.box_norm
                 tr.box_1000 = det.box_1000
                 tr.confidence = det.confidence
@@ -2296,46 +2698,77 @@ class SmartDetectTracker:
                     continue
 
                 self._observe_geometry(tr, wall_ms)
+                if not tr.ever_translated and _cleared_suppress_box(tr.first_box_norm, det.box_norm):
+                    tr.ever_translated = True
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
+                if tr.anchored_suppress_box is not None and (
+                    _cleared_suppress_box(tr.anchored_suppress_box, det.box_norm) or tr.pending_crossings
+                ):
+                    cleared_box = tr.anchored_suppress_box
+                    tr.anchored_suppress_box = None
+                    tr.ever_translated = True
+                    self._clear_translated_anchors(tr.object_type, cleared_box)
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
                 moved = not resize_only and (
                     iou_anchor < self.stationary_iou or shift_anchor >= self.stationary_shift
                 )
                 anchor_locked = False
                 if not tr.confirmed:
                     has_fg = (
-                        exempt
-                        or box_foreground_fn is None
-                        or box_foreground_fn(det.box_norm)
+                        _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
+                        is not ForegroundLevel.NONE
                     )
                     has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
-                    # A small object first spotted moving in a YOLOX crop can pause before frame 2
-                    # confirms it; CLIP-only blob spots do not localize shapes and must show motion.
-                    if not has_motion and not (
-                        was_from_crop and det.from_crop and not det.clip_verified and has_fg
-                    ):
+                    # A small object first spotted moving in a YOLOX crop, or a high-confidence
+                    # person deferred on frame 1 because foreground was only partial, can pause
+                    # motionless before frame 2 confirms it; CLIP-only spots must still show motion.
+                    pause_allowed = (
+                        has_fg
+                        and not det.clip_verified
+                        and (
+                            (was_from_crop and det.from_crop)
+                            or (
+                                prev_high_conf_fg_person
+                                and tr.anchored_suppress_box is None
+                                and det.confidence >= self.instant_confirm_conf
+                            )
+                        )
+                    )
+                    if not has_motion and not pause_allowed:
                         del self._tracks[best_tid]
                         continue
-                    clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)
-                    if not has_fg and not clear_move:
-                        # Interior still matches the static background and the box has not
-                        # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
-                        tr.hits = 0
+                    if tr.anchored_suppress_box is not None:
+                        # Candidate spawned over a persistent background fixture or unmoved hotspot:
+                        # stay unconfirmed until it translates clear of that anchored footprint.
                         anchor_locked = True
                     else:
-                        if not has_fg:
-                            # Clear translation proves at least two distinct positions (anchor -> now).
-                            tr.hits = max(tr.hits, 2)
-                        required_hits = self.confirm_hits
-                        if det.object_type == "person" and not moved and not tr.pending_crossings:
-                            # Two brief classifications of a fixed patch can coincide with IR noise.
-                            required_hits = max(3, required_hits)
-                        if (
-                            exempt
-                            or tr.hits >= required_hits
-                            or det.confidence >= self.instant_confirm_conf
-                        ):
-                            tr.confirmed = True
+                        clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)
+                        if not has_fg and not clear_move:
+                            # Interior still matches the static background and the box has not
+                            # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).
+                            tr.hits = 0
+                            anchor_locked = True
+                        else:
+                            if not has_fg:
+                                # Clear translation proves at least two distinct positions (anchor -> now).
+                                tr.hits = max(tr.hits, 2)
+                            required_hits = self.confirm_hits
+                            if det.object_type == "person" and not moved and not tr.pending_crossings:
+                                # Two brief classifications of a fixed patch can coincide with IR noise.
+                                required_hits = max(3, required_hits)
+                            if (
+                                exempt
+                                or tr.hits >= required_hits
+                                or det.confidence >= self.instant_confirm_conf
+                            ):
+                                tr.confirmed = True
 
-                if moved and not anchor_locked:
+                stationary_moved = (
+                    self._person_translated_beyond_sway(tr.anchor_box_norm, det.box_norm)
+                    if (tr.confirmed and not tr.ever_translated and tr.object_type == "person")
+                    else moved
+                )
+                if stationary_moved and not anchor_locked:
                     tr.anchor_box_norm = det.box_norm
                     tr.last_moved_ms = wall_ms
                     tr.has_moved = True
@@ -2369,12 +2802,22 @@ class SmartDetectTracker:
                 ):
                     # Ignore static background false positives that show no local pixel motion
                     continue
-                has_fg = exempt or box_foreground_fn is None or box_foreground_fn(det.box_norm)
+                fg_level = _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
+                has_fg = fg_level is not ForegroundLevel.NONE
+                instant_fg = (
+                    fg_level is ForegroundLevel.STRONG
+                    if det.object_type == "person"
+                    else has_fg
+                )
+                suppress_box = None if exempt else self._suppress_box_for(det.object_type, det.box_norm, wall_ms)
                 tid = self._next_id
                 self._next_id += 1
                 confirmed = exempt or (
-                    has_fg
-                    and (det.confidence >= self.instant_confirm_conf or self.confirm_hits <= 1)
+                    suppress_box is None
+                    and (
+                        (instant_fg and det.confidence >= self.instant_confirm_conf)
+                        or (has_fg and self.confirm_hits <= 1)
+                    )
                 )
                 tr = _Track(
                     tracker_id=tid,
@@ -2398,6 +2841,7 @@ class SmartDetectTracker:
                     last_moved_ms=wall_ms,
                     first_box_norm=det.box_norm,
                     first_motion_ms=motion_ms,
+                    anchored_suppress_box=suppress_box,
                     reentry_pending=index in waiting,
                     motion=self._kinematics(det.object_type, det.box_norm, motion_ms),
                     from_crop=det.from_crop,
@@ -2426,10 +2870,21 @@ class SmartDetectTracker:
             elif not tr.confirmed or wall_ms - tr.last_seen_ms > self.leave_grace_ms:
                 expired.append(tid)
         for tid in expired:
+            self._record_stationary_anchor(self._tracks[tid], wall_ms)
             del self._tracks[tid]
 
         if faces:
             best_updated.update(self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms))
+            # A verified face inside a suppressed person candidate is affirmative human evidence.
+            for tid in matched_tids:
+                tr = self._tracks.get(tid)
+                if tr is not None and tr.anchored_suppress_box is not None and tr.face is not None:
+                    cleared_box = tr.anchored_suppress_box
+                    tr.anchored_suppress_box = None
+                    tr.ever_translated = True
+                    tr.confirmed = True
+                    self._clear_translated_anchors(tr.object_type, cleared_box)
+                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)
 
         if self._held_until_ms is not None:
             live = [tr for tr in self._live_tracks() if not tr.reentry_pending]

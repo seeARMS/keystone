@@ -42,6 +42,12 @@ Keystone runs a local status page on `127.0.0.1:8088` (no login).
 
 The **Find Anything** card shows the search database state, the number of text and image queries served and the progress of [backfill](/docs/features/find-anything/#backfill). The **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. You can switch between light and dark themes from the header.
 
+The **Find Anything** card shows **Waiting for Protect** while **Protect control** is disconnected and during the grace period for a new search database session. The three-minute grace period starts each time control connects or reconnects. If PostgreSQL restarts while control is connected, the timer starts over when Keystone first detects the restart.
+
+Once three minutes have elapsed, the next successful database check marks the database as `unreachable` if Keystone still hasn't seen a new Protect session. The card shows **Protect connection unconfirmed** and warns that search results may be unavailable. The warning clears automatically when Keystone sees a new session.
+
+Keystone can miss a short session between checks. For example, Protect may connect, write to the database and disconnect before Keystone detects a PostgreSQL restart. If Find Anything returns no results, check [troubleshooting](/docs/troubleshooting/#find-anything-empty).
+
 <Callout title="Not seeing descriptions or transcripts?">
 
 Open the dashboard and check the service cards first. Each card shows whether the feature is **Ready**, **Off / Disabled** (with the config key to turn it on), **Off in Protect**, or reporting an error.
@@ -213,6 +219,8 @@ notifier:
   mqtt_host: ""                     # Optional MQTT broker (requires `pip install -e ".[mqtt]"`)
   mqtt_port: 1883
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: false
+  mqtt_transcript: false
 ```
 
 | Setting | Environment variable | Default | What it does |
@@ -224,6 +232,8 @@ notifier:
 | `notifier.mqtt_username` | `KEYSTONE_MQTT_USERNAME` | empty | Optional MQTT username |
 | `notifier.mqtt_password` | `KEYSTONE_MQTT_PASSWORD` | empty | Optional MQTT password |
 | `notifier.mqtt_topic_prefix` | `KEYSTONE_MQTT_TOPIC_PREFIX` | `keystone` | Prefix for the MQTT topic |
+| `notifier.mqtt_snapshot` | `KEYSTONE_MQTT_SNAPSHOT` | `false` | Send the middle frame as a raw JPEG after the caption |
+| `notifier.mqtt_transcript` | `KEYSTONE_MQTT_TRANSCRIPT` | `false` | Send speech transcripts as separate JSON messages |
 
 - **Home Assistant app:** these settings aren't on the **Configuration** tab. Put them in `/data/config.yaml`; Keystone reads them from there and preserves them across restarts and updates.
 - **MQTT support:** MQTT needs the optional `aiomqtt` package. The Docker images, the Linux installer and the Homebrew formula include it. For a manual Python install, run `pip install -e ".[mqtt]"`. Without it, Keystone logs `MQTT configured but aiomqtt is not installed` and skips MQTT.
@@ -232,11 +242,17 @@ See [`notifier`](/docs/reference/configuration/core/#notifier) in the configurat
 
 ### When Keystone sends a notification [#when]
 
-Keystone sends one notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries, speech transcripts and image-only events don't send notifications.
+Keystone sends one caption notification for each video event Protect asks the AI Key to process, after it has indexed and captioned the event. These are the same entries that appear as captions in the dashboard's Activity feed. Without a vision model, or when a caption is skipped for that camera or object type, `description` can be empty while `tags` and `identities` are still sent. Backfill, on-demand summaries and image-only events don't send notifications. Speech transcripts are optional and go only to MQTT.
+
+After processing succeeds, Keystone queues notifications in memory. All cameras share the same queue, with limits of 32 notifications and 8 MiB of payloads. Both limits include waiting and in-flight notifications. They apply even if you use only webhooks with `mqtt_snapshot` and `mqtt_transcript` off.
+
+If the newest notification would exceed either limit, Keystone drops it in full. Check `worker.notificationsDropped` in `/api/status` for the number of notifications dropped this way.
+
+The 30-second timeout starts when delivery begins and includes any webhook request. On shutdown, Keystone cancels deliveries in progress and discards pending notifications. A drop or timeout leaves the completed job and its Activity entry intact.
 
 ### Payload [#payload]
 
-Webhooks and MQTT messages share these JSON fields. Webhooks can also include a `thumbnail`.
+Webhooks and MQTT captions share these JSON fields. Webhooks can also include a `thumbnail`.
 
 ```json
 {
@@ -310,7 +326,7 @@ notifier:
 
 ### MQTT [#mqtt]
 
-Keystone publishes the JSON payload to `<mqtt_topic_prefix>/events/<cameraId>`, for example `keystone/events/<camera ID>`, without the retain flag. Subscribe to `keystone/events/#` to receive every camera. Failures are logged as `MQTT notification failed`.
+Set `mqtt_host` to receive captions. Snapshots and transcripts are off by default. The example below enables both. Keystone strips trailing slashes from `mqtt_topic_prefix` and publishes all messages with `retain=false`. It logs connection and publish errors as `MQTT notification failed`.
 
 ```yaml title="config.yaml"
 notifier:
@@ -319,4 +335,24 @@ notifier:
   mqtt_username: keystone
   mqtt_password: change-me
   mqtt_topic_prefix: keystone
+  mqtt_snapshot: true
+  mqtt_transcript: true
 ```
+
+| Topic with the default prefix | Payload |
+| --- | --- |
+| `keystone/events/<cameraId>` | Caption JSON |
+| `keystone/events/<cameraId>/snapshot` | Raw JPEG from the middle of the selected frames, when available |
+| `keystone/events/<cameraId>/transcript` | JSON with `source`, `timestamp`, `cameraId`, `cameraName`, `eventId` and `transcript` |
+
+Subscribe to `keystone/events/+` for captions only across all cameras and `keystone/events/+/transcript` for speech. With `keystone/events/#`, your subscriber must handle binary JPEGs alongside JSON when snapshots are enabled.
+
+If vision is disabled or a camera or object type filter skips captioning, the caption's `description` can be empty. With `mqtt_snapshot` enabled, Keystone can still publish the JPEG. Anyone subscribed to the camera's snapshot topic, directly or through a wildcard, can receive that image.
+
+Keystone publishes the caption first, then the JPEG on the same connection. The JPEG has no event ID. A caption-triggered action can still see the previous image. By the time a transcript arrives, the camera may have sent a newer one. For the latest image, trigger on the image entity updating. If you need an image tied to a particular event, use the webhook's inline `thumbnail` when available.
+
+For transcripts, enable [Speech-to-Text](/docs/features/speech-and-audio/#turn-on-stt) in Keystone and Protect. After Keystone sends the result to Protect and records it in Activity, it publishes the same text, up to 500 characters. Use `eventId` to match a transcript to a caption when both arrive. Excluded cameras, empty results and failed jobs produce no transcript message.
+
+In Home Assistant, configure an [MQTT image entity](https://www.home-assistant.io/integrations/image.mqtt/) for each camera. Set its `image_topic` to the camera's snapshot topic, such as `keystone/events/cam-1/snapshot`, using the Protect camera ID. Keystone doesn't publish discovery messages. The entity updates when the next JPEG arrives.
+
+Snapshots and transcripts can reveal private scenes and conversations. Restrict broker access to trusted subscribers. Keystone sends the original frame without resizing it for MQTT. Check the broker's packet size limit if a caption arrives without a snapshot. A broker can drop a large JPEG without reporting an error to Keystone.

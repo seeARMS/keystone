@@ -4,8 +4,8 @@ name: Release
 # release pull request. After it merges and CI passes on main, this workflow tags the tested
 # commit vX.Y.Z, publishes the GitHub release from CHANGELOG.md, and starts the Docker and
 # Homebrew workflows for the tag: a tag pushed with GITHUB_TOKEN doesn't trigger them itself.
-# Each step skips what is already done, so rerunning this workflow, or the next CI run on main,
-# finishes a release that stopped partway. A fully published version changes nothing.
+# Rerun the original tested SHA to resume a tagged but unpublished release. Later main pushes
+# can still start missing artifact builds. A fully published version changes nothing.
 
 on:
   workflow_run:
@@ -38,33 +38,43 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
 
-      - name: Find the version
-        run: echo "TAG=v$(python3 scripts/release.py --current)" >> "$GITHUB_ENV"
-
-      - name: Tag the tested commit
+      - name: Validate the tested commit and publish missing steps
+        shell: bash
         run: |
-          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
-            echo "$TAG is already tagged."
-          else
+          TAG="v$(python3 scripts/release.py --current)"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          verify_candidate() {
+            # Refresh main without moving the tested checkout. Reject a race with ls-remote.
+            git fetch --no-tags origin refs/heads/main
+            local main
+            main=$(git rev-parse --verify FETCH_HEAD)
+            state=$(python3 scripts/release_history.py --verify-publish "$SHA" --fetched-main "$main")
+            if [ "$state" = published ]; then
+              echo "$TAG is already released."
+              exit 0
+            fi
+          }
+
+          verify_candidate
+          python3 scripts/release_docs.py "$TAG"
+          python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
+          verify_candidate
+          if [ "$state" = new ]; then
             git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
               tag -a "$TAG" -m "Keystone $TAG" "$SHA"
             git push origin "refs/tags/$TAG"
+            verify_candidate
           fi
-
-      - name: Publish the GitHub release
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already released."
-          else
-            python3 scripts/release.py --release-body > "$RUNNER_TEMP/notes.md"
-            gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
-          fi
+          test "$state" = tagged
+          gh release create "$TAG" --verify-tag --title "Keystone $TAG" --notes-file "$RUNNER_TEMP/notes.md"
 
       - name: Start the Docker and Homebrew builds
         run: |
           for workflow in docker.yml homebrew.yml; do
-            if [ -n "$(gh run list --workflow "$workflow" --branch "$TAG" --limit 1 --json databaseId --jq '.[].databaseId')" ]; then
+            run=$(gh run list --workflow "$workflow" --branch "$TAG" --limit 1 --json databaseId --jq '.[].databaseId')
+            if [ -n "$run" ]; then
               echo "$workflow has already run for $TAG."
             else
               gh workflow run "$workflow" --ref "$TAG"

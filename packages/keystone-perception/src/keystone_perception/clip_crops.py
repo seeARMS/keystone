@@ -214,12 +214,66 @@ def find_motion_candidates(
     return picked
 
 
-def match_detector_box(
-    detections: list[dict[str, float | str]],
+def stationary_detection_indices(
+    frame_detections: Sequence[Sequence[dict[str, float | str]]],
+    frame_times: Sequence[float],
+    *,
+    iou_threshold: float = 0.70,
+    min_span_sec: float = 1.0,
+) -> list[frozenset[int]]:
+    """Flag detections that remain in place across the sampled frames (e.g. parked vehicles)."""
+    count = len(frame_detections)
+    if count < 2 or not frame_times or (max(frame_times) - min(frame_times)) < min_span_sec:
+        return [frozenset() for _ in frame_detections]
+    min_frames = max(2, math.ceil(count * 0.75))
+    boxes_per_frame = [
+        [(det["kind"], (float(det["x1"]), float(det["y1"]), float(det["x2"]), float(det["y2"]))) for det in dets]
+        for dets in frame_detections
+    ]
+    flags: list[frozenset[int]] = []
+    for frame_boxes in boxes_per_frame:
+        stationary = {
+            idx
+            for idx, (dkind, dbox) in enumerate(frame_boxes)
+            if sum(
+                1
+                for other in boxes_per_frame
+                if any(okind == dkind and iou_xyxy(dbox, obox) >= iou_threshold for okind, obox in other)
+            )
+            >= min_frames
+        }
+        flags.append(frozenset(stationary))
+    return flags
+
+
+def align_crop_box(detector_box: dict[str, float], motion_box: dict[str, float]) -> dict[str, float]:
+    """Preserve spatial coverage of adjacent motion bounded around a matched detector box."""
+    dx1, dy1 = detector_box["x"], detector_box["y"]
+    dx2, dy2 = dx1 + detector_box["w"], dy1 + detector_box["h"]
+    mx1, my1 = motion_box["x"], motion_box["y"]
+    mx2, my2 = mx1 + motion_box["w"], my1 + motion_box["h"]
+    reach_x = max(0.05, detector_box["w"] * 0.5)
+    reach_y = max(0.05, detector_box["h"] * 0.35)
+    ux1 = max(0.0, min(dx1, max(mx1, dx1 - reach_x)))
+    uy1 = max(0.0, min(dy1, max(my1, dy1 - reach_y)))
+    ux2 = min(1.0, max(dx2, min(mx2, dx2 + reach_x)))
+    uy2 = min(1.0, max(dy2, min(my2, dy2 + reach_y)))
+    return {
+        "x": round(ux1, 6),
+        "y": round(uy1, 6),
+        "w": round(ux2 - ux1, 6),
+        "h": round(uy2 - uy1, 6),
+    }
+
+
+def _match_detector_entry(
+    detections: Sequence[dict[str, float | str]],
     motion_box: dict[str, float],
     kind: str | None = None,
-) -> dict[str, float] | None:
-    """Return the closest overlapping detector box to ``motion_box``, or None."""
+    *,
+    stationary_indices: frozenset[int] = frozenset(),
+    excluded_indices: frozenset[int] = frozenset(),
+) -> tuple[int, dict[str, float]] | None:
     mx1 = motion_box["x"]
     my1 = motion_box["y"]
     mx2 = mx1 + motion_box["w"]
@@ -230,12 +284,20 @@ def match_detector_box(
     pad_x = max(0.05, motion_box["w"] * 0.5)
     pad_y = max(0.05, motion_box["h"] * 0.5)
     matches = []
-    for det in detections:
+    for idx, det in enumerate(detections):
+        if idx in excluded_indices:
+            continue
         if kind is not None and det["kind"] != kind:
             continue
         x1, y1, x2, y2 = (float(det[k]) for k in ("x1", "y1", "x2", "y2"))
         det_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
         if det_area <= 0:
+            continue
+        inter_area = max(0.0, min(x2, mx2) - max(x1, mx1)) * max(0.0, min(y2, my2) - max(y1, my1))
+        if inter_area <= 0:
+            continue
+        stationary = idx in stationary_indices
+        if stationary and (inter_area / motion_area) < 0.5:
             continue
         overlap = iou_xyxy((x1, y1, x2, y2), (mx1, my1, mx2, my2))
         dcx, dcy = (x1 + x2) / 2, (y1 + y2) / 2
@@ -246,14 +308,99 @@ def match_detector_box(
         )
         if overlap >= 0.15 or (center_match and 0.25 <= area_ratio <= 6.0):
             dist = (dcx - mcx) ** 2 + (dcy - mcy) ** 2
-            matches.append((overlap, -dist, float(det["confidence"]), x1, y1, x2, y2))
+            matches.append((not stationary, overlap, -dist, float(det["confidence"]), idx, x1, y1, x2, y2))
     if not matches:
         return None
-    _, _, _, x1, y1, x2, y2 = max(matches)
+    _, _, _, _, idx, x1, y1, x2, y2 = max(matches)
     w, h = round(x2 - x1, 6), round(y2 - y1, 6)
     if w <= 0 or h <= 0:
         return None
-    return {"x": round(x1, 6), "y": round(y1, 6), "w": w, "h": h}
+    return idx, {"x": round(x1, 6), "y": round(y1, 6), "w": w, "h": h}
+
+
+def match_detector_box(
+    detections: list[dict[str, float | str]],
+    motion_box: dict[str, float],
+    kind: str | None = None,
+    *,
+    stationary_indices: frozenset[int] = frozenset(),
+) -> dict[str, float] | None:
+    """Return the closest overlapping detector box to ``motion_box``, or None."""
+    matched = _match_detector_entry(detections, motion_box, kind, stationary_indices=stationary_indices)
+    return matched[1] if matched is not None else None
+
+
+def select_crop_items(
+    candidates: Sequence[MotionCandidate],
+    jpegs: dict[int, bytes],
+    detections_by_index: dict[int, list[dict[str, float | str]]],
+    *,
+    kind: str | None = None,
+) -> list[tuple[bytes, dict[str, float], float, str, float]]:
+    """Refine each motion candidate 1-to-1 with non-stationary detector hits, preserving temporal/track slots."""
+    unique_indices = sorted({cand.frame_index for cand in candidates if cand.frame_index in jpegs})
+    if not unique_indices:
+        return []
+    frame_times_by_idx = {cand.frame_index: cand.timestamp_sec for cand in candidates}
+    frame_dets = [detections_by_index.get(idx, []) for idx in unique_indices]
+    frame_times = [frame_times_by_idx[idx] for idx in unique_indices]
+    stationary_per_idx = dict(
+        zip(unique_indices, stationary_detection_indices(frame_dets, frame_times), strict=True)
+    )
+
+    ordered = sorted(enumerate(candidates), key=lambda pair: (-pair[1].strength, pair[1].timestamp_sec))
+    used_det: set[tuple[int, int]] = set()
+    matched_by_cand: dict[int, tuple[dict[str, float], str]] = {}
+    # Pass 1: direct motion-to-detector overlaps strongest-first so distraction blobs cannot steal real hits.
+    for cand_idx, cand in ordered:
+        if cand.frame_index not in jpegs:
+            continue
+        dets = detections_by_index.get(cand.frame_index, [])
+        stationary = stationary_per_idx[cand.frame_index]
+        excluded = frozenset(didx for fidx, didx in used_det if fidx == cand.frame_index)
+        matched = _match_detector_entry(
+            dets, cand.box, kind, stationary_indices=stationary, excluded_indices=excluded
+        )
+        if matched is not None:
+            didx, det_box = matched
+            used_det.add((cand.frame_index, didx))
+            matched_by_cand[cand_idx] = (align_crop_box(det_box, cand.box), "detector")
+
+    # Pass 2: refine each motion slot 1-to-1. Substitute an unused non-stationary subject on the same
+    # frame when a motion blob was a reflection/glare; otherwise keep the motion box (e.g. doors, lids).
+    items: list[tuple[bytes, dict[str, float], float, str, float]] = []
+    for cand_idx, cand in ordered:
+        jpeg = jpegs.get(cand.frame_index)
+        if jpeg is None:
+            continue
+        if cand_idx in matched_by_cand:
+            box, source = matched_by_cand[cand_idx]
+            items.append((jpeg, box, cand.timestamp_sec, source, cand.strength))
+            continue
+        dets = detections_by_index.get(cand.frame_index, [])
+        stationary = stationary_per_idx[cand.frame_index]
+        unclaimed = [
+            (didx, det)
+            for didx, det in enumerate(dets)
+            if didx not in stationary
+            and (cand.frame_index, didx) not in used_det
+            and (kind is None or det["kind"] == kind)
+        ]
+        chosen_det = None
+        if unclaimed:
+            didx, det = max(unclaimed, key=lambda pair: float(pair[1]["confidence"]))
+            x1, y1, x2, y2 = (float(det[k]) for k in ("x1", "y1", "x2", "y2"))
+            w, h = round(x2 - x1, 6), round(y2 - y1, 6)
+            if w > 0 and h > 0:
+                used_det.add((cand.frame_index, didx))
+                chosen_det = {"x": round(x1, 6), "y": round(y1, 6), "w": w, "h": h}
+        if chosen_det is not None:
+            items.append((jpeg, chosen_det, cand.timestamp_sec, "detector", cand.strength))
+        else:
+            items.append((jpeg, cand.box, cand.timestamp_sec, "motion", cand.strength))
+
+    items.sort(key=lambda item: (item[2], -item[4]))
+    return items
 
 
 async def scan_motion_candidates(

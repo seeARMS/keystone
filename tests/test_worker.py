@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import shutil
 import time
@@ -16,6 +17,7 @@ from keystone.config import Config
 from keystone.face import Identity
 from keystone.history import HistoryStore
 from keystone.history_query import HistoryQuery, query_history
+from keystone.notifier import EventNotifier
 from keystone.ram_tags import RamTagVocabulary
 from keystone.vlm import VisionResult
 from keystone.wildlife import WildlifeResult
@@ -60,7 +62,7 @@ def worker(tmp_path, request):
             embed_image_crops=AsyncMock(side_effect=lambda frame, boxes: [VECTOR for _ in boxes])
         ),
         RamTagVocabulary(),
-        SimpleNamespace(notify=AsyncMock()),
+        SimpleNamespace(enabled=True, wants_thumbnail=True, notify=AsyncMock()),
         client_ssl_context=None,
         media_fingerprint="00" * 32,
     )
@@ -74,7 +76,8 @@ def worker(tmp_path, request):
 async def execute(worker, command, payload):
     await worker.submit({"command": command, "payload": payload})
     job = worker._queue.get_nowait()
-    await worker._execute(job)
+    if notify := await worker._execute(job):
+        await notify()
 
 
 @pytest.mark.parametrize("video", [True, False])
@@ -1105,6 +1108,62 @@ async def test_person_thumbnail_tag_respects_explicit_empty_scene(worker, subjec
     assert thumbnail["imgEmbed"] == VECTOR
 
 
+@pytest.mark.parametrize(
+    ("description", "subjects", "expected_present", "expected_absent"),
+    [
+        (
+            "No vehicle or person visible in backyard patio area.",
+            [],
+            {"backyard", "area"},
+            {"person", "vehicle", "animal", "package"},
+        ),
+        (
+            "Person on deck moves slightly; no vehicle.",
+            ["person"],
+            {"person", "deck"},
+            {"vehicle"},
+        ),
+    ],
+)
+async def test_absent_subjects_excluded_from_negated_caption_tags(
+    worker, description, subjects, expected_present, expected_absent
+):
+    worker.vision.describe.return_value = VisionResult(description=description, subjects=subjects)
+    await execute(worker, "recognizeKeyFrames", {
+        "ramType": "video", "reqUrl": "/export", "resUrl": "/result", "camera": "cam",
+        "event": "evt-neg", "start": 1000, "end": 5000, "keyMoments": [3000],
+        "thumbnailMeta": [{"ts": 3000, "roi": {
+            "trackerId": 1, "coord": [600, 146, 68, 198], "objectType": "person",
+        }}],
+    })
+    payload = worker._post_ram_callback.await_args.args[1]
+    scene_tags = {t["tag"] for t in payload["keyMomentsTags"][0]["tags"]}
+    thumb_tags = {t["tag"] for t in payload["thumbnailTags"][0]["tags"]}
+    assert expected_present <= scene_tags
+    assert not (expected_absent & scene_tags)
+    assert not (expected_absent & thumb_tags)
+
+
+async def test_empty_caption_preserves_out_of_window_thumbnail_class_tag(worker, long_recognize_event):
+    worker.config.vision.max_frames = 1
+    body = long_recognize_event
+    body["thumbnailMeta"] = [
+        object_meta(1, EXPORT_START + 3500, "person"),
+        object_meta(2, EXPORT_START + 25_000, "vehicle"),
+    ]
+    worker.vision.describe.return_value = VisionResult(
+        description="No vehicle or person visible in driveway.",
+        subjects=[],
+    )
+    await execute(worker, "recognizeKeyFrames", body)
+    tags_by_id = {
+        t["trackerID"]: {tag["tag"] for tag in t["tags"]}
+        for t in worker._post_ram_callback.await_args.args[1]["thumbnailTags"]
+    }
+    assert "person" not in tags_by_id[1]
+    assert tags_by_id[2] == {"vehicle"}
+
+
 async def test_tiny_animal_crop_skips_clip_wildlife_classification(worker):
     worker.wildlife.classify = AsyncMock(
         return_value=WildlifeResult("bobcat", 0.29, True, ("animal",))
@@ -1781,17 +1840,6 @@ async def test_non_clip_indexing_embeds_untyped_metadata_classes(worker):
     worker.embedder.embed_text.assert_awaited_once_with("vehicle")
 
 
-@pytest.fixture
-async def worker_clock(monkeypatch):
-    # Advance admission and asyncio's timeout clock together, keeping real I/O responsive.
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    clock = SimpleNamespace(elapsed=0)
-    monkeypatch.setattr(loop, "time", lambda: real_time() + clock.elapsed)
-    monkeypatch.setattr("keystone.worker.time", SimpleNamespace(monotonic=loop.time, time=time.time))
-    return clock
-
-
 async def test_on_demand_admission_logs_timeout(worker, caplog):
     with caplog.at_level(logging.INFO, logger="keystone.worker"):
         await worker.submit(on_demand_request())
@@ -1890,6 +1938,217 @@ async def test_caption_burst_shares_one_vision_slot(worker, worker_clock, retain
     assert (worker.completed, worker.failed) == (len(expected), 2 - len(expected))
     if not retain:
         assert "TimeoutError" in worker.caption_last_error
+
+
+async def test_slow_snapshot_outlives_caption_deadline(worker, worker_clock, mqtt_client):
+    worker.config.vision.process_past_deadline = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    sent = []
+
+    async def publish(topic, payload, **kwargs):
+        if topic.endswith("/snapshot"):
+            worker_clock.elapsed = 121
+            await asyncio.sleep(0.01)
+        sent.append(topic)
+
+    mqtt_client.publish.side_effect = publish
+    await worker.submit(caption_request("late"))
+    worker_clock.elapsed = 115
+    async with running(worker):
+        # The mock advances the same clock used by this guard by six seconds.
+        await asyncio.wait_for(worker._queue.join(), 8)
+
+    worker._post_ram_callback.assert_awaited_once()
+    assert sent == ["keystone/events/cam-late", "keystone/events/cam-late/snapshot"]
+    assert (worker.completed, worker.failed, worker.caption_consecutive_failed) == (1, 0, 0)
+    assert worker.caption_last_success_at is not None
+
+
+@pytest.mark.parametrize("mode", ["caption", "snapshot", "webhook"])
+async def test_video_delivery_preserves_camera_order_without_blocking_other_cameras(worker, mqtt_client, mode):
+    config = worker.config.notifier
+    if mode == "webhook":
+        config.webhook_url = "http://192.0.2.20/hook"
+    else:
+        config.mqtt_host = "192.0.2.30"
+        config.mqtt_snapshot = mode == "snapshot"
+    worker.notifier = EventNotifier(config)
+    worker.config.embeddings.enabled = False
+    worker._extract_frame.side_effect = [b"A", b"B", b"C"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    other = asyncio.Event()
+    sent = []
+
+    async def hold_first():
+        if not started.is_set():
+            started.set()
+            await release.wait()
+
+    async def connect():
+        await hold_first()
+        return mqtt_client
+
+    async def webhook(payload, **kwargs):
+        await hold_first()
+        record(payload["eventId"])
+
+    def record(event):
+        sent.append(event)
+        if event == "C":
+            other.set()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            sent.append(payload)
+        else:
+            record(json.loads(payload)["eventId"])
+
+    mqtt_client.__aenter__.side_effect = connect
+    mqtt_client.publish.side_effect = publish
+    worker.notifier._send_webhook = AsyncMock(side_effect=webhook)
+    async with running(worker), asyncio.timeout(3):
+        for event in "ABC":
+            request = caption_request(event)
+            request["payload"]["camera"] = "other" if event == "C" else "gate"
+            await worker.submit(request)
+            if event == "A":
+                await started.wait()
+        await other.wait()
+        assert [c.args[1]["eventId"] for c in worker._post_ram_callback.await_args_list] == list("ABC")
+        assert worker.completed == 3 and worker.active == worker.failed == 0
+        assert sent == (["C", b"C"] if mode == "snapshot" else ["C"])
+        release.set()
+        await worker._queue.join()
+
+    assert sent == (["C", b"C", "A", b"A", "B", b"B"] if mode == "snapshot" else list("CAB"))
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+@pytest.mark.parametrize("limit", ["count", "bytes", "shutdown"])
+async def test_bounded_delivery_keeps_oldest_caption_snapshot_pairs(worker, mqtt_client, monkeypatch, limit):
+    worker.config.embeddings.enabled = False
+    worker.config.notifier.mqtt_host = "192.0.2.30"
+    worker.config.notifier.mqtt_snapshot = True
+    worker.notifier = EventNotifier(worker.config.notifier)
+    events = ["first", "second", "pending", "dropped", "fresh"]
+    frames = []
+    for color in ("red", "green", "blue", "black", "white"):
+        image = BytesIO()
+        Image.new("RGB", (512, 512), color).save(image, format="JPEG")
+        frames.append(image.getvalue())
+    worker._extract_frame.side_effect = frames
+    if limit == "bytes":
+        # Three pairs fit, but a fourth JPEG alone would exceed the remaining space.
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 3 * max(map(len, frames)) + 3000)
+    else:
+        monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_COUNT", 3)
+
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    processed = asyncio.Event()
+
+    async def publish(topic, payload, *, retain):
+        assert not retain
+        if topic.endswith("/snapshot"):
+            started.put_nowait(payload)
+            await release.wait()
+
+    def callback(url, payload, **kwargs):
+        if payload["eventId"] == "dropped":
+            processed.set()
+
+    mqtt_client.publish.side_effect = publish
+    worker._post_ram_callback.side_effect = callback
+    async with running(worker), asyncio.timeout(3):
+        consumers = list(worker._delivery_tasks)
+        for event, frame in zip(events[:2], frames[:2], strict=True):
+            await worker.submit(caption_request(event))
+            assert await started.get() == frame
+        for event in events[2:4]:
+            await worker.submit(caption_request(event))
+        await processed.wait()
+        assert worker.status()["notificationsDropped"] == 1
+        assert worker.completed == worker.caption_count == worker._post_ram_callback.await_count == 4
+        assert worker.active == worker.live_active == worker.failed == 0
+        assert worker._delivery_count == 3 and worker._delivery_queue.qsize() == 1
+        assert worker._delivery_bytes > sum(map(len, frames[:3]))
+        assert [item["eventId"] for item in reversed(worker.recent_activity)] == events[:4]
+        drain = asyncio.create_task(worker._queue.join())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        if limit == "shutdown":
+            await worker.stop()
+            assert all(task.cancelled() for task in consumers)
+            assert not worker._tasks and not worker._delivery_tasks
+        else:
+            release.set()
+        await drain
+        await worker._delivery_queue.join()
+        assert worker._delivery_count == worker._delivery_bytes == 0
+        if limit == "shutdown":
+            release.set()
+            await worker.start()
+            await worker.submit(caption_request("fresh"))
+            await worker._queue.join()
+
+    expected = [0, 1, 4] if limit == "shutdown" else [0, 1, 2]
+    calls = mqtt_client.publish.await_args_list
+    assert len(calls) == 2 * len(expected)
+    for index, caption, snapshot in zip(expected, calls[::2], calls[1::2], strict=True):
+        topic = f"keystone/events/cam-{events[index]}"
+        assert caption.args[0] == topic and json.loads(caption.args[1])["eventId"] == events[index]
+        assert snapshot == call(f"{topic}/snapshot", frames[index], retain=False)
+    assert worker.status()["notificationsDropped"] == 1
+    assert worker._delivery_count == worker._delivery_bytes == 0
+
+
+@pytest.mark.parametrize("mode", ["disabled", "caption_only", "snapshot", "webhook", "metadata"])
+async def test_notification_byte_limit_and_inactive_transports(worker, mqtt_client, monkeypatch, mode):
+    monkeypatch.setattr("keystone.worker._NOTIFICATION_MAX_BYTES", 1024)
+    config = worker.config.notifier
+    config.mqtt_host = "192.0.2.30" if mode not in ("disabled", "webhook") else ""
+    config.mqtt_snapshot = mode == "snapshot"
+    config.webhook_url = "http://192.0.2.20/hook" if mode == "webhook" else ""
+    worker.notifier = EventNotifier(config)
+    worker.notifier._send_webhook = AsyncMock()
+    worker._extract_frame.return_value = b"jpeg" * 1024
+    if mode == "metadata":
+        worker.vision.describe.return_value = VisionResult(
+            description="Motion in the yard.", attributes={"details": [{"label": "庭" * 500}]}
+        )
+
+    async with running(worker), asyncio.timeout(2):
+        await worker.submit(caption_request("event"))
+        await worker._queue.join()
+
+    assert worker.completed == worker.caption_count == len(worker.recent_activity) == 1
+    assert worker.failed == worker._delivery_count == worker._delivery_bytes == 0
+    assert worker.status()["notificationsDropped"] == int(mode in ("snapshot", "webhook", "metadata"))
+    worker.notifier._send_webhook.assert_not_awaited()
+    if mode == "caption_only":
+        mqtt_client.publish.assert_awaited_once()
+        assert mqtt_client.publish.await_args.args[0] == "keystone/events/cam-event"
+    else:
+        mqtt_client.publish.assert_not_awaited()
+
+
+async def test_delivery_exception_releases_capacity_and_preserves_job_success(worker, caplog):
+    worker.notifier.notify.side_effect = [RuntimeError("private credentials"), None]
+    async with running(worker), asyncio.timeout(2):
+        for event in ("first", "second"):
+            await worker.submit(caption_request(event))
+            await worker._queue.join()
+            assert worker._delivery_count == worker._delivery_bytes == 0
+            assert all(not task.done() for task in worker._delivery_tasks)
+
+    assert worker.notifier.notify.await_count == worker.completed == worker.caption_count == 2
+    assert worker.failed == worker.caption_consecutive_failed == worker.status()["notificationsDropped"] == 0
+    assert "Notification for recognizeKeyFrames failed: RuntimeError" in caplog.text
+    assert "private credentials" not in caplog.text
 
 
 @pytest.mark.parametrize("ram_type", ["videoWithRecognition", "image"])

@@ -51,6 +51,8 @@ Enable **Speech** audio detection on audio-capable cameras. On cameras paired to
 
 Local CPU inference needs no extra packages. Cameras without a microphone return an empty transcript instead of stalling. The default `whisper-base` adds about 0.3 GB of RAM and transcribes a 30-second clip in under 1 second on a CPU; `whisper-small` uses about 1 GB. To run the local Whisper encoder on an NVIDIA GPU, see [Whisper on CUDA](/docs/hardware/nvidia/#whisper).
 
+If the audio download fails, Keystone skips transcription and tries to send Protect an empty transcript so the event can finish. Keystone counts this as one failed Speech-to-Text job whether or not Protect accepts the reply.
+
 Set `stt.allowed_cameras` to the Protect camera IDs eligible for transcription, for example `[cam_front_door, cam_driveway]`. An empty list or YAML `null` leaves transcription unrestricted by camera. Matching ignores case, colons, and hyphens. For an unlisted camera, Keystone returns an empty transcript to Protect without fetching audio or sending it to a transcription provider. Use `KEYSTONE_STT_ALLOWED_CAMERAS` with a comma-separated list to override YAML. The Speech-to-Text allowlist is independent of face enhancement and AI captions.
 
 ### Use a transcription server or hosted API [#stt-openai]

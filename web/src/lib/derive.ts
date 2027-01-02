@@ -40,6 +40,7 @@ export interface ServiceView {
   port?: string
   tone: Tone
   state: string
+  failureUnconfirmed?: boolean
   headline?: string
   headlineSub?: string
   headlineMono?: boolean
@@ -977,7 +978,7 @@ export function deriveServices(
       break
     }
     case "unreachable":
-      dbLabel = "Protect can't reach database"
+      dbLabel = "Protect connection unconfirmed"
       dbIssue = { tone: "error", state: dbLabel }
       break
     case "not_saving":
@@ -1005,26 +1006,31 @@ export function deriveServices(
   } else if (emb.retroactiveProcessing) {
     sRows.push({ label: "Retroactive backfill", value: "Idle" })
   }
+  const pinMismatch = embOn && !srch.connected && srch.lastError?.includes("Controller certificate pin mismatch:")
   const channelState: Pick<ServiceView, "tone" | "state"> = srch.connected
     ? { tone: "ok", state: "Online" }
     : srch.lastError
       ? { tone: "error", state: "Error" }
       : { tone: "warn", state: "Waiting" }
   // A search channel error outranks a database warning.
-  const dbShown = dbIssue?.tone === "error" || channelState.tone !== "error" ? dbIssue : undefined
+  const dbShown = !pinMismatch && (dbIssue?.tone === "error" || channelState.tone !== "error") ? dbIssue : undefined
   const dbError = dbShown && embOn ? errorText(searchDb?.message) : undefined
   const search: ServiceView = {
     id: "search",
     title: "Find Anything",
     port: ":7443",
     ...(embOn ? dbShown ?? channelState : { tone: "off", state: "Disabled" }),
+    ...(pinMismatch && { state: "Certificate mismatch" }),
+    failureUnconfirmed: dbState === "unreachable" && channelState.tone !== "error",
     headline: embOn ? str(emb.backend || "clip").toUpperCase() : undefined,
     headlineSub: embOn ? exec : undefined,
     chips: embOn ? sChips : [],
     rows: embOn ? sRows : [],
     progress: embOn ? progress : undefined,
     disabledHint: embOn ? undefined : "embeddings.enabled: true",
-    error: dbError ?? errorText(srch.lastError),
+    error: pinMismatch
+      ? "Find Anything refused the search certificate. Run keystone trust-recover search with the service configuration and verify the fingerprint independently before replacing it."
+      : dbError ?? errorText(srch.lastError),
     errorLabel: dbError ? "Search database" : undefined,
     raw: { ...emb, search: srch, searchDb },
   }
@@ -1191,7 +1197,9 @@ export function deriveServices(
   }
 
   const services = [control, aiport, vision, search, faces, animalService(status, animals), plates, speech, enhance]
-  return services.map((svc) => applyModelHealth(svc, status.inference))
+  return services.map((svc) =>
+    applyModelHealth(svc, status.inference, svc === search && pinMismatch ? "notice" : "error"),
+  )
 }
 
 /** Which ONNX session labels (by prefix) belong to each service. */
@@ -1217,7 +1225,11 @@ export function modelsFor(id: ServiceId, inference: KeystoneStatus["inference"])
  * if its runs keep failing (e.g. after the GPU resets) the service is Failing,
  * and a failure since its last success makes it Degraded.
  */
-export function applyModelHealth(svc: ServiceView, inference: KeystoneStatus["inference"]): ServiceView {
+export function applyModelHealth(
+  svc: ServiceView,
+  inference: KeystoneStatus["inference"],
+  display: "error" | "notice" = "error",
+): ServiceView {
   if (svc.tone === "off") return svc
   const models = modelsFor(svc.id, inference)
   const failing = models.filter(([, h]) => h.failing)
@@ -1228,15 +1240,19 @@ export function applyModelHealth(svc: ServiceView, inference: KeystoneStatus["in
   if (!worst) return svc
   const [label, health] = worst
   const streak = num(health.consecutiveFailures)
+  const errorLabel = `${label} · ${streak} failed run${streak === 1 ? "" : "s"} in a row`
+  if (display === "notice") {
+    return { ...svc, noticeLabel: errorLabel, notice: str(health.lastError) || "Inference failed" }
+  }
   return {
     ...svc,
     ...(failing.length
-      ? { tone: "error" as const, state: "Failing" }
+      ? { tone: "error" as const, state: "Failing", failureUnconfirmed: false }
       : svc.tone === "error"
         ? {}
         : { tone: "warn" as const, state: "Degraded" }),
     error: str(health.lastError) || svc.error,
-    errorLabel: `${label} · ${streak} failed run${streak === 1 ? "" : "s"} in a row`,
+    errorLabel,
   }
 }
 
@@ -1268,9 +1284,10 @@ export function overviewSummary(status: KeystoneStatus): { subtitle: string; ado
 
 export function overallHealth(services: ServiceView[]): HealthView {
   const active = services.filter((s) => s.tone !== "off")
-  const failing = active.filter((s) => s.tone === "error")
+  const errors = active.filter((s) => s.tone === "error")
+  const failing = errors.filter((s) => !s.failureUnconfirmed)
   const warning = active.filter((s) => s.tone === "warn")
-  const attention = [...failing, ...warning]
+  const attention = [...errors, ...warning]
   const detail = `${active.length - attention.length} of ${active.length} services healthy`
   if (failing.length) {
     return {
@@ -1280,10 +1297,10 @@ export function overallHealth(services: ServiceView[]): HealthView {
       attention,
     }
   }
-  if (warning.length) {
+  if (attention.length) {
     return {
-      tone: "warn",
-      title: warning.length === 1 ? `${warning[0].title} needs attention` : `${warning.length} services need attention`,
+      tone: errors.length ? "error" : "warn",
+      title: attention.length === 1 ? `${attention[0].title} needs attention` : `${attention.length} services need attention`,
       detail,
       attention,
     }

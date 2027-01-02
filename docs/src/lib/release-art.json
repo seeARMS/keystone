@@ -1,0 +1,19 @@
+{
+  "v0.1.16": ["recognition", "A cat in a blue collar peers over a fence inside a checked recognition frame."],
+  "v0.1.15": ["passing", "A blue car passes a parked wagon. Only the moving car has tracking brackets."],
+  "v0.1.14": ["continuity", "A swallow flies through a continuous strip of video as the frame size changes."],
+  "v0.1.13": ["memory", "One solid memory module sits in front of the dotted outline of a second."],
+  "v0.1.12": ["visitor", "A face is framed at the front door while a bell rings."],
+  "v0.1.11": ["languages", "A dog peeks over a fence beside searches for “hond”, “Hund” and “chien”."],
+  "v0.1.10": ["stream", "One camera feed branches into live playback, detection and captions."],
+  "v0.1.9": ["priority", "A blue paper plane carries a summary ahead of a stack of waiting captions."],
+  "v0.1.8": ["walk", "A single blue trail follows a pedestrian across a footbridge."],
+  "v0.1.7": ["nightScene", "A bicycle stays parked under a streetlight after dark."],
+  "v0.1.6": ["inside", "A house frames a Keystone screen and a graphics card."],
+  "v0.1.5": ["networks", "A signal crosses the gap between two local networks."],
+  "v0.1.4": ["mac", "A Mac runs Keystone at a desk beside a cup of coffee."],
+  "v0.1.3": ["setup", "A folded route map leads from setup checks to a finish flag."],
+  "v0.1.2": ["search", "A magnifying glass picks out a rabbit in a wide camera view."],
+  "v0.1.1": ["packageScene", "A single open package holds Keystone and its search database."],
+  "v0.1.0": ["local", "A camera looks through Keystone’s three-stone arch toward a home."]
+}
