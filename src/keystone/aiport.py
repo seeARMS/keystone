@@ -2298,7 +2298,8 @@ class AiPortService:
                 return {"status": "error", "description": "device reset"}
             key = normalize_camera_id(str(payload.get("deviceID") or ""))
             if self.config.aiport.camera_motion_events == "auto" and key:
-                policy = BasicMotionPolicy.from_settings(payload, _full_frame_motion_zones(payload))
+                zones = () if self.config.aiport.basic_motion_events == "off" else _full_frame_motion_zones(payload)
+                policy = BasicMotionPolicy.from_settings(payload, zones)
                 if self._motion_policies.get(key) != policy:
                     if policy is None:
                         self._motion_policies.pop(key, None)
@@ -3237,7 +3238,7 @@ class AiPortService:
                     )
             if "excludeZones" in payload and isinstance(payload.get("excludeZones"), dict):
                 exclusions = parse_protect_zones(payload["excludeZones"])
-                if bool(exclusions) != bool(cam.exclude_zones):
+                if self.config.aiport.basic_motion_events != "auto" and bool(exclusions) != bool(cam.exclude_zones):
                     cam.basic_motion.clear()
                     cam.basic_policy_since_ms = int(time.monotonic() * 1000)
                 cam.exclude_zones = exclusions
@@ -3557,7 +3558,8 @@ class AiPortService:
             return True
         key = normalize_camera_id(cam.device_id)
         sample = None
-        if observe_frame and cam.latest_frame and not cam.exclude_zones and key in self._motion_policies:
+        automatic = self.config.aiport.basic_motion_events == "auto"
+        if observe_frame and cam.latest_frame and (automatic or not cam.exclude_zones) and key in self._motion_policies:
             sample = MotionSample(cam.latest_frame, wall_ms, stream_ms, 1000 / self.config.aiport.detect_fps)
         while cam.motion_edges and self._camera_active(cam):
             active, occurrence_ms = cam.motion_edges[0]
@@ -3566,24 +3568,30 @@ class AiPortService:
             cam.motion_edges.popleft()
             age = frame_mono_ms - occurrence_ms
             edge_wall, edge_stream = wall_ms - age, max(0, stream_ms - age)
-            was_active = cam.tracker.camera_motion is True
+            previous = cam.tracker.camera_motion
             messages = cam.tracker.set_camera_motion(active, wall_ms=edge_wall, stream_ms=edge_stream)
-            policy = None if cam.exclude_zones else self._motion_policies.get(key)
+            policy = self._motion_policies.get(key) if automatic or not cam.exclude_zones else None
+            last_edge = not cam.motion_edges or cam.motion_edges[0][1] > frame_mono_ms
+            current = sample if last_edge and frame_mono_ms >= cam.basic_policy_since_ms else None
             if active is None:
                 cam.basic_motion.discard_unconfirmed(edge_wall, edge_stream)
-            elif not was_active and cam.tracker.camera_motion is True:
+            elif automatic:
+                if policy and occurrence_ms >= cam.basic_policy_since_ms and previous is not cam.tracker.camera_motion:
+                    zones = policy.zone_ids if active else ()
+                    cam.basic_motion.update(cam.tracker, policy, zones, edge_wall, edge_stream, current)
+            elif previous is not True and cam.tracker.camera_motion is True:
                 cam.basic_motion.begin(policy if occurrence_ms >= cam.basic_policy_since_ms else None)
             if messages and messages[0][0] == "EventSmartMotion":
+                if automatic:
+                    continue  # The qualified interval above owns basic reporting.
                 (_, start), (_, stop) = messages
-                last_edge = not cam.motion_edges or cam.motion_edges[0][1] > frame_mono_ms
-                current = sample if last_edge and frame_mono_ms >= cam.basic_policy_since_ms else None
                 cam.basic_motion.enqueue(start, stop, policy, current)
             else:
                 if active is False and cam.tracker.camera_motion is False:
                     cam.basic_motion.begin(None)
                 for _, payload in messages:
                     await self._emit_smart_event(cam, payload)
-        if (sample and not cam.exclude_zones and key in self._motion_policies
+        if (sample and (automatic or not cam.exclude_zones) and key in self._motion_policies
                 and frame_mono_ms >= cam.basic_policy_since_ms
                 and (cam.tracker.camera_motion is not None or cam.motion_subscription == "subscribed")):
             cam.basic_motion.observe(sample)

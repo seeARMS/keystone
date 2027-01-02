@@ -727,3 +727,48 @@ def test_invalid_camera_motion_mode(tmp_path, value):
     path.write_text(f"aiport:\n  camera_motion_events: {value}\n")
     with pytest.raises(ValueError, match="camera_motion_events"):
         load_config(path, use_env=False)
+
+
+@pytest.mark.parametrize("camera_mode", ["off", "auto"])
+def test_basic_motion_default(tmp_path, camera_mode):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  camera_motion_events: {camera_mode}\n")
+    assert load_config(path, use_env=False).aiport.basic_motion_events is None
+
+
+@pytest.mark.parametrize(("yaml_value", "env", "original", "expected"), [
+    ("null", " AUTO ", None, "auto"), ("null", " OFF ", None, "off"),
+    ("null", "", None, None), ("off", "off", "off", "off"),
+    ("false", " OFF ", "off", "off"), ('" OFF "', "off", "off", "off"),
+    ('" AUTO "', "auto", "auto", "auto"), ("auto", " AUTO ", "auto", "auto"),
+    ("auto", "", "auto", "auto"), ("off", " AUTO ", "off", "auto"),
+    ("auto", "off", "auto", "off"), ("sometimes", "auto", ValueError, "auto"),
+])
+def test_basic_motion_env_override(tmp_path, monkeypatch, yaml_value, env, original, expected):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  basic_motion_events: {yaml_value}\n")
+    key = "KEYSTONE_AIPORT_BASIC_MOTION_EVENTS"
+    monkeypatch.setenv(key, env)
+    messages = []
+    if original is ValueError:
+        with pytest.raises(ValueError, match="basic_motion_events"):
+            load_config(path, use_env=False)
+    else:
+        assert load_config(path, use_env=False).aiport.basic_motion_events == original
+    assert load_config(path, env_messages=messages).aiport.basic_motion_events == expected
+    overrides = [text for _, text in messages if key in text]
+    assert len(overrides) == int(original != expected)
+    if overrides:
+        assert overrides[0].startswith(f"aiport.basic_motion_events={expected} from {key} ")
+
+
+@pytest.mark.parametrize("value", ["legacy", "never", "always", "protect", "true", "on", "sometimes", "0", "[]"])
+def test_invalid_basic_motion_mode(tmp_path, monkeypatch, value):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"aiport:\n  basic_motion_events: {value}\n")
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config(path, use_env=False)
+    path.write_text("aiport:\n  basic_motion_events: auto\n")
+    monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", value)
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config(path)

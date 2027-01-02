@@ -1854,6 +1854,9 @@ class SmartDetectTracker:
             ]
         return []
 
+    def motion_pair(self, start: tuple[int, int], stop: tuple[int, int]) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self._motion_edge("start", *start), self._motion_edge("stop", *stop)
+
     def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
         return {
             "deviceID": self.device_id,
