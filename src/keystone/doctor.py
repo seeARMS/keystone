@@ -384,7 +384,8 @@ def _check_aiport_ip(cfg: Config, ip: str) -> int:
         if not addresses:
             print("FAIL  Cannot resolve the primary AI Port bind host", file=sys.stderr)
             return 1
-        if port == 443 and addresses.intersection({"0.0.0.0", "::", ip}):
+        # asyncio sets IPV6_V6ONLY on the AI Port’s IPv6 listeners.
+        if port == 443 and addresses.intersection({"0.0.0.0", ip}):
             print(f"FAIL  The primary AI Port bind on {bind_host} conflicts with {ip}:443", file=sys.stderr)
             return 1
 

@@ -428,7 +428,7 @@ def test_doctor_aiport_ip_rejects_invalid_address(aiport_check, capsys, ip):
 
 @pytest.mark.parametrize(("aiport", "device", "reason"), [
     ({"enabled": True}, None, "0.0.0.0"),
-    ({"enabled": True, "bind_host": "::"}, None, "bind"),
+    ({"enabled": True, "bind_host": "::", "advertise_ip": "127.0.0.1"}, None, "advertis"),
     ({"enabled": True, "bind_host": 123}, None, "bind host must be a string"),
     ({"enabled": True, "bind_host": "localhost"}, None, "bind"),
     ({"enabled": True, "bind_host": "127.1"}, None, "bind"),
@@ -444,17 +444,28 @@ def test_doctor_aiport_ip_rejects_configured_conflicts(aiport_check, capsys, aip
     assert reason in capsys.readouterr().err
 
 
-def test_doctor_aiport_ip_checks_all_bind_addresses(aiport_check, monkeypatch, capsys):
+@pytest.mark.parametrize(("addresses", "expected"), [
+    (("::",), 0),
+    (("::", "192.0.2.50"), 0),
+    (("::", "127.0.0.1"), 1),
+    (("127.0.0.1", "::"), 1),
+    (("192.0.2.50", "127.0.0.1"), 1),
+])
+def test_doctor_aiport_ip_checks_all_bind_addresses(aiport_check, monkeypatch, capsys, addresses, expected):
     def resolve(host, port, *, type, flags):
         assert (host, port, type, flags) == ("primary.example", 443, socket.SOCK_STREAM, socket.AI_PASSIVE)
         return [
-            (socket.AF_INET, type, socket.IPPROTO_TCP, "", (ip, port))
-            for ip in ("192.0.2.50", "127.0.0.1")
+            (socket.AF_INET6 if ":" in ip else socket.AF_INET, type, socket.IPPROTO_TCP, "", (ip, port))
+            for ip in addresses
         ]
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    assert aiport_check("127.0.0.1", {"enabled": True, "bind_host": "primary.example"}) == 1
-    assert "127.0.0.1" in capsys.readouterr().err
+    if expected == 0:
+        monkeypatch.setattr(socket.socket, "bind", lambda sock, address: None)
+    result = aiport_check("127.0.0.1", {"enabled": True, "bind_host": "primary.example"})
+    assert result == expected
+    if expected:
+        assert "127.0.0.1" in capsys.readouterr().err
 
 
 def test_doctor_aiport_ip_unresolved_bind(aiport_check, monkeypatch, capsys):
@@ -482,6 +493,7 @@ def test_doctor_aiport_ip_honors_environment(aiport_check, monkeypatch, capsys):
 @pytest.mark.parametrize("aiport", [
     {},
     {"enabled": False, "advertise_ip": "127.0.0.1", "bind_host": "0.0.0.0"},
+    {"enabled": True, "bind_host": "::"},
     {"enabled": True, "bind_host": "127.0.0.1", "mgmt_port": 8443},
     {"enabled": True, "bind_host": "localhost", "mgmt_port": "8443"},
     {"enabled": True, "bind_host": "192.0.2.50", "advertise_ip": "192.0.2.50"},

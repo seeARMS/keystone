@@ -294,7 +294,7 @@ Run this on the host that will run the extra AI Port, using the primary instance
 keystone doctor -c config.yaml --check-aiport-ip 192.0.2.51
 ```
 
-An enabled primary AI Port blocks the check if it advertises that address or binds TCP `443` on that address or all interfaces, even while stopped. Keystone resolves inherited addresses and environment overrides as usual. When `device.advertise_ip` is blank, the config loader uses UDP route selection toward the controller to choose a local IP.
+An enabled primary AI Port blocks the check if it advertises that address or binds TCP `443` on that address or all IPv4 interfaces, even while stopped. An IPv6-only listener on `::` leaves IPv4 available unless another listener occupies it. Keystone resolves inherited addresses and environment overrides as usual. When `device.advertise_ip` is blank, the config loader uses UDP route selection toward the controller to choose a local IP.
 
 Doctor exits `0` only after binding TCP `443` and immediately releasing it. It exits `1` for an invalid address, a config conflict or a failed bind, including insufficient permissions. It skips the usual probes, starts no services and writes no config or state.
 
