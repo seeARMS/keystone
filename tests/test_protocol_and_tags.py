@@ -69,6 +69,20 @@ def test_ucp4_decodes_string_and_compressed_records():
     assert msg_z.body == {"ok": True}
 
 
+@pytest.mark.parametrize("missing_checksum_bytes", [4, 3, 2, 1, 0])
+def test_ucp4_rejects_invalid_compressed_record(missing_checksum_bytes):
+    packed = zlib.compress(b'{"ok":true}')
+    body = packed[:-missing_checksum_bytes] if missing_checksum_bytes else packed + b"GARBAGE"
+    frame = (
+        struct.pack(">BBBBI", 1, 1, 0, 0, 2)
+        + b"{}"
+        + struct.pack(">BBBBI", 2, 1, 1, 0, len(body))
+        + body
+    )
+    with pytest.raises(UCP4Error, match="compressed UCP4 record"):
+        decode_message(frame)
+
+
 def test_discovery_query_and_response():
     mac = "02AABBCCDDEE"
     assert parse_discovery_query(struct.pack(">BBH", 1, 0, 0), mac) == 0

@@ -96,6 +96,10 @@ def _decode_record(raw: bytes, fmt: int, flags: int, max_record_bytes: int) -> d
             tail = decomp.flush(rem)
             if len(out) + len(tail) > max_record_bytes or decomp.unconsumed_tail:
                 raise UCP4Error("Decompressed UCP4 record exceeds size limit")
+            if not decomp.eof:
+                raise UCP4Error("Incomplete compressed UCP4 record")
+            if decomp.unused_data:
+                raise UCP4Error("Trailing bytes in compressed UCP4 record")
             raw = out + tail
         except zlib.error as exc:
             raise UCP4Error(f"Invalid compressed UCP4 record: {exc}") from exc
