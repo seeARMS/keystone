@@ -329,6 +329,7 @@ class CameraContextConfig:
     confidence_threshold: float | dict[str, float] | None = None
     substream_discovery: bool | None = None
     face_scan_interval_until_face: float | None = None
+    exact_frame_matching: str | None = field(default=None, kw_only=True)
     face_confirms_person: bool | None = None
 
 
@@ -816,6 +817,11 @@ class Config:
                 entry.confidence_threshold,
                 field_name=f"cameras.{key}.confidence_threshold",
             )
+            if entry.exact_frame_matching is not None:
+                mode = "off" if entry.exact_frame_matching is False else str(entry.exact_frame_matching).strip().lower()
+                if mode not in {"off", "auto"}:
+                    raise ValueError(f"cameras.{key}.exact_frame_matching must be auto or off")
+                entry.exact_frame_matching = mode
             if isinstance(entry.substream_discovery, str) and entry.substream_discovery.strip().lower() in _BOOL_STRINGS:
                 entry.substream_discovery = _as_bool(entry.substream_discovery)
             if entry.substream_discovery is not None and not isinstance(entry.substream_discovery, bool):
@@ -1471,6 +1477,7 @@ def _parse_cameras(raw: dict[str, Any], unknown_keys: list[str]) -> dict[str, Ca
                 face_scan_interval_until_face=entry.get("face_scan_interval_until_face"),
                 face_confirms_person=entry.get("face_confirms_person"),
                 confidence_threshold=entry.get("confidence_threshold"),
+                exact_frame_matching=entry.get("exact_frame_matching"),
                 substream_discovery=entry.get("substream_discovery"),
             )
     return parsed

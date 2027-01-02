@@ -2616,6 +2616,7 @@ class SmartDetectTracker:
         faces: Sequence[DetectedFace] | None = None,
         camera_source: bool | None = None,
         fixtures: Sequence[BackgroundFixture] | None = None,
+        exact_picture: bool = False,
     ) -> list[dict[str, Any]]:
         """Process one frame's detections; returns 0..2 EventSmartDetect payload dicts.
 
@@ -2653,8 +2654,9 @@ class SmartDetectTracker:
             for anchor in self._stationary_anchors:
                 anchor.last_seen_ms += clock_offset_ms
         else:
-            wall_ms = max(wall_ms, previous_wall_ms)
-            stream_ms = max(stream_ms, previous_stream_ms)
+            if not exact_picture:
+                wall_ms = max(wall_ms, previous_wall_ms)
+                stream_ms = max(stream_ms, previous_stream_ms)
             overdue = self._finish_overdue_camera_segment(
                 wall_ms, stream_ms, wall_ms if frame_timeline_ms is None else frame_timeline_ms,
             )
@@ -3055,6 +3057,7 @@ class SmartDetectTracker:
                 if (
                     not interval.published_smart and not enter["linesStatus"] and not enter["loiterZonesStatus"]
                     and 0 <= wall_ms - interval.start_wall_ms < self.max_event_ms and interval.start_stream_ms <= stream_ms
+                    and not exact_picture
                 ):
                     enter["clockWall"] = interval.start_wall_ms
                     enter["clockStream"] = interval.start_stream_ms

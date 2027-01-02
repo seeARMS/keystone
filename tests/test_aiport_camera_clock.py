@@ -176,3 +176,48 @@ async def test_camera_clock_discards_large_dropped_burst_without_overflow():
     finally:
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
+
+
+async def test_half_millisecond_rounds_up_and_missing_picture_stops_pairing():
+    clock = CameraClock(exact_frame_matching=True)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"keystone_frame 0 945 1/90000\nkeystone_frame 2 3105 1/90000\n")
+    stream.feed_eof()
+    await clock.read_stderr(stream)
+    assert clock.frame_times.get_nowait() == 11
+    assert clock.failed and clock.frame_times.empty()
+
+
+async def test_exact_picture_uses_uncalibrated_origin_without_claiming_sync(monkeypatch):
+    monkeypatch.setattr("time.time_ns", lambda: 1_000_000_000)
+    clock = CameraClock(exact_frame_matching=True)
+    clock.configure_timing([], direct=True, offset_ms=25)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"#tb 0: 1/90000\n0, 0, 9000, 3000, 1, 0xabc\nkeystone_frame 0 36000 1/90000\n")
+    stream.feed_eof()
+    await clock.read_stderr(stream)
+    assert await clock.frame_timestamp(9000, 8000) == (1325, None)
+    assert not clock.calibrated
+
+
+async def test_truncated_framecrc_drains_stderr():
+    clock = CameraClock(exact_frame_matching=True)
+    clock.configure_timing([], direct=True)
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"#tb 0: 1/90000\n0, 22\nwarning after truncated row\n")
+    stream.feed_eof()
+    assert b"warning after" in await clock.read_stderr(stream)
+    assert clock.failed and clock.origin_ms is None
+
+
+async def test_exact_clock_stays_on_recording_after_relative_calibration():
+    clock = CameraClock(exact_frame_matching=True)
+    clock.origin_ms, clock.mono_origin_ms = 1_005_400, 1_005_300
+    clock.flv_offset_ms = 0
+    for t in range(3):
+        clock.observe(_probe_packet(100 + t, t), 1_005_000 + t * 1000)
+    assert clock.calibrated
+    for step in (0, 2000, -2000):
+        clock.frame_times.put_nowait(3000)
+        wall, _ = await clock.frame_timestamp(1_020_000 + step, 1_019_900)
+        assert wall == clock.wall_ms(3000) == 1_008_400

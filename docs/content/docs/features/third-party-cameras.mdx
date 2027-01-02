@@ -290,6 +290,16 @@ See the [example configuration](https://github.com/seeARMS/keystone/blob/main/co
 
 When inference can't keep up with live video, Keystone skips superseded frames and analyzes the newest available frame. It backdates detections to account for decoder lag, using video timestamps from the relay or estimating lag from frame arrivals on direct RTSP streams, such as H.265 without VA-API re-encoding. If a decoder still falls far behind, Keystone logs a warning and restarts it to catch up with live video.
 
+Set `exact_frame_matching` to `"auto"` under a camera's MAC address or Protect ID to use the presentation timestamp of each analyzed picture. Omitting the setting or choosing `"off"` keeps the timing behavior described above. An explicit MAC setting takes precedence over the Protect ID.
+
+```yaml
+cameras:
+  "02:00:00:00:00:01":
+    exact_frame_matching: "auto"
+```
+
+With exact matching, audio analysis retains gaps within encoded packets. The first video packet establishes the default wall-clock origin for each input. Recording, local video, audio and replay share that input's timeline. An independent RTSP reader establishes its own timeline. The separate `aiport.camera_clock` setting still controls relative camera clock calibration. If the decoder loses the association between pictures and timestamps, Keystone restarts the reader.
+
 The dashboard's **Virtual AI Port** card warns when a camera has at least 5 seconds of lag or 5 skipped frames in the last 5 minutes. [Hardware acceleration](/docs/hardware/intel/) can help the host keep up. Home Assistant's `lite` profile uses `yolox_tiny` at 640 pixels wide and disables the separate 1920-pixel snapshot output. Elsewhere, set the same in `config.yaml`:
 
 ```yaml title="config.yaml"
