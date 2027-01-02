@@ -170,6 +170,12 @@ See [backfilling older events](/docs/features/find-anything/#backfill).
 
 ## Security defaults [#security]
 
+### ONNX Runtime telemetry [#onnx-runtime-telemetry]
+
+Importing either `keystone` or `keystone_perception` sets `ORT_DISABLE_TELEMETRY=1` for the current process if the variable is unset. This disables ONNX Runtime telemetry by default. Both packages preserve existing values, including `0` to allow telemetry.
+
+If your application loads ONNX Runtime first, set the variable before starting the process. A later package import cannot change the telemetry setting of an already loaded runtime.
+
 ### Dashboard [#dashboard]
 
 - The dashboard binds to `127.0.0.1:8088` by default, so captions and metadata are not exposed unauthenticated on the LAN.

@@ -21,6 +21,9 @@ import platform
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+# ONNX Runtime reads this setting at import time.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
 import numpy as np
 import onnxruntime as ort
 import torch
