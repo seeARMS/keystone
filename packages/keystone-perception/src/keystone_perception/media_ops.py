@@ -23,7 +23,7 @@ from .clip_crops import (
 )
 from .crops import encode_jpeg
 from .geometry import iou_xyxy
-from .media_input import IMAGE_LIMIT, check_still_size, decode_media
+from .media_input import IMAGE_LIMIT, check_still_size, decode_media, normalize_grayscale_depth
 from .pipeline import UnsupportedAdapterError
 from .quiet_frame import select_quiet_frame
 
@@ -646,10 +646,7 @@ def still_crop_result(encoded, box):
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc
 
-    if crop.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N"):
-        # A direct RGB conversion clips 16-bit samples instead of scaling them.
-        crop = crop.convert("I").point(lambda sample: sample * (1 / 257) + 0.5).convert("L")
-
+    crop = normalize_grayscale_depth(crop)
     for max_edge in (CROP_MAX_EDGE, 1280, 960, 640, 480):
         jpeg, width, height = encode_jpeg(crop, max_edge)
         if len(jpeg) <= STILL_CROP_LIMIT:

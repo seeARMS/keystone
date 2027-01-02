@@ -19,3 +19,10 @@ def decode_media(encoded, limit):
 def check_still_size(width, height):
     if max(width, height) > STILL_MAX_EDGE or width * height > STILL_MAX_PIXELS:
         raise ValueError("Still image exceeds raster limits")
+
+
+def normalize_grayscale_depth(image):
+    """Scale 16-bit grayscale samples before Pillow can clip them during conversion."""
+    if image.mode in ("I", "I;16", "I;16B", "I;16L", "I;16N"):
+        return image.convert("I").point(lambda sample: sample * (1 / 257) + 0.5).convert("L")
+    return image

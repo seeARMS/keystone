@@ -6,7 +6,7 @@ from io import BytesIO
 import numpy as np
 from PIL import Image
 
-from .media_input import IMAGE_LIMIT, check_still_size, decode_media
+from .media_input import IMAGE_LIMIT, check_still_size, decode_media, normalize_grayscale_depth
 
 LUMA_SIZE = 96
 BLOCK = 8
@@ -29,7 +29,11 @@ def _luma(frame: dict) -> np.ndarray:
             check_still_size(*image.size)
             if getattr(image, "is_animated", False):
                 raise ValueError("Expected a still image")
-            gray = image.convert("L").resize((LUMA_SIZE, LUMA_SIZE), Image.Resampling.BILINEAR)
+            gray = (
+                normalize_grayscale_depth(image)
+                .convert("L")
+                .resize((LUMA_SIZE, LUMA_SIZE), Image.Resampling.BILINEAR)
+            )
             return np.asarray(gray)
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc

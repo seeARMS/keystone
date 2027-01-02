@@ -71,3 +71,14 @@ def test_local_thresholds(noisy, calm, quiet):
     result = select_quiet_frame(sequence, baseline)
     assert result["quiet"] is quiet
     assert result["pair_block_changes"][0][14:16] == [noisy, calm]
+
+
+def test_16_bit_png_preserves_motion():
+    sequence = []
+    for i, level in enumerate((64, 192)):
+        output = io.BytesIO()
+        Image.new("I;16", (96, 96), level * 257).save(output, "PNG")
+        sequence.append(
+            {"timestamp_ms": i, "image_base64": base64.b64encode(output.getvalue()).decode()}
+        )
+    assert select_quiet_frame(sequence) == select_quiet_frame(frames(64, 192))
