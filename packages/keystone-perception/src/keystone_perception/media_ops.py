@@ -674,7 +674,12 @@ async def _run_still(slots, capacity, operation):
         work.exception()
 
     # Cancelling the request cannot stop Pillow in the worker thread.
-    work = asyncio.get_running_loop().run_in_executor(None, operation)
+    try:
+        work = asyncio.get_running_loop().run_in_executor(None, operation)
+    except BaseException:
+        slots.release()
+        capacity.release()
+        raise
     work.add_done_callback(release_slot)
     return await asyncio.shield(work)
 

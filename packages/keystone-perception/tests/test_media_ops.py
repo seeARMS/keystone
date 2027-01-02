@@ -326,6 +326,9 @@ async def test_still_bounds_concurrent_work(client, monkeypatch, queue_timeout, 
     monkeypatch.setattr(media_ops, operation, wait_then_render)
     if queue_timeout:
         monkeypatch.setattr(media_ops, "STILL_QUEUE_TIMEOUT", 0.05)
+    other_path, other_body = (
+        ("/v1/quiet-frame", {"frames": QUIET_PAIR}) if path == "/v1/crop-frame" else ("/v1/crop-frame", STILL)
+    )
     count = 3 if queue_timeout else 8
     rejected = 1 if queue_timeout else 2
     active = [asyncio.ensure_future(http.post(path, json=body)) for _ in range(count)]
@@ -335,12 +338,32 @@ async def test_still_bounds_concurrent_work(client, monkeypatch, queue_timeout, 
         replies = iter(asyncio.as_completed(active, timeout=1))
         for _ in range(rejected):
             assert (await next(replies)).status == 503
+        if not queue_timeout:
+            # The two rejections above establish that the first route filled the queue.
+            response = await asyncio.wait_for(http.post(other_path, json=other_body), timeout=1)
+            assert response.status == 503
         assert started.empty()
     finally:
         done.set()
         replies = await asyncio.gather(*active)
     assert sorted(reply.status for reply in replies) == [200] * (count - rejected) + [503] * rejected
     assert (await http.post(path, json=body)).status == 200
+    assert (await http.post(other_path, json=other_body)).status == 200
+
+
+async def test_still_recovers_after_executor_submission_failure(monkeypatch):
+    slots = asyncio.BoundedSemaphore(1)
+    capacity = asyncio.BoundedSemaphore(1)
+    run_still = partial(media_ops._run_still, slots, capacity)
+    with monkeypatch.context() as patch:
+        submit = Mock(side_effect=RuntimeError("submission failed"))
+        patch.setattr(asyncio.get_running_loop(), "run_in_executor", submit)
+        with pytest.raises(RuntimeError, match="submission failed"):
+            await run_still(lambda: None)
+
+    assert not slots.locked() and not capacity.locked()
+    result = await media_ops.quiet_frame(None, {"frames": QUIET_PAIR}, run_still=run_still)
+    assert result["quiet"] and result["selected_index"] == 0
 
 
 async def test_cancelled_quiet_frame_reserves_capacity_until_decode_finishes(monkeypatch):
