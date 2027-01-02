@@ -652,7 +652,10 @@ def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]
         outside[y1:y2, x1:x2] = False
         return float(np.median(delta[outside]))
     # For a nearly full-frame box, only subtract a shift that is uniform across the image.
-    shift = float(np.median(delta))
+    return _uniform_exposure_shift(delta, float(np.median(delta)))
+
+
+def _uniform_exposure_shift(delta: np.ndarray, shift: float) -> float:
     return shift if np.mean(np.abs(delta - shift) <= 5.0) >= 0.90 else 0.0
 
 
@@ -839,6 +842,18 @@ class MotionGate:
         if float(np.mean(diff)) >= self.threshold:
             return True
         return float(np.mean(diff >= self.pixel_delta)) >= self.active_fraction
+
+    def qualified_motion_zones(self, thresholds: Sequence[tuple[int, float]]) -> list[int] | None:
+        """Return matching zone IDs, [] for quiet, or None without a usable comparison."""
+        delta = self._last_local_delta
+        if self.scene_transition or delta is None:
+            return None
+        diff = np.abs(delta)
+        shift = self._local_shift
+        if shift and _uniform_exposure_shift(delta, shift):
+            np.minimum(diff, np.abs(delta - shift), out=diff)
+        score = max(float(np.mean(diff, dtype=np.float64)) / 1.8, float(np.mean(diff >= 22)) / 0.012)
+        return [zid for zid, threshold in thresholds if score >= threshold]
 
     def box_has_motion(
         self,
@@ -1853,6 +1868,9 @@ class SmartDetectTracker:
                 ("EventSmartMotion", self._motion_edge("stop", wall_ms, stream_ms)),
             ]
         return []
+
+    def motion_pair(self, start: tuple[int, int], stop: tuple[int, int]) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self._motion_edge("start", *start), self._motion_edge("stop", *stop)
 
     def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
         return {
