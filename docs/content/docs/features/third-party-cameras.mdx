@@ -93,6 +93,28 @@ The relay buffers four seconds of compressed H.264 and the preceding keyframe, c
 
 One camera motion interval can group several classified objects and their snapshots into a single smart event. With no classified object, Keystone can deliver ordinary motion if Protect enables a full-frame motion zone. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Ordinary events also honor its minimum trigger duration and confirmation delays.
 
+### Basic motion reporting [#basic-motion-reporting]
+
+Enable motion in Protect and define at least one motion zone. Set `aiport.basic_motion_events` globally and restart Keystone.
+
+| `basic_motion_events` | `camera_motion_events: "off"` | `camera_motion_events: auto` |
+| --- | --- | --- |
+| Omitted (default) | No basic reports | Report camera alarms only when no smart event overlaps and Protect has no exclusion zones. |
+| `off` | No basic reports | No basic reports |
+| `auto` | Detect local motion in full-frame and polygon zones. Use Protect exclusions for both. | Prefer verified camera alarms. Fall back to local full-frame detection. |
+
+With `basic_motion_events: auto`, basic and smart events can overlap. Protect controls minimum duration and confirmation delays. Disabling basic reports leaves motion source selection unchanged.
+
+For polygons, set `camera_motion_events: "off"` and `basic_motion_events: auto`. Keystone measures only non-excluded pixels in each zone. Continuous decoding can use more CPU than parking the decoder between alarms.
+
+With both settings on `auto`, only full-frame zones covering all four corners qualify, even during fallback. Both sources ignore exclusions in this mode. Keystone checks frames until the camera reports a verified level and resumes local detection if that level becomes unavailable. An idle camera stays in control. Continuous motion can retain its start time across source changes.
+
+- **Camera alarms** qualify every full-frame zone regardless of Protect sensitivity. Adjust motion sensitivity directly on the camera.
+- **Local detection** uses each zone’s Protect sensitivity (0–100, including zero). Missing or invalid values disable local reporting for that zone. Keystone compensates for uniform brightness shifts. At 50, a mean change of 1.8 or a change of at least 22 levels in 1.2% of sampled cells qualifies. Each 25-point increase halves the required mean and fraction. Brief motion between samples can be missed.
+- **Local inference** uses `aiport.motion_threshold` to decide when to run YOLOX. This threshold does not control reporting.
+
+AI Port status lists eligible zones in `basicMotionZoneIds` and counts successfully sent pairs in `basicMotionEvents`.
+
 ### Discovery and verification [#motion-discovery]
 
 - Camera discovery uses directed and link-local WS-Discovery probes for both the `tds:Device` and `dn:NetworkVideoTransmitter` types.

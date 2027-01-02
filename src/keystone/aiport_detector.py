@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -652,7 +653,10 @@ def _outside_exposure_shift(delta: np.ndarray, bounds: tuple[int, int, int, int]
         outside[y1:y2, x1:x2] = False
         return float(np.median(delta[outside]))
     # For a nearly full-frame box, only subtract a shift that is uniform across the image.
-    shift = float(np.median(delta))
+    return _uniform_exposure_shift(delta, float(np.median(delta)))
+
+
+def _uniform_exposure_shift(delta: np.ndarray, shift: float) -> float:
     return shift if np.mean(np.abs(delta - shift) <= 5.0) >= 0.90 else 0.0
 
 
@@ -715,6 +719,9 @@ class MotionGate:
         self._prev: np.ndarray | None = None
         self._bg: np.ndarray | None = None
         self._bg_frames: int = 0
+        self.track_zones = False
+        self._zone_prev: np.ndarray | None = None
+        self._zone_delta: np.ndarray | None = None
         self._last_local_delta: np.ndarray | None = None
         self._local_shift: float = 0.0
         self._last_bg_delta: np.ndarray | None = None
@@ -737,6 +744,13 @@ class MotionGate:
             size = MOTION_GRID_SHAPE[::-1]
             if self.jpeg_draft:
                 img.draft("RGB", size)
+            # Sample cell centers before bilinear filtering can blend across a boundary.
+            if self.track_zones:
+                grid = np.asarray(img.resize(size, Image.Resampling.NEAREST).convert("L"), dtype=np.float32)
+                self._zone_delta = None if self._zone_prev is None else grid - self._zone_prev
+                self._zone_prev = grid
+            else:
+                self._zone_prev = self._zone_delta = None
             thumb = img.resize(size, Image.Resampling.BILINEAR)
             gray = np.asarray(thumb.convert("L"), dtype=np.float32)
         # Sample the perimeter so a close, colorful object in the middle of the frame
@@ -839,6 +853,37 @@ class MotionGate:
         if float(np.mean(diff)) >= self.threshold:
             return True
         return float(np.mean(diff >= self.pixel_delta)) >= self.active_fraction
+
+    def qualified_motion_zones(
+        self, thresholds: Sequence[tuple[int, float]], exclusions: list[SmartZone] | None = None,
+        polygons: Sequence[tuple[int, tuple[tuple[float, float], ...]]] = (),
+    ) -> list[int] | None:
+        """Return matching zone IDs, [] for quiet, or None without a usable comparison."""
+        delta = self._zone_delta if self.track_zones else self._last_local_delta
+        if self.scene_transition or delta is None:
+            return None
+        diff = np.abs(delta)
+        shift = float(np.median(delta)) if self.track_zones else self._local_shift
+        if shift and _uniform_exposure_shift(delta, shift):
+            np.minimum(diff, np.abs(delta - shift), out=diff)
+        allowed = None
+        if self.track_zones and exclusions:
+            allowed = np.ones(diff.shape, dtype=bool)
+            for zone in exclusions:
+                if len(zone.polygon) >= 3:
+                    allowed &= ~_cached_polygon_mask(diff.shape, tuple(zone.polygon))
+
+        def score(cells: np.ndarray) -> float:
+            if not cells.size:
+                return 0.0
+            return max(float(np.mean(cells, dtype=np.float64)) / 1.8, float(np.mean(cells >= 22)) / 0.012)
+
+        scores = {}
+        for zid, points in polygons:
+            inside = _cached_polygon_mask(diff.shape, points)
+            scores[zid] = score(diff[inside if allowed is None else inside & allowed])
+        full = score(diff if allowed is None else diff[allowed]) if len(thresholds) > len(scores) else 0.0
+        return [zid for zid, threshold in thresholds if scores.get(zid, full) >= threshold]
 
     def box_has_motion(
         self,
@@ -1043,6 +1088,13 @@ def center_crop_box(
     x1 = min(max((box[0] + box[2]) * 0.5 - width * 0.5, 0.0), 1.0 - width)
     y1 = min(max((box[1] + box[3]) * 0.5 - height * 0.5, 0.0), 1.0 - height)
     return (x1, y1, x1 + width, y1 + height)
+
+
+@lru_cache(maxsize=128)
+def _cached_polygon_mask(shape: tuple[int, int], polygon: tuple[tuple[float, float], ...]) -> np.ndarray:
+    mask = _polygon_mask(shape, list(polygon))
+    mask.setflags(write=False)
+    return mask
 
 
 def _polygon_mask(shape: tuple[int, int], polygon: list[tuple[float, float]]) -> np.ndarray:
@@ -1853,6 +1905,9 @@ class SmartDetectTracker:
                 ("EventSmartMotion", self._motion_edge("stop", wall_ms, stream_ms)),
             ]
         return []
+
+    def motion_pair(self, start: tuple[int, int], stop: tuple[int, int]) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self._motion_edge("start", *start), self._motion_edge("stop", *stop)
 
     def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
         return {
