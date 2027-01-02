@@ -261,14 +261,15 @@ This command requires an existing pin. It cannot approve changes from the dashbo
 Runs read-only checks of the local install and its configured dependencies. It prints one line per check with `OK`, `FAIL`, `INFO` or `WARN`, and exits with status `1` if any `OK`/`FAIL` check fails.
 
 ```text
-keystone doctor [-c CONFIG]
+keystone doctor [-c CONFIG] [--check-aiport-ip IP]
 ```
 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-c`, `--config` | `KEYSTONE_CONFIG`; on macOS the Homebrew config; else built-in defaults | Path to YAML config file |
+| `--check-aiport-ip` | off | Check only a proposed IPv4 address for an extra AI Port on this host |
 
-What it checks:
+Without `--check-aiport-ip`, doctor runs these checks:
 
 - **FFmpeg:** the configured FFmpeg executable runs.
 - **Hardware acceleration:** `/dev/dri` render nodes with vendor, path, read/write access and GID; AMD ROCm (`/dev/kfd`) and NVIDIA device files; whether video decode uses VA-API, VideoToolbox or software; the available ONNX Runtime providers; OpenVINO devices (when `acceleration.provider` is `auto` or `openvino`); and driver hints as `WARN` lines. Use it for local device permissions and driver diagnostics.
@@ -284,6 +285,20 @@ On macOS, run `keystone doctor` after setup and again after opening **UniFi Devi
 ```bash
 keystone doctor
 ```
+
+### Check an extra AI Port address [#check-aiport-ip]
+
+Run this on the host that will run the extra AI Port, using the primary instance's config and environment. Supply a dotted IPv4 unicast address already assigned to the host.
+
+```bash
+keystone doctor -c config.yaml --check-aiport-ip 192.0.2.51
+```
+
+An enabled primary AI Port blocks the check if it advertises that address or binds TCP `443` on that address or all interfaces, even while stopped. Keystone resolves inherited addresses and environment overrides as usual. When `device.advertise_ip` is blank, the config loader uses UDP route selection toward the controller to choose a local IP.
+
+Doctor exits `0` only after binding TCP `443` and immediately releasing it. It exits `1` for an invalid address, a config conflict or a failed bind, including insufficient permissions. It skips the usual probes, starts no services and writes no config or state.
+
+The result only covers the local bind at that moment. Loopback works for local tests. Check LAN reachability from Protect separately, then [configure the extra instance](/docs/features/third-party-cameras/#ip-alias).
 
 ## announce [#announce]
 

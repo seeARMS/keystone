@@ -316,26 +316,55 @@ def _linux_tcp_port_in_use(
     return False
 
 
-def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> None:
+def _listener(label: str, host: str, port: int, kind: socket.SocketKind) -> bool:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
-    with socket.socket(family, kind) as sock:
-        try:
+    bound = False
+    try:
+        with socket.socket(family, kind) as sock:
             sock.bind((host or "0.0.0.0", port))
-            status = "available"
-        except PermissionError:
-            if (
-                kind == socket.SOCK_STREAM
-                and sys.platform.startswith("linux")
-                and _linux_tcp_port_in_use(host, port)
-            ):
-                status = "already in use on this host"
-            elif sys.platform == "darwin":
-                status = "requires a privileged listener (use launchd for AI Port on macOS)"
-            else:
-                status = "requires CAP_NET_BIND_SERVICE or root"
-        except OSError as exc:
-            status = f"unavailable ({exc.strerror})"
+    except PermissionError:
+        if (
+            kind == socket.SOCK_STREAM
+            and sys.platform.startswith("linux")
+            and _linux_tcp_port_in_use(host, port)
+        ):
+            status = "already in use on this host"
+        elif sys.platform == "darwin":
+            status = "requires a privileged listener (use launchd for AI Port on macOS)"
+        else:
+            status = "requires CAP_NET_BIND_SERVICE or root"
+    except OSError as exc:
+        status = f"unavailable ({exc.strerror})"
+    else:
+        bound = True
+        status = "available"
     print(f"INFO  {label} on port {port}: {status}")
+    return bound
+
+
+def _check_aiport_ip(cfg: Config, ip: str) -> int:
+    try:
+        address = ipaddress.IPv4Address(ip)
+    except ipaddress.AddressValueError:
+        address = None
+    # Exclude all of 0.0.0.0/8, including the wildcard address.
+    if address is None or address.packed[0] == 0 or address.is_multicast or address.is_reserved:
+        print("doctor: --check-aiport-ip requires a dotted IPv4 unicast address", file=sys.stderr)
+        return 1
+
+    if cfg.aiport.enabled:
+        if cfg.effective_aiport_advertise_ip == ip:
+            print(f"FAIL  The primary AI Port already advertises {ip}", file=sys.stderr)
+            return 1
+        bind_host = cfg.effective_aiport_bind_host or "0.0.0.0"
+        if cfg.aiport.mgmt_port == 443 and bind_host in ("0.0.0.0", "::", ip):
+            print(f"FAIL  The primary AI Port is configured to bind TCP 443 on {bind_host}", file=sys.stderr)
+            return 1
+
+    if not _listener(f"Extra AI Port TCP at {ip}", ip, 443, socket.SOCK_STREAM):
+        return 1
+    print("INFO  Local bind only. LAN reachability is unverified.")
+    return 0
 
 
 def _report_discovery(cfg: Config) -> None:
@@ -450,13 +479,16 @@ def _parse_semver_tuple(raw: str) -> tuple[int, int, int] | None:
     return int(major), int(minor), int(patch or "0")
 
 
-def command(path: str | None) -> int:
+def command(path: str | None, *, check_aiport_ip: str | None = None) -> int:
     resolved_config = default_config_path(path)
     try:
         cfg = load_config(resolved_config)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"doctor: {exc}", file=sys.stderr)
         return 1
+
+    if check_aiport_ip is not None:
+        return _check_aiport_ip(cfg, check_aiport_ip)
 
     results: list[bool] = []
 
