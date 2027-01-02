@@ -1499,8 +1499,6 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             if mode not in ("auto", "off"):
                 raise ValueError("aiport.camera_motion_events must be auto or off")
             obj.camera_motion_events = mode
-        elif isinstance(obj, AiPortConfig) and key == "basic_motion_events":
-            obj.basic_motion_events = _parse_basic_motion_mode(value)
         elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
             obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):

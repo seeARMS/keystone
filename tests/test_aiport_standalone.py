@@ -606,3 +606,17 @@ def test_invalid_basic_motion_mode(tmp_path, monkeypatch, value):
     monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", value)
     with pytest.raises(ValueError, match="basic_motion_events"):
         load_config()
+
+
+def test_basic_motion_validates_effective_mode(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("aiport:\n  basic_motion_events: sometimes\n")
+    monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", "always")
+    assert load_config(path).aiport.basic_motion_events == "always"
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config(path, use_env=False)
+
+    path.write_text("aiport:\n  basic_motion_events: auto\n")
+    monkeypatch.setenv("KEYSTONE_AIPORT_BASIC_MOTION_EVENTS", "sometimes")
+    with pytest.raises(ValueError, match="basic_motion_events"):
+        load_config(path)
