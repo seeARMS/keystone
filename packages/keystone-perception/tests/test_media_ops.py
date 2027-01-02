@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import threading
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -32,6 +33,7 @@ VIDEO = {"video_base64": "YQ==", "timestamp_sec": 0}
 PERSON = BoundingBox("person", 0.25, 0.25, 0.75, 0.75, 0.9)
 HINT = {"x": 0, "y": 0, "w": 0.25, "h": 0.25}
 STILL = {"image_base64": IMAGE, "hint_box": HINT}
+QUIET_PAIR = [{"timestamp_ms": i, "image_base64": IMAGE} for i in range(2)]
 
 
 @pytest.fixture
@@ -302,35 +304,76 @@ async def test_still_crop_bounds_jpeg_size(client):
 
 
 @pytest.mark.parametrize("queue_timeout", [False, True])
-async def test_still_crop_bounds_concurrent_work(client, monkeypatch, queue_timeout):
+@pytest.mark.parametrize(
+    "path,body,operation",
+    [
+        ("/v1/crop-frame", STILL, "still_crop_result"),
+        ("/v1/quiet-frame", {"frames": QUIET_PAIR}, "select_quiet_frame"),
+    ],
+)
+async def test_still_bounds_concurrent_work(client, monkeypatch, queue_timeout, path, body, operation):
     loop = asyncio.get_running_loop()
     started = asyncio.Queue()
     done = threading.Event()
-    render = media_ops.still_crop_result
+    render = getattr(media_ops, operation)
 
-    def wait_then_crop(encoded, box):
+    def wait_then_render(*args, **kwargs):
         loop.call_soon_threadsafe(started.put_nowait, None)
         assert done.wait(5)
-        return render(encoded, box)
+        return render(*args, **kwargs)
 
     http, _, _ = client
-    monkeypatch.setattr(media_ops, "still_crop_result", wait_then_crop)
+    monkeypatch.setattr(media_ops, operation, wait_then_render)
     if queue_timeout:
-        monkeypatch.setattr(media_ops, "CROP_QUEUE_TIMEOUT", 0.05)
-    count = 3 if queue_timeout else 7
-    active = [asyncio.ensure_future(http.post("/v1/crop-frame", json=STILL)) for _ in range(count)]
+        monkeypatch.setattr(media_ops, "STILL_QUEUE_TIMEOUT", 0.05)
+    count = 3 if queue_timeout else 8
+    rejected = 1 if queue_timeout else 2
+    active = [asyncio.ensure_future(http.post(path, json=body)) for _ in range(count)]
     try:
         for _ in range(2):
             await asyncio.wait_for(started.get(), timeout=5)
-        completed, _ = await asyncio.wait(active, timeout=1, return_when=asyncio.FIRST_COMPLETED)
-        (rejected,) = completed
-        assert rejected.result().status == 503
+        replies = iter(asyncio.as_completed(active, timeout=1))
+        for _ in range(rejected):
+            assert (await next(replies)).status == 503
         assert started.empty()
     finally:
         done.set()
         replies = await asyncio.gather(*active)
-    assert sorted(reply.status for reply in replies) == [200] * (count - 1) + [503]
-    assert (await http.post("/v1/crop-frame", json=STILL)).status == 200
+    assert sorted(reply.status for reply in replies) == [200] * (count - rejected) + [503] * rejected
+    assert (await http.post(path, json=body)).status == 200
+
+
+async def test_cancelled_quiet_frame_reserves_capacity_until_decode_finishes(monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    done = threading.Event()
+    slots = asyncio.Semaphore(1)
+    capacity = asyncio.Semaphore(1)
+    run_still = partial(media_ops._run_still, slots, capacity)
+    render = media_ops.select_quiet_frame
+
+    def blocked_decode(**kwargs):
+        loop.call_soon_threadsafe(started.set)
+        assert done.wait(5)
+        return render(**kwargs)
+
+    monkeypatch.setattr(media_ops, "select_quiet_frame", blocked_decode)
+    request = asyncio.create_task(media_ops.quiet_frame(None, {"frames": QUIET_PAIR}, run_still=run_still))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        assert slots.locked() and capacity.locked()
+        with pytest.raises(web.HTTPServiceUnavailable):
+            await media_ops.crop_frame(None, STILL, run_still=run_still)
+    finally:
+        done.set()
+    await asyncio.wait_for(capacity.acquire(), timeout=5)
+    capacity.release()
+    assert not slots.locked()
+    result = await media_ops.quiet_frame(None, {"frames": QUIET_PAIR}, run_still=run_still)
+    assert result["quiet"] and result["selected_index"] == 0
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
@@ -869,9 +912,6 @@ async def test_multi_crop_scans_the_tail_of_long_clips(client, tmp_path):
     for item in data["subject_crops"]:
         assert item["timestamp_sec"] >= 51
         assert _bright_pixels(item) >= 400
-
-
-QUIET_PAIR = [{"timestamp_ms": i, "image_base64": IMAGE} for i in range(2)]
 
 
 async def test_quiet_frame(client):

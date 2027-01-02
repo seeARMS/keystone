@@ -32,7 +32,7 @@ NATIVE_CROP_MAX_WIDTH = 4096
 CROP_MAX_EDGE = 1920
 MULTI_CROP_MAX_EDGE = 1024
 STILL_CROP_LIMIT = 256 * 1024
-CROP_QUEUE_TIMEOUT = 2
+STILL_QUEUE_TIMEOUT = 2
 
 
 def map_subject_kind(label):
@@ -654,32 +654,34 @@ def still_crop_result(encoded, box):
     raise ValueError("Cannot encode crop within size limit")
 
 
-async def crop_frame(_service, body, *, crop_slots, crop_capacity):
-    box = read_box(body.get("hint_box"), "Invalid hint")
-    if crop_capacity.locked():
+async def _run_still(slots, capacity, operation):
+    if capacity.locked():
         raise web.HTTPServiceUnavailable()
-    await crop_capacity.acquire()
+    await capacity.acquire()
     try:
-        async with asyncio.timeout(CROP_QUEUE_TIMEOUT):
-            await crop_slots.acquire()
+        async with asyncio.timeout(STILL_QUEUE_TIMEOUT):
+            await slots.acquire()
     except TimeoutError as exc:
-        crop_capacity.release()
+        capacity.release()
         raise web.HTTPServiceUnavailable() from exc
     except asyncio.CancelledError:
-        crop_capacity.release()
+        capacity.release()
         raise
 
     def release_slot(work):
-        crop_slots.release()
-        crop_capacity.release()
+        slots.release()
+        capacity.release()
         work.exception()
 
-    work = asyncio.get_running_loop().run_in_executor(
-        None, still_crop_result, body.get("image_base64"), box
-    )
     # Cancelling the request cannot stop Pillow in the worker thread.
+    work = asyncio.get_running_loop().run_in_executor(None, operation)
     work.add_done_callback(release_slot)
     return await asyncio.shield(work)
+
+
+async def crop_frame(_service, body, *, run_still):
+    box = read_box(body.get("hint_box"), "Invalid hint")
+    return await run_still(partial(still_crop_result, body.get("image_base64"), box))
 
 
 def prepare_inline_image(frame, *, jpeg_only=False, max_edge=None):
@@ -701,12 +703,12 @@ def prepare_inline_image(frame, *, jpeg_only=False, max_edge=None):
     return frame
 
 
-async def quiet_frame(_service, body):
+async def quiet_frame(_service, body, *, run_still):
     if "frames" not in body or body.keys() - {"frames", "ambient_baseline", "require_bracketing"}:
         raise ValueError("Invalid quiet frame parameters")
     if "ambient_baseline" in body and body["ambient_baseline"] is None:
         raise ValueError("Expected noise medians")
-    return await asyncio.to_thread(select_quiet_frame, **body)
+    return await run_still(partial(select_quiet_frame, **body))
 
 
 async def detect_diff(service, body):
@@ -826,8 +828,10 @@ def register_routes(
 
     extract = partial(extract_frame, ffmpeg=ffmpeg, extraction_slots=asyncio.Semaphore(2))
     app.router.add_post("/v1/extract-frame", endpoint(extract, 15))
-    crop = partial(crop_frame, crop_slots=asyncio.Semaphore(2), crop_capacity=asyncio.Semaphore(6))
+    run_still = partial(_run_still, asyncio.Semaphore(2), asyncio.Semaphore(6))
+    crop = partial(crop_frame, run_still=run_still)
+    quiet = partial(quiet_frame, run_still=run_still)
     app.router.add_post("/v1/crop-frame", endpoint(crop, 6, report_duration=False))
-    app.router.add_post("/v1/quiet-frame", endpoint(quiet_frame, 4))
+    app.router.add_post("/v1/quiet-frame", endpoint(quiet, 4))
     app.router.add_post("/v1/detect-diff", endpoint(detect_diff, 12))
     app.router.add_post("/v1/vlm/json", endpoint(partial(vlm_json, vision_slot=vision_slot or nullcontext), 66))
