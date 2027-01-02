@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 import shutil
 import subprocess
 import threading
@@ -868,3 +869,72 @@ async def test_multi_crop_scans_the_tail_of_long_clips(client, tmp_path):
     for item in data["subject_crops"]:
         assert item["timestamp_sec"] >= 51
         assert _bright_pixels(item) >= 400
+
+
+QUIET_PAIR = [{"timestamp_ms": i, "image_base64": IMAGE} for i in range(2)]
+
+
+async def test_quiet_frame(client):
+    http, detector, _ = client
+    last = {"timestamp_ms": 2, "luma_base64": base64.b64encode(bytes(96**2)).decode()}
+    body = {"frames": [*QUIET_PAIR, last], "ambient_baseline": [0] * 144}
+    response = await http.post("/v1/quiet-frame", json=body)
+    assert response.status == 200
+    result = await response.json()
+    assert result.pop("duration_ms") >= 0
+    assert result == {
+        "quiet": True,
+        "selected_index": 1,
+        "selected_timestamp_ms": 1,
+        "pair_block_changes": [[0.0] * 144] * 2,
+        "max_excess": 0.0,
+    }
+    detector.detect.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"frames": QUIET_PAIR[:1]},
+        {"frames": [{"timestamp_ms": i, "image_base64": IMAGE} for i in range(6)]},
+        {"frames": QUIET_PAIR[::-1]},
+        {"frames": QUIET_PAIR[:1] * 2},
+        {"require_bracketing": 1, "frames": QUIET_PAIR},
+        {"frames": QUIET_PAIR, "ambient_baseline": None},
+        {"frames": QUIET_PAIR, "ambient_baseline": [0] * 143},
+        *[
+            {"frames": QUIET_PAIR, "ambient_baseline": [v] * 144}
+            for v in (-1, True, "2", float("nan"), float("inf"), 10**400)
+        ],
+        *[
+            {"frames": [QUIET_PAIR[0], item]}
+            for item in (
+                None,
+                {"timestamp_ms": 1},
+                {"timestamp_ms": True, "image_base64": IMAGE},
+                {"timestamp_ms": 1, "luma_base64": "YQ=="},
+                {"timestamp_ms": 1, "image_base64": IMAGE, "luma_base64": "YQ=="},
+                {"timestamp_ms": 1, "image_base64": "YQ=="},
+                {"timestamp_ms": 1, "image_base64": "???"},
+                {
+                    "timestamp_ms": 1,
+                    "image_base64": base64.b64encode(jpeg(Image.new("L", (4097, 1)))).decode(),
+                },
+            )
+        ],
+    ],
+)
+async def test_invalid_quiet_frame(client, body):
+    http, _, _ = client
+    response = await http.post("/v1/quiet-frame", json=body)
+    assert response.status == 400
+
+
+async def test_quiet_frame_body_limit(client):
+    http, _, _ = client
+    data = json.dumps({"frames": QUIET_PAIR}).encode() + b" " * (4 * 1024 * 1024)
+    response = await http.post(
+        "/v1/quiet-frame", data=data, headers={"Content-Type": "application/json"}
+    )
+    assert response.status == 400

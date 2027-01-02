@@ -23,15 +23,14 @@ from .clip_crops import (
 )
 from .crops import encode_jpeg
 from .geometry import iou_xyxy
+from .media_input import IMAGE_LIMIT, check_still_size, decode_media
 from .pipeline import UnsupportedAdapterError
+from .quiet_frame import select_quiet_frame
 
 VIDEO_LIMIT = 10 * 1024 * 1024
-IMAGE_LIMIT = 4 * 1024 * 1024
 NATIVE_CROP_MAX_WIDTH = 4096
 CROP_MAX_EDGE = 1920
 MULTI_CROP_MAX_EDGE = 1024
-STILL_MAX_EDGE = 4096
-STILL_MAX_PIXELS = 4096 * 2160
 STILL_CROP_LIMIT = 256 * 1024
 CROP_QUEUE_TIMEOUT = 2
 
@@ -344,15 +343,6 @@ def validate_media_url(url):
         raise ValueError("Expected a media.internal URL")
 
 
-def decode_media(encoded, limit):
-    if not isinstance(encoded, str) or not encoded or len(encoded) > 4 * ((limit + 2) // 3):
-        raise ValueError("Invalid inline media")
-    data = base64.b64decode(encoded, validate=True)
-    if len(data) > limit:
-        raise ValueError("Media too large")
-    return data
-
-
 async def read_media(session, body, prefix, limit, *, optional=False):
     url_key = prefix + "media_url"
     data_key = prefix + ("image_base64" if prefix else "video_base64")
@@ -622,11 +612,6 @@ def frame_result(jpeg, box, padding, max_width):
     return result
 
 
-def _check_still_size(width, height):
-    if max(width, height) > STILL_MAX_EDGE or width * height > STILL_MAX_PIXELS:
-        raise ValueError("Still image exceeds raster limits")
-
-
 def _check_webp_canvas(frame):
     if frame[:4] != b"RIFF" or frame[8:12] != b"WEBP":
         return
@@ -646,7 +631,7 @@ def _check_webp_canvas(frame):
         height = int.from_bytes(frame[28:30], "little") & 0x3FFF
     else:
         raise ValueError("Invalid WebP canvas header")
-    _check_still_size(width, height)
+    check_still_size(width, height)
 
 
 def still_crop_result(encoded, box):
@@ -654,7 +639,7 @@ def still_crop_result(encoded, box):
     _check_webp_canvas(frame)
     try:
         with Image.open(io.BytesIO(frame), formats=("JPEG", "PNG", "WEBP")) as image:
-            _check_still_size(*image.size)
+            check_still_size(*image.size)
             if getattr(image, "is_animated", False):
                 raise ValueError("Expected a single still image")
             crop = _crop_image(image, box, 0.6, min_padding=0.08)
@@ -717,6 +702,14 @@ def prepare_inline_image(frame, *, jpeg_only=False, max_edge=None):
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError("Invalid image") from exc
     return frame
+
+
+async def quiet_frame(_service, body):
+    if "frames" not in body or body.keys() - {"frames", "ambient_baseline", "require_bracketing"}:
+        raise ValueError("Invalid quiet frame parameters")
+    if "ambient_baseline" in body and body["ambient_baseline"] is None:
+        raise ValueError("Expected noise medians")
+    return await asyncio.to_thread(select_quiet_frame, **body)
 
 
 async def detect_diff(service, body):
@@ -838,5 +831,6 @@ def register_routes(
     app.router.add_post("/v1/extract-frame", endpoint(extract, 15))
     crop = partial(crop_frame, crop_slots=asyncio.Semaphore(2), crop_capacity=asyncio.Semaphore(6))
     app.router.add_post("/v1/crop-frame", endpoint(crop, 6, report_duration=False))
+    app.router.add_post("/v1/quiet-frame", endpoint(quiet_frame, 4))
     app.router.add_post("/v1/detect-diff", endpoint(detect_diff, 12))
     app.router.add_post("/v1/vlm/json", endpoint(partial(vlm_json, vision_slot=vision_slot or nullcontext), 66))

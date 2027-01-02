@@ -9,6 +9,7 @@ from .adapters import MultimodalEmbedder, ObjectDetector, TagVocabulary, VisionT
 from .config import CropConfig, DetectorConfig, EngineConfig, VisionConfig, WildlifeConfig
 from .motion_detector import MotionDiffDetector
 from .pipeline import PerceptionService, UnsupportedAdapterError, analyze_event, result_from_vision
+from .quiet_frame import select_quiet_frame
 from .types import (
     ENGINE_VERSION,
     SCHEMA_VERSION,
@@ -51,4 +52,5 @@ __all__ = [
     "WildlifeConfig",
     "analyze_event",
     "result_from_vision",
+    "select_quiet_frame",
 ]
