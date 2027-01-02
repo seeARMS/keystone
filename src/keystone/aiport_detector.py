@@ -1777,7 +1777,7 @@ class SmartDetectTracker:
             return self._finish_event(wall_ms, stream_ms, observed_durations=True)
         return None
 
-    def _update_camera_motion(
+    def set_camera_motion(
         self, active: bool | None, *, wall_ms: int, stream_ms: int
     ) -> list[tuple[str, dict[str, Any]]]:
         """Accept a camera alarm edge; None releases control to the ordinary frame tracker.
@@ -1844,24 +1844,18 @@ class SmartDetectTracker:
                     del self._tracks[tid]
             return [("EventSmartDetect", leave)]
 
-        return []
-
-    def set_camera_motion(
-        self, active: bool | None, *, wall_ms: int, stream_ms: int, motion_with_smart: bool = False
-    ) -> list[tuple[str, dict[str, Any]]]:
-        interval = self._camera_interval
-        messages = self._update_camera_motion(active, wall_ms=wall_ms, stream_ms=stream_ms)
         if (
-            active is False and self.camera_motion is False and interval is not None
-            and (motion_with_smart or not interval.published_smart)
+            timely_clear and not interval.published_smart
             and wall_ms > interval.start_wall_ms and stream_ms >= interval.start_stream_ms
         ):
             return [
                 ("EventSmartMotion", self._motion_edge("start", interval.start_wall_ms, interval.start_stream_ms)),
                 ("EventSmartMotion", self._motion_edge("stop", wall_ms, stream_ms)),
-                *messages,
             ]
-        return messages
+        return []
+
+    def motion_pair(self, start: tuple[int, int], stop: tuple[int, int]) -> tuple[dict[str, Any], dict[str, Any]]:
+        return self._motion_edge("start", *start), self._motion_edge("stop", *stop)
 
     def _motion_edge(self, edge: str, wall_ms: int, stream_ms: int) -> dict[str, Any]:
         return {

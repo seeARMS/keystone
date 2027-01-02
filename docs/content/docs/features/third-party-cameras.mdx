@@ -91,7 +91,23 @@ The relay buffers four seconds of compressed H.264 and the preceding keyframe, c
 
 ### Events in Protect [#motion-events-in-protect]
 
-One camera motion interval can group several classified objects and their snapshots into a single smart event. With `aiport.camera_motion_events: auto`, Keystone can deliver basic motion by default when no qualifying smart event occurred and Protect enables a full-frame motion zone. With `aiport.basic_motion_events: always`, eligible camera alarm intervals also produce basic motion alongside smart events. Set it to `never` to suppress basic motion. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Basic motion events also honor its minimum trigger duration and confirmation delays.
+One camera motion interval can group several classified objects and their snapshots into a single smart event. With no classified object, Keystone can deliver ordinary motion if Protect enables a full-frame motion zone. The event includes a centered square scene thumbnail and a full-view JPEG when an appropriate camera sample is available. Protect applies its recording padding for the event type. Ordinary events also honor its minimum trigger duration and confirmation delays.
+
+### Basic motion reporting [#basic-motion-reporting]
+
+Enable motion in Protect and define at least one motion zone. Set `aiport.basic_motion_events` globally and restart Keystone.
+
+| `basic_motion_events` | `camera_motion_events: "off"` | `camera_motion_events: auto` |
+| --- | --- | --- |
+| Omitted (default) | No basic reports | Report camera alarms only when no smart event overlaps and Protect has no exclusion zones. |
+| `off` | No basic reports | No basic reports |
+| `auto` | No basic reports | Report camera alarms. |
+
+With `basic_motion_events: auto`, basic and smart events can overlap. Protect controls minimum duration and confirmation delays. Disabling basic reports leaves motion source selection unchanged.
+
+Camera alarms require `camera_motion_events: auto` and **at least one full-frame zone** covering all four corners. In automatic reporting, each alarm qualifies every full-frame zone regardless of exclusions. Protect’s sensitivity has no effect on alarms. Adjust motion sensitivity directly on the camera.
+
+AI Port status lists eligible zones in `basicMotionZoneIds` and counts successfully sent pairs in `basicMotionEvents`.
 
 ### Discovery and verification [#motion-discovery]
 

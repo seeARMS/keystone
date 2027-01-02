@@ -1,4 +1,4 @@
-"""Translate complete sensor-only intervals into Protect's basic motion confirmations."""
+"""Translate qualified motion intervals into Protect's ordinary motion confirmations."""
 
 import logging
 from collections import deque
@@ -9,6 +9,8 @@ from typing import Any
 from uuid import uuid4
 
 from PIL import Image, ImageOps
+
+from .aiport_detector import SmartDetectTracker
 
 LOG = logging.getLogger(__name__)
 
@@ -77,6 +79,13 @@ def _confirmation(edge: dict[str, Any], delay_ms: int, zones: tuple[int, ...], h
     return payload
 
 
+@dataclass
+class _Interval:
+    start: tuple[int, int]
+    last: MotionSample | None  # An explicit level stays active until cleared.
+    preview: MotionSample | None = None
+
+
 class BasicMotionDelivery:
     """One camera's unpublished pairs. The analyzer drains them as its frame clocks advance."""
 
@@ -84,25 +93,82 @@ class BasicMotionDelivery:
         self._started_under: BasicMotionPolicy | None = None
         self._recent: deque[MotionSample] = deque(maxlen=8)  # Short backlog of already sampled camera JPEGs.
         self._first: MotionSample | None = None
+        self._interrupted = False
+        self._previous: MotionSample | None = None
+        self._open: dict[int, _Interval] = {}
         self._pending: deque[tuple[dict[str, Any], dict[str, Any], _Preview | None]] = deque()
 
     def observe(self, sample: MotionSample) -> None:
         self._recent.append(sample)
         if self._started_under is not None and self._first is None:
             self._first = sample
+        for interval in self._open.values():
+            if interval.preview is None:
+                interval.preview = sample
+
+    def _adjacent(self, wall_ms: int, stream_ms: int) -> bool:
+        prev = self._previous
+        return (prev is not None and 0 <= wall_ms - prev.wall_ms <= 2 * prev.period_ms
+                and 0 <= stream_ms - prev.stream_ms <= 2 * prev.period_ms)
 
     def begin(self, policy: BasicMotionPolicy | None) -> None:
         self._started_under = policy
         self._first = None
 
+    def update(
+        self, tracker: SmartDetectTracker, policy: BasicMotionPolicy, zones: tuple[int, ...],
+        wall_ms: int, stream_ms: int, sample: MotionSample | None = None, *, sampled: bool = False,
+    ) -> None:
+        """An explicit clear ends motion now. Sampled motion ends at the last positive observation."""
+        now = wall_ms, stream_ms
+        if self._interrupted and not sampled:
+            self._open.clear()  # No intervening samples bridged the interruption.
+        self._interrupted = False
+        completed = {}
+        for zid, interval in self._open.copy().items():
+            last = interval.last
+            if sampled != (last is not None):
+                # Across sources only continuous, still-qualified motion survives.
+                if zid not in zones or not self._adjacent(*now) or (last is not None and last is not self._previous):
+                    del self._open[zid]
+                continue
+            end = now
+            if last is not None:
+                quiet = min(wall_ms - last.wall_ms, stream_ms - last.stream_ms)
+                if quiet < policy.stop_ms or (zid in zones and last is self._previous):
+                    continue
+                end = last.wall_ms, last.stream_ms
+            elif zid in zones:
+                continue
+            del self._open[zid]
+            if sampled or (end[0] > interval.start[0] and end[1] >= interval.start[1]):
+                completed.setdefault((interval.start, end), (interval.preview, []))[1].append(zid)
+        for (first, end), (preview, ids) in completed.items():
+            start, stop = tracker.motion_pair(first, end)
+            selected = BasicMotionPolicy(tuple(sorted(ids)), policy.start_ms, policy.stop_ms)
+            self.begin(selected)
+            self._first = preview
+            self.enqueue(start, stop, selected, sample)
+        self._previous = sample if sampled else None
+        for zid in zones:
+            if interval := self._open.get(zid):
+                interval.last = self._previous
+            else:
+                self._open[zid] = _Interval(now, self._previous, self._previous)
+
     def clear(self) -> None:
         self.begin(None)
+        self._previous = None
+        self._open.clear()
         self._recent.clear()
         self._pending.clear()
 
     def discard_unconfirmed(self, wall_ms: int, stream_ms: int) -> None:
-        """Subscription loss invalidates open motion and pairs still waiting for confirmation."""
+        """Only a comparable sample can continue motion after subscription loss."""
         self.begin(None)
+        self._interrupted = True
+        if self._previous is None:
+            self._open.clear()
         self._recent.clear()
         self._pending = deque(pair for pair in self._pending
                               if pair[1]["clockWall"] <= wall_ms and pair[1]["clockStream"] <= stream_ms)
@@ -140,7 +206,7 @@ class BasicMotionDelivery:
             try:
                 preview = _preview(sample)
             except (OSError, ValueError):
-                LOG.warning("Could not encode basic motion preview")
+                LOG.warning("Could not encode ordinary motion preview")
         self._pending.append((confirmed_start, confirmed_stop, preview))
 
     def ready(

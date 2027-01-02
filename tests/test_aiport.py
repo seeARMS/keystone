@@ -3255,8 +3255,8 @@ async def test_active_alarm_split_publishes_only_a_new_sighting(
 
 
 @pytest.mark.parametrize("reset", [False, True])
-async def test_old_stamped_off_cannot_close_a_current_camera_alarm(basic_motion_camera, monkeypatch, reset):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_old_stamped_off_cannot_close_a_current_camera_alarm(ordinary_camera, monkeypatch, reset):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))
     callback = asyncio.get_running_loop().create_future()
 
@@ -3479,7 +3479,7 @@ async def test_onvif_pairing_lifecycle_and_controller_zone_scope(tmp_path, monke
 
 
 @pytest.fixture
-def basic_motion_camera(tmp_path, monkeypatch):
+def ordinary_camera(tmp_path, monkeypatch):
     svc, cam = _analyzer_camera(tmp_path, device_id="00005E005301", camera_motion_events="auto")
     svc.config.aiport.onvif_motion_sources[cam.device_id] = OnvifMotionSource("http://192.0.2.1/events")
     now = 0
@@ -3499,10 +3499,37 @@ def basic_motion_camera(tmp_path, monkeypatch):
     return svc, cam, settings, send, frame
 
 
-@pytest.mark.parametrize("mode", ["auto", "always"])
+async def _configure_motion(svc, cam, settings, mode="auto"):
+    svc.config.aiport.basic_motion_events = mode
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    return svc._motion_policies.get(aiport.normalize_camera_id(cam.device_id))
+
+
+async def test_automatic_levels_and_samples_produce_identical_confirmations(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    settings["zones"]["8"] = settings["zones"]["7"]
+    policy = await _configure_motion(svc, cam, settings)
+    cam.latest_frame = _make_jpeg()
+    await frame(10000, (True, 10000))
+    await frame(12000, (False, 12000))
+    await frame(15000)
+    assert send.await_count == 2
+    cam.basic_motion.clear()
+    for t, zones in [(10000, (7, 8)), (12000, (7, 8)), (15000, ())]:
+        sample = aiport.MotionSample(cam.latest_frame, t, t - 1000, 1000)
+        cam.basic_motion.update(cam.tracker, policy, zones, t, t - 1000, sample, sampled=True)
+    await frame(15000)
+    edges = [dict(call.args[1]) for call in send.await_args_list]
+    for edge in edges:
+        assert edge["levels"] == {"7": 1, "8": 1}
+        assert edge.pop("motionSnapshot") and edge.pop("motionSnapshotFullFoV")
+    assert len(edges) == 4 and edges[:2] == edges[2:]
+
+
+@pytest.mark.parametrize("mode", [None, "auto"])
 @pytest.mark.parametrize("change", ["repeat", "disable", "partial", "linger", "exclude", "lost", "epoch", "unpair", "mode"])
-async def test_pending_basic_motion_pair_obeys_current_policy_and_continuity(basic_motion_camera, change, mode):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_pending_ordinary_pair_obeys_current_policy_and_continuity(ordinary_camera, change, mode):
+    svc, cam, settings, send, frame = ordinary_camera
     svc.config.aiport.basic_motion_events = mode
     rpc = svc._dispatch_rpc
     await rpc("ChangeSmartMotionSettings", settings)
@@ -3519,7 +3546,7 @@ async def test_pending_basic_motion_pair_obeys_current_policy_and_continuity(bas
         await rpc("ChangeSmartMotionSettings", {**settings, **delta[change]})
         await rpc("ChangeSmartMotionSettings", settings)
     elif change == "mode":
-        svc.config.aiport.basic_motion_events = "never"
+        svc.config.aiport.basic_motion_events = "off"
         await rpc("ChangeSmartMotionSettings", settings)
         assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == []
         svc.config.aiport.basic_motion_events = mode
@@ -3535,7 +3562,7 @@ async def test_pending_basic_motion_pair_obeys_current_policy_and_continuity(bas
         assert await svc._retire_camera(cam.device_id)
     await frame(16_000)
     assert not cam.basic_motion.pending
-    if change == "repeat":
+    if change == "repeat" or (change == "exclude" and mode == "auto"):
         assert [c.args[1]["clockWall"] for c in send.await_args_list] == [11_000, 16_000]
         assert cam.basic_motion_events == 1
     else:
@@ -3544,8 +3571,8 @@ async def test_pending_basic_motion_pair_obeys_current_policy_and_continuity(bas
 
 
 @pytest.mark.parametrize("failure", ["start", "stop", "socket", "unpair"])
-async def test_failed_motion_pair_is_not_replayed(basic_motion_camera, failure):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_failed_motion_pair_is_not_replayed(ordinary_camera, failure):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))
     await frame(13_000, (False, 13_000))
@@ -3575,8 +3602,8 @@ async def test_failed_motion_pair_is_not_replayed(basic_motion_camera, failure):
         assert cam.basic_motion_events == 1
 
 
-async def test_policy_enable_does_not_backdate_a_basic_event(basic_motion_camera):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_policy_enable_does_not_backdate_a_basic_event(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
     await frame(12_000)
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     # An ON buffered before enable and a later OFF can still inform the tracker.
@@ -3586,8 +3613,8 @@ async def test_policy_enable_does_not_backdate_a_basic_event(basic_motion_camera
     assert not cam.basic_motion.pending
 
 
-async def test_a_started_pair_finishes_on_same_connection_after_policy_disable(basic_motion_camera):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_a_started_pair_finishes_on_same_connection_after_policy_disable(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))
     await frame(13_000, (False, 13_000))
@@ -3603,16 +3630,16 @@ async def test_a_started_pair_finishes_on_same_connection_after_policy_disable(b
     assert cam.basic_motion_events == 1
 
 
-@pytest.mark.parametrize("mode", ["auto", "always"])
-async def test_smart_interval_shorter_than_motion_linger(basic_motion_camera, mode):
-    svc, cam, settings, send, frame = basic_motion_camera
+@pytest.mark.parametrize("mode", [None, "auto"])
+async def test_smart_interval_shorter_than_motion_linger(ordinary_camera, mode):
+    svc, cam, settings, send, frame = ordinary_camera
     svc.config.aiport.basic_motion_events = mode
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     await frame(10_000, (True, 10_000))
     person = Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))
     (enter,) = cam.tracker.update([person], _make_jpeg(), wall_ms=10_200, stream_ms=9200, clock_epoch=cam)
     await svc._emit_smart_event(cam, enter)
-    await frame(10_500, (False, 10_500))  # Shorter than the basic-motion start linger.
+    await frame(10_500, (False, 10_500))  # Shorter than the ordinary-motion start linger.
     assert not cam.basic_motion.pending
     await frame(14_000)
     assert [(c.args[0], c.args[1]["edgeType"], c.args[1]["clockWall"]) for c in send.await_args_list] == [
@@ -3621,38 +3648,45 @@ async def test_smart_interval_shorter_than_motion_linger(basic_motion_camera, mo
     assert cam.basic_motion_events == 0
 
 
-@pytest.mark.parametrize("mode", [None, "never", "auto", "always"], ids=["default", "never", "auto", "always"])
+@pytest.mark.parametrize("mode", [None, "off", "auto"], ids=["default", "off", "auto"])
 @pytest.mark.parametrize("case", ["motion", "clear", "earlier", "overdue", "idle", "off"])
-async def test_basic_motion_delivery_modes(basic_motion_camera, mode, case):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_basic_motion_delivery_modes(ordinary_camera, monkeypatch, mode, case):
+    svc, cam, settings, send, frame = ordinary_camera
     svc.config.aiport.camera_motion_events = "off" if case == "off" else "auto"
-    svc.config.aiport.basic_motion_events = mode
-    svc.config.resolve_defaults()
-    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
-    enabled = case != "off" and mode != "never"
+    monkeypatch.delenv("KEYSTONE_CONFIG", raising=False)
+    key = "KEYSTONE_AIPORT_BASIC_MOTION_EVENTS"
+    monkeypatch.delenv(key, raising=False)
+    if mode is not None:
+        monkeypatch.setenv(key, mode)
+    await _configure_motion(svc, cam, settings, load_config().aiport.basic_motion_events)
+    enabled = case != "off" and mode != "off"
     assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == ([7] if enabled else [])
     if case == "off":
         svc._start_motion_listener(cam)
         assert cam.motion_listener is None
+    cam.latest_frame = _make_jpeg()
+    sample = Mock(wraps=aiport.MotionSample)
+    monkeypatch.setattr(aiport, "MotionSample", sample)
     alarm = case not in ("idle", "off")
     await frame(10_000, *([(True, 10_000)] if alarm else []))
+    assert sample.call_count == int(enabled)
     expected = []
     if case != "motion":
         if case in ("earlier", "overdue"):
             cam.tracker.max_event_ms = 2000
         person = Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))
-        (enter,) = cam.tracker.update([person], _make_jpeg(), wall_ms=10_200, stream_ms=9200, clock_epoch=cam)
-        await svc._emit_smart_event(cam, enter)
+        visits = [(10_200, [person])]
         if case == "earlier" or not alarm:
-            end = 12_500 if alarm else 15_000
-            (leave,) = cam.tracker.update([], _make_jpeg(), wall_ms=end, stream_ms=end - 1000, clock_epoch=cam)
-            await svc._emit_smart_event(cam, leave)
+            visits.append((12_500 if alarm else 15_000, []))
+        for t, objects in visits:
+            (event,) = cam.tracker.update(objects, cam.latest_frame, wall_ms=t, stream_ms=t - 1000, clock_epoch=cam)
+            await svc._emit_smart_event(cam, event)
         expected = [("EventSmartDetect", "enter"), ("EventSmartDetect", "leave")]
     if alarm:
         await frame(13_000, (False, 13_000))
         if expected:
             assert [c.args[1]["clockWall"] for c in send.await_args_list] == [10_000, 13_000 if case == "clear" else 12_000]
-    basic = alarm and enabled and (mode == "always" or case == "motion")
+    basic = alarm and enabled and (mode == "auto" or case == "motion")
     assert cam.basic_motion.pending == basic
     assert [(c.args[0], c.args[1]["edgeType"]) for c in send.await_args_list] == expected
     await frame(16_000)
@@ -3662,6 +3696,76 @@ async def test_basic_motion_delivery_modes(basic_motion_camera, mode, case):
                 for c in send.await_args_list[-2:]] == [(11_000, 10_000, {"7": 1}), (16_000, 15_000, {"7": 1})]
     assert [(c.args[0], c.args[1]["edgeType"]) for c in send.await_args_list] == expected
     assert cam.basic_motion_events == int(basic)
+
+
+@pytest.mark.parametrize("mode", [None, "auto"])
+async def test_camera_alarm_qualifies_only_full_frame_zones_with_exclusions(ordinary_camera, mode):
+    svc, cam, settings, send, frame = ordinary_camera
+    settings["zones"].update({
+        "8": {"coord": [0, 0, 0, 1000, 1000, 1000, 1000, 0, 0, 0]},
+        "9": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000]},
+    })
+    await _configure_motion(svc, cam, settings, mode)
+    exclusions = {"1": settings["zones"]["7"]}
+    await svc._dispatch_rpc("UpdateSmartDetectSettings", {"deviceID": cam.device_id, "excludeZones": exclusions})
+    await frame(10_000, (True, 10_000))
+    await frame(13_000, (False, 13_000))
+    await frame(16_000)
+    expected = [] if mode is None else [(11_000, {"7": 1, "8": 1}), (16_000, {"7": 1, "8": 1})]
+    assert [(c.args[1]["clockWall"], c.args[1]["levels"]) for c in send.await_args_list] == expected
+
+
+@pytest.mark.parametrize("mode", [None, "off", "auto"])
+async def test_basic_reporting_preserves_saved_camera_source(ordinary_camera, monkeypatch, mode):
+    svc, cam, _, send, frame = ordinary_camera
+    svc.config.aiport.basic_motion_events = mode
+    cam.camera_motion_selected = True
+    cam.motion_video = MotionVideoBuffer()
+    listen = Mock(side_effect=lambda *args, **kwargs: asyncio.Event().wait())
+    monkeypatch.setattr(aiport, "listen_motion", listen)
+    svc._start_motion_listener(cam)
+    try:
+        observe, status = listen.call_args.args[1], listen.call_args.kwargs["on_status"]
+        await frame(100_000)
+        for now in (101_000, 103_000):
+            status("subscribed")
+            await observe(False, None)
+            await frame(now)
+            assert cam.waiting_for_motion
+            status("retrying")
+            await observe(None, None)
+            await frame(now + 1000)
+            assert cam.current_motion_level is None
+        send.assert_not_awaited()
+    finally:
+        await svc._stop_motion_listener(cam)
+
+
+@pytest.mark.parametrize("change_timing", [False, True])
+async def test_delayed_camera_alarm_after_motion_settings_change(ordinary_camera, change_timing):
+    svc, cam, settings, send, frame = ordinary_camera
+    await _configure_motion(svc, cam, settings)
+    await frame(10_000)
+    if change_timing:
+        settings["lingerEventStartMSec"] = 500
+    await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
+    await frame(11_000, (True, 9000))
+    await frame(13_000, (False, 13_000))
+    await frame(16_000)
+    expected = [] if change_timing else [10_000, 16_000]
+    assert [c.args[1]["clockWall"] for c in send.await_args_list] == expected
+
+
+async def test_auto_motion_ignores_clear_older_than_latest_active(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
+    await _configure_motion(svc, cam, settings)
+    await frame(10_000, (True, 10_000))
+    await frame(12_000, (True, 12_000))
+    await frame(13_000, (False, 11_500))
+    assert cam.tracker.camera_motion is True and not cam.basic_motion.pending
+    await frame(14_000, (False, 14_000))
+    await frame(17_000)
+    assert [c.args[1]["clockWall"] for c in send.await_args_list] == [11_000, 17_000]
 
 
 async def test_stderr_retains_only_last_4k():
@@ -9060,8 +9164,8 @@ async def test_camera_alarm_across_jpeg_sampler_eof(tmp_path, monkeypatch, relay
 
 
 @pytest.mark.parametrize(("linger", "deliver"), [(0, True), (2000, True), (3000, False)])
-async def test_complete_pull_then_loss_before_the_next_frame(basic_motion_camera, monkeypatch, linger, deliver):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_complete_pull_then_loss_before_the_next_frame(ordinary_camera, monkeypatch, linger, deliver):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=linger))
     await frame(10_000)
     callback = asyncio.get_running_loop().create_future()
@@ -9087,8 +9191,8 @@ async def test_complete_pull_then_loss_before_the_next_frame(basic_motion_camera
     assert [c.args[1]["edgeType"] for c in send.await_args_list] == (["start", "stop"] if deliver else [])
 
 
-async def test_basic_motion_serves_named_square_and_full_view(basic_motion_camera, monkeypatch):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_ordinary_motion_serves_named_square_and_full_view(ordinary_camera, monkeypatch):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     wide = Image.new("RGB", (960, 540), "green")
     wide.paste("red", (0, 0, 120, 540))
@@ -9136,8 +9240,8 @@ async def test_basic_motion_serves_named_square_and_full_view(basic_motion_camer
 
 
 @pytest.mark.parametrize(("sample_time", "pictured"), [(14_000, True), (20_000, False)])
-async def test_basic_motion_short_pulse_uses_only_a_nearby_camera_frame(basic_motion_camera, sample_time, pictured):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_ordinary_short_pulse_uses_only_a_nearby_camera_frame(ordinary_camera, sample_time, pictured):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))
     cam.latest_frame = _make_jpeg("green")
     await frame(sample_time, (True, 13_100), (False, 13_600))
@@ -9148,8 +9252,8 @@ async def test_basic_motion_short_pulse_uses_only_a_nearby_camera_frame(basic_mo
         assert stop["clockBestWall"] == sample_time
 
 
-async def test_rejected_stale_clear_preserves_open_motion_preview(basic_motion_camera):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_rejected_stale_clear_preserves_open_motion_preview(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=0))
     cam.latest_frame = _make_jpeg("green")
     await frame(10_000, (True, 10_000))
@@ -9159,8 +9263,8 @@ async def test_rejected_stale_clear_preserves_open_motion_preview(basic_motion_c
     assert send.await_args_list[-1].args[1]["clockBestWall"] == 10_000
 
 
-async def test_delayed_motion_pair_uses_an_already_sampled_frame(basic_motion_camera):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_delayed_motion_pair_uses_an_already_sampled_frame(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
     svc.config.aiport.detect_fps = 4
     cam.motion_subscription = "subscribed"
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStopMSec=0))
@@ -9173,8 +9277,8 @@ async def test_delayed_motion_pair_uses_an_already_sampled_frame(basic_motion_ca
     assert stop["motionSnapshot"] and 10_100 <= stop["clockBestWall"] <= 11_300
 
 
-async def test_motion_preview_respects_policy_and_subscription_boundary(basic_motion_camera):
-    svc, cam, settings, send, frame = basic_motion_camera
+async def test_motion_preview_respects_policy_and_subscription_boundary(ordinary_camera):
+    svc, cam, settings, send, frame = ordinary_camera
     cam.motion_subscription = "subscribed"
     await frame(10_100)
     await svc._dispatch_rpc("ChangeSmartMotionSettings", dict(settings, lingerEventStartMSec=0, lingerEventStopMSec=0))

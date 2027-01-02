@@ -723,10 +723,10 @@ class Config:
             self.device.enabled = _as_bool(self.device.enabled)
         if isinstance(self.aiport.enabled, str):
             self.aiport.enabled = _as_bool(self.aiport.enabled)
-        if self.aiport.basic_motion_events is None:
-            self.aiport.basic_motion_events = "auto" if self.aiport.camera_motion_events == "auto" else "never"
-        else:
-            self.aiport.basic_motion_events = _parse_basic_motion_mode(self.aiport.basic_motion_events)
+        if self.aiport.basic_motion_events is not None:
+            self.aiport.basic_motion_events = _normalize_basic_motion_mode(self.aiport.basic_motion_events)
+            if self.aiport.basic_motion_events not in ("off", "auto"):
+                raise ValueError("aiport.basic_motion_events must be off or auto")
         if not self.device.enabled and not self.aiport.enabled:
             raise ValueError("At least one of device.enabled or aiport.enabled must be true")
         self.state_dir = Path(self.state_dir).expanduser().resolve()
@@ -1404,11 +1404,9 @@ def _as_bool(val: str) -> bool:
     return val.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _parse_basic_motion_mode(value: Any) -> str:
-    value = str(value).strip().lower()
-    if value not in ("never", "auto", "always"):
-        raise ValueError("aiport.basic_motion_events must be never, auto, or always")
-    return value
+def _normalize_basic_motion_mode(value: Any) -> str:
+    # Compare normalized overrides, but validate only the effective setting in resolve_defaults().
+    return "off" if value is False else str(value).strip().lower()
 
 
 def _is_exact_origin(origin: str, *, legacy: bool = False) -> bool:
@@ -1529,6 +1527,8 @@ def _merge_dict(obj: Any, data: dict[str, Any], unknown_keys: list[str], prefix:
             if mode not in ("auto", "off"):
                 raise ValueError("aiport.camera_motion_events must be auto or off")
             obj.camera_motion_events = mode
+        elif isinstance(obj, AiPortConfig) and key == "basic_motion_events":
+            obj.basic_motion_events = _normalize_basic_motion_mode(value)
         elif isinstance(obj, AiPortConfig) and key == "onvif_motion_sources":
             obj.onvif_motion_sources = _parse_onvif_motion_sources(value)
         elif isinstance(obj, Config) and key == "vehicles" and isinstance(value, dict):
@@ -1643,7 +1643,7 @@ def load_config(
         ("AIPORT_CAMERA_CLOCK", cfg.aiport, "camera_clock", str),
         ("AIPORT_ANALYZE_MAX_WIDTH", cfg.aiport, "analyze_max_width", int),
         ("AIPORT_SNAPSHOT_MAX_WIDTH", cfg.aiport, "snapshot_max_width", int),
-        ("AIPORT_BASIC_MOTION_EVENTS", cfg.aiport, "basic_motion_events", _parse_basic_motion_mode),
+        ("AIPORT_BASIC_MOTION_EVENTS", cfg.aiport, "basic_motion_events", _normalize_basic_motion_mode),
         ("AIPORT_MOTION_CROPS", cfg.aiport, "motion_crops", int),
         ("AIPORT_MOTION_CROP_TYPES", cfg.aiport, "motion_crop_types", _as_str_list),
         ("AIPORT_MOTION_CROP_CLIP_ANIMALS", cfg.aiport, "motion_crop_clip_animals", _as_bool),
