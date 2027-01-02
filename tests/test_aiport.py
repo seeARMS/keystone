@@ -3698,6 +3698,231 @@ async def test_basic_motion_delivery_modes(ordinary_camera, monkeypatch, mode, c
     assert cam.basic_motion_events == int(basic)
 
 
+def _motion_frame(*rectangles, level=180):
+    image = Image.new("RGB", (320, 180), (50, 50, 50))
+    for rect in rectangles:
+        image.paste((level, level, level), rect)
+    return _encode_jpeg(image)
+
+
+@pytest.mark.parametrize(("source", "mode", "case"), [
+    *((source, mode, "full") for source in ("off", "auto") for mode in (None, "off", "auto")),
+    *(("off", "auto", case) for case in ("smart", "disable", "exclude", "exposure", "partial", "missing")),
+    *(("auto", "auto", case) for case in ("loss", "takeover", "idle", "active", "missing", "exclude", "smart", "recovery", "reconnect")),
+])
+async def test_full_frame_analyzer(ordinary_camera, monkeypatch, source, mode, case):
+    svc, cam, settings, send, _ = ordinary_camera
+    svc.config.aiport.camera_motion_events = source
+    settings["lingerEventStopMSec"] = 1000
+    zone = settings["zones"]["7"]
+    if case != "missing":
+        zone["sensitivity"] = 50
+    if case == "partial":
+        zone["coord"] = [0, 0, 500, 0, 500, 1000, 0, 1000]
+    camera = source == "auto" and mode != "off" and case != "partial"
+    local = mode == "auto" and case != "missing" and case != "partial"
+    ids = [7] if camera or local else []
+    if not local or case in ("active", "idle"):
+        monkeypatch.setattr(MotionGate, "qualified_motion_zones", Mock(side_effect=AssertionError("unexpected local scoring")))
+    now, svc._started_at = 99, 90
+    rpc = svc._dispatch_rpc
+    monkeypatch.setattr(aiport, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    await _configure_motion(svc, cam, settings, mode)
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == ids
+    monkeypatch.setattr(svc, "_motion_clocks", lambda _cam, _now=None: (now * 1000, (now - 90) * 1000, now * 1000))
+    monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
+
+    async def exclude(x):
+        zones = {str(x): {"coord": [x, 0, x + 500, 0, x + 500, 1000, x, 1000]}}
+        await rpc("ChangeSmartDetectSettings", {"deviceID": cam.device_id, "excludeZones": zones})
+
+    if case == "exclude":
+        await exclude(0)
+    person = Detection("person", .95, (625, 222, 188, 611), (.625, .222, .813, .833))
+    detect = AsyncMock(side_effect=lambda *a, **kw: [person] if case == "smart" and now == 103 else [])
+    monkeypatch.setattr(svc.detector, "detect", detect)
+    second = (70, 0, 140, 180)
+    last = _motion_frame(second, (200, 40, 260, 150)) if case == "smart" else _motion_frame(second)
+    if case == "exposure":
+        frames = iter(_make_jpeg((v,) * 3) for v in (100, 102, 104, 104, 104, 102, 100, 100, 100))
+    else:
+        frames = iter([_motion_frame(), _motion_frame((0, 0, 70, 180)), _motion_frame(second), *[last] * 4])
+
+    alarms = {
+        "loss": {101: True, 102: None}, "takeover": {102: True, 103: False},
+        "recovery": {100: False, 101: None, 102: True, 103: False},
+        "active": {100: True}, "idle": {100: False},
+    }.get(case, {})
+
+    async def read(_size):
+        nonlocal now
+        now += 1
+        if now in alarms:
+            cam.motion_edges.append((alarms[now], now * 1000))
+        if case == "reconnect" and now == 100:
+            cam.motion_edges.extend([(True, 100000), (None, 101000), (True, 101000), (False, 103000)])
+        if now == 103 and case == "disable":
+            await rpc("ChangeSmartMotionSettings", {**settings, "enable": False})
+        if now == 103 and case == "exclude":
+            await exclude(450)
+        if not (frame := next(frames, b"")):
+            svc._cameras.clear()
+        return frame
+
+    proc = SimpleNamespace(stdout=SimpleNamespace(read=read), stderr=None, returncode=0, wait=AsyncMock(return_value=0))
+    launch = AsyncMock(return_value=proc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(aiport, "_discard_jpegs", AsyncMock())
+    await asyncio.wait_for(svc._analyze_camera_loop(cam), 3)
+    launch.assert_awaited_once()
+    if case == "smart":
+        assert any(c.args[0] == "EventSmartDetect" and c.args[1]["edgeType"] == "enter" for c in send.await_args_list)
+    pairs = [c.args[1] for c in send.await_args_list if c.args[0] == "EventSmartMotion"]
+    if not local or case in ("exposure", "disable", "active", "idle"):
+        assert not pairs
+        return
+    start = 103_000 if case == "recovery" else 102_000
+    stop = 104_000 if case in ("smart", "takeover", "recovery", "reconnect") else 103_000
+    assert [(p["edgeType"], p["clockWall"], p["clockStream"], p["levels"]) for p in pairs] == [
+        ("start", start, start - 90000, {"7": 1}), ("stop", stop, stop - 90000, {"7": 1})]
+    assert pairs[0]["motionSnapshot"] == pairs[1]["motionSnapshot"] != ""
+
+
+@pytest.mark.parametrize("source", ["off", "auto"])
+@pytest.mark.parametrize("sensitivity", [None, False, True, "50", -1, 101, float("nan"), float("inf")])
+async def test_local_sensitivity_required(ordinary_camera, source, sensitivity):
+    svc, cam, settings, _, _ = ordinary_camera
+    svc.config.aiport.camera_motion_events = source
+    settings["zones"]["7"]["sensitivity"] = sensitivity
+    policy = await _configure_motion(svc, cam, settings)
+    assert policy is None or not policy.local_thresholds
+    assert svc.status()["pairedCameras"][0]["basicMotionZoneIds"] == ([7] if source == "auto" else [])
+
+
+@pytest.mark.parametrize("threshold", [0.001, 1000])
+def test_qualified_motion_zones_independent_of_inference(threshold):
+    gate = MotionGate(threshold=threshold)
+    thresholds = ((7, 4.0), (8, 1.0), (9, .25))
+    for expected in (None, []):
+        gate.has_motion(_motion_frame())
+        assert gate.qualified_motion_zones(thresholds) == expected
+    infer = gate.has_motion(_motion_frame((0, 0, 64, 180), level=60))
+    assert infer == (threshold < 1)
+    assert gate.qualified_motion_zones(thresholds) == [8, 9]
+    gate.has_motion(_motion_frame())
+    gate.has_motion(_motion_frame((0, 0, 16, 180)))
+    assert gate.qualified_motion_zones(thresholds) == [7, 8, 9]
+    gate.has_motion(_make_jpeg((0, 0, 0)))
+    assert gate.qualified_motion_zones(thresholds) is None
+
+
+@pytest.fixture
+def local_camera(ordinary_camera):
+    svc, cam, settings, send, _ = ordinary_camera
+    svc.config.aiport.camera_motion_events = "off"
+    gate, jpeg = Mock(), _make_jpeg()
+
+    def observe(second, zones, epoch=cam):
+        gate.qualified_motion_zones.return_value = zones
+        policy = svc._motion_policies[aiport.normalize_camera_id(cam.device_id)]
+        sample = aiport.MotionSample(jpeg, second * 1000, second * 1000, 1000)
+        cam.basic_motion.observe_frame(sample, policy, gate, cam.tracker, epoch)
+
+    return svc, cam, settings, send, observe
+
+
+def _observe_frames(cam, policy, frames):
+    gate = MotionGate()
+    for t, frame in frames:
+        gate.has_motion(frame)
+        cam.basic_motion.observe_frame(aiport.MotionSample(frame, t, t, 1000), policy, gate, cam.tracker, cam)
+
+
+async def test_local_gate_selects_only_eligible_zones(local_camera):
+    svc, cam, settings, _, _ = local_camera
+    full = settings["zones"]["7"]
+    settings["zones"].update({
+        "8": dict(full, sensitivity=25), "9": dict(full, sensitivity=75),
+        "10": {"coord": [0, 0, 500, 0, 500, 1000, 0, 1000], "sensitivity": 100},
+        "11": dict(full, sensitivity=90),
+    })
+    policy = await _configure_motion(svc, cam, settings)
+    still, moving = _motion_frame(), _motion_frame((0, 0, 44, 180), level=60)
+    frames = [still, moving, still, still, still, still]
+    _observe_frames(cam, policy, ((t * 1000, frame) for t, frame in enumerate(frames, 1)))
+    ((start, stop),) = cam.basic_motion.ready(6000, 6000)
+    assert start["levels"] == stop["levels"] == {"9": 1, "11": 1}
+
+
+async def test_local_zone_sensitivity_and_clock_continuity(local_camera):
+    svc, cam, settings, _, observe = local_camera
+    settings["zones"] = {str(i): dict(settings["zones"]["7"], sensitivity=i) for i in (0, 25, 50, 75, 100)}
+    policy = await _configure_motion(svc, cam, settings)
+    assert policy.local_thresholds == ((0, 4), (25, 2), (50, 1), (75, .5), (100, .25))
+    all_ids = list(policy.zone_ids)
+    some = [50, 75, 100]
+    for t, zones, clock in [(1, [], 1), (2, all_ids, 1), (3, all_ids, 2), (4, all_ids, 2), (8, all_ids, 2),
+                            (9, None, 2), (10, all_ids, 2), (11, some, 2), (12, some, 2), (15, [], 2),
+                            (16, [], 2), (17, some, 2), (18, some, 2), (19, [], 2), (20, [], 2), (21, [], 2)]:
+        observe(t, zones, clock)
+    ((start, stop),) = cam.basic_motion.ready(21_000, 21_000)
+    assert start["levels"] == stop["levels"] == {"50": 1, "75": 1, "100": 1}
+    assert (start["clockWall"], stop["clockWall"]) == (18_000, 21_000)
+
+
+async def test_local_restart_and_policy_changes_discard_unconfirmed_motion(local_camera):
+    svc, cam, settings, _, observe = local_camera
+    for t in range(1, 12):
+        if t == 4:
+            cam.basic_motion.reset_comparison()
+        if t in (1, 8):
+            settings["zones"]["7"]["sensitivity"] = 50 if t == 1 else 25
+            await _configure_motion(svc, cam, settings)
+        observe(t, [7] if t < 4 or t in (6, 7) else [])
+    assert not cam.basic_motion.pending
+
+
+@pytest.mark.parametrize(("cells", "delta", "expected"), [
+    (172, 22, []), (173, 22, [7]), (173, 21, []),  # 1.2% of 14,400 cells, each changing by at least 22.
+    (1295, 20, []), (1296, 20, [7]),  # Mean difference reaches 1.8 independently of the cell cutoff.
+])
+def test_local_motion_sensitivity_midpoint(cells, delta, expected):
+    gate = MotionGate()
+    # Use exact differences so JPEG compression cannot shift the boundary.
+    gate._last_local_delta = np.zeros(MOTION_GRID_SHAPE, dtype=np.float32)
+    gate._last_local_delta.flat[:cells] = delta
+    assert gate.qualified_motion_zones(((7, 1.0),)) == expected
+
+
+async def test_local_motion_distinct_zone_intervals(local_camera):
+    svc, cam, settings, send, observe = local_camera
+    settings["zones"] = {str(z): dict(settings["zones"]["7"], sensitivity=z) for z in (25, 75)}
+    await _configure_motion(svc, cam, settings)
+    for t, ids in enumerate([[], [75], [25, 75], [25, 75], [75], [], [], []], 1):
+        observe(t, ids)
+    await svc._send_basic_motion(cam, 8000, 8000)
+    # The later start finishes first. Each zone gets its own confirmation clocks.
+    events = [c.args[1] for c in send.await_args_list if c.args[0] == "EventSmartMotion"]
+    assert [(p["levels"], p["edgeType"], p["clockWall"]) for p in events] == [
+        ({"25": 1}, "start", 4000), ({"25": 1}, "stop", 7000),
+        ({"75": 1}, "start", 3000), ({"75": 1}, "stop", 8000),
+    ]
+    assert svc.status()["pairedCameras"][0]["basicMotionEvents"] == 2
+
+
+@pytest.mark.parametrize("resume", [2499, 2500, 3000])
+async def test_local_motion_stop_deadline(local_camera, resume):
+    svc, cam, settings, _, _ = local_camera
+    settings["lingerEventStopMSec"] = 1500
+    settings["zones"]["7"]["sensitivity"] = 50
+    policy = await _configure_motion(svc, cam, settings)
+    still, moving = _motion_frame(), _motion_frame((0, 0, 80, 180))
+    _observe_frames(cam, policy, [(0, still), (1000, moving), (2000, moving), (resume, still), (resume + 1500, still)])
+    pairs = list(cam.basic_motion.ready(5000, 5000))
+    # The quiet sample cannot lengthen either pulse once the stop delay has elapsed.
+    assert [(a["clockWall"], b["clockWall"]) for a, b in pairs] == ([(2000, 3999)] if resume < 2500 else [])
+
+
 @pytest.mark.parametrize("mode", [None, "auto"])
 async def test_camera_alarm_qualifies_only_full_frame_zones_with_exclusions(ordinary_camera, mode):
     svc, cam, settings, send, frame = ordinary_camera
@@ -3741,18 +3966,41 @@ async def test_basic_reporting_preserves_saved_camera_source(ordinary_camera, mo
         await svc._stop_motion_listener(cam)
 
 
-@pytest.mark.parametrize("change_timing", [False, True])
-async def test_delayed_camera_alarm_after_motion_settings_change(ordinary_camera, change_timing):
+@pytest.mark.parametrize(("gap", "expected_start"), [(2000, 8000), (2001, 11001)])
+async def test_basic_motion_handoff_at_two_sample_periods(ordinary_camera, gap, expected_start):
+    svc, cam, settings, send, frame = ordinary_camera
+    settings["zones"]["7"]["sensitivity"] = 50
+    policy = await _configure_motion(svc, cam, settings)
+    gate = Mock(qualified_motion_zones=Mock(return_value=[7]))
+    jpeg = _make_jpeg()
+    for t in (6000, 7000, 8000):
+        await frame(t)
+        cam.basic_motion.observe_frame(aiport.MotionSample(jpeg, t, t - 1000, 1000), policy, gate, cam.tracker, cam)
+    on = 8000 + gap
+    await frame(on, (True, on))
+    person = Detection("person", .95, (100, 200, 200, 600), (.1, .2, .3, .8))
+    (enter,) = cam.tracker.update([person], jpeg, wall_ms=on + 600, stream_ms=on - 400, clock_epoch=cam)
+    assert enter["clockWall"] == on
+    await frame(on + 3000, (False, on + 3000))
+    await frame(on + 6000)
+    clocks = [c.args[1]["clockWall"] for c in send.await_args_list if c.args[0] == "EventSmartMotion"]
+    assert clocks == [expected_start, on + 6000]
+
+
+@pytest.mark.parametrize("change", ["repeat", "timing", "sensitivity"])
+async def test_delayed_camera_alarm_after_motion_settings_change(ordinary_camera, change):
     svc, cam, settings, send, frame = ordinary_camera
     await _configure_motion(svc, cam, settings)
     await frame(10_000)
-    if change_timing:
+    if change == "timing":
         settings["lingerEventStartMSec"] = 500
+    elif change == "sensitivity":
+        settings["zones"]["7"]["sensitivity"] = 75
     await svc._dispatch_rpc("ChangeSmartMotionSettings", settings)
     await frame(11_000, (True, 9000))
     await frame(13_000, (False, 13_000))
     await frame(16_000)
-    expected = [] if change_timing else [10_000, 16_000]
+    expected = [] if change == "timing" else [10_000, 16_000]
     assert [c.args[1]["clockWall"] for c in send.await_args_list] == expected
 
 

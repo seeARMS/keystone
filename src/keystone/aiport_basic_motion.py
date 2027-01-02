@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
-from .aiport_detector import SmartDetectTracker
+from .aiport_detector import MotionGate, SmartDetectTracker
 
 LOG = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class BasicMotionPolicy:
     zone_ids: tuple[int, ...]
     start_ms: int = 0
     stop_ms: int = 0
+    local_thresholds: tuple[tuple[int, float], ...] = ()
 
     @classmethod
     def from_settings(cls, payload: dict[str, Any], zone_ids: tuple[int, ...]) -> "BasicMotionPolicy | None":
@@ -67,6 +68,21 @@ class BasicMotionPolicy:
         if type(start) is not int or type(stop) is not int or min(start, stop) < 0:
             return None
         return cls(tuple(sorted(set(zone_ids))), start, stop)
+
+    @classmethod
+    def automatic(cls, payload: dict[str, Any], zone_ids: tuple[int, ...], *, camera: bool) -> "BasicMotionPolicy | None":
+        policy = cls.from_settings(payload, zone_ids)
+        if policy is None:
+            return None
+        # Each 25-point increase halves the required motion relative to sensitivity 50.
+        zones = payload.get("zones")
+        thresholds = tuple(
+            (zid, 2 ** ((50 - sensitivity) / 25)) for zid in policy.zone_ids
+            if isinstance(zone := zones.get(str(zid)), dict)
+            and type(sensitivity := zone.get("sensitivity")) in (int, float) and 0 <= sensitivity <= 100
+        ) if isinstance(zones, dict) else ()
+        ids = policy.zone_ids if camera else tuple(zid for zid, _ in thresholds)
+        return cls(ids, policy.start_ms, policy.stop_ms, thresholds) if ids else None
 
 
 def _confirmation(edge: dict[str, Any], delay_ms: int, zones: tuple[int, ...], has_stream: bool) -> dict[str, Any]:
@@ -93,6 +109,8 @@ class BasicMotionDelivery:
         self._started_under: BasicMotionPolicy | None = None
         self._recent: deque[MotionSample] = deque(maxlen=8)  # Short backlog of already sampled camera JPEGs.
         self._first: MotionSample | None = None
+        self.local_policy_since_ms = 0
+        self._epoch: object | None = None
         self._interrupted = False
         self._previous: MotionSample | None = None
         self._open: dict[int, _Interval] = {}
@@ -114,6 +132,25 @@ class BasicMotionDelivery:
     def begin(self, policy: BasicMotionPolicy | None) -> None:
         self._started_under = policy
         self._first = None
+
+    def reset_comparison(self) -> None:
+        self._previous = None
+        self._open = {z: i for z, i in self._open.items() if i.last is None}
+
+    def observe_frame(self, sample: MotionSample, policy: BasicMotionPolicy, gate: MotionGate,
+                      tracker: SmartDetectTracker, epoch: object | None) -> None:
+        now = sample.wall_ms, sample.stream_ms
+        valid = self._epoch is epoch and self._adjacent(*now)
+        self._epoch = epoch
+        if tracker.camera_motion is not None:
+            self._previous = sample if tracker.camera_motion and not gate.scene_transition else None
+            return
+        zones = gate.qualified_motion_zones(policy.local_thresholds) if valid else None
+        if zones is None:
+            self._open.clear()
+            self._previous = sample
+        else:
+            self.update(tracker, policy, tuple(zones), *now, sample, sampled=True)
 
     def update(
         self, tracker: SmartDetectTracker, policy: BasicMotionPolicy, zones: tuple[int, ...],

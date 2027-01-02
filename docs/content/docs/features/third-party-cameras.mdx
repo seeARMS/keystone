@@ -101,11 +101,17 @@ Enable motion in Protect and define at least one motion zone. Set `aiport.basic_
 | --- | --- | --- |
 | Omitted (default) | No basic reports | Report camera alarms only when no smart event overlaps and Protect has no exclusion zones. |
 | `off` | No basic reports | No basic reports |
-| `auto` | No basic reports | Report camera alarms. |
+| `auto` | Detect full-frame motion locally. | Prefer verified camera alarms. Fall back to local full-frame detection. |
 
 With `basic_motion_events: auto`, basic and smart events can overlap. Protect controls minimum duration and confirmation delays. Disabling basic reports leaves motion source selection unchanged.
 
-Camera alarms require `camera_motion_events: auto` and **at least one full-frame zone** covering all four corners. In automatic reporting, each alarm qualifies every full-frame zone regardless of exclusions. Protect’s sensitivity has no effect on alarms. Adjust motion sensitivity directly on the camera.
+Both sources require **at least one full-frame zone** covering all four corners. Partial zones do not qualify. Automatic reporting ignores exclusions.
+
+With both settings on `auto`, Keystone checks frames until the camera reports a verified level and resumes local detection if that level becomes unavailable. An idle camera stays in control. Continuous motion can retain its start time across source changes.
+
+- **Camera alarms** qualify every full-frame zone regardless of Protect sensitivity. Adjust motion sensitivity directly on the camera.
+- **Local detection** uses each zone’s Protect sensitivity (0–100, including zero). Missing or invalid values disable local reporting for that zone. Keystone compensates for uniform brightness shifts. At 50, a mean change of 1.8 or a change of at least 22 levels in 1.2% of sampled cells qualifies. Each 25-point increase halves the required mean and fraction. Brief motion between samples can be missed.
+- **Local inference** uses `aiport.motion_threshold` to decide when to run YOLOX. This threshold does not control reporting.
 
 AI Port status lists eligible zones in `basicMotionZoneIds` and counts successfully sent pairs in `basicMotionEvents`.
 
