@@ -2185,8 +2185,16 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
     guard = AsyncMock(return_value=[person])
     monkeypatch.setattr(svc.animal_verifier, "filter", guard)
     monkeypatch.setattr(svc, "_analyzer_hwaccel", AsyncMock(return_value=(None, None)))
-    monkeypatch.setattr(svc, "_maybe_scan_faces", AsyncMock(return_value=[]))
-    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[]))
+    scanned = []
+
+    async def record_scan(_cam, dets, *_args, **_kwargs):
+        scanned[:] = dets  # the analyzer can extend the list later
+        return []
+
+    scan = AsyncMock(side_effect=record_scan)
+    monkeypatch.setattr(svc, "_maybe_scan_faces", scan)
+    package = Detection("package", .8, (700, 700, 100, 100), (.7, .7, .8, .8))
+    monkeypatch.setattr(svc, "_maybe_scan_packages", AsyncMock(return_value=[package]))
     monkeypatch.setattr(svc, "_lpr_ready_for", lambda _cam: False)
     monkeypatch.setattr(svc, "_emit_smart_event", AsyncMock())
     frames = iter([_make_jpeg("black"), _make_jpeg("white")])
@@ -2209,7 +2217,11 @@ async def test_analyzer_filters_animals_before_baseline_and_tracking(tmp_path, m
         assert [call.args[1] for call in guard.await_args_list] == [[person, animal], [person, animal]]
     else:
         guard.assert_not_awaited()
-    assert baseline.call_args.args[0] == update.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
+    assert baseline.call_args.args[0] == ([person] if enabled_in_protect else [person, animal])
+    assert update.call_args.args[0] == [*baseline.call_args.args[0], package]
+    # The face scan previews the same frame that the tracker then receives.
+    assert (scanned, scan.await_args.args[2]) == update.call_args.args
+    assert {**scan.await_args.kwargs, "faces": []} == update.call_args.kwargs
 
 
 def test_motion_video_keeps_whole_keyframe_groups_and_rejects_clock_jumps(monkeypatch):

@@ -36,7 +36,12 @@ from .brand import USER_AGENT
 from .config import DEFAULT_THUMBNAIL_PRIORITY, AccelerationConfig
 from .face import DetectedFace, crop_square_jpeg
 from .lpr import PlateDetection, plate_recognition_attrs
-from .native_face import build_face_track_attributes, face_mask, link_person_tracker
+from .native_face import (
+    build_face_track_attributes,
+    face_containment,
+    face_mask,
+    link_person_tracker,
+)
 from .ort_runtime import create_onnx_session, session_provider_label
 
 LOG = logging.getLogger(__name__)
@@ -687,6 +692,11 @@ def _foreground_level(
     return ForegroundLevel.STRONG if result else ForegroundLevel.NONE
 
 
+_MIN_REFERENCE_FRAMES = 4
+_FLAT_FRAME_STD = 3.0  # a gray or black decoder frame has no scene detail to compare with
+_MIN_REFERENCE_GAIN = 0.5  # exposure matching to a broken frame flattens the background
+
+
 class MotionGate:
     """Downsampled frame differencing and background model for motion/foreground gating."""
 
@@ -711,6 +721,16 @@ class MotionGate:
         self._prev_chroma: float = 0.0
         self._blackout_frames: int = 0
         self.scene_transition: bool = False
+        self._reference_frames: int = 0  # frames compared since the background was last unusable
+
+    @property
+    def has_reference(self) -> bool:
+        """True once the background has settled after a start, a flat frame or a scene transition.
+
+        Against a gray decoder frame, or one taken halfway through an IR switch, everything in the
+        next frame looks like foreground.
+        """
+        return not self.scene_transition and self._reference_frames >= _MIN_REFERENCE_FRAMES
 
     def has_motion(self, jpeg_bytes: bytes) -> bool:
         with Image.open(BytesIO(jpeg_bytes)) as img:
@@ -725,6 +745,8 @@ class MotionGate:
         border = np.concatenate((rgb[0, ::3], rgb[-1, ::3], rgb[1:-1:3, 0], rgb[1:-1:3, -1]))
         chroma = float(np.median(np.ptp(border, axis=1)))
         previous, previous_chroma = self._prev, self._prev_chroma
+        if self.scene_transition:
+            self._reference_frames = 0
         self.scene_transition = False
         if previous is None or self._bg is None:
             self._prev, self._prev_chroma = gray, chroma
@@ -811,6 +833,8 @@ class MotionGate:
             alpha = np.where(bg_diff < 10.0, np.float32(0.03), np.float32(0.002))
         self._bg += alpha * bg_delta
         self._bg_frames += 1
+        usable = gain >= _MIN_REFERENCE_GAIN and gray.std() >= _FLAT_FRAME_STD
+        self._reference_frames = self._reference_frames + 1 if usable else 0
 
         if float(np.mean(diff)) >= self.threshold:
             return True
@@ -994,6 +1018,20 @@ class MotionGate:
             comps.append((count, min_x, min_y, max_x + 1, max_y + 1))
         comps.sort(reverse=True)
         return [(x1 / cols, y1 / rows, x2 / cols, y2 / rows) for _, x1, y1, x2, y2 in comps[:limit]]
+
+
+def _has_measured_foreground(
+    box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None,
+    box_foreground_fn: Callable[[tuple[float, float, float, float]], bool | ForegroundLevel] | None,
+) -> bool:
+    """True when a foreground comparison with a valid reference is available."""
+    if box_foreground_fn is None:
+        return False
+    for fn in (box_motion_fn, box_foreground_fn):
+        owner = getattr(fn, "__self__", None)
+        if isinstance(owner, MotionGate) and not owner.has_reference:
+            return False
+    return True
 
 
 def center_crop_box(
@@ -1574,6 +1612,7 @@ class SmartDetectTracker:
     line_hysteresis: float = 6.0  # 0..1000 units an anchor must clear the line by to commit a side
     line_cooldown_ms: int = 1_500  # per-track per-line minimum gap between counted crossings
     face_good_quality: int = 90  # stop re-scanning a person once its face reaches this qualityScore
+    face_confirms_person: bool = False  # a linked quality face confirms a tentative foreground person track
 
     # Hold an event open this long after its objects leave view, for a return that looks the same.
     reentry_ms: int = field(default=0, kw_only=True)
@@ -1867,6 +1906,12 @@ class SmartDetectTracker:
         """Include candidates used only by a tripwire or loiter rule."""
         return self.matches_zone(det) or self._line_or_loiter_eligible(det)
 
+    def ignores_person(self, det: Detection) -> bool:
+        """True when zones rule out the person ``det``. With Person off, only exclusion zones do."""
+        if "person" not in self.allowed_types:
+            return self._excluded(det)
+        return not self.tracks_detection(det)
+
     def needs_face_scan(self) -> bool:
         """False once every moving person track already holds a sharp, frontal face."""
         persons = [
@@ -1878,6 +1923,29 @@ class SmartDetectTracker:
             tr.face is None or tr.face.quality_score < self.face_good_quality for tr in persons
         )
 
+    def has_unfaced_person(
+        self, detections: list[Detection], frame_bytes: bytes, **observation: Any
+    ) -> bool:
+        """Whether this frame will show an active person who has no linked face yet.
+
+        Takes the arguments of ``update`` and runs it on a copy, so arrivals, wakes, returns and
+        fixture suppression are judged as they will be when the frame is tracked. Clocks left out
+        repeat the previous frame's.
+        """
+        wall_ms, stream_ms, epoch = self._last_frame_clocks or (0, 0, None)
+        clocks = {"wall_ms": wall_ms, "stream_ms": stream_ms, "clock_epoch": epoch}
+        # Clock epochs compare by identity, and the copy must not publish snapshots.
+        preview = deepcopy(self, {id(epoch): epoch, id(self.snapshots): SnapshotRingBuffer()})
+        preview.update(detections, frame_bytes, **(clocks | observation))
+        return any(
+            tr.object_type == "person"
+            and not tr.missed_frames
+            and not tr.stationary
+            and tr.anchored_suppress_box is None
+            and tr.face is None
+            for tr in preview._tracks.values()
+        )
+
     def _attach_faces(
         self,
         faces: Sequence[DetectedFace],
@@ -1885,6 +1953,8 @@ class SmartDetectTracker:
         *,
         wall_ms: int,
         stream_ms: int,
+        foreground_verified: set[int] | frozenset[int] = frozenset(),
+        ignored_persons: Sequence[tuple[int, int, int, int]] = (),
     ) -> set[int]:
         """Link this frame's faces to the person tracks that unambiguously contain them."""
         updated: set[int] = set()
@@ -1906,6 +1976,30 @@ class SmartDetectTracker:
                 continue
             tr.face_seen_ms = wall_ms
             tr.face_box_1000 = face.box_1000()
+            # One partial or unreferenced foreground match can be a spiderweb or codec glitch in
+            # front of a poster, so early confirmation takes strong, measured foreground. A face that
+            # lies at least as fully on an ignored person may be theirs.
+            if (
+                self.face_confirms_person
+                and face.detection.quality_ok
+                and not tr.confirmed
+                and tr.anchored_suppress_box is None
+                and tr.hits >= 1
+                and tr.tracker_id in foreground_verified
+                and all(
+                    face_containment(face.box_1000(), box) < face_containment(face.box_1000(), tr.box_1000)
+                    for box in ignored_persons
+                )
+            ):
+                tr.confirmed = True
+                LOG.debug(
+                    "AI Port face confirmed tentative person track %d on %s (hits=%d, conf=%.2f, face_q=%d)",
+                    tr.tracker_id,
+                    self.device_id,
+                    tr.hits,
+                    tr.confidence,
+                    face.quality_score,
+                )
             if tr.face is None:
                 tr.face_tracker_id = self._next_id
                 self._next_id += 1
@@ -2592,12 +2686,17 @@ class SmartDetectTracker:
 
         was_camera_motion = self.camera_motion is True
         filtered: list[tuple[Detection, list[int]]] = []
+        ignored_persons: list[tuple[int, int, int, int]] = []
         for d in detections:
             zids = self._matching_zones(d)
             if zids or self._line_or_loiter_eligible(d):
                 filtered.append((d, zids))
+            elif d.object_type == "person":
+                ignored_persons.append(d.box_1000)
         matched_tids: set[int] = set()
         best_updated: set[int] = set()
+        fg_measured = _has_measured_foreground(box_motion_fn, box_foreground_fn)
+        foreground_verified: set[int] = set()
         matches = self._associate(filtered, motion_ms)
         waiting = self._reattach(filtered, matches, frame_bytes, wall_ms, box_motion_fn)
 
@@ -2714,10 +2813,8 @@ class SmartDetectTracker:
                 )
                 anchor_locked = False
                 if not tr.confirmed:
-                    has_fg = (
-                        _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
-                        is not ForegroundLevel.NONE
-                    )
+                    fg_level = _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)
+                    has_fg = fg_level is not ForegroundLevel.NONE
                     has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)
                     # A small object first spotted moving in a YOLOX crop, or a high-confidence
                     # person deferred on frame 1 because foreground was only partial, can pause
@@ -2749,6 +2846,8 @@ class SmartDetectTracker:
                             tr.hits = 0
                             anchor_locked = True
                         else:
+                            if fg_measured and fg_level is ForegroundLevel.STRONG:
+                                foreground_verified.add(best_tid)
                             if not has_fg:
                                 # Clear translation proves at least two distinct positions (anchor -> now).
                                 tr.hits = max(tr.hits, 2)
@@ -2847,6 +2946,8 @@ class SmartDetectTracker:
                     from_crop=det.from_crop,
                 )
                 self._tracks[tid] = tr
+                if fg_measured and fg_level is ForegroundLevel.STRONG and suppress_box is None:
+                    foreground_verified.add(tid)
                 if det.plate is not None:
                     self.set_plate(tid, det.plate.text, det.plate.confidence, det.plate.candidates)
                 self._observe_geometry(tr, wall_ms)
@@ -2874,7 +2975,16 @@ class SmartDetectTracker:
             del self._tracks[tid]
 
         if faces:
-            best_updated.update(self._attach_faces(faces, matched_tids, wall_ms=wall_ms, stream_ms=stream_ms))
+            best_updated.update(
+                self._attach_faces(
+                    faces,
+                    matched_tids,
+                    wall_ms=wall_ms,
+                    stream_ms=stream_ms,
+                    foreground_verified=foreground_verified,
+                    ignored_persons=ignored_persons,
+                )
+            )
             # A verified face inside a suppressed person candidate is affirmative human evidence.
             for tid in matched_tids:
                 tr = self._tracks.get(tid)

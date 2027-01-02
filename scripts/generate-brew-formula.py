@@ -162,10 +162,11 @@ class Keystone < Formula
     assert_match "Keystone #{{version}}", shell_output("#{{bin}}/keystone --version")
     assert_match "--controller", shell_output("#{{bin}}/keystone macos setup --help")
     system libexec/"bin/python", "-c", <<~PYTHON
+      import keystone
       import aiohttp, aiomqtt, cryptography, numpy, onnxruntime, tokenizers, yaml
       from PIL import Image
       from importlib.resources import files
-      assert files("keystone").joinpath("data/init-protect-db.sql").is_file()
+      assert files(keystone).joinpath("data/init-protect-db.sql").is_file()
     PYTHON
   end
 end

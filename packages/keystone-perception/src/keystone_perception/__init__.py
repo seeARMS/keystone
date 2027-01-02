@@ -1,5 +1,10 @@
 """keystone-perception: stateless single-event visual perception for security cameras."""
 
+import os
+
+# ONNX Runtime reads this setting at import time.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
 from .adapters import MultimodalEmbedder, ObjectDetector, TagVocabulary, VisionTransport
 from .config import CropConfig, DetectorConfig, EngineConfig, VisionConfig, WildlifeConfig
 from .motion_detector import MotionDiffDetector

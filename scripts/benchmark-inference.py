@@ -20,7 +20,6 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import onnxruntime
 from PIL import Image, ImageDraw
 
 from keystone.aiport_detector import YoloxDetector
@@ -114,6 +113,8 @@ async def measure(infer: Callable[[int], Awaitable[Any]], iterations: int) -> di
 
 
 async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    import onnxruntime
+
     cfg = load_config(args.config, use_env=False)
     frames = [path.read_bytes() for path in args.image] or sample_frames()
     result = {

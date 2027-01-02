@@ -205,21 +205,35 @@ docker compose -p keystone-aiport-2 -f docker-compose.aiport.yml up -d
 
 ### Dedicated IP on an existing host [#ip-alias]
 
-On a host with a secondary LAN IP (an IP alias or spare NIC, for example `192.0.2.51`), bind `:443` only on that address:
+Assign a secondary LAN IP to the host using an IP alias or spare NIC. On that host, check the address against the primary Keystone config before setting up the extra instance.
 
-```yaml title="config.yaml"
+```bash
+keystone doctor -c config.yaml --check-aiport-ip 192.0.2.51
+```
+
+[Doctor](/docs/reference/cli/#check-aiport-ip) checks the primary AI Port's advertised IP and TCP `443` binding even when it is stopped. A successful check means the current user could bind and release that address on TCP `443`. It leaves the port free and makes no changes. Verify that Protect can reach the IP over the LAN. Loopback addresses are only useful for local tests.
+
+Create a separate `config-aiport-2.yaml` for the extra instance. Replace `192.0.2.10` with the primary instance’s `controller.host`. Give the extra AI Port its own state directory to keep the primary identity intact.
+
+```yaml title="config-aiport-2.yaml"
+controller:
+  host: 192.0.2.10
+state_dir: ./state-aiport-2
+device:
+  enabled: false
+  discovery_enabled: false
+web:
+  enabled: false
 aiport:
+  enabled: true
+  hostname: keystone-aiport-2
   bind_host: 192.0.2.51       # or KEYSTONE_AIPORT_BIND_HOST
   advertise_ip: 192.0.2.51    # or KEYSTONE_AIPORT_ADVERTISE_IP
 ```
 
-Any other service or primary AI Port using port `443` on the same host must also bind its own specific IP rather than `0.0.0.0:443`.
+Give each service using TCP `443` on the host its own specific bind IP. A wildcard listener on `0.0.0.0:443` blocks the extra AI Port.
 
-When running multiple Keystone processes in the same host network namespace, for each extra instance:
-
-- give it its own `state_dir` (`KEYSTONE_STATE_DIR`) and `aiport.hostname`,
-- disable its dashboard (`web.enabled: false`) or assign a distinct `web.port`,
-- set `device.discovery_enabled: false`, and adopt the extra AI Port by IP in Protect, so only one process owns UDP `10001`.
+Use a distinct `state_dir` (`KEYSTONE_STATE_DIR`) and `aiport.hostname` for each extra instance. If you enable its dashboard, choose a distinct `web.port`. Leave discovery disabled on extra instances sharing the host network so only one process owns UDP `10001`, then adopt each extra AI Port by IP in Protect.
 
 ### Dashboards for extra AI Ports [#aiport-dashboards]
 

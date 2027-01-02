@@ -787,6 +787,11 @@ def main(argv: list[str] | None = None) -> int:
     macos_cli.add_commands(sub)
     p_doctor = sub.add_parser("doctor", help="Check Keystone dependencies and network readiness")
     p_doctor.add_argument("-c", "--config", default=None, help="Path to YAML config file")
+    p_doctor.add_argument(
+        "--check-aiport-ip",
+        metavar="IP",
+        help="Only check whether an extra AI Port can bind TCP 443 on a local IPv4 address",
+    )
 
     p_reset = sub.add_parser(
         "reset-adoption",
@@ -821,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcommand == "macos":
         return macos_cli.command(args)
     if args.subcommand == "doctor":
-        return doctor.command(args.config)
+        return doctor.command(args.config, check_aiport_ip=args.check_aiport_ip)
     if args.subcommand == "reset-adoption":
         return _cmd_reset_adoption(args)
     if args.subcommand == "init":

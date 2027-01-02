@@ -126,6 +126,19 @@ def _cos(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / max(1e-12, float(np.linalg.norm(a) * np.linalg.norm(b))))
 
 
+ReportedFace = tuple[str | None, np.ndarray]
+
+
+def is_new_face(face: DetectedFace, seen: Sequence[ReportedFace]) -> bool:
+    """Prefer gallery identities for Activity when both observations have a match."""
+    return face.embedding is not None and all(
+        face.match.name != name
+        if face.match is not None and name is not None
+        else _cos(face.embedding, embedding) < FACE_DEDUP_SIMILARITY
+        for name, embedding in seen
+    )
+
+
 def deduplicate_event_faces(
     faces: Sequence[DetectedFace],
     *,

@@ -104,6 +104,16 @@ If `keystone doctor` warns about `aiport.firmware_version`, restore the default 
 - **If some AI Port detections are still missing after you accept the agreement**, check each paired camera's smart detection settings in Protect. On Protect 7.4.114, turning **Smart Detection** off and back on can reset a camera's detection types while leaving its zone types unchanged. Restore only the types you want, then check `aiport.pairedCameras[].enabledTypes` for each camera in Keystone's `/api/status`.
 - **4K+ panoramic third-party camera won't pair with AI Port:** Protect refuses any camera whose main stream exceeds **3840 × 2160** on either axis (including `4096 × 1840` panoramic streams). Lower the camera's main stream resolution to pair it.
 
+## Smart detections appear but basic motion is missing in playback [#missing-basic-motion]
+
+Protect's **Create motion events** checkbox alone doesn't give Keystone a motion signal. By default, frame changes help decide when to run object detection. They don't produce basic motion events.
+
+For a paired ONVIF camera, open `/api/status` and find the camera under `aiport.pairedCameras`.
+
+1. **Check the source.** [Enable camera motion alarms](/docs/features/third-party-cameras/#camera-motion-events) with `aiport.camera_motion_events: auto` and restart Keystone. During movement, look for `motionSubscription: "subscribed"` and `motionSource: "camera"`. A subscription alone doesn't mean the camera has sent an alarm.
+2. **Check the zone.** `basicMotionZoneIds` should list an enabled full-frame zone. A camera-wide alarm can't locate movement inside a partial zone or rule out movement in an exclusion zone. Exclusions block basic delivery even when a full-frame ID is listed.
+3. **Check delivery.** Compare `basicMotionEvents` before and after movement that triggers no smart event. Wait for the alarm to clear and Protect's stop delay to pass. A short alarm can fall below Protect's minimum duration. A higher count means Keystone sent both motion messages. The counter can't tell you whether Protect displayed a marker in playback.
+
 ## GPU resets, fallback to CPU, or AI Port lag [#gpu-and-performance]
 
 - **Intel Linux `xe` driver GPU resets (`CL_OUT_OF_RESOURCES`):** Keystone enables `GPU_ENABLE_LARGE_ALLOCATIONS=YES` by default and automatically restarts with exit code `75` to recover a lost GPU context (falling back to CPU after 3 resets in 30 minutes to prevent a restart loop). On OpenVINO 2025.4 with multi-GPU or GPU+NPU hosts, set `acceleration.openvino_device: GPU` explicitly. See [Intel GPU resets](/docs/hardware/intel/#gpu-resets).

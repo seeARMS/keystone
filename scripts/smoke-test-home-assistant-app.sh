@@ -15,9 +15,9 @@ import runpy
 import sys
 from importlib.metadata import version
 
+from keystone.config import load_config
 import onnxruntime
 import yaml
-from keystone.config import load_config
 
 # The app passes the GPU through, so its base needs 0.1.7 or later: older releases
 # crash on startup probing older Intel GPUs (#105) and lack the AMD VA-API driver.
